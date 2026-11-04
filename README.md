@@ -921,6 +921,24 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    runs only pr checks (release ones SKIP) and `--tier release` only release
    checks, with no built-ins. This attempt gate is what the worker and the
    dispatcher run after each attempt, and what the merge-stage refresh re-runs.
+
+   This repository's `pyright` attempt check and CI run
+   `uv run --frozen --no-managed-python --isolated python scripts/pyright_ratchet.py`.
+   Pyright is pinned, uses standard mode and Python 3.11 typing, and scans all Python
+   source, including tests and experiments. Only new errors in files touched since
+   the merge base with `origin/main` fail; `--base REF` (or CI's `PYRIGHT_BASE`)
+   selects another base. Dirty tracked and untracked files are included.
+   `pyright-baseline.json` records file/rule/message/source identities and occurrence
+   counts, not line numbers. Shifting lines preserves allowances; duplicate errors
+   need separate allowances. Baseline entries/counts must be a subset of the base
+   commit's baseline, even for untouched files. If the base predates this policy,
+   its actual diagnostics provide the initial ceiling. Missing refs, missing
+   baselines and checker failures fail closed.
+   After fixing debt, run the same command with `--write-baseline` and commit the
+   reduced baseline; this command removes resolved allowances and cannot add new
+   ones. The older ticket's 526-error measurement is not a fixed allowance count.
+   Changing `.factory.toml` remains protected: Michael must grant
+   `factory-protected-override` before this policy change can merge.
 5. **Review.** After the attempt gate passes, the dispatcher runs the
    `when = "pr"` checks once for the head about to be reviewed (same timeout and
    `exclusive` lock; a head is never re-run) and appends their report to the gate
