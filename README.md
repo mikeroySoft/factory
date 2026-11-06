@@ -1990,11 +1990,15 @@ transitions, regardless of runtime or output volume. Each internal Git
 subprocess has its own transitions, so total gate rows also depend on the
 number of commands, not just the number of configured checks.
 Configured gate checks and standalone mutation baseline/mutant test commands
-discard inherited `FACTORY_LIFECYCLE_CONTEXT`. Selecting a dispatcher
-repository also discards an inherited context whose journal differs from
-that repository's journal: selected unittest discovery can bypass both
-`tests/__init__.py` and `test_factory.py`. Same-root handoffs, including the
-gate's causal link to the dispatcher, remain intact.
+discard inherited `FACTORY_LIFECYCLE_CONTEXT` in the child environment.
+Every lifecycle scope also validates journal identity: it inherits linkage only
+when the context's journal resolves to the explicitly requested journal.
+A different journal starts an independent execution, even inside an active
+scope, without flushing that foreign scope's lazy rows or changing the process
+environment. This protects selected unittest discovery that bypasses both
+`tests/__init__.py` and `test_factory.py`, without requiring dispatcher
+configuration. Same-journal handoffs remain linked, including symlink aliases.
+The bound regression includes a real gate child running for more than 60 seconds.
 
 ### Outcomes and uncertainty
 
