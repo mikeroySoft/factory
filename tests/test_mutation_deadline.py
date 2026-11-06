@@ -342,5 +342,18 @@ class MutationDeadlineTest(unittest.TestCase):
             self.assertNotIn("mutation check broke", output)
 
 
+    def test_nested_storage_assertion_counts_as_killed_not_infrastructure(self) -> None:
+        from test_gate import nested_storage_report
+
+        result = SimpleNamespace(
+            worker_outcome=WorkerOutcome.NORMAL, test_outcome=TestOutcome.KILLED,
+            diff="-value = 1\n+value = 2\n", output=nested_storage_report(),
+        )
+        status, output, _, _ = self.run_storage_mutation(result)
+        self.assertEqual(status, 0, output)
+        self.assertIn("1 killed", output)
+        self.assertNotIn("INFRA", output)
+
+
 if __name__ == "__main__":
     unittest.main()

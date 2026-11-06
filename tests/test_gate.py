@@ -467,3 +467,43 @@ class QuotedStorageDiagnosticTest(unittest.TestCase):
                         [sys.executable, "-c", "raise OSError(28, 'No space left on device')"],
                         expected_failure=True,
                     )
+
+
+def nested_storage_report(*, genuine_error: bool = False) -> str:
+    """Actual unittest output with a complete inner report in an assertion."""
+    source = (
+        "import io, unittest\n"
+        "class Inner(unittest.TestCase):\n"
+        "    def test_disk(self):\n"
+        "        raise OSError(28, 'No space left on device')\n"
+        "stream = io.StringIO()\n"
+        "unittest.TextTestRunner(stream=stream).run(unittest.defaultTestLoader.loadTestsFromTestCase(Inner))\n"
+        "del Inner\n"
+        "class Outer(unittest.TestCase):\n"
+        "    def test_assertion(self):\n"
+        "        self.fail('# Gate report\\n```\\n' + stream.getvalue() + '```')\n"
+        "    def test_disk(self):\n"
+        + ("        raise OSError(28, 'No space left on device')\n" if genuine_error else "        pass\n")
+        + "unittest.main()\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", source], capture_output=True, text=True, check=False,
+    ).stderr
+
+
+class NestedStorageReportTest(unittest.TestCase):
+    def test_nested_storage_report_is_product_failure_without_hiding_real_error(self) -> None:
+        import json
+
+        for genuine_error in (False, True):
+            with self.subTest(genuine_error=genuine_error), tempfile.TemporaryDirectory() as directory:
+                output = nested_storage_report(genuine_error=genuine_error)
+                command = [sys.executable, "-c", f"print({output!r}); raise SystemExit(1)"]
+                repo = repo_with_test(Path(directory), TOML + (
+                    '\n[[gate.check]]\nname = "test"\nrun = ' + json.dumps(command) + "\n"
+                ))
+                code, out, report = gate(repo, "--skip", "conflict-markers,leak-scan")
+                self.assertEqual(code, 75 if genuine_error else 1, report + out)
+                self.assertIn(
+                    "- test: INFRA (runner_storage_low)" if genuine_error else "- test: FAIL", report,
+                )

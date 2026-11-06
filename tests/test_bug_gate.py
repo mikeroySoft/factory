@@ -983,3 +983,27 @@ class ExpectedStorageReproductionTest(unittest.TestCase):
             self.assertIn("- bug-repro-before: EXPECTED FAIL", report)
             self.assertIn("- bug-repro-head: PASS", report)
             self.assertNotIn("INFRA", report)
+
+
+class AllocationStorageReproductionTest(unittest.TestCase):
+    def test_before_fix_allocation_enospc_is_infrastructure_with_available_space(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = repository(Path(directory))
+            # Simulate an allocation syscall failure without filling the host disk.
+            (repo / "value.py").write_text(
+                "import os\nfrom unittest import mock\n"
+                "def value():\n"
+                "    with mock.patch('os.open', side_effect=OSError(28, 'No space left on device')):\n"
+                "        return os.open('allocation', os.O_WRONLY)\n"
+            )
+            commit(repo, "allocation failure")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            add_repro(repo)
+            (repo / "value.py").write_text("def value():\n    return True\n")
+            commit(repo, "passing head")
+
+            code, report = run_gate(repo, "--bug", "--repro-test", TEST_ID)
+
+            self.assertEqual(code, 75, report)
+            self.assertIn("INFRA (runner_storage_low)", report)
+            self.assertNotIn("EXPECTED FAIL", report)

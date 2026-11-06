@@ -2061,3 +2061,36 @@ class StorageSyncCLI(unittest.TestCase):
         self.assertFalse(any(row.get("event") in {"attempt", "escalate"} for row in rows))
         self.assertNotIn("sync", json.loads(self.state.read_text()))
         self.assertFalse((self.repo / ".factory" / "wt-upstream").exists())
+
+
+class StorageRecoveryJournalTest(unittest.TestCase):
+    def test_runner_storage_low_releases_claim_when_journal_is_full(self):
+        import errno
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from factory import dispatch
+
+        state = {"labels": {dispatch.LABEL_HUMAN}, "assigned": True}
+
+        def github(command, **kwargs):
+            self.assertEqual(command[:3], ["gh", "issue", "edit"])
+            for option, value in zip(command[6::2], command[7::2]):
+                if option == "--add-label":
+                    state["labels"].add(value)
+                elif option == "--remove-label":
+                    state["labels"].discard(value)
+                elif option == "--remove-assignee":
+                    state["assigned"] = False
+            return subprocess.CompletedProcess(command, 0)
+
+        execution = SimpleNamespace(outcome="completed", reason=None)
+        with mock.patch.object(dispatch, "cfg", SimpleNamespace(host_name=""), create=True), \
+                mock.patch.object(dispatch, "REPO", "local/smoke", create=True), \
+                mock.patch.object(dispatch.lifecycle, "current", return_value=execution), \
+                mock.patch.object(dispatch, "record", side_effect=OSError(errno.ENOSPC, "No space left")), \
+                mock.patch.object(dispatch, "run", side_effect=github):
+            dispatch.requeue_storage(7, dispatch.RunnerStorageLow("storage exhausted"))
+
+        self.assertEqual(state, {"labels": {dispatch.LABEL_AGENT}, "assigned": False})
+        self.assertEqual((execution.outcome, execution.reason), ("unknown", "runner_storage_low"))
