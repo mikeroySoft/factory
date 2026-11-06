@@ -394,7 +394,12 @@ class Execution:
                  review_round=None, dispatcher=False, lock=None, lazy=False):
         parent = current()
         inherited = parent._context() if parent is not None else _inherited()
-        self.path = Path(inherited.get("path", path)).absolute()
+        # A handoff links executions only within the explicitly requested journal.
+        # Detach foreign parents too, so fixture writes cannot flush their lazy rows.
+        if inherited and Path(inherited["path"]).resolve() != Path(path).resolve():
+            inherited = {}
+            parent = None
+        self.path = Path(path).absolute()
         self.execution_id = str(uuid.uuid4())
         self.dispatcher_run_id = str(uuid.uuid4()) if dispatcher else inherited.get("dispatcher_run_id")
         self.parent_execution_id = inherited.get("parent_execution_id")
