@@ -1215,10 +1215,13 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    commands (bug-repro checkout, test discovery and replay) and genuine storage
    errors in completed test reports. Assertion failures and numbered source
    excerpts that merely quote storage exceptions retain their normal product
-   classification. A completed before-fix reproduction may intentionally raise
-   ENOSPC; it is infrastructure only when the worktree or temporary filesystem
-   reports exhausted bytes or inodes. Timeout storage diagnostics remain infrastructure.
-   The dispatcher releases the claim to `ready-for-agent` without escalating;
+   classification, including complete nested reports quoted by an assertion.
+   A completed before-fix reproduction with a literal `raise OSError(28, "...")`
+   can intentionally reproduce a storage-handling bug; other storage errors
+   remain infrastructure even if space is available after the process exits.
+   Exhausted bytes/inodes or timeout storage diagnostics remain infrastructure.
+   A local ENOSPC journal-write failure cannot prevent the dispatcher from
+   releasing the claim to `ready-for-agent` without escalating;
    after refresh it restores the remote PR head and preserves the candidate in
    an evidence ref first. Upstream sync and learning defer storage-blocked runs
    without treating them as failed product or candidate evidence.

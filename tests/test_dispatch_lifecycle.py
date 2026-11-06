@@ -2084,13 +2084,14 @@ class StorageRecoveryJournalTest(unittest.TestCase):
                     state["assigned"] = False
             return subprocess.CompletedProcess(command, 0)
 
-        execution = SimpleNamespace(outcome="completed", reason=None)
-        with mock.patch.object(dispatch, "cfg", SimpleNamespace(host_name=""), create=True), \
-                mock.patch.object(dispatch, "REPO", "local/smoke", create=True), \
-                mock.patch.object(dispatch.lifecycle, "current", return_value=execution), \
-                mock.patch.object(dispatch, "record", side_effect=OSError(errno.ENOSPC, "No space left")), \
-                mock.patch.object(dispatch, "run", side_effect=github):
-            dispatch.requeue_storage(7, dispatch.RunnerStorageLow("storage exhausted"))
+        with tempfile.TemporaryDirectory() as directory, \
+                lifecycle.scope(Path(directory) / "events.jsonl", "ticket", ticket=7) as execution:
+            with mock.patch.object(dispatch, "cfg", SimpleNamespace(host_name=""), create=True), \
+                    mock.patch.object(dispatch, "REPO", "local/smoke", create=True), \
+                    mock.patch.object(dispatch, "record", side_effect=OSError(errno.ENOSPC, "No space left")), \
+                    mock.patch.object(lifecycle.Execution, "_append", side_effect=OSError(errno.ENOSPC, "No space left")), \
+                    mock.patch.object(dispatch.subprocess, "run", side_effect=github):
+                dispatch.requeue_storage(7, dispatch.RunnerStorageLow("storage exhausted"))
 
         self.assertEqual(state, {"labels": {dispatch.LABEL_AGENT}, "assigned": False})
         self.assertEqual((execution.outcome, execution.reason), ("unknown", "runner_storage_low"))

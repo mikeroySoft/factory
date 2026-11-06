@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import contextvars
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -2225,8 +2226,16 @@ def requeue_storage(n: int, exc: RunnerStorageLow) -> None:
     execution = lifecycle.current()
     if execution is not None:
         execution.outcome, execution.reason = "unknown", "runner_storage_low"
-    record("infra", ticket=n, reason="runner_storage_low", detail=str(exc)[-2000:])
-    unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+    try:
+        record("infra", ticket=n, reason="runner_storage_low", detail=str(exc)[-2000:])
+    except OSError as journal_error:
+        if journal_error.errno != errno.ENOSPC:
+            raise
+        log(f"#{n}: cannot journal storage recovery: {journal_error}")
+    # Recovery commands must not depend on child journal writes either.
+    contextvars.Context().run(
+        unclaim, n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True,
+    )
     log(f"#{n}: runner_storage_low; requeued without a product verdict")
 
 

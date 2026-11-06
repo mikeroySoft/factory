@@ -41,12 +41,16 @@ def storage_diagnostic(output: str | bytes | None) -> bool:
         output = output.decode("utf-8", errors="replace")
     if not output:
         return False
-    # Assertion reports may quote storage exceptions. Exclude those reports,
-    # not the entire test run: another test can have a genuine storage error.
-    reports = re.split(
-        r"(?m)(?=^(?:FAIL|ERROR): |^_{5,}.*_{5,}$|^={5,}|^Ran \d+ tests?\b)",
-        output,
-    )
+    # unittest prints all errors before its failures. A failure's multiline
+    # assertion can contain whole nested reports; their headers are not results.
+    failure = re.search(r"(?m)^FAIL: ", output)
+    if failure:
+        summaries = list(re.finditer(r"(?m)^Ran \d+ tests?\b[^\n]*\n\n(?:FAILED[^\n]*|OK)", output))
+        end = summaries[-1].end() if summaries else len(output)
+        output = output[:failure.start()] + output[max(failure.start(), end):]
+    # pytest separates individual tracebacks with titled rules, not unittest's
+    # bare ===== rules. Keep an assertion and everything it quotes together.
+    reports = re.split(r"(?m)(?=^_{5,}.*_{5,}$|^={5,} [^\n]+ ={5,}$)", output)
     for report in reports:
         if report.startswith("FAIL: ") or re.search(
             r"(?m)^(?:(?:E\s+)?AssertionError\b|[^\n]+:\d+: AssertionError\b|"
@@ -63,6 +67,30 @@ def storage_diagnostic(output: str | bytes | None) -> bool:
         ):
             return True
     return False
+
+
+def _without_literal_storage_raise(output: str) -> str:
+    """Only a literal synthetic raise is evidence of an intentional repro."""
+    def replace(match: re.Match[str]) -> str:
+        try:
+            statement = ast.parse(match["source"].strip()).body[0]
+        except SyntaxError:
+            return match[0]
+        if not isinstance(statement, ast.Raise) or not isinstance(statement.exc, ast.Call):
+            return match[0]
+        call = statement.exc
+        if (
+            len(call.args) == 2 and not call.keywords
+            and isinstance(call.args[0], ast.Constant) and call.args[0].value == errno.ENOSPC
+            and isinstance(call.args[1], ast.Constant) and isinstance(call.args[1].value, str)
+        ):
+            return match["source"] + "\n"
+        return match[0]
+
+    return re.sub(
+        r"(?m)^(?P<source> +raise (?:OSError|IOError)\([^\n]+\))\n"
+        r"(?:[ \t~^]+\n)*(?:OSError|IOError):[^\n]*", replace, output,
+    )
 
 
 def configure(c: Config) -> None:
@@ -121,9 +149,12 @@ def timed(
         if execution and proc.poll() is not None:
             execution.child_done(proc.pid)
     storage_low = result.returncode and storage_diagnostic(result.stdout)
-    if storage_low and expected_failure and result.returncode not in (124, STORAGE_EXIT):
-        # A completed before-fix repro may deliberately raise ENOSPC. Require
-        # host evidence before discarding that expected product failure.
+    if (
+        storage_low and expected_failure and result.returncode not in (124, STORAGE_EXIT)
+        and not storage_diagnostic(_without_literal_storage_raise(result.stdout))
+    ):
+        # Literal synthetic raises can reproduce a handling bug. Available space
+        # alone never disproves a real allocation failure or post-exit cleanup.
         filesystems = (os.statvfs(cwd or Path.cwd()), os.statvfs(tempfile.gettempdir()))
         storage_low = any(
             disk.f_bavail == 0 or (disk.f_files > 0 and disk.f_favail == 0)
