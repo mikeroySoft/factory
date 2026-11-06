@@ -8,6 +8,7 @@ WorkingDirectory=/srv/widgets
 Environment=PATH=/opt/bin:/usr/bin
 Environment="POLICY=24 hours 50%%"
 Environment=GH_CONFIG_DIR=/machine/gh
+ExecCondition=/opt/factory/bin/python -P -m factory drain-check
 ExecStart=-/opt/factory/bin/python -P -m factory triage
 ExecStart=/opt/factory/bin/python -P -m factory dispatch
 ExecStopPost=-/opt/factory/bin/python -P -m factory watch
