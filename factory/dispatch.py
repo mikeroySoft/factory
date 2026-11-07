@@ -308,11 +308,11 @@ def github_write(n: int, command: list[str]) -> subprocess.CompletedProcess:
                 if execution := lifecycle.current():
                     execution.outcome, execution.reason = "mechanism_failure", "github_write_failed"
                 raise GitHubWriteFailed(exc.returncode, lifecycle.redact_command(command),
-                                        stderr=tail) from exc
+                                        stderr=tail) from None
             delay = _review_retry_delay(tail, 1)
             if re.search(r"rate.?limit|abuse", tail, re.IGNORECASE):
                 delay = max(60, delay)
-            time.sleep(delay)
+            time.sleep(min(300, max(1, delay)))
 
 
 def ticket_comment(n: int, reason: str, *, kind: str = "exit", **fields) -> None:
@@ -829,7 +829,7 @@ def owned_host_claim(n: int, claims: list[dict] | None = None) -> dict | None:
     return None
 
 
-def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool = False) -> None:
+def unclaim(n: int, *label_args: str, assignee_last: bool = False) -> None:
     """Apply lifecycle transitions; release host resources only when this host owns them."""
     claims = host_claims(n) if cfg.host_name else []
     owned = owned_host_claim(n, claims)
@@ -858,16 +858,9 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
     # A successful add response confirms the replacement before any old queue is removed.
     operations = [list(pair) for pair in additions + removals]
     if assignee:
-        if additions:
-            operations[0] = [*operations[0], *assignee] if assignee_last else [*assignee, *operations[0]]
-        else:
-            operations.insert(0, assignee)
+        operations.insert(len(operations) if assignee_last else len(additions), assignee)
     for args in operations:
-        command = ["gh", "issue", "edit", str(n), "--repo", REPO, *args]
-        if check:
-            github_write(n, command)
-        elif run(command, check=False).returncode:
-            return
+        github_write(n, ["gh", "issue", "edit", str(n), "--repo", REPO, *args])
     if owned is not None:
         delete_host_claim(n, owned)
 
@@ -2403,7 +2396,7 @@ def escalate(
     if handoff.exists():
         body += f"\n\nWorker handoff notes:\n\n{handoff.read_text().strip()[-4000:]}"
     try:
-        unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN, check=True)
+        unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
     except GitHubWriteFailed:
         ticket_comment(n, body + "\n\nGitHub queue transition failed after retry; dispatcher exiting with an error.",
                        kind="escalation", round=round_number)
@@ -3924,7 +3917,7 @@ def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
     )
     if deferred:
         unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-                assignee_last=True, check=True)
+                assignee_last=True)
         ticket_comment(n, f"Factory dispatcher requeued: review rework at {head}.\n\n{findings}")
 
 
@@ -4104,7 +4097,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             remote_head, remote_head, [],
         )
         record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb, files=conflicts, round=rounds + 1)
-        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True, check=True)
+        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
         ticket_comment(n, f"Factory dispatcher requeued: PR #{pr} {verb} conflicts in {', '.join(conflicts)}.")
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
@@ -4225,7 +4218,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
                 reports=reports, changed_files=changed_files, unrelated=unrelated, round=rounds + 1,
                 refreshed_head=head, evidence_ref=evidence_ref,
             )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True, check=True)
+            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
             ticket_comment(n, f"Factory dispatcher requeued: PR #{pr} gate failed twice after {verb}.\n\n{details}")
             log(f"#{n}: PR #{pr} gate failed twice after {verb} onto {cfg.main}; requeued to a worker")
             return False
@@ -4285,7 +4278,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
                 "risk-requeue", ticket=n, pr=pr, head=head,
                 packet=state["packet"], round=rounds + 1,
             )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True, check=True)
+            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
             ticket_comment(n, f"Factory dispatcher requeued: PR #{pr} High-risk checks disagreed.\n\n{state['packet']}")
             log(f"#{n}: PR #{pr} High-risk checks disagreed after refresh; requeued to a worker")
             return False
@@ -4698,10 +4691,10 @@ def merge_pass_locked(dry_run: bool) -> None:
                     n, pr_num, "merge now", f"gate, review, approval, and CI passed for {head}",
                     head, head, latest_checks, merge_sha=merge_sha,
                 )
-                ticket_comment(n, f"Factory dispatcher merged PR #{pr_num}: gate, review, approval and CI passed at {head}.")
             execution.outcome = "merged"
             log(f"PR #{pr_num}: merged into {cfg.main} ({method[2:]}, ticket #{n})")
             cleanup_after_merge(n, head)
+            ticket_comment(n, f"Factory dispatcher merged PR #{pr_num}: gate, review, approval and CI passed at {head}.")
             return
 
 
@@ -5352,7 +5345,7 @@ def process_ticket(
             # Host defect like a missing executable (#662): the claim goes back, no attempt is spent.
             execution.outcome, execution.reason = "mechanism_failure", "worker_unavailable"
             log(f"#{n}: {exc}; unclaimed, retry once the worker is healthy")
-            unclaim(n, check=True)
+            unclaim(n)
             ticket_comment(n, f"Factory dispatcher requeued: worker unavailable ({exc}); retry after host repair.")
             return False
         except FileNotFoundError as exc:
@@ -5361,7 +5354,7 @@ def process_ticket(
             # Covers every worker launch of this ticket, first attempt and review bounces alike.
             execution.outcome, execution.reason = "mechanism_failure", f"{type(exc).__name__}: {exc}"
             log(f"#{n}: worker launch failed ({exc}); unclaimed, fix PATH or [workers] (`factory doctor`)")
-            unclaim(n, check=True)
+            unclaim(n)
             ticket_comment(n, f"Factory dispatcher requeued: worker launch failed ({exc}); fix PATH or [workers].")
             return False
         except Exception as exc:

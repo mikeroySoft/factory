@@ -268,14 +268,14 @@ class HostClaimRaceTest(unittest.TestCase):
         labels_before = copy.deepcopy(self.github.issue["labels"])
         comments_before = copy.deepcopy(self.github.comments)
 
-        ultron.unclaim(7, "--remove-label", "ready-for-agent", check=False)
+        ultron.unclaim(7, "--remove-label", "ready-for-agent")
 
         self.assertEqual(self.github.issue["labels"],
                          [row for row in labels_before if row["name"] != "ready-for-agent"])
         self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
         self.assertEqual(self.github.comments, comments_before)
 
-        tank.unclaim(7, "--remove-label", "ready-for-agent", check=False)
+        tank.unclaim(7, "--remove-label", "ready-for-agent")
 
         self.assertEqual(self.github.issue["assignees"], [])
         self.assertEqual([row["name"] for row in self.github.issue["labels"]], ["bug"])

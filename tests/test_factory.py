@@ -2272,7 +2272,7 @@ case "$1 $2" in
   "pr list") echo '[]';;
   "issue list") echo '[{"number":7,"title":"Fix CI","body":"Original","labels":[{"name":"chore"}]}]';;
   "api repos/acme/widgets/issues/7/timeline") cat .factory/timeline.json;;
-  "issue view") echo '{"title":"Fix CI","body":"Original","comments":[]}';;
+  "issue view") echo '{"title":"Fix CI","body":"Original","comments":[],"labels":[{"name":"ready-for-human"}]}';;
   "pr view")
     head=$(git -C .factory/wt-7 rev-parse HEAD)
     case "$*" in *--json*number*) number='"number":9,';; *) number=;; esac

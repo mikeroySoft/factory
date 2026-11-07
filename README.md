@@ -1362,19 +1362,24 @@ owner's locked/in-flight tickets remain read-only.
 Queue transitions add the replacement label in a checked write before removing
 other queue labels present on the issue (`ready-for-agent`, `ready-for-human`,
 `factory-held`); a repository need not provision unused queue labels.
-A failed add never removes the existing queue. Escalation comments follow host
-cleanup so authenticated cleanup receipts retain their takeover-detection boundary.
+A failed add never removes the existing queue or assignment: replacement-label
+addition and assignee removal are separate checked writes. Escalation comments
+follow host cleanup so authenticated cleanup receipts retain their takeover-detection boundary.
 If a queue write fails, escalation still attempts to comment with the reason
 and failed-transition notice.
 Requeues release assignment before posting their reason. Approval records its
 SHA-bound evidence and retains the handoff before commenting, so a failed comment
 cannot block claim release or leave a labeled PR without merge evidence.
+Merge records success and runs local cleanup before posting its reason; a failed
+comment remains loud without leaving an already-merged worktree behind.
 
 Checked exit writes retry once: normally after one second, or at least 60 seconds
-for primary/secondary rate limits (honoring a longer `retry-after` hint).
+for primary/secondary rate limits. Provider `retry-after` hints are honored within
+a one-to-300-second bound so the repository lock cannot be held by an unbounded hint.
 Each failed attempt records `github-write-failed` with redacted argv, return code
 and bounded stderr. Exhaustion raises an error and exits `mechanism_failure`
-with reason `github_write_failed`, never silently `project_escalation`.
+with reason `github_write_failed`, never silently `project_escalation`. The escaping
+exception suppresses the original unredacted command traceback.
 A persistent outage can prevent a remote comment or leave both old and replacement
 labels after a failed removal; it cannot silently remove the last queue label.
 

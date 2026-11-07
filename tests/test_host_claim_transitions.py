@@ -70,15 +70,25 @@ class HostClaimTransitionTest(unittest.TestCase):
             return run(cmd, *args, **kwargs)
 
         for assignee_last in (False, True):
+            self.github.issue = copy.deepcopy(before[0])
             with self.subTest(assignee_last=assignee_last), \
-                    mock.patch.object(tank, "run", side_effect=refuse_unassignment):
+                    mock.patch.object(tank, "run", side_effect=refuse_unassignment), \
+                    mock.patch.object(tank.time, "sleep"), \
+                    self.assertRaises(tank.GitHubWriteFailed):
                 tank.unclaim(7, "--remove-label", "ready-for-agent", "--add-label", "ready-for-human",
                              assignee_last=assignee_last)
-                self.assertEqual((self.github.issue, self.github.comments), before)
+            self.assertEqual(self.github.issue["assignees"], before[0]["assignees"])
+            self.assertEqual(self.github.comments, before[1])
+            self.assertIn({"name": "ready-for-human"}, self.github.issue["labels"])
+            self.assertIn({"name": "host:tank"}, self.github.issue["labels"])
+        # A release without a queue transition remains eligible for TTL recovery.
+        self.github.issue = copy.deepcopy(before[0])
         with mock.patch.object(tank, "run", side_effect=refuse_unassignment), \
-                self.assertRaises(subprocess.CalledProcessError):
-            tank.unclaim(7, check=True)
-        self.assertEqual((self.github.issue, self.github.comments), before)
+                mock.patch.object(tank.time, "sleep"), \
+                self.assertRaises(tank.GitHubWriteFailed):
+            tank.unclaim(7)
+        self.assertEqual(self.github.issue["assignees"], before[0]["assignees"])
+        self.assertEqual(self.github.comments, before[1])
 
         ultron = self.dispatcher("ultron")
         with mock.patch.object(ultron, "datetime", wraps=datetime) as clock:
