@@ -4,8 +4,8 @@ import os
 import subprocess
 import sys
 import tempfile
-import unittest
 import traceback
+import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
