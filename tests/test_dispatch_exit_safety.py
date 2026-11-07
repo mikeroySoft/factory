@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import traceback
 from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
@@ -111,6 +112,7 @@ class EscalationWriteSafetyTest(unittest.TestCase):
 
     def test_label_add_failure_retains_queue_and_is_recorded(self):
         self.assert_loud_failure("add")
+        self.assertTrue(self.data()["assigned"])
         self.assertIn("gate failed", self.data()["comments"][0])
 
     def test_comment_failure_retains_queue_and_is_recorded(self):
@@ -131,6 +133,34 @@ class EscalationWriteSafetyTest(unittest.TestCase):
         self.assertEqual(self.sleep.call_args.args, (1,))
         self.assertEqual(self.data()["labels"], ["ready-for-human"])
         self.assertIn("gate failed", self.data()["comments"][0])
+
+    def test_failed_comment_traceback_excludes_inline_body(self):
+        self.inject_failure("comment")
+        body = "Private worker handoff content"
+        try:
+            dispatch.ticket_comment(7, body)
+        except dispatch.GitHubWriteFailed:
+            diagnostic = traceback.format_exc()
+        else:
+            self.fail("Persistent comment failure must escape")
+        self.assertNotIn(body, diagnostic)
+        self.assertIn("GitHubWriteFailed", diagnostic)
+        self.assertIn("[REDACTED]", diagnostic)
+        self.assertEqual(len([row for row in lifecycle.read_events(dispatch.EVENTS)
+                              if row.get("event") == "github-write-failed"]), 2)
+
+    def test_write_retry_delay_is_bounded(self):
+        for error, expected in (
+            ("HTTP 429: secondary rate limit; retry-after: 999999999", 300),
+            ("HTTP 429: rate limit; retry-after-ms: 999999999", 300),
+            ("HTTP 502: retry-after: 999999999", 300),
+            ("HTTP 502: retry-after: 0", 1),
+        ):
+            with self.subTest(error=error):
+                self.inject_failure("add", remaining=1, error=error)
+                self.escalate()
+                self.assertEqual(self.sleep.call_args.args, (expected,))
+                self.assertEqual(self.data()["labels"], ["ready-for-human"])
 
     def test_repository_without_held_label_still_escalates_to_one_queue(self):
         state = self.data()
@@ -319,6 +349,12 @@ class MergeExitSafetyTest(unittest.TestCase):
     data = EscalationWriteSafetyTest.data
 
     def test_merge_exit_closes_ticket_and_posts_reason(self):
+        self.merge_exit(comment_failure=False)
+
+    def test_failed_merge_comment_still_cleans_up_and_fails_loudly(self):
+        self.merge_exit(comment_failure=True)
+
+    def merge_exit(self, *, comment_failure):
         head = "a" * 40
         pr = {"number": 70, "state": "OPEN", "headRefName": "agent/7", "headRefOid": head,
               "baseRefName": "main", "reviewDecision": "", "isDraft": False,
@@ -343,15 +379,30 @@ class MergeExitSafetyTest(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, head, "")
 
         dispatch.record("approved", ticket=7, pr=70, head=head, gate_head=head, review_head=head)
+        if comment_failure:
+            state = self.data()
+            state.update(failure="comment", remaining=-1)
+            self.state.write_text(json.dumps(state))
         with mock.patch.object(dispatch, "gh_json", side_effect=query), \
                 mock.patch.object(dispatch, "run", side_effect=command), \
                 mock.patch.object(dispatch, "pr_checks", return_value=[{"name": "CI", "bucket": "pass"}]), \
                 mock.patch.object(dispatch, "_head_evidence_matches", return_value=True), \
-                mock.patch.object(dispatch, "cleanup_after_merge"), \
+                mock.patch.object(dispatch, "cleanup_after_merge") as cleanup, \
                 mock.patch("factory.learn.promote_pass"):
-            dispatch.merge_pass_locked(False)
+            if comment_failure:
+                with self.assertRaises(dispatch.GitHubWriteFailed):
+                    dispatch.merge_pass_locked(False)
+            else:
+                dispatch.merge_pass_locked(False)
         self.assertTrue(self.data()["closed"])
-        self.assertIn("gate, review, approval and CI passed", self.data()["comments"][-1])
+        cleanup.assert_called_once_with(7, head)
+        if comment_failure:
+            self.assertEqual(self.data()["comments"], [])
+            rows = lifecycle.read_events(dispatch.EVENTS)
+            self.assertTrue(any(row.get("event") == "merged" for row in rows))
+            self.assertEqual(len([row for row in rows if row.get("event") == "github-write-failed"]), 2)
+        else:
+            self.assertIn("gate, review, approval and CI passed", self.data()["comments"][-1])
 
 
 class RefreshExitMatrixTest(unittest.TestCase):
