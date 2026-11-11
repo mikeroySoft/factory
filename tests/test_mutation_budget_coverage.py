@@ -21,7 +21,7 @@ from tests import test_mutation_deadline as deadline
 
 
 class MutationBudgetCoverageTest(unittest.TestCase):
-    def run_slow_suite(self, baseline=221, duration=10, survive=False):
+    def run_slow_suite(self, baseline=220, duration=10, survive=False):
         now = [0.0]
         trials = []
         specs = [SimpleNamespace(**{**vars(deadline.MutationDeadlineTest.spec),
@@ -69,14 +69,29 @@ class MutationBudgetCoverageTest(unittest.TestCase):
                 self.assertEqual(trials, list(range(1, 93)), report)
                 self.assertEqual(elapsed, 1140)
                 self.assertEqual(code, int(survive), report)
-                self.assertIn("ran 91 of 200 mutants", report)
-                self.assertIn("budget-limited: 109 of 200 not run", report)
-                self.assertIn("baseline 221s, 1 workers, 1140s", report)
+                self.assertIn("ran 92 of 200 mutants", report)
+                self.assertIn("budget-limited: 108 of 200 not run", report)
+                self.assertIn("baseline 220s, 1 workers, 1140s", report)
                 summary = json.loads(report.split("mutation-budget: ")[1].splitlines()[0])
-                self.assertEqual(summary["mutants_run"], 91)
-                self.assertEqual(summary["mutants_not_run"], 109)
+                self.assertEqual(summary["mutants_run"], 92)
+                self.assertEqual(summary["mutants_not_run"], 108)
+                self.assertNotIn("incomplete:", report)
                 if survive:
                     self.assertIn("factory/example.py:50: NumberReplacer", report)
+
+    def test_cut_short_trial_blocks_and_is_not_counted_as_unstarted(self):
+        code, report, trials, elapsed = self.run_slow_suite(baseline=221)
+        self.assertEqual(trials, list(range(1, 93)), report)
+        self.assertEqual(elapsed, 1140)
+        self.assertEqual(code, 1, report)
+        self.assertIn("ran 91 of 200 mutants", report)
+        self.assertIn("budget-limited: 108 of 200 not run", report)
+        self.assertIn("incomplete: 108 mutants not started and 1 cut short", report)
+        summary = json.loads(report.split("mutation-budget: ")[1].splitlines()[0])
+        self.assertEqual(summary["status"], "budget_limited")
+        self.assertEqual(summary["mutants_run"], 91)
+        self.assertEqual(summary["mutants_not_run"], 108)
+        self.assertEqual(summary["mutants_cut_short"], 1)
 
     def test_baseline_longer_than_remaining_still_runs_fast_mutants(self):
         code, report, trials, elapsed = self.run_slow_suite(baseline=660, duration=1)
