@@ -1203,17 +1203,18 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    timeout minus 60 seconds for preparation, baseline, and mutants together.
    Workers keep consuming the hot-first queue until it empties or time runs out;
    the baseline does not truncate the sample. The report states the baseline,
-   workers, deadline, completed verdicts and not-run count. Unreached mutants
-   alone do not fail blocking mode; completed changed-line survivors still do.
-   After baseline completes, each
+   workers, deadline, completed verdicts, never-started and cut-short counts.
+   Never-started mutants alone do not fail blocking mode; completed changed-line
+   survivors and cut-short trials still do. After baseline completes, each
    mutant gets `min(max(60, 3 * baseline), remaining / 4)` seconds, with `remaining`
    fixed at baseline completion. Per-mutant timeouts count as killed, with their
    timeout count shown separately in summaries and gate reports, unless the cap
    is below baseline duration: those runs stay incomplete and cannot disprove
    reviewed equivalents. Workers continue with remaining mutants after such cuts.
-   Unstarted mutants, deadline-shortened runs and timeout results returned at or
-   after the absolute deadline are also incomplete, not survivors or blocking failures;
-   a baseline that never passes within the deadline and tool failures still fail.
+   Deadline-shortened runs and timeout results returned at or after the absolute
+   deadline also remain incomplete, not survivor verdicts. Incomplete trials fail
+   blocking mode; a baseline that never passes within the deadline and tool failures
+   still fail.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
    Baseline and mutant subprocesses disable bytecode writes, preventing cached
@@ -2099,11 +2100,12 @@ are unchanged.
 
 Gate-check result rows include `elapsed_seconds` and `budget_seconds`. A check
 that reaches its timeout records `status: budget_limited`; mutation also emits
-this status when its queue leaves candidates not run. Its
+this status when candidates are never started or trials are cut short. Its
 `mutation-budget:` JSON summary on stdout supplies `baseline_seconds`, `workers`,
-`mutants_run` (completed verdicts), and `mutants_not_run` (unstarted
-or cut short) to the same journal row. A passing budget-limited check exits with
-reason `budget_limited`, which remains visible in runtime projections. Outer
+`mutants_run` (completed verdicts), `mutants_not_run` (never started), and
+`mutants_cut_short` (started without a verdict) to the same journal row.
+A passing budget-limited check exits with reason `budget_limited`, which remains
+visible in runtime projections. Outer
 check timeouts retain outcome `unknown` and reason `check_timeout` so `factory watch`
 still detects them; real survivor/tool failures retain their failure reason even
 when coverage was budget-limited.

@@ -104,7 +104,7 @@ class MutationBudgetCoverageTest(unittest.TestCase):
         now = [0.0]
         summary = {"status": "budget_limited", "budget_seconds": 1140,
                    "baseline_seconds": 221, "workers": 1,
-                   "mutants_run": 91, "mutants_not_run": 109}
+                   "mutants_run": 91, "mutants_not_run": 109, "mutants_cut_short": 0}
 
         def timed(cmd):
             now[0] += 1141
@@ -172,7 +172,7 @@ class MutationBudgetCoverageTest(unittest.TestCase):
 
         summary = {"status": "budget_limited", "budget_seconds": 1140,
                    "baseline_seconds": 221, "workers": 1,
-                   "mutants_run": 91, "mutants_not_run": 109}
+                   "mutants_run": 91, "mutants_not_run": 109, "mutants_cut_short": 0}
         with tempfile.TemporaryDirectory() as directory:
             root = gate_test.repo_with_test(Path(directory), (
                 '[[gate.check]]\nname = "mutation"\nrun = ["stub-mutation"]\n'

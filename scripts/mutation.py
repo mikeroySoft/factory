@@ -8,10 +8,10 @@ after a complete trial even when mutants survive. ``--blocking`` exits nonzero f
 completed survivors on changed lines, except exact reviewed ``--equivalents`` matches.
 Invalid or stale equivalent entries, tool and baseline failures always exit nonzero.
 Mutants are sampled deterministically (sorted, then shuffled with a fixed
-seed, capped at CAP). After the baseline, shrink the hot-first sample to full
-worker waves that fit the remaining budget. One absolute deadline,
-`[gate].timeout` - 60, covers preparation, the baseline and every mutant.
-Sized-out and unreached mutants are not-run; cut-short trials remain incomplete.
+seed, capped at CAP). Workers consume the hot-first queue under one absolute
+deadline, `[gate].timeout` - 60, covering preparation, baseline and every mutant.
+Never-started mutants are nonblocking not-run; cut-short trials stay incomplete
+and fail blocking mode.
 
 Each worker runs in its own copy of the tree because cosmic-ray mutates files on disk;
 the worktree itself is never touched.
@@ -248,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             print("mutation-budget: " + json.dumps({
                 "status": "budget_limited", "budget_seconds": deadline - started,
                 "workers": workers, "mutants_run": 0, "mutants_not_run": len(mutations),
+                "mutants_cut_short": 0,
             }))
             return 1
 
@@ -343,17 +344,17 @@ def main(argv: list[str] | None = None) -> int:
     timeouts = sum(result.output == "timeout" for _, result in results)
     print(f"ran {len(results)} of {sampled} mutants in {elapsed:.0f}s: "
           f"{timeouts} timeouts (included in killed); {summary}; {len(survivors)} survived")
-    not_run = len(queue) + len(cut)
+    not_run = len(queue)
     if not_run:
         print(f"budget-limited: {not_run} of {sampled} not run "
               f"(baseline {baseline:.0f}s, {workers} workers, {deadline - started:.0f}s)")
     print("mutation-budget: " + json.dumps({
-        "status": "budget_limited" if not_run else "completed",
+        "status": "budget_limited" if queue or cut else "completed",
         "baseline_seconds": baseline, "workers": workers,
         "budget_seconds": deadline - started,
-        "mutants_run": len(results), "mutants_not_run": not_run,
+        "mutants_run": len(results), "mutants_not_run": not_run, "mutants_cut_short": len(cut),
     }))
-    if queue or cut:
+    if cut:
         print(f"incomplete: {len(queue)} mutants not started and {len(cut)} cut short by the "
               f"{deadline - started:.0f}s deadline")
     disproven = {
@@ -381,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"mutation check broke on {len(broken)} mutants; first at "
               f"{mutation.module_path}:{mutation.start_pos[0]}:\n{(result.output or '')[-3000:]}")
         return 1
-    if stale or (args.blocking and hot_survivors):
+    if stale or (args.blocking and (hot_survivors or cut)):
         return 1
     return 0
 

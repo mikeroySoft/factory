@@ -110,7 +110,8 @@ def _mutation_budget(output: str) -> dict:
         if not isinstance(data, dict) or data.get("status") not in ("completed", "budget_limited"):
             continue
         fields = {"status": data["status"]}
-        for key in ("budget_seconds", "baseline_seconds", "workers", "mutants_run", "mutants_not_run"):
+        for key in ("budget_seconds", "baseline_seconds", "workers", "mutants_run",
+                    "mutants_not_run", "mutants_cut_short"):
             value = data.get(key)
             if type(value) in (int, float) and 0 <= value < float("inf"):
                 fields[key] = value
