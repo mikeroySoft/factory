@@ -21,9 +21,8 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-from factory import config, lifecycle, mutation_scope, runner
+from factory import config, domain, lifecycle, mutation_scope, runner
 from factory.config import CONFIG_NAME, Config
-from factory.domain import LifecycleOutcome
 
 cfg: Config
 GPU_LOCK: Path
@@ -102,12 +101,12 @@ def timed(
         if execution:
             execution.emit("result", command=cmd, returncode=proc.returncode, timed_out=False)
             if proc.returncode < 0:
-                execution.outcome = LifecycleOutcome.UNKNOWN
+                execution.outcome = domain.LifecycleOutcome.UNKNOWN
                 execution.reason = "check_terminated_by_signal"
         return subprocess.CompletedProcess(cmd, proc.returncode, out, "")
     except subprocess.TimeoutExpired:
         if execution:
-            execution.outcome = LifecycleOutcome.UNKNOWN
+            execution.outcome = domain.LifecycleOutcome.UNKNOWN
             execution.reason = "check_timeout"
             execution.emit("timeout", command=cmd, timeout_seconds=limit)
         os.killpg(proc.pid, signal.SIGKILL)
@@ -126,8 +125,8 @@ def run(cmd: list[str]) -> tuple[bool, str]:
     """Run a command, return (passed, combined output)."""
     proc = timed(cmd)
     execution = lifecycle.current()
-    if execution and proc.returncode != 0 and execution.outcome == LifecycleOutcome.COMPLETED:
-        execution.outcome = LifecycleOutcome.PRODUCT_FEEDBACK
+    if execution and proc.returncode != 0 and execution.outcome == domain.LifecycleOutcome.COMPLETED:
+        execution.outcome = domain.LifecycleOutcome.PRODUCT_FEEDBACK
         execution.reason = "configured_check_failed"
     return proc.returncode == 0, proc.stdout + proc.stderr
 
@@ -429,8 +428,8 @@ def run_mutation_proof(
     if execution and execution.reason in {"check_timeout", "check_terminated_by_signal"}:
         status, why = "FAIL", f"{execution.reason} overrides any completion record"
     passed = status != "FAIL"
-    if execution and not passed and execution.outcome == LifecycleOutcome.COMPLETED:
-        execution.outcome = LifecycleOutcome.PRODUCT_FEEDBACK
+    if execution and not passed and execution.outcome == domain.LifecycleOutcome.COMPLETED:
+        execution.outcome = domain.LifecycleOutcome.PRODUCT_FEEDBACK
         execution.reason = "configured_check_failed"
     binding = (f" base={scope.base} head={scope.head} scope={scope.fingerprint}"
                if passed and scope else "")
@@ -491,8 +490,8 @@ def check_conflict_markers() -> tuple[bool, str]:
     if proc.returncode == 1:
         return True, ""
     execution = lifecycle.current()
-    if execution and execution.outcome == LifecycleOutcome.COMPLETED:
-        execution.outcome = LifecycleOutcome.PRODUCT_FEEDBACK if proc.returncode == 0 else LifecycleOutcome.UNKNOWN
+    if execution and execution.outcome == domain.LifecycleOutcome.COMPLETED:
+        execution.outcome = domain.LifecycleOutcome.PRODUCT_FEEDBACK if proc.returncode == 0 else domain.LifecycleOutcome.UNKNOWN
         execution.reason = "conflict_markers" if proc.returncode == 0 else "git_grep_failed"
     return False, proc.stdout + proc.stderr
 
@@ -514,8 +513,8 @@ def check_leaks(base: str) -> tuple[bool, str]:
     )
     if proc.returncode != 0:
         execution = lifecycle.current()
-        if execution and execution.outcome == LifecycleOutcome.COMPLETED:
-            execution.outcome = LifecycleOutcome.UNKNOWN
+        if execution and execution.outcome == domain.LifecycleOutcome.COMPLETED:
+            execution.outcome = domain.LifecycleOutcome.UNKNOWN
             execution.reason = "git_diff_failed"
         return False, proc.stdout + proc.stderr
     hits, path, header, n = [], "", True, 0
@@ -532,7 +531,7 @@ def check_leaks(base: str) -> tuple[bool, str]:
             n += 1
     execution = lifecycle.current()
     if hits and execution:
-        execution.outcome = LifecycleOutcome.PRODUCT_FEEDBACK
+        execution.outcome = domain.LifecycleOutcome.PRODUCT_FEEDBACK
         execution.reason = "leak_scan_matches"
     return not hits, "\n".join(hits)
 
@@ -1180,7 +1179,7 @@ def execute(args: argparse.Namespace, execution) -> int:
                 audit.append(f"- protected-transition: {path} {pre} -> {post} "
                              f"(reviewed base {REVIEWED_TRANSITION_BASE})")
             if not passed:
-                execution.outcome, execution.reason = LifecycleOutcome.PROJECT_ESCALATION, reason
+                execution.outcome, execution.reason = domain.LifecycleOutcome.PROJECT_ESCALATION, reason
                 report = Path(args.report)
                 report.parent.mkdir(parents=True, exist_ok=True)
                 note = f" ({ADD_ONLY_NOTE})" if reason == "add_only_paths" else ""
@@ -1193,7 +1192,7 @@ def execute(args: argparse.Namespace, execution) -> int:
         ):
             passed, detail = check_existing_tests(args.base, frozenset(dict(args.add_only_allow)))
             if not passed:
-                execution.outcome, execution.reason = LifecycleOutcome.PROJECT_ESCALATION, "protected_tests"
+                execution.outcome, execution.reason = domain.LifecycleOutcome.PROJECT_ESCALATION, "protected_tests"
                 report = Path(args.report)
                 report.parent.mkdir(parents=True, exist_ok=True)
                 report.write_text(
@@ -1241,9 +1240,9 @@ def execute(args: argparse.Namespace, execution) -> int:
         if args.bug and args.tier == "attempt" else []
     )
     outcome, reason = (
-        (LifecycleOutcome.PRODUCT_FEEDBACK, "bug_reproduction_failed")
+        (domain.LifecycleOutcome.PRODUCT_FEEDBACK, "bug_reproduction_failed")
         if any(status == "FAIL" for _, status, _ in results)
-        else (LifecycleOutcome.COMPLETED, None)
+        else (domain.LifecycleOutcome.COMPLETED, None)
     )
     gpu_lock = None
     try:
@@ -1258,8 +1257,8 @@ def execute(args: argparse.Namespace, execution) -> int:
             ) as check:
                 check.emit("check", check=name)
                 passed, output = fn()
-                if not passed and check.outcome == LifecycleOutcome.COMPLETED:
-                    check.outcome = LifecycleOutcome.PRODUCT_FEEDBACK
+                if not passed and check.outcome == domain.LifecycleOutcome.COMPLETED:
+                    check.outcome = domain.LifecycleOutcome.PRODUCT_FEEDBACK
                     check.reason = "check_failed"
                 fields = {"failed_tests": failed_test_ids(output)} if not passed else {}
                 if fields.get("failed_tests"):
@@ -1269,7 +1268,7 @@ def execute(args: argparse.Namespace, execution) -> int:
                     name, passed, output, args.blocking_mutation,
                 )
                 results.append((name, status, output))
-            if not passed and (outcome == LifecycleOutcome.COMPLETED or check.outcome == LifecycleOutcome.UNKNOWN):
+            if not passed and (outcome == domain.LifecycleOutcome.COMPLETED or check.outcome == domain.LifecycleOutcome.UNKNOWN):
                 outcome, reason = check.outcome, check.reason
     finally:
         if gpu_lock is not None:

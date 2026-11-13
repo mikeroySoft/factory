@@ -37,7 +37,6 @@ from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from typing import NotRequired, TypedDict
 from urllib.parse import quote
 
 from factory import __version__, brief, config, generation, lifecycle, risk, runner
@@ -53,7 +52,7 @@ from factory.config import (
     USAGE_FIELDS,
     Config,
 )
-from factory.domain import EscalationCode, LifecycleOutcome, ManagerDecision, ReviewVerdict
+from factory.domain import EscalationCode, LifecycleOutcome, ManagerDecision, ReviewerResult, ReviewVerdict
 
 cfg: Config
 ROOT: Path
@@ -80,22 +79,6 @@ VERIFIED_WORKERS: set[str] = set()
 _ESCALATED: set[int] = set()
 PR_GATE_WAIT = "WAIT"
 
-
-
-class ReviewerResult(TypedDict):
-    verdict: ReviewVerdict
-    findings: str
-    usage: dict | None
-    accepted: bool
-    parsed: bool
-    reason: str
-    returncode: int | None
-    actual_head: str
-    attempts: int
-    counts: dict[str, int] | None
-    rejection_reason: str | None
-    failure_reason: NotRequired[str]
-    outside_diff_findings: NotRequired[int | None]
 
 
 def configure(c: Config) -> None:
@@ -977,19 +960,22 @@ def review_intake_pass(dry_run: bool) -> None:
                            ticket=int(url.rstrip("/").rsplit("/", 1)[-1]),
                            code=EscalationCode.REVIEW_INTAKE, reason=reason, packet=str(packet), round=1)
                 continue
-            if any(e.get("event") == "review-result" and e.get("head") == head
-                   for e in history):
+            review = next((e for e in reversed(history)
+                           if e.get("event") == "review-result"
+                           and e.get("head") == head), {})
+            # ERROR receipts preserve diagnostics, not a completed review.
+            if review.get("verdict") not in {None, ReviewVerdict.ERROR}:
                 continue
             already_admitted = any(
                 e.get("event") == "review-intake" and e.get("head") == head
                 for e in history
             )
             if already_admitted:
-                log(f"PR #{n}: {'would retry' if dry_run else 'retrying'} review at {head} after intake without a result")
+                log(f"PR #{n}: {'would retry' if dry_run else 'retrying'} review at {head} after incomplete review")
             else:
                 log(f"PR #{n}: {'would record' if dry_run else 'recording'} review intake at {head}")
             if not dry_run:
-                if not already_admitted:
+                if not already_admitted or review.get("verdict") == ReviewVerdict.ERROR:
                     record("review-intake", pr=n, head=head)
                 review_external_pr(
                     n, pr["baseRefOid"], head, pr.get("headRefName") or "",

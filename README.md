@@ -1794,9 +1794,10 @@ the labels. `needs-review` opts a PR into direction viability and dispatch's rev
 Before the manager runs, dispatch discovers open, non-draft PRs labeled
 `needs-review` or with a pending review request for the authenticated `gh` account.
 Contributor branch names are unrestricted. Intake writes `review-intake` events
-with `pr` and `head` to `.factory/events.jsonl`, skipping already-recorded pairs
-under the shared PR/issue lock. Dry runs only print eligible revisions. For each
-newly admitted revision, the configured `[review]` command receives the diff
+with `pr` and `head` to `.factory/events.jsonl` under the shared PR/issue lock.
+Completed reviews skip the same head; an `ERROR` receipt remains retryable on
+the next pass. Dry runs only print eligible revisions. For each admitted attempt,
+the configured `[review]` command receives the diff
 between the recorded base and head SHAs. Valid final `VERDICT: APPROVE` or
 `VERDICT: REVISE` output publishes an approving or changes-requested GitHub review
 through `gh api`, explicitly bound to the recorded head with `commit_id`.
@@ -1805,8 +1806,10 @@ publishes nothing. Branch advancement cannot retarget the supplied diff or revie
 The same base-ref `[review].policy`, structured tally, nit cap, and
 Important-only blocking rule apply to this lane.
 Prompts exceeding 120 KiB (UTF-8, including the diff) are skipped before reviewer
-execution and recorded as `unknown` with reason `prompt_too_large`; intake
-continues with the next PR. The recorded revision is not automatically retried.
+execution and recorded as `unknown` with reason `prompt_too_large` and an `ERROR`
+review receipt; intake continues with the next PR. Each retry after `ERROR` writes
+another `review-intake` row, so unchanged-head failures count toward the existing
+`[dispatch].review_rounds + 1` attempt budget instead of stalling indefinitely.
 Dispatch records SHA-specific required-CI readiness for admitted PRs and escalates
 exhausted review attempts to a human issue. This lane does not change contributor
 branches or merge external PRs.

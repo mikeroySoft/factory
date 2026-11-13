@@ -1,5 +1,6 @@
 """Closed decision vocabularies; values are the existing wire spellings."""
 from enum import StrEnum
+from typing import NotRequired, TypedDict
 
 
 class ManagerDecision(StrEnum):
@@ -67,3 +68,21 @@ class LifecycleOutcome(StrEnum):
     NOT_ADMITTED = "not_admitted"
     NOT_ELIGIBLE = "not_eligible"
     CHECK_FAILED = "check_failed"
+
+
+class ReviewerResult(TypedDict):
+    verdict: ReviewVerdict
+    findings: str
+    usage: dict | None
+    accepted: bool
+    parsed: bool
+    reason: str
+    returncode: int | None
+    actual_head: str
+    attempts: int
+    counts: dict[str, int] | None
+    rejection_reason: str | None
+    failure_reason: NotRequired[str]
+    outside_diff_findings: NotRequired[int | None]
+
+
