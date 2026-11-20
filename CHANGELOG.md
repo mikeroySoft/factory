@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Optional agent-branch PR lookups in handoff observation and manager RESOLVE/CLOSE no longer log gh's exact exit-1 missing-PR diagnostic as a command failure. Other failures and required FIX/approval lookups retain their existing logging and refusals (#873).
 - Decision-owner routing stops the declared owner at the next Markdown heading or blank line instead of swallowing the ticket summary; empty or malformed declarations remain invalid without fallback (#859).
 - Mutation equivalents resolve pure line drift by a unique exact source window with ±3 lines of context from the protected registry's last committed revision. Changed, deleted or ambiguous windows fail closed; resolved lines govern accepted survivors, killed entries and absent identities. Attempt gates validate configured registries before PR-tier mutation proof and journal relocations (#778).
 - Hosts can set `[defaults.gate] mutation_duration = 5400` (or a per-repository host override) for opted High-risk PR mutation proof runs. Values must be finite numeric seconds greater than 60; absent values preserve the timeout-minus-60 runner budget. Manual durations take precedence, and host settings do not invalidate cached PR gates (#850).

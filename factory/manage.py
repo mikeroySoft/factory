@@ -543,7 +543,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             candidate = dispatch.gh_json([
                 "pr", "view", f"agent/{n}", "--repo", dispatch.REPO,
                 "--json", "number,state,changedFiles,baseRefName",
-            ])
+            ], expected_stderr=f'no pull requests found for branch "agent/{n}"')
             if candidate.get("state") == "OPEN":
                 pr = candidate
         except CalledProcessError as exc:
@@ -577,7 +577,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             pr = dispatch.gh_json([
                 "pr", "view", f"agent/{n}", "--repo", dispatch.REPO,
                 "--json", "number,state,baseRefName",
-            ])
+            ], expected_stderr=f'no pull requests found for branch "agent/{n}"')
         except CalledProcessError as exc:
             if "no pull requests found" not in (exc.stderr or "").lower():
                 raise

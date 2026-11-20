@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -35,6 +36,7 @@ class MissingBranchPrTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(mock.patch.stopall)
+        mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}).start()
 
     def route_ticket(self, reader, n, reason, paths) -> None:
         self.paths.append((n, paths))
@@ -42,6 +44,9 @@ class MissingBranchPrTest(unittest.TestCase):
 
     def command(self, cmd, cwd, check, stdout, stderr, env, timeout):
         self.commands.append(cmd)
+        # Keep lazy scopes visible so this fixture can inspect each ticket's final outcome.
+        if execution := lifecycle.current():
+            execution.commit()
         if cmd[:3] == ["gh", "pr", "view"]:
             if self.pr is None:
                 err = self.error if self.error is not None else f'no pull requests found for branch "{cmd[3]}"\n'

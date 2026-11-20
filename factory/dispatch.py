@@ -227,16 +227,19 @@ def run(
     stderr=subprocess.PIPE,
     env: dict[str, str] | None = None,
     timeout: float | None = None,
+    *,
+    expected_stderr: str | None = None,
 ) -> subprocess.CompletedProcess:
     """`env` replaces the inherited environment (lifecycle context is still added).
 
-    A failed checked command logs its redacted stderr tail, then raises as before.
+    Exit 1 with exactly `expected_stderr` is still raised, but needs no error log.
+    Other failed checked commands log their redacted stderr tail before raising.
     """
     try:
         return _run(cmd, cwd, check, stdout, stderr, env, timeout)
     except subprocess.CalledProcessError as exc:
         tail = stderr_tail(exc.stderr)
-        if tail:
+        if tail and not (exc.returncode == 1 and (exc.stderr or "").strip() == expected_stderr):
             log(f"command failed (exit {exc.returncode}); stderr tail:\n{tail}")
         raise
 
@@ -290,8 +293,10 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
     return result
 
 
-def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
-    out = run(["gh", *args], env=env).stdout
+def gh_json(
+    args: list[str], env: dict[str, str] | None = None, *, expected_stderr: str | None = None,
+) -> object:
+    out = run(["gh", *args], env=env, expected_stderr=expected_stderr).stdout
     return json.loads(out)
 
 
