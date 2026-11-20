@@ -228,7 +228,10 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
         previous = custom.get(run_id)
         if previous is None:
             custom[run_id] = row
-        elif row["gate_event"] == "gate-run" or previous.get("gate_event") == "gate-start":
+        else:
+            match previous["gate_event"], row["gate_event"]:
+                case "gate-run", "gate-start":
+                    continue  # A late start cannot erase a completed run.
             custom[run_id] = {**previous, **row}
 
     def run(row, *, tier=None, started_at=None, ended_at=None, duration=None):

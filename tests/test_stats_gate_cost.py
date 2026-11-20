@@ -329,6 +329,33 @@ class GateCostAggregationTest(unittest.TestCase):
         for host in ("start-host", "old-exit-host", "late-enter-host"):
             self.assertEqual(result["by_host"][host]["total_count"], 0)
 
+    def test_partial_receipts_keep_latest_start_and_completion_fields(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-start", "run_id": "partial",
+             "ticket": 63, "host": "tank", "tier": "pr", "rerun": False,
+             "started_at": stamp(-10), "at": stamp(-10)},
+            {"event": "lifecycle", "gate_event": "gate-start", "run_id": "partial",
+             "rerun": True, "started_at": stamp(-3), "at": stamp(-3)},
+        ]
+        result = stats.gate_cost_metrics(rows, NOW - timedelta(seconds=5), NOW)["by_ticket"]["63"]
+        self.assertEqual(result["total_count"], 1)
+        self.assertEqual(result["rerun_count"], 1)
+        self.assertIsNone(result["total_wall_time_seconds"])
+
+        rows.extend([
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "partial",
+             "ended_at": stamp(-2), "duration_seconds": 1, "at": stamp(-2)},
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "partial",
+             "ended_at": stamp(-1), "duration_seconds": 2, "at": stamp(-1)},
+        ])
+        result = stats.gate_cost_metrics(rows)["by_ticket"]["63"]
+        self.assertEqual(result["total_count"], 1)
+        self.assertEqual(result["rerun_count"], 1)
+        self.assertEqual(result["total_wall_time_seconds"], 2)
+        self.assertEqual(result["rerun_wall_time_seconds"], 2)
+        self.assertEqual(result["by_host"]["tank"]["total_count"], 1)
+        self.assertEqual(set(result["by_tier"]), {"pr"})
+
     def test_default_rows_keep_list_shape_and_expose_per_ticket_class_and_hosts(self) -> None:
         rows = [
             {"ticket": ticket, "state": "merged"}
