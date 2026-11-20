@@ -123,6 +123,18 @@ class MissingBranchPrTest(unittest.TestCase):
         self.assertIn("command failed (exit 1); stderr tail:", self.output.getvalue())
         self.assertEqual(len(self.commands), 1)
 
+    def test_optional_read_does_not_quiet_later_required_lookup(self) -> None:
+        for pr in (None, {"url": "https://example.test/pull/17", "files": []}):
+            with self.subTest(pr=pr):
+                self.pr = pr
+                handoff.observe(self.cfg, 7, {})
+                self.output.seek(0)
+                self.output.truncate(0)
+                self.pr = None
+                with self.assertRaises(subprocess.CalledProcessError):
+                    manage.apply(7, {}, "FIX", "Fix it.", None, Path("unused"))
+                self.assertIn("command failed (exit 1); stderr tail:", self.output.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -204,6 +204,7 @@ def log(msg: str) -> None:
 
 
 STDERR_TAIL = 2000
+_EXPECTED_STDERR: contextvars.ContextVar[str | None] = contextvars.ContextVar("expected_stderr", default=None)
 _TOKEN = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|(?i:bearer|token)\s+[A-Za-z0-9._~+/=-]{20,}"
@@ -227,19 +228,17 @@ def run(
     stderr=subprocess.PIPE,
     env: dict[str, str] | None = None,
     timeout: float | None = None,
-    *,
-    expected_stderr: str | None = None,
 ) -> subprocess.CompletedProcess:
     """`env` replaces the inherited environment (lifecycle context is still added).
 
-    Exit 1 with exactly `expected_stderr` is still raised, but needs no error log.
+    Optional branch PR reads omit logging for the exact exit-1 missing-PR response.
     Other failed checked commands log their redacted stderr tail before raising.
     """
     try:
         return _run(cmd, cwd, check, stdout, stderr, env, timeout)
     except subprocess.CalledProcessError as exc:
         tail = stderr_tail(exc.stderr)
-        if tail and not (exc.returncode == 1 and (exc.stderr or "").strip() == expected_stderr):
+        if tail and not (exc.returncode == 1 and (exc.stderr or "").strip() == _EXPECTED_STDERR.get()):
             log(f"command failed (exit {exc.returncode}); stderr tail:\n{tail}")
         raise
 
@@ -293,11 +292,18 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
     return result
 
 
-def gh_json(
-    args: list[str], env: dict[str, str] | None = None, *, expected_stderr: str | None = None,
-) -> object:
-    out = run(["gh", *args], env=env, expected_stderr=expected_stderr).stdout
+def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
+    out = run(["gh", *args], env=env).stdout
     return json.loads(out)
+
+
+def optional_branch_pr(n: int, repo: str, fields: str) -> dict:
+    """Read an optional agent PR; missing PRs still raise, without a command-failure log."""
+    token = _EXPECTED_STDERR.set(f'no pull requests found for branch "agent/{n}"')
+    try:
+        return gh_json(["pr", "view", f"agent/{n}", "--repo", repo, "--json", fields])
+    finally:
+        _EXPECTED_STDERR.reset(token)
 
 
 # Held around every ticket pipeline's `git fetch` and `git push`: concurrent tickets share the
