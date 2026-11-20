@@ -180,6 +180,23 @@ class GateTimingTest(unittest.TestCase):
         self.assertEqual([row["ticket"] for row in starts], [1000, 1000])
         self.assertEqual([row["rerun"] for row in starts], [False, True])
 
+    def test_partial_attempt_identity_cannot_hide_unknown_legacy_history(self) -> None:
+        for ticket, tier, head in [(41, "pr", "pr-head"), (42, "attempt", None)]:
+            lifecycle.append(self.events, {
+                "event": "lifecycle", "gate_event": "gate-run",
+                "execution_id": f"typed-{ticket}", "ticket": ticket,
+                "tier": tier, "head": head,
+            })
+            lifecycle.append(self.events, {
+                "event": "attempt", "ticket": ticket, "head": head, "gate": "PASS",
+            })
+            with mock.patch.object(gate, "execute", return_value=0):
+                self.assertEqual(gate.main(["--ticket", str(ticket), "--tier", "release"]), 0)
+
+        starts = [row for row in self.timing_rows() if row["gate_event"] == "gate-start"]
+        self.assertEqual([(row["ticket"], row["tier"], row["rerun"]) for row in starts],
+                         [(41, "release", None), (42, "release", None)])
+
     def test_duration_uses_elapsed_monotonic_seconds(self) -> None:
         clock = mock.Mock(return_value=10.0)
 

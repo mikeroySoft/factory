@@ -264,6 +264,71 @@ class GateCostAggregationTest(unittest.TestCase):
         self.assertEqual(result["43"]["total_count"], 1)
         self.assertIsNone(result["43"]["total_wall_time_seconds"])
 
+    def test_only_populated_tiers_are_emitted_for_ticket_and_host(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "pr-only",
+             "ticket": 60, "host": "tank", "tier": "pr", "rerun": False,
+             "duration_seconds": 7, "at": stamp(-1)},
+        ]
+        result = stats.gate_cost_metrics(rows)
+        for group in (result["by_ticket"]["60"], result["by_host"]["tank"]):
+            self.assertEqual(set(group["by_tier"]), {"pr"})
+            self.assertEqual(group["by_tier"]["pr"]["total_count"], 1)
+            self.assertEqual(group["by_tier"]["pr"]["total_wall_time_seconds"], 7)
+
+    def test_noise_and_late_starts_cannot_replace_completed_gate_cost(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-zombie", "run_id": "repeat",
+             "ticket": 61, "host": "tank", "tier": "pr", "rerun": True,
+             "duration_seconds": 99, "at": stamp(-5)},
+            {"event": "lifecycle", "gate_event": "gate-start", "run_id": "repeat",
+             "ticket": 61, "host": "tank", "tier": "pr", "rerun": False,
+             "started_at": stamp(-4), "at": stamp(-4)},
+            {"event": "lifecycle", "gate_event": "gate-start", "run_id": "repeat",
+             "ticket": 61, "host": "tank", "tier": "pr", "rerun": True,
+             "started_at": stamp(-3), "at": stamp(-3)},
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "repeat",
+             "ticket": 61, "host": "tank", "tier": "pr", "rerun": True,
+             "ended_at": stamp(-2), "duration_seconds": 1, "at": stamp(-2)},
+            {"event": "lifecycle", "gate_event": "gate-start", "run_id": "repeat",
+             "ticket": 61, "host": "tank", "tier": "pr", "rerun": False,
+             "ended_at": None, "duration_seconds": None, "at": stamp(-1)},
+        ]
+        result = stats.gate_cost_metrics(rows)["by_ticket"]["61"]
+        self.assertEqual(result["total_count"], 1)
+        self.assertEqual(result["total_wall_time_seconds"], 1)
+        self.assertEqual(result["rerun_count"], 1)
+        self.assertEqual(result["rerun_wall_time_seconds"], 1)
+        self.assertEqual(result["rerun_share"], 1)
+        self.assertEqual(result["rerun_wall_time_share"], 1)
+
+    def test_legacy_receipt_uses_latest_exit_or_first_unfinished_enter(self) -> None:
+        rows = [
+            {"event": "lifecycle", "stage": "gate", "kind": kind,
+             "execution_id": run_id, "ticket": 62, "attempt": attempt,
+             "host": host, "at": stamp(at)}
+            for run_id, kind, attempt, host, at in [
+                ("finished", "enter", 1, "start-host", -8),
+                ("finished", "exit", 1, "old-exit-host", -7),
+                ("finished", "exit", 2, "latest-exit-host", -6),
+                ("unfinished", "enter", 3, "first-enter-host", -5),
+                ("unfinished", "enter", 4, "late-enter-host", -4),
+            ]
+        ]
+        rows.extend([
+            {"event": "attempt", "ticket": 62, "attempt": attempt,
+             "gate": "PASS", "host": host, "at": stamp(-1)}
+            for attempt, host in [(2, "latest-exit-host"), (3, "first-enter-host")]
+        ])
+        result = stats.gate_cost_metrics(rows)
+        self.assertEqual(result["by_ticket"]["62"]["total_count"], 2)
+        for host in ("latest-exit-host", "first-enter-host"):
+            self.assertEqual(result["by_host"][host]["total_count"], 1)
+            self.assertIsNone(result["by_host"][host]["total_wall_time_seconds"])
+            self.assertIsNone(result["by_host"][host]["rerun_count"])
+        for host in ("start-host", "old-exit-host", "late-enter-host"):
+            self.assertEqual(result["by_host"][host]["total_count"], 0)
+
     def test_default_rows_keep_list_shape_and_expose_per_ticket_class_and_hosts(self) -> None:
         rows = [
             {"ticket": ticket, "state": "merged"}
@@ -334,6 +399,25 @@ class StatsCliOutputTest(unittest.TestCase):
         self.assertIn("28.6%", ticket_line)
         self.assertIn("idle", text)
         self.assertIn("unknown", text)
+
+    def test_week_text_distinguishes_known_and_unknown_rerun_counts(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": f"known-{index}",
+             "ticket": 61, "host": "tank", "tier": "attempt", "rerun": index > 0,
+             "duration_seconds": 1, "at": stamp(-1)}
+            for index in range(3)
+        ]
+        rows.append({"event": "attempt", "ticket": 62, "host": "legacy",
+                     "attempt": 1, "gate": "PASS", "at": stamp(-1)})
+        self.journal.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        text = self.run_main(["--week"])
+        ticket_table = text.split("Gate cost by ticket\n", 1)[1].split("Gate cost by host\n", 1)[0]
+        lines = [line.split() for line in ticket_table.splitlines() if line[:1].isdigit()]
+        self.assertEqual(lines, [
+            ["61", "3", "2", "3.0", "2.0", "66.7%", "66.7%"],
+            ["62", "1", "unknown", "unknown", "unknown", "unknown", "unknown"],
+        ])
 
     def test_default_json_remains_a_list_and_default_text_has_shared_tables(self) -> None:
         ticket_rows = [
