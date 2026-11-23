@@ -53,6 +53,7 @@ class DispatchPreflightTest(unittest.TestCase):
             mock.patch.object(module.config, "engine_commit", return_value=None),
             mock.patch.object(module.config, "engine_target", return_value=None),
             mock.patch.object(module, "_sweep_stale_factory_tempdirs"),
+            mock.patch.object(module, "reviewer_auth_missing", return_value=None),
             mock.patch.object(module, "worker_health_pass") as health,
             mock.patch.object(module, "land_pass") as land,
             mock.patch.object(module, "review_intake_pass"),

@@ -5020,6 +5020,7 @@ esac
 
     def test_forced_ticket_and_stale_frontier_never_claim_an_initiative(self) -> None:
         toml = '[repo]\nslug = "acme/widgets"\n[workers]\ndefault = ["worker-stub", "{prompt}"]\n'
+        toml += '[review]\ncommand = ["true"]\n'
         for argv, listed in ((("--ticket", "9"), '{"name":"ready-for-agent"}'),
                              (("--ticket", "9", "--dry-run"), '{"name":"ready-for-agent"}'),
                              ((), '{"name":"ready-for-agent"}'),                       # frontier row lags the label

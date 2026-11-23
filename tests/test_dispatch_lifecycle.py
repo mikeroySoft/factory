@@ -73,7 +73,6 @@ REVIEWER = '''import json, os
 from pathlib import Path
 # A probe has no candidate snapshot and must not consume scripted review feedback.
 if not Path("snapshot").is_dir():
-    print("OK")
     raise SystemExit(0)
 p = Path(os.environ["SMOKE_STATE"])
 s = json.loads(p.read_text())
