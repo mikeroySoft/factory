@@ -679,6 +679,18 @@ Persistent failure records `reviewer_unavailable`, preserves stderr or a structu
 error event in the review diagnostics and escalation packet, and consumes no
 `review_rounds` slot or change-request feedback event.
 
+At the start of each real dispatch pass (including `--ticket`), Factory probes the
+configured primary reviewer once with a trivial prompt and a 30-second timeout,
+using the same isolated directory and credential environment as normal review.
+A nonzero exit with a definite auth/credential signature (for example, `No API key
+found`) defers the entire pass before ticket/PR mutations. One host-level human
+gate is logged and journaled as a dispatcher `wait` with reason
+`reviewer_auth_missing`, the host, reviewer model and credential-repair action.
+Ticket labels, assignments, heads and attempt/review/strike budgets stay unchanged.
+The next pass probes again and resumes normally after credentials are restored.
+Timeouts, missing executables and unknown failures retain the existing review
+retry/escalation behavior. Dry runs do not probe.
+
 Keep `{cwd}` in worker and manager commands, and configure the manager CLI in
 read-only/no-tools mode: the prompt prohibits file edits, but an arbitrary
 configured executable is trusted, not sandboxed by factory. The manager reads

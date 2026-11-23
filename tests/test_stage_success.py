@@ -18,6 +18,7 @@ class StageSuccessTest(unittest.TestCase):
         self.cfg = config.Config(self.root, "acme/widgets")
         self.journal = self.cfg.factory / "events.jsonl"
         self.enterContext(mock.patch.object(dispatch, "github_preflight", return_value=None))
+        self.enterContext(mock.patch.object(dispatch, "reviewer_auth_missing", return_value=None))
 
     def test_latest_success_per_installed_stage_is_preserved(self) -> None:
         with mock.patch.object(lifecycle, "_now", side_effect=[

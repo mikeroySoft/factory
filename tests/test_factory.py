@@ -2463,6 +2463,7 @@ class DispatchTest(unittest.TestCase):
 
         self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=github))
         self.enterContext(mock.patch.object(dispatch, "github_preflight", return_value=None))
+        self.enterContext(mock.patch.object(dispatch, "reviewer_auth_missing", return_value=None))
 
     def test_push_and_pr_targets_configured_nondefault_branch(self) -> None:
         from unittest import mock

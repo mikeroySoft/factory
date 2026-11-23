@@ -71,6 +71,10 @@ p.write_text(p.read_text() + "change\\n" if p.exists() else "change\\n")
 
 REVIEWER = '''import json, os
 from pathlib import Path
+# A probe has no candidate snapshot and must not consume scripted review feedback.
+if not Path("snapshot").is_dir():
+    print("OK")
+    raise SystemExit(0)
 p = Path(os.environ["SMOKE_STATE"])
 s = json.loads(p.read_text())
 s["reviews"] = s.get("reviews", 0) + 1
@@ -631,6 +635,7 @@ class LocalCLI(unittest.TestCase):
         runs = self.base / "review-runs"
         reviewer = (
             "from pathlib import Path\n"
+            "if not Path('snapshot').is_dir(): raise SystemExit(0)\n"
             f"p = Path({str(runs)!r})\n"
             "p.write_text(p.read_text() + 'x' if p.exists() else 'x')\n"
             + script

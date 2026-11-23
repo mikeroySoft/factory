@@ -328,6 +328,28 @@ def _review_command(prompt: str, reviewer: list[str] | None = None) -> tuple[lis
     return command, True
 
 
+def reviewer_auth_missing() -> str | None:
+    """Probe once per pass; only a definite credential failure blocks admission."""
+    command, _ = _review_command("Reply with OK. Do not use tools.")
+    try:
+        proc = _run_reviewer(command, timeout=30)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        log("reviewer health probe unavailable; retaining normal review retries")
+        return None
+    if proc.returncode == 0:
+        return None
+    match = re.search(
+        r"no api key found|authentication[_ ](?:failed|error|required)|not logged in"
+        r"|(?:invalid|missing) (?:api key|x-api-key|credentials)"
+        r"|credentials (?:missing|not found)|401 unauthorized",
+        f"{proc.stdout}\n{proc.stderr}", re.IGNORECASE,
+    )
+    if match:
+        return match.group(0)
+    log("reviewer health probe failed without an auth signature; retaining normal review retries")
+    return None
+
+
 def _make_tree_writable(root: Path) -> None:
     def make_writable(path: Path) -> None:
         if not path.is_symlink():
@@ -6140,9 +6162,20 @@ def main(argv: list[str]) -> int:
     with nullcontext() if args.dry_run else lifecycle.scope(
         EVENTS, "dispatcher", dispatcher=True, lazy=True,
         engine_version=__version__, engine_commit=installed,
-    ):
+    ) as execution:
         if (preflight := github_preflight(args.dry_run)) is not None:
             return preflight
+        if not args.dry_run and (auth := reviewer_auth_missing()):
+            host = cfg.host_name or os.uname().nodename
+            model = config.command_model(cfg.reviewer) or "implicit"
+            action = "Restore the reviewer's login or API key on this host, then retry dispatch."
+            log(f"reviewer_auth_missing: host={host}, reviewer model={model}: {auth}. {action}")
+            execution.outcome, execution.reason = "not_admitted", "reviewer_auth_missing"
+            execution.wait(
+                "reviewer_auth_missing", mode="retry_next_pass",
+                host=host, model=model, cause=auth, human_action=action,
+            )
+            return 0
         if stale:
             log(f"engine-stale: installed {installed}, District target {target}")
             if not args.dry_run:
