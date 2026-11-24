@@ -1,5 +1,6 @@
 """Explicit host requeues win against admissions already in flight."""
 import copy
+import threading
 import unittest
 from unittest import mock
 
@@ -93,6 +94,73 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
             )
 
         self.assert_requeue_beats_inflight_admission(requeue)
+
+    def assert_target_loser_preserves_pin(self, *, named_action, delayed_release):
+        tank = self.tank
+        self.issue["labels"] = [{"name": config.LABEL_HUMAN}, {"name": config.LABEL_AGENT}]
+        stale = copy.deepcopy(self.issue)
+        stale["assignees"] = []
+        self.issue["assignees"] = []
+        preview = self.via_mcp("requeue_agent", {"number": 7, "host": "tank"}) if named_action else None
+        release_started, finish_release = threading.Event(), threading.Event()
+        release = tank.HostClaim.release
+        contenders, errors = [], []
+        append = lifecycle.append
+
+        def paused_release(claim, **kwargs):
+            release_started.set()
+            if delayed_release and not finish_release.wait(5):
+                raise AssertionError("requeue did not finish while losing release was paused")
+            return release(claim, **kwargs)
+
+        def contend():
+            try:
+                self.assertIsNone(tank.acquire_host_claim(7, stale, []))
+            except BaseException as exc:
+                errors.append(exc)
+
+        def audit(path, row):
+            if row.get("event") == "requeue-host-pinned":
+                contender = threading.Thread(target=contend)
+                contenders.append(contender)
+                contender.start()
+                self.assertTrue(release_started.wait(5))
+                if not delayed_release:
+                    contender.join(5)
+                    self.assertFalse(contender.is_alive())
+            return append(path, row)
+
+        with mock.patch.object(tank.HostClaim, "release", paused_release), \
+                mock.patch.object(lifecycle, "append", side_effect=audit):
+            try:
+                if named_action:
+                    self.assertEqual(self.apply_mcp(preview)["status"], "success")
+                else:
+                    tank.unclaim(7, "--remove-label", config.LABEL_HUMAN,
+                                 "--add-label", config.LABEL_AGENT, host="tank")
+            finally:
+                finish_release.set()
+                for contender in contenders:
+                    contender.join(5)
+                    self.assertFalse(contender.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(contenders), 1)
+        self.assertEqual({row["name"] for row in self.issue["labels"]},
+                         {config.LABEL_AGENT, "host:tank"})
+        self.assertEqual(self.github.comments, [])
+        ultron = self.dispatcher("ultron")
+        ultron.process_ticket(copy.deepcopy(self.issue), 1, False)
+        self.assertEqual(self.launched, [])
+
+    def test_dispatcher_target_loser_cannot_erase_requeue_pin(self):
+        for delayed in (False, True):
+            with self.subTest(delayed_release=delayed):
+                self.assert_target_loser_preserves_pin(named_action=False, delayed_release=delayed)
+
+    def test_mcp_target_loser_cannot_erase_requeue_pin(self):
+        for delayed in (False, True):
+            with self.subTest(delayed_release=delayed):
+                self.assert_target_loser_preserves_pin(named_action=True, delayed_release=delayed)
 
 
 del ActionHarness, ClaimHarness
