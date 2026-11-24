@@ -47,6 +47,11 @@ the reviewer's login/API credentials on that host; the next pass probes again.
 Ticket state, attempts and strikes are unchanged. Unknown failures and timeouts
 preserve normal review retries; dry runs do not probe.
 
+The unittest suite installs a per-test reviewer-probe stub from `tests/conftest.py`
+through `tests/__init__.py`, including full discovery and mutation runs. Tests
+that exercise the probe set `reviewer_health_probe = True` on their test class
+and use local fake reviewers; ordinary dispatch fixtures never spend probe calls.
+
 ```sh
 uv tool install git+https://github.com/mikeroySoft/factory@stable   # stable: released channel
 uv tool install git+https://github.com/mikeroySoft/factory@main     # latest: tip of main

@@ -13,6 +13,8 @@ from factory.config import Config
 
 
 class ReviewerHealthTest(unittest.TestCase):
+    reviewer_health_probe = True  # Opt out of the suite-wide stub; every command here is local.
+
     def run_pass(self, code, dry_run=False, recover=False):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp)
