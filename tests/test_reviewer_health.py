@@ -15,7 +15,7 @@ from factory.config import Config
 class ReviewerHealthTest(unittest.TestCase):
     reviewer_health_probe = True  # Opt out of the suite-wide stub; every command here is local.
 
-    def run_pass(self, code, dry_run=False, recover=False):
+    def run_pass(self, code, dry_run=False, recover=False, host='tank', model='provider/model'):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp)
             calls = root / 'calls'
@@ -25,8 +25,8 @@ class ReviewerHealthTest(unittest.TestCase):
                 'with p.open("a") as f: f.write("call\\n")\n' + code
             )
             cfg = Config(root=root, repo='owner/repo')
-            cfg.host_name = 'tank'
-            cfg.reviewer = [sys.executable, str(script), '--model', 'provider/model', '{prompt}']
+            cfg.host_name = host
+            cfg.reviewer = [sys.executable, str(script), *(['--model', model] if model else []), '{prompt}']
             cfg.reviewer_json_mode = False
             cfg.release_auto = False
             stack.enter_context(mock.patch.dict('os.environ', {lifecycle.CONTEXT_ENV: ''}))
@@ -136,3 +136,33 @@ class ReviewerHealthTest(unittest.TestCase):
         with mock.patch.object(dispatch, 'main', side_effect=capture_exit):
             self.run_pass('import sys\nprint("No API key found for anthropic.")\nsys.exit(1)\n')
         self.assertEqual(exits, [0])
+
+    def test_probe_respects_documented_thirty_second_deadline(self):
+        for elapsed, expected_rounds in ((29.5, []), (30.5, [7, 8])):
+            def timed_reviewer(command, *, timeout):
+                if elapsed > timeout:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                return subprocess.CompletedProcess(command, 1, 'No API key found for anthropic.', '')
+
+            with self.subTest(elapsed=elapsed), mock.patch.object(
+                dispatch, '_run_reviewer', side_effect=timed_reviewer,
+            ):
+                _, rounds, _, _ = self.run_pass('raise AssertionError("use the timed fake")\n')
+                self.assertEqual(rounds, expected_rounds)
+
+    def test_signal_failure_with_auth_error_blocks_reviews(self):
+        failure = subprocess.CompletedProcess(['fake'], -15, 'No API key found for anthropic.', '')
+        with mock.patch.object(dispatch, '_run_reviewer', return_value=failure):
+            _, rounds, events, _ = self.run_pass('raise AssertionError("use the signal fake")\n')
+        self.assertEqual(rounds, [])
+        self.assertEqual(sum(e.get('reason') == 'reviewer_auth_missing' for e in events), 1)
+
+    def test_gate_names_host_alias_and_model_less_executable(self):
+        _, rounds, events, _ = self.run_pass(
+            'import sys\nprint("No API key found for anthropic.")\nsys.exit(1)\n',
+            host='review-host-alias', model=None,
+        )
+        self.assertEqual(rounds, [])
+        gates = [e for e in events if e.get('reason') == 'reviewer_auth_missing']
+        self.assertEqual([(e['host'], e['model']) for e in gates],
+                         [('review-host-alias', sys.executable)])
