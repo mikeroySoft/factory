@@ -39,6 +39,15 @@ class RequeueElectionIdentityTest(unittest.TestCase):
             ["host:tank"],
         )
 
+    def test_equal_elected_comment_id_admits_owner(self):
+        tank = self.dispatcher("tank")
+        self.github.next_id = 2
+        claim = tank.acquire_host_claim(7, copy.deepcopy(self.github.issue), [])
+        self.assertIsNotNone(claim)
+        self.addCleanup(claim.release)
+        self.assertEqual(tank.owned_host_claim(7)["id"], 2)
+        self.assertEqual(self.github.comments[0]["id"], claim.comment["id"])
+
 
 if __name__ == "__main__":
     unittest.main()
