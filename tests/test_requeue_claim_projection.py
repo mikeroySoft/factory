@@ -26,6 +26,8 @@ class RequeueClaimProjectionTest(unittest.TestCase):
 
     def setUp(self):
         ClaimHarness.setUp(self)
+    setUp = ClaimHarness.setUp
+
 
     def local_comments(self, pages):
         owner = self
@@ -114,6 +116,23 @@ class RequeueClaimProjectionTest(unittest.TestCase):
                     self.assertEqual(result.get("error", {}).get("code"), "target_busy", result)
                     self.assertEqual(self.issue, before)
                     self.assertEqual(self.mutations, [])
+
+    def test_claim_appearing_during_apply_blocks_readiness_publication(self):
+        preview = self.via_mcp("requeue_agent", {"number": 7, "host": "tank"})
+        transport = self.transport
+
+        def race(argv, **kwargs):
+            result = transport(argv, **kwargs)
+            if argv[:3] == ["gh", "issue", "edit"] and "host:tank" in argv:
+                self.comment_pages = [[self.claim("FACTORY-BOT")]]
+            return result
+
+        with mock.patch.object(decisions, "_run", side_effect=race):
+            receipt = self.apply_mcp(preview)
+
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertEqual({row["name"] for row in self.issue["labels"]}, {"host:tank"})
+        self.assertEqual(self.claim_reads, 3)
 
     def assert_malformed_projection_fails_closed(self, stdout):
         for stage in ("prepare", "apply"):
