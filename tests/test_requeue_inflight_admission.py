@@ -1,6 +1,7 @@
 """Explicit host requeues win against admissions already in flight."""
 import copy
 import threading
+import subprocess
 import unittest
 from unittest import mock
 
@@ -94,6 +95,46 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
             )
 
         self.assert_requeue_beats_inflight_admission(requeue)
+
+    def test_losing_admission_cleans_own_label_unless_explicitly_pinned(self):
+        tank = self.tank
+        read, run = tank.gh_json, tank.run
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                self.issue["labels"] = [{"name": config.LABEL_AGENT}]
+                if pinned:
+                    self.issue["labels"].append({"name": "host:tank"})
+                self.github.comments.clear()
+                admission = copy.deepcopy(self.issue)
+
+                def withdraw_after_claim(args):
+                    result = read(args)
+                    if "--method" in args and args[args.index("--method") + 1] == "POST":
+                        self.issue["labels"] = [
+                            row for row in self.issue["labels"] if row["name"] != config.LABEL_AGENT
+                        ]
+                        self.issue["labels"].append({"name": "host:ultron"})
+                    return result
+
+                def refuse_own_removal(cmd, *args, **kwargs):
+                    if "--remove-label" in cmd:
+                        self.assertEqual(cmd[cmd.index("--remove-label") + 1], "host:tank")
+                        raise subprocess.CalledProcessError(1, cmd, stderr="label cleanup failed")
+                    return run(cmd, *args, **kwargs)
+
+                with mock.patch.object(tank, "gh_json", side_effect=withdraw_after_claim), \
+                        mock.patch.object(tank, "run", side_effect=refuse_own_removal):
+                    if pinned:
+                        self.assertIsNone(tank.acquire_host_claim(7, admission, []))
+                        self.assertEqual(self.github.comments, [])
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            tank.acquire_host_claim(7, admission, [])
+                        self.assertEqual([row["host"] for row in tank.host_claims(7)], ["tank"])
+                self.assertEqual(
+                    {row["name"] for row in self.issue["labels"]},
+                    {"host:tank", "host:ultron"} if pinned else {"host:ultron"},
+                )
 
     def assert_target_loser_preserves_pin(self, *, named_action, delayed_release):
         tank = self.tank
