@@ -5,7 +5,6 @@ from unittest import mock
 
 from factory import dispatch
 
-
 _run = unittest.TestCase.run
 
 
