@@ -1703,13 +1703,13 @@ after publishing a contender, closing the different-login election window.
 Foreign comments never gain cleanup authority; inspect and resolve incompatible
 claims before restarting.
 
-Inside the existing per-ticket lock, dispatch adds `host:<name>` and a comment
-whose first line is `Factory claim: host=<name> nonce=<uuid> at=<iso8601>`.
+Inside the existing per-ticket lock, dispatch posts a comment whose first line is
+`Factory claim: host=<name> nonce=<uuid> at=<iso8601>`.
 Only comments authored by the authenticated dispatcher account count as claims.
 After fresh label/comment reads, the earliest live comment wins, ordered by
 GitHub creation time and then numeric comment ID. A loser records `claim_lost`
-and removes its own comment and label without assigning or launching a worker.
-The winner assigns `@me` and refreshes its comment every TTL/4 while the ticket
+and removes only its own comment: it has not acquired the shared host label.
+The winner adds `host:<name>`, assigns `@me` and refreshes its comment every TTL/4 while the ticket
 pipeline runs. Unclaim always applies escalation/requeue labels; only the owning
 host can remove an existing claim's `@me`, host label and comment, even after expiry.
 An in-process claim must also match the elected nonce before cleanup. Tickets
@@ -3305,12 +3305,16 @@ pin with no claim survives another named requeue. The dispatcher's `unclaim(...,
 host=...)` API likewise re-pins after claim cleanup; automated callers do not
 select a replacement host. Both explicit-host paths refuse an unretired target-host
 claim, expired or live, before any GitHub mutation and record `requeue-host-refused`.
-Named actions check all retained claims during prepare and again during apply;
+Named actions conservatively refuse any authenticated retained claim; dispatcher
+requeue also refuses any claim when it has no owned claim. Named actions check
+all retained claims during prepare and again during apply;
 only comments by the authenticated dispatcher identity, resolved with
 `install.dispatch_env`, and valid timezone-aware claim and creation timestamps
 count. The human action identity is separate. Human or outsider claim text cannot
 block requeues or hide a genuine dispatcher claim. Claim or dispatcher-identity
 read failure refuses the action. Requeue does not retire these claims.
+Author filtering precedes the bounded projected read, so large outsider
+claim-looking comments do not consume its output budget.
 Explicit-host requeues revoke readiness before cleanup and publish
 `ready-for-agent` only after pinning and its audit succeed. Pin or audit failure
 leaves the issue non-ready. Later escalation still removes the owning claim's

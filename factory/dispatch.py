@@ -696,9 +696,10 @@ def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
     return None
 
 
-def delete_host_claim(n: int, claim: dict) -> None:
-    remove_label = not any(row["host"] == claim["host"] and row["id"] != claim["id"]
-                           for row in host_claims(n))
+def delete_host_claim(n: int, claim: dict, *, remove_label: bool = True) -> None:
+    remove_label = remove_label and not any(
+        row["host"] == claim["host"] and row["id"] != claim["id"] for row in host_claims(n)
+    )
     if remove_label:
         # Keep the comment as durable TTL recovery evidence until label cleanup succeeds.
         run(["gh", "issue", "edit", str(n), "--repo", REPO,
@@ -780,11 +781,11 @@ class HostClaim:
         if self.thread.ident is not None:
             self.thread.join()
 
-    def release(self) -> None:
+    def release(self, *, remove_label: bool = True) -> None:
         self.stop()
         if "id" in self.comment:
-            delete_host_claim(self.n, {**self.comment, "host": cfg.host_name})
-        elif not any(row["host"] == cfg.host_name for row in host_claims(self.n)):
+            delete_host_claim(self.n, {**self.comment, "host": cfg.host_name}, remove_label=remove_label)
+        elif remove_label and not any(row["host"] == cfg.host_name for row in host_claims(self.n)):
             run(["gh", "issue", "edit", str(self.n), "--repo", REPO,
                  "--remove-label", f"host:{cfg.host_name}"])
 
@@ -796,8 +797,8 @@ def acquire_host_claim(n: int, issue: dict, claims: list[dict], *, forced: bool 
         return None
     label = f"host:{cfg.host_name}"
     run(["gh", "label", "create", label, "--repo", REPO, "--color", "ededed", "--force"])
-    run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label])
     claim = HostClaim(n, {"nonce": str(uuid.uuid4())})
+    label_added = False
     try:
         comment = gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                            "-f", f"body={claim.body()}"])
@@ -810,17 +811,21 @@ def acquire_host_claim(n: int, issue: dict, claims: list[dict], *, forced: bool 
         foreign -= {row["host"] for row in claims} | {cfg.host_name}
         ready = forced or any(label["name"] == LABEL_AGENT for label in current["labels"])
         if foreign or not ready or not elected or elected[0]["id"] != claim.comment["id"]:
-            claim.release()
+            claim.release(remove_label=False)
             record("claim_lost", ticket=n, host=cfg.host_name,
                    winner=elected[0]["host"] if elected else None)
             return None
+        # Contenders own only their comment. Do not touch an explicit requeue pin
+        # until election and readiness admit this host.
+        label_added = True
+        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label])
     except HostSetupError as exc:
-        claim.release()
+        claim.release(remove_label=label_added)
         log(f"#{n}: refused ({exc})")
         record("claim_lost", ticket=n, host=cfg.host_name, reason=str(exc))
         return None
     except BaseException:
-        claim.release()
+        claim.release(remove_label=label_added)
         raise
     _HOST_CLAIMS[n] = claim
     claim.thread.start()

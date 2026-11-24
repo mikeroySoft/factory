@@ -148,7 +148,7 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
         self.assertEqual({row["name"] for row in self.issue["labels"]},
                          {config.LABEL_AGENT, "host:tank"})
         self.assertEqual(self.github.comments, [])
-        ultron = self.dispatcher("ultron")
+        ultron = self.dispatcher("ultron" if delayed_release else "thor")
         ultron.process_ticket(copy.deepcopy(self.issue), 1, False)
         self.assertEqual(self.launched, [])
 
