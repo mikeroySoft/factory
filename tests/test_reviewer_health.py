@@ -139,7 +139,7 @@ class ReviewerHealthTest(unittest.TestCase):
 
     def test_probe_respects_documented_thirty_second_deadline(self):
         for elapsed, expected_rounds in ((29.5, []), (30.5, [7, 8])):
-            def timed_reviewer(command, *, timeout):
+            def timed_reviewer(command, *, timeout, elapsed=elapsed):
                 if elapsed > timeout:
                     raise subprocess.TimeoutExpired(command, timeout)
                 return subprocess.CompletedProcess(command, 1, 'No API key found for anthropic.', '')
