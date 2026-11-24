@@ -61,6 +61,22 @@ class ActiveWorkerGateWatchTest(unittest.TestCase):
         self.assertEqual(fired, "budget_min")
         self.assertEqual(waits, 1)
 
+    def test_timeout_reasons_survive_runtime_projection(self):
+        from factory import runtime_events
+
+        reasons = set(dispatch.TIMEOUT_REASONS.values())
+        self.assertLessEqual(reasons, runtime_events.REASONS)
+        for reason in sorted(reasons):
+            with lifecycle.scope(self.events, "worker") as worker:
+                worker.outcome, worker.reason = "interrupted", reason
+                worker.emit("timeout", reason=reason)
+        data = runtime_events.project(self.events)
+        self.assertEqual(
+            {event["reason"] for event in data["events"] if event["kind"] == "timeout"},
+            reasons,
+        )
+        self.assertEqual({row["reason"] for row in data["executions"]}, reasons)
+
     def test_no_current_worker_cannot_defer_the_budget_timeout(self):
         self.assert_budget_not_deferred(current=False)
 
