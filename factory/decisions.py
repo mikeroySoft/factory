@@ -783,12 +783,16 @@ def _check_requeue_host(
     actor = _actor(cfg, deadline, env={
         **_environment(cfg), **cfg.install.get("dispatch_env", {}),
     })
+    actor_folded = actor.casefold()
     result = _checked(cfg, [
         "gh", "api", "--paginate", f"repos/{cfg.repo}/issues/{number}/comments",
         # Frame each projected page as one JSON line before the bounded pipe.
         "--jq", (
-            '[map(select((.body // "") | startswith("Factory claim: ")) | '
-            '{body: ((.body // "") | split("\\n")[0]), user, created_at})] | tojson'
+            '[map(select((((.user // {}).login // "") | ascii_downcase) == '
+            + json.dumps(actor_folded)
+            + ') | select((.body // "") | startswith("Factory claim: ")) | '
+            '{body: ((.body // "") | split("\\n")[0]), '
+            'user: {login: ((.user // {}).login // "")}, created_at})] | tojson'
         ),
     ], deadline)
     try:
@@ -797,7 +801,7 @@ def _check_requeue_host(
         raise DecisionError("provider returned invalid JSON", "provider_unavailable") from exc
     for page in pages:
         for comment in page:
-            if (comment.get("user") or {}).get("login", "").casefold() != actor.casefold():
+            if (comment.get("user") or {}).get("login", "").casefold() != actor_folded:
                 continue
             first = (comment.get("body") or "").partition("\n")[0]
             match = re.fullmatch(r"Factory claim: host=\S+ nonce=\S+ at=(\S+)", first)
