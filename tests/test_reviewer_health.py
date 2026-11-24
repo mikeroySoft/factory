@@ -118,3 +118,21 @@ class ReviewerHealthTest(unittest.TestCase):
         self.assertEqual(calls, ['call', 'call'])
         self.assertEqual(rounds, [7, 8])
         self.assertEqual(sum(e.get('reason') == 'reviewer_auth_missing' for e in events), 1)
+
+    def test_success_with_auth_warning_preserves_review_path(self):
+        _, rounds, events, _ = self.run_pass('print("No API key found for anthropic.")\n')
+        self.assertEqual(rounds, [7, 8])
+        self.assertFalse(any(e.get('reason') == 'reviewer_auth_missing' for e in events))
+
+    def test_auth_block_is_a_successful_cli_wait(self):
+        exits = []
+        main = dispatch.main
+
+        def capture_exit(argv):
+            result = main(argv)
+            exits.append(result)
+            return result
+
+        with mock.patch.object(dispatch, 'main', side_effect=capture_exit):
+            self.run_pass('import sys\nprint("No API key found for anthropic.")\nsys.exit(1)\n')
+        self.assertEqual(exits, [0])
