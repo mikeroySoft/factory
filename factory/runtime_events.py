@@ -42,6 +42,7 @@ REASONS = {
     "exclusive_resource", "merge_lock_contended", "ticket_lock_contended", "capacity_reached", "worker_unavailable",
     "claim_failed",
     "state_changed", "check_failed", "stuck", "hung_after_done", "budget_exceeded", "root_dirty",
+    "gate_hard_cap",
     "scheduled_next_pass", "scope exited before its registered children were reaped",
     "recorded execution ended according to process and lock evidence",
 }

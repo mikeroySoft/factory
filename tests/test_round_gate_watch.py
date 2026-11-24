@@ -69,10 +69,9 @@ class ActiveWorkerGateWatchTest(unittest.TestCase):
         for reason in sorted(reasons):
             with lifecycle.scope(self.events, "worker") as worker:
                 worker.outcome, worker.reason = "interrupted", reason
-                worker.emit("timeout", reason=reason)
         data = runtime_events.project(self.events)
         self.assertEqual(
-            {event["reason"] for event in data["events"] if event["kind"] == "timeout"},
+            {event["reason"] for event in data["events"] if event["kind"] == "exit"},
             reasons,
         )
         self.assertEqual({row["reason"] for row in data["executions"]}, reasons)
