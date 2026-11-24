@@ -1058,8 +1058,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    a failing ticket does not stop the others, and a ranking error for the next
    pick does not stop tickets already claimed. Claimed ticket errors handed to a
    human with `dispatcher_error` do not fail an ordinary pass (`--ticket` still
-   fails loudly). Unhandled ticket errors are logged at the end; the pass raises
-   its own ranking error, else the first
+   fails loudly). Lifecycle error classification is preserved, including
+   `mechanism_failure` for `PermissionError`. Unhandled ticket errors are logged at
+   the end; the pass raises its own ranking error, else the first
    unhandled pick's. On Ctrl-C each in-flight ticket runs nothing further: within one
    worker poll (5 s) its worker process group gets SIGTERM (SIGKILL after 10 s),
    its lock is released, then the pass exits. Ticket `git fetch` and `git push`

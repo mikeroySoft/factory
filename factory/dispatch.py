@@ -5930,7 +5930,8 @@ def process_ticket(
             # Only an explicit --ticket invocation also surfaces the handled crash.
             if claimed:
                 escalate(n, f"dispatcher error: {exc!r}; worktree kept at {wt}", None, code="dispatcher_error")
-                execution.outcome, execution.reason = "unknown", f"{type(exc).__name__}: {exc}"
+                execution.outcome = "mechanism_failure" if isinstance(exc, PermissionError) else "unknown"
+                execution.reason = f"{type(exc).__name__}: {exc}"
                 if not forced:
                     return
             raise
