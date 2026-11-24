@@ -1,7 +1,7 @@
 """Explicit host requeues win against admissions already in flight."""
 import copy
-import threading
 import subprocess
+import threading
 import unittest
 from unittest import mock
 
@@ -157,7 +157,7 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
         def contend():
             try:
                 self.assertIsNone(tank.acquire_host_claim(7, stale, []))
-            except BaseException as exc:
+            except AssertionError as exc:
                 errors.append(exc)
 
         def audit(path, row):

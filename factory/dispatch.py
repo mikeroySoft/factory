@@ -796,9 +796,10 @@ def acquire_host_claim(n: int, issue: dict, claims: list[dict], *, forced: bool 
         log(f"#{n}: skipped ({held})")
         return None
     label = f"host:{cfg.host_name}"
+    admission = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels"])
+    pinned = any(row["name"] == label for row in admission["labels"])
     run(["gh", "label", "create", label, "--repo", REPO, "--color", "ededed", "--force"])
     claim = HostClaim(n, {"nonce": str(uuid.uuid4())})
-    label_added = False
     try:
         comment = gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                            "-f", f"body={claim.body()}"])
@@ -811,21 +812,19 @@ def acquire_host_claim(n: int, issue: dict, claims: list[dict], *, forced: bool 
         foreign -= {row["host"] for row in claims} | {cfg.host_name}
         ready = forced or any(label["name"] == LABEL_AGENT for label in current["labels"])
         if foreign or not ready or not elected or elected[0]["id"] != claim.comment["id"]:
-            claim.release(remove_label=False)
+            claim.release(remove_label=not pinned)
             record("claim_lost", ticket=n, host=cfg.host_name,
                    winner=elected[0]["host"] if elected else None)
             return None
-        # Contenders own only their comment. Do not touch an explicit requeue pin
-        # until election and readiness admit this host.
-        label_added = True
+        # Publish the advisory label only after election and readiness admit this host.
         run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label])
     except HostSetupError as exc:
-        claim.release(remove_label=label_added)
+        claim.release(remove_label=not pinned)
         log(f"#{n}: refused ({exc})")
         record("claim_lost", ticket=n, host=cfg.host_name, reason=str(exc))
         return None
     except BaseException:
-        claim.release(remove_label=label_added)
+        claim.release(remove_label=not pinned)
         raise
     _HOST_CLAIMS[n] = claim
     claim.thread.start()

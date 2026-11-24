@@ -24,10 +24,7 @@ class RequeueClaimProjectionTest(unittest.TestCase):
     reset_action = ClaimHarness.reset_action
     claim = staticmethod(ClaimHarness.claim)
 
-    def setUp(self):
-        ClaimHarness.setUp(self)
     setUp = ClaimHarness.setUp
-
 
     def local_comments(self, pages):
         owner = self

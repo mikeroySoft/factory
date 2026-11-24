@@ -3324,14 +3324,16 @@ all retained claims during prepare and again during apply;
 only comments by the authenticated dispatcher identity, resolved with
 `install.dispatch_env`, and valid timezone-aware claim and creation timestamps
 count. The human action identity is separate. Human or outsider claim text cannot
-block requeues or hide a genuine dispatcher claim. Claim or dispatcher-identity
-read failure refuses the action. Requeue does not retire these claims.
+block requeues or hide a genuine dispatcher claim. Unknown authors are ignored.
+Claim or dispatcher-identity read failure refuses the action. Requeue does not retire these claims.
 Author filtering precedes the bounded projected read, so large outsider
 claim-looking comments do not consume its output budget.
 Explicit-host requeues revoke readiness before cleanup, recheck retained claims
 after cleanup, then pin and audit before publishing `ready-for-agent`. A racing
-admitted claim blocks publication until its normal release completes; a losing
-contender never removes the shared pin. Pin or audit failure leaves the issue
+admitted claim blocks publication until its normal release completes. A losing
+contender preserves its own explicit pin observed at the fresh pre-claim admission
+read; otherwise its own label cleanup must succeed before its claim is retired.
+It never removes a foreign host label. Pin or audit failure leaves the issue
 non-ready. Later escalation still removes the owning claim's host label, and
 manager RETRY is unchanged.
 Final host admission rechecks fresh foreign pins after reading claims, so a

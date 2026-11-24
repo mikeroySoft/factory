@@ -804,8 +804,10 @@ def _check_requeue_host(
             ) or any(
                 not isinstance(comment, dict)
                 or not isinstance(comment.get("body"), str)
-                or not isinstance(comment.get("user"), dict)
-                or not isinstance(comment["user"].get("login"), str)
+                or (comment.get("user") is not None and (
+                    not isinstance(comment["user"], dict)
+                    or not isinstance(comment["user"].get("login"), str)
+                ))
                 for page in projected for comment in page
             ):
                 raise TypeError
