@@ -160,6 +160,19 @@ class RequeueClaimProjectionTest(unittest.TestCase):
         )
         self.assertEqual(self.comment_pages, [[]])
 
+    def test_malformed_projected_page_schema_fails_closed(self):
+        malformed = {
+            "outer": "{}\n",
+            "page": "[{}]\n",
+            "comment": "[[[]]]\n",
+            "body": '[[{"body":7,"user":{"login":"factory-bot"}}]]\n',
+            "user": '[[{"body":"Factory claim: x","user":7}]]\n',
+            "login": '[[{"body":"Factory claim: x","user":{"login":7}}]]\n',
+        }
+        for field, stdout in malformed.items():
+            with self.subTest(field=field):
+                self.assert_malformed_projection_fails_closed(stdout)
+
     def test_projected_json_decoder_recursion_error_fails_closed(self):
         projected = '[[{"body":"decoder-recursion-sentinel"}]]'
         loads = json.loads
