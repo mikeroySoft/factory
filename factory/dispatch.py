@@ -895,6 +895,13 @@ def unclaim(
         return
     if owned is not None:
         delete_host_claim(n, owned)
+    if host is not None and host_claims(n):
+        reason = "cannot pin requeue with an unresolved host claim"
+        lifecycle.append(EVENTS, {
+            "at": datetime.now(UTC).isoformat(), "event": "requeue-host-refused",
+            "ticket": n, "host": host, "reason": reason,
+        })
+        raise ValueError(reason)
     if host is not None:
         label = f"host:{host}"
         run(["gh", "label", "create", label, "--repo", REPO, "--color", "ededed", "--force"],

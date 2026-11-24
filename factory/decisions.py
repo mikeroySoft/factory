@@ -795,8 +795,21 @@ def _check_requeue_host(
             'user: {login: ((.user // {}).login // "")}, created_at})] | tojson'
         ),
     ], deadline)
+    pages = []
     try:
-        pages = [page for line in result.stdout.splitlines() for page in json.loads(line)]
+        for line in result.stdout.splitlines():
+            projected = json.loads(line)
+            if not isinstance(projected, list) or any(
+                not isinstance(page, list) for page in projected
+            ) or any(
+                not isinstance(comment, dict)
+                or not isinstance(comment.get("body"), str)
+                or not isinstance(comment.get("user"), dict)
+                or not isinstance(comment["user"].get("login"), str)
+                for page in projected for comment in page
+            ):
+                raise TypeError
+            pages.extend(projected)
     except (ValueError, TypeError, RecursionError) as exc:
         raise DecisionError("provider returned invalid JSON", "provider_unavailable") from exc
     for page in pages:
@@ -1308,6 +1321,10 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                             step = {**step, "actor": actor, "caller": preview.get("caller")}
                             step_results.append(_approve(cfg, step, deadline))
                         elif step.get("kind") == "command":
+                            if step["action"] == "requeue_host_pin":
+                                _check_requeue_host(
+                                    cfg, step["number"], step["host"], deadline, preview["caller"],
+                                )
                             step_results.append(_mutation(cfg, step, deadline))
                             if step["action"] == "requeue_host_pin":
                                 try:

@@ -3328,10 +3328,12 @@ block requeues or hide a genuine dispatcher claim. Claim or dispatcher-identity
 read failure refuses the action. Requeue does not retire these claims.
 Author filtering precedes the bounded projected read, so large outsider
 claim-looking comments do not consume its output budget.
-Explicit-host requeues revoke readiness before cleanup and publish
-`ready-for-agent` only after pinning and its audit succeed. Pin or audit failure
-leaves the issue non-ready. Later escalation still removes the owning claim's
-host label, and manager RETRY is unchanged.
+Explicit-host requeues revoke readiness before cleanup, recheck retained claims
+after cleanup, then pin and audit before publishing `ready-for-agent`. A racing
+admitted claim blocks publication until its normal release completes; a losing
+contender never removes the shared pin. Pin or audit failure leaves the issue
+non-ready. Later escalation still removes the owning claim's host label, and
+manager RETRY is unchanged.
 Final host admission rechecks fresh foreign pins after reading claims, so a
 foreign admission already in flight cannot cross a completed explicit re-pin.
 Pins backed by retained expired claims remain recoverable under the existing election.
