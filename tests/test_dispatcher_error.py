@@ -86,6 +86,35 @@ if a[:3] == ["issue", "comment", "6"]:
         self.assertEqual(self.git("-C", str(kept), "rev-parse", "HEAD").stdout, original_head)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_post_claim_permission_error_records_mechanism_failure(self):
+        result = subprocess.run(
+            [sys.executable, "-c", '''
+from unittest.mock import patch
+from factory import dispatch
+issue = {"number": 7, "title": "local change",
+         "labels": [{"name": "ready-for-agent"}]}
+with patch.object(dispatch, "frontier", return_value=[issue]), \\
+        patch.object(dispatch, "ensure_worktree", side_effect=PermissionError("worktree denied")):
+    raise SystemExit(dispatch.main([]))
+'''],
+            cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = lifecycle.read_events(self.events)
+        escalated = [r for r in rows if r.get("event") == "escalate"]
+        wt = self.repo / ".factory" / "wt-7"
+        self.assertEqual([(r["ticket"], r["code"], r["reason"]) for r in escalated], [
+            (7, "dispatcher_error",
+             f"dispatcher error: PermissionError('worktree denied'); worktree kept at {wt}"),
+        ])
+        terminal = [r for r in rows if r.get("event") == "lifecycle"
+                    and r["stage"] == "ticket" and r["kind"] == "exit"]
+        self.assertEqual([(r["outcome"], r["reason"]) for r in terminal], [
+            ("mechanism_failure", "PermissionError: worktree denied"),
+        ])
+        from factory.dispatch import lock_held
+        self.assertFalse(lock_held(self.repo / ".factory" / "locks" / "7.lock"))
+
 
 if __name__ == "__main__":
     unittest.main()
