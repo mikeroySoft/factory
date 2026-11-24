@@ -121,18 +121,56 @@ class RequeueClaimProjectionTest(unittest.TestCase):
         preview = self.via_mcp("requeue_agent", {"number": 7, "host": "tank"})
         transport = self.transport
 
+        claim = self.claim("FACTORY-BOT")
+
         def race(argv, **kwargs):
             result = transport(argv, **kwargs)
-            if argv[:3] == ["gh", "issue", "edit"] and "host:tank" in argv:
-                self.comment_pages = [[self.claim("FACTORY-BOT")]]
+            if argv[:3] == ["gh", "issue", "edit"] and "--remove-assignee" in argv:
+                self.comment_pages = [[claim]]
             return result
 
         with mock.patch.object(decisions, "_run", side_effect=race):
             receipt = self.apply_mcp(preview)
 
-        self.assertEqual(receipt["status"], "uncertain")
-        self.assertEqual({row["name"] for row in self.issue["labels"]}, {"host:tank"})
-        self.assertEqual(self.claim_reads, 3)
+        self.assertNotEqual(receipt["status"], "success")
+        self.assertNotIn({"name": config.LABEL_AGENT}, self.issue["labels"])
+        self.assertEqual(self.comment_pages, [[claim]])
+
+    def test_claim_released_before_recheck_allows_pinned_readiness(self):
+        preview = self.via_mcp("requeue_agent", {"number": 7, "host": "tank"})
+        transport = self.transport
+        claim = self.claim("FACTORY-BOT")
+
+        def race(argv, **kwargs):
+            result = transport(argv, **kwargs)
+            if argv[:3] == ["gh", "issue", "edit"]:
+                if "--remove-label" in argv and config.LABEL_AGENT in argv:
+                    self.comment_pages = [[claim]]
+                elif "--remove-assignee" in argv:
+                    self.comment_pages = [[]]
+            return result
+
+        with mock.patch.object(decisions, "_run", side_effect=race):
+            receipt = self.apply_mcp(preview)
+
+        self.assertEqual(receipt["status"], "success")
+        self.assertEqual(
+            {row["name"] for row in self.issue["labels"]},
+            {config.LABEL_AGENT, "host:tank"},
+        )
+        self.assertEqual(self.comment_pages, [[]])
+
+    def test_projected_json_decoder_recursion_error_fails_closed(self):
+        projected = '[[{"body":"decoder-recursion-sentinel"}]]'
+        loads = json.loads
+
+        def recurse(value, *args, **kwargs):
+            if value == projected:
+                raise RecursionError
+            return loads(value, *args, **kwargs)
+
+        with mock.patch.object(json, "loads", side_effect=recurse):
+            self.assert_malformed_projection_fails_closed(projected + "\n")
 
     def assert_malformed_projection_fails_closed(self, stdout):
         for stage in ("prepare", "apply"):

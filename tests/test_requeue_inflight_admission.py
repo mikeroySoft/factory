@@ -162,5 +162,73 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
             with self.subTest(delayed_release=delayed):
                 self.assert_target_loser_preserves_pin(named_action=True, delayed_release=delayed)
 
+    def assert_admitted_target_rechecked(self, *, release_before_recheck):
+        self.issue["labels"] = [
+            {"name": config.LABEL_HUMAN},
+            {"name": config.LABEL_AGENT},
+        ]
+        self.issue["assignees"] = []
+        self.github.comments = []
+        tank = self.tank
+        tank._HOST_CLAIMS.pop(7, None)
+        stale = copy.deepcopy(self.issue)
+        run = tank.run
+        claim = None
+        released = False
+
+        def interleave(cmd, *args, **kwargs):
+            nonlocal claim, released
+            if (
+                claim is None
+                and cmd[:3] == ["gh", "issue", "edit"]
+                and "--remove-label" in cmd
+                and cmd[cmd.index("--remove-label") + 1] == config.LABEL_AGENT
+            ):
+                claim = tank.acquire_host_claim(7, stale, [])
+                self.assertIsNotNone(claim)
+            result = run(cmd, *args, **kwargs)
+            if (
+                release_before_recheck
+                and claim is not None
+                and not released
+                and "--remove-assignee" in cmd
+            ):
+                released = True
+                claim.release()
+            return result
+
+        error = None
+        with mock.patch.object(tank, "run", side_effect=interleave):
+            try:
+                tank.unclaim(
+                    7,
+                    "--remove-label", config.LABEL_HUMAN,
+                    "--add-label", config.LABEL_AGENT,
+                    host="tank",
+                )
+            except ValueError as exc:
+                error = exc
+
+        self.assertIsNotNone(claim)
+        labels = {row["name"] for row in self.issue["labels"]}
+        if release_before_recheck:
+            tank._HOST_CLAIMS.pop(7, None)
+            self.assertIsNone(error)
+            self.assertEqual(labels, {config.LABEL_AGENT, "host:tank"})
+            self.assertEqual(self.github.comments, [])
+            return
+
+        claim.release()
+        tank._HOST_CLAIMS.pop(7, None)
+        self.assertIsNotNone(error)
+        self.assertNotIn(config.LABEL_AGENT, labels)
+        self.assertIn("host:tank", labels)
+        self.assertNotIn(config.LABEL_AGENT, {row["name"] for row in self.issue["labels"]})
+
+    def test_dispatcher_rechecks_admitted_target_before_publishing_pin(self):
+        for released in (False, True):
+            with self.subTest(release_before_recheck=released):
+                self.assert_admitted_target_rechecked(release_before_recheck=released)
+
 
 del ActionHarness, ClaimHarness
