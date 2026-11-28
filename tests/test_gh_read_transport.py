@@ -92,6 +92,14 @@ class GitHubReadTransportTest(unittest.TestCase):
             ["gh", "api", "repos/acme/widgets", "--method", "GET", "--field", "ignored=value"]
         ))
 
+    def test_api_method_equals_form_is_parsed_as_a_read(self) -> None:
+        self.assertTrue(gh_reads.is_read([
+            "gh", "api", "repos/acme/widgets", "--method=GET", "--field", "ignored=value",
+        ]))
+
+    def test_pass_persists_by_default(self) -> None:
+        self.assertTrue(gh_reads.Pass(self.journal, "transport").persistent)
+
     def test_failure_probe_preserves_hostname_and_environment(self) -> None:
         env = {"GH_HOST": "ghe.example"}
         state, run, _output = self.failed_read(
@@ -116,6 +124,7 @@ class GitHubReadTransportTest(unittest.TestCase):
             (["gh", "issue", "view", "7"], self.budget(graphql=(0, 900)), 1017),
             (["gh", "issue", "view", "7"], self.budget(graphql=(0, 1200)), 1200),
             (["gh", "release", "view", "v1.2.3"], self.budget(core=(0, 1300)), 1300),
+            (["gh", "pr", "diff", "7"], self.budget(core=(0, 1300), graphql=(0, 1400)), 1300),
         )
         for cmd, probe, expected in scenarios:
             with self.subTest(cmd=cmd, expected=expected):
@@ -128,7 +137,8 @@ class GitHubReadTransportTest(unittest.TestCase):
         accepted = (
             (["gh", "pr", "view", "agent/7"], result(1, err="No pull requests found for branch"), True),
             (["gh", "api", "repos/acme/widgets/compare/a...b"], result(1, err="HTTP 404"), True),
-            (["gh", "api", "repos/acme/widgets/issues/7/dependencies/blocked_by"], result(1, err="HTTP 404"), True),
+            (["gh", bytearray(b"api").decode(), "repos/acme/widgets/issues/7/dependencies/blocked_by"],
+             result(1, err="HTTP 404"), True),
             (["gh", "release", "view", "v1.2.3"], result(1, err="Release not found."), False),
             (["gh", "pr", "checks", "7"], result(1, "[]"), False),
             (["gh", "pr", "checks", "7"], result(8, "[]"), False),
@@ -146,6 +156,7 @@ class GitHubReadTransportTest(unittest.TestCase):
             (["gh", "api", "repos/acme/widgets/issues/7"], result(1, err="HTTP 404"), True),
             (["gh", "release", "watch", "v1.2.3"], result(1, err="Release not found"), False),
             (["gh", "release", "view", "v1.2.3"], result(1, err="Release not found"), True),
+            (["gh", "release", "status", "v1.2.3"], result(1, err="Release not found"), False),
             (["gh", "pr", "branch", "7"], result(1, "[]"), False),
             (["gh", "pr", "status", "7"], result(1, "[]"), False),
             (["gh", "pr", "checks", "7"], result(1, err="connection refused"), False),
@@ -156,6 +167,50 @@ class GitHubReadTransportTest(unittest.TestCase):
         for cmd, completed, check in rejected:
             with self.subTest(rejected=cmd):
                 self.assertFalse(gh_reads._expected_result(cmd, completed, check))
+
+    def test_failed_compare_read_skips_ticket_before_any_write(self) -> None:
+        compare = ["gh", "api", "repos/acme/widgets/compare/main...agent/7"]
+        mutate = mock.Mock()
+        with (
+            mock.patch("factory.gh_reads.subprocess.run", return_value=self.budget()),
+            gh_reads.scope(self.journal, "compare", persistent=False) as state,
+        ):
+            with gh_reads.item(7):
+                gh_reads.run(compare, lambda: subprocess.CompletedProcess(compare, 1, "", "HTTP 404"))
+            with gh_reads.item(7):
+                gh_reads.run(["gh", "issue", "edit", "7"], mutate)
+        mutate.assert_not_called()
+        self.assertEqual((state.failed_reads, state.skipped), (1, 1))
+
+    def test_checked_run_is_the_default_for_missing_releases(self) -> None:
+        cmd = ["gh", "release", "view", "v1.2.3"]
+        with (
+            mock.patch("factory.gh_reads.subprocess.run", return_value=self.budget()),
+            gh_reads.scope(self.journal, "release", persistent=False) as state,
+            gh_reads.item(7),
+        ):
+            gh_reads.run(cmd, lambda: subprocess.CompletedProcess(cmd, 1, "", "Release not found"))
+        self.assertEqual(state.failed_reads, 1)
+
+    def test_majority_stop_is_evaluated_after_more_than_three_reads(self) -> None:
+        output = io.StringIO()
+        with (
+            mock.patch("factory.gh_reads.subprocess.run", return_value=self.budget()),
+            redirect_stdout(output),
+            gh_reads.scope(self.journal, "majority", persistent=False) as state,
+        ):
+            for ticket in range(1, 8):
+                cmd = ["gh", "issue", "view", str(ticket)]
+                code = 0 if ticket <= 3 else 1
+                with gh_reads.item(ticket):
+                    gh_reads.run(
+                        cmd,
+                        lambda cmd=cmd, code=code: subprocess.CompletedProcess(
+                            cmd, code, "{}" if code == 0 else "", "" if code == 0 else "offline",
+                        ),
+                    )
+        self.assertEqual((state.reads, state.failed_reads, state.reason),
+                         (7, 4, "gh_reads_unavailable"))
 
     def test_majority_is_strictly_more_than_half(self) -> None:
         output = io.StringIO()
