@@ -6,12 +6,14 @@ import subprocess
 import unittest
 from unittest import mock
 
-from factory import config, dispatch, lifecycle, schedule
+from factory import dispatch, lifecycle, schedule
 from tests import test_gh_read_intake, test_gh_read_merge, test_gh_read_recovery
 
 
 class AssignmentWitnessTest(unittest.TestCase):
     setUp = test_gh_read_recovery.DispatchRecoveryTest.setUp
+    dispatcher = test_gh_read_recovery.DispatchRecoveryTest.dispatcher
+    launch = test_gh_read_recovery.DispatchRecoveryTest.launch
     connected_dispatcher = test_gh_read_recovery.DispatchRecoveryTest.connected_dispatcher
     append = staticmethod(test_gh_read_recovery.DispatchRecoveryTest.append)
 
@@ -43,6 +45,8 @@ class AssignmentWitnessTest(unittest.TestCase):
 
 class EscalationRecoveryWitnessTest(unittest.TestCase):
     setUp = test_gh_read_recovery.DispatchRecoveryTest.setUp
+    dispatcher = test_gh_read_recovery.DispatchRecoveryTest.dispatcher
+    launch = test_gh_read_recovery.DispatchRecoveryTest.launch
     connected_dispatcher = test_gh_read_recovery.DispatchRecoveryTest.connected_dispatcher
     escalation = staticmethod(test_gh_read_recovery.DispatchRecoveryTest.escalation)
 
