@@ -142,6 +142,7 @@ class Pass:
         execution = lifecycle.current()
         if execution:
             execution.outcome, execution.reason = "mechanism_failure", code
+            execution.error = detail
         print(f"[github] skipped {identity.get('ticket') or self.stage}: {code} (exit {status})", flush=True)
         raise ReadFailed(code) from exc
 
