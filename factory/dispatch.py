@@ -2619,10 +2619,15 @@ def escalate(
         **evidence,
     )
     _ESCALATED.add(n)
-    claims = host_claims(n) if cfg.host_name else []
-    elected = elected_host_claim(claims)
-    unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
-    _publish_escalation(n, reason, log_path, packet, round_number, elected)
+    try:
+        claims = host_claims(n) if cfg.host_name else []
+        elected = elected_host_claim(claims)
+        unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
+        _publish_escalation(n, reason, log_path, packet, round_number, elected)
+    except gh_reads.ReadFailed as exc:
+        # The durable decision precedes provider reads; retry only its unfinished
+        # cleanup/publication next pass, never the worker or failed read.
+        record("ticket-read-deferred", ticket=n, code=exc.code)
 
 
 def _publish_escalation(
@@ -5787,9 +5792,19 @@ def process_ticket(
             if cfg.host_name and (interrupted := interrupted_host_claim(n, claims)):
                 # Admission reads can race a heartbeat or another host's replacement.
                 current = host_claims(n)
+                rows = generation.current(lifecycle.read_events(EVENTS), n).rows
+                attempt = next((
+                    row for row in reversed(rows)
+                    if row.get("event") == "claimed" and row.get("claim_nonce") == interrupted["nonce"]
+                ), None)
+                deferred = attempt is not None and isinstance(attempt.get("execution_id"), str) and any(
+                    row.get("event") == "ticket-read-deferred"
+                    and row.get("execution_id") == attempt["execution_id"]
+                    for row in rows[rows.index(attempt) + 1:]
+                )
                 owner = interrupted_host_claim(n, current)
                 if (owner is not None and owner["nonce"] == interrupted["nonce"]
-                        and host_claim_hold(n, fresh, current) is None
+                        and not deferred and host_claim_hold(n, fresh, current) is None
                         and gh_json(["pr", "list", "--repo", REPO, "--state", "open",
                                      "--head", f"agent/{n}", "--json", "number"])):
                     evidence = "local history unavailable"
@@ -6127,6 +6142,8 @@ def process_ticket(
             # still surface the crash.
             if claimed:
                 escalate(n, f"dispatcher error: {exc!r}; worktree kept at {wt}", None, code="dispatcher_error")
+                if _pending_escalation(n):
+                    return
                 execution.outcome, execution.reason = "unknown", f"{type(exc).__name__}: {exc}"
             raise
         finally:

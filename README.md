@@ -1024,7 +1024,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    triage under the owner's account. The dashboard's "Run LLM triage" decision
    runs its triage step with `dispatch_env` applied, so it posts as the dispatcher.
    A failed GitHub login lookup instead refuses with outcome `mechanism_failure`
-   and reason `github_command_failed`; connection failures are not identity mismatches.
+   and reason `gh_read_failed`; connection failures are not identity mismatches.
 2. **Schedule and claim.** Eligibility first: open `ready-for-agent` issues that
    are not initiatives, not assigned and have no open `Blocked by` edge; then
    capacity (`max_active` minus held ticket locks) and the experiment slot (at
@@ -1730,14 +1730,19 @@ and a bounded-time `gh api rate_limit` probe using the same credentials/host.
 Explicit rate-limit/HTTP 429 diagnostics use code `rate_limited`; network,
 authentication and other read errors use `gh_read_failed`, even if an unrelated
 API budget is exhausted. Probe failures are recorded, not treated as proof of
-rate limiting. Expected missing PRs, releases, compare branches and unsupported
-issue-dependency endpoints retain their callers' absence handling; a 404 on
-required resources (including Actions jobs) is a read failure, not evidence of
+rate limiting. Expected missing PRs, releases and unsupported issue-dependency
+endpoints retain their callers' absence handling; a compare-endpoint 404 or a 404
+on required resources (including Actions jobs) is a read failure, not evidence of
 failed CI. Empty `gh pr checks` results with the provider's “no checks reported”
 or “no required checks reported” diagnostic retain advisory review and
 `no_passing_ci` merge handling. Writes and programming errors keep their existing failure paths.
 Once a merge succeeds, a failed metadata read cannot erase its receipt or permit
 a second merge in the same pass.
+An escalation is journaled durably before cleanup reads. A failed read in
+`escalate()`/`unclaim()` defers cleanup and publication without unwinding the
+pass; it leaves provider labels/claims untouched by the failure. Named-host
+tickets with an open PR resume after expiry when the same claim's execution has
+a deferred-read receipt, instead of being escalated as an unknown interruption.
 
 A rate limit ends the pass immediately. A reported resource reset or Retry-After
 is journaled as `gh-read-backoff`; subsequent passes make no GitHub calls until
@@ -1754,8 +1759,8 @@ remains for the next pass.
 Dry-run/replay read accounting, including standalone manage, release and learn,
 neither journals failures nor reads or persists production backoff.
 Manager applications deferred by a read before any GitHub mutation journal
-`manage-deferred`, leaving the escalation round eligible next pass without a
-terminal human handoff. Applications that already attempted a mutation are
+`manage-deferred`, leaving the escalation round or PR/head decision eligible next
+pass without a terminal human handoff. Applications that already attempted a mutation are
 never replayed automatically. Watch treats both read-failure codes as host
 conditions subject to `[watch].host_failure_minutes`, not immediate engine bugs.
 
