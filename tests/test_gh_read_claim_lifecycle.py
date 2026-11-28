@@ -255,3 +255,65 @@ class ClaimReadLifecycleTest(unittest.TestCase):
         module = self.pending_escalation("tank")
         self.github.issue["labels"] = [{"name": "host:tank"}, {"name": module.LABEL_HUMAN}]
         self.assert_pending_refused(module)
+
+    def test_named_host_open_pr_resumes_after_deferred_read(self):
+        module = self.connected_dispatcher("tank")
+
+        def work(*args, **kwargs):
+            self.github.open_prs = [{"number": 9}]
+            cmd = ["gh", "issue", "view", "7", "--json", "body"]
+            return gh_reads.run(cmd, lambda: subprocess.CompletedProcess(cmd, 1, "", "connection refused"))
+
+        with mock.patch.object(module, "worker_round", side_effect=work):
+            module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+        with mock.patch.object(module, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(UTC) + timedelta(hours=3)
+            [retry] = module.frontier()
+            self.assertNotIn("held", retry)
+            module.process_ticket(retry, 1, False)
+        self.assertEqual(self.launched, ["tank"])
+        rows = lifecycle.read_events(module.EVENTS)
+        self.assertFalse(any(row.get("event") == "escalate" for row in rows))
+        self.assertEqual(len([row for row in rows if row.get("event") == "claimed"]), 2)
+
+    def test_escalation_unclaim_read_failure_is_durable_and_contained(self):
+        for diagnostic, code in (
+            ("connection refused", "gh_read_failed"),
+            ("GraphQL: API rate limit exceeded", "rate_limited"),
+        ):
+            with self.subTest(code=code):
+                module = self.connected_dispatcher("tank")
+                self.github.comments.clear()
+                self.github.issue["labels"] = [{"name": module.LABEL_AGENT}]
+                self.github.add_claim("tank", datetime.now(UTC))
+                before = copy.deepcopy((self.github.issue, self.github.comments))
+
+                def fail(cmd):
+                    if cmd[:3] == ["gh", "issue", "view"] and cmd[-1] == "labels,assignees":
+                        return diagnostic
+                    return None
+
+                self.failure = fail
+                reached = []
+                with gh_reads.scope(module.EVENTS, "dispatch", backoff=False) as state:
+                    with lifecycle.scope(module.EVENTS, "ticket", ticket=7), gh_reads.item(7):
+                        module.escalate(7, "gate failed", None, code="gate_failed")
+                        reached.append("escalation returned")
+                    if code == "gh_read_failed":
+                        with gh_reads.item(8):
+                            module.run(["gh", "issue", "comment", "8", "--body", "healthy"])
+                            reached.append("healthy ticket")
+                    self.assertEqual(state.failed_reads, 1)
+                self.assertEqual(reached, ["escalation returned"] + (
+                    ["healthy ticket"] if code == "gh_read_failed" else []
+                ))
+                self.assertEqual((self.github.issue, self.github.comments), before)
+                rows = lifecycle.read_events(module.EVENTS)
+                escalation = [row for row in rows if row.get("event") == "escalate"][-1]
+                self.assertEqual(escalation["reason"], "gate failed")
+                self.assertTrue(module.Path(escalation["packet"]).is_file())
+                deferred = [row for row in rows if row.get("event") == "ticket-read-deferred"][-1]
+                self.assertEqual((deferred["ticket"], deferred["code"]), (7, code))
+                self.assertEqual(deferred["execution_id"], escalation["execution_id"])
+                self.assertEqual(module._pending_escalation(7), escalation)
+                self.failure = None
