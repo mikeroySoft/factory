@@ -128,6 +128,24 @@ class SharedReadBoundaryTest(unittest.TestCase):
         self.assertEqual(skip["rate_limit"]["graphql"]["remaining"], 0)
         self.probe.assert_called_once()
 
+    def test_command_search_text_is_not_rate_limit_evidence_without_stderr(self):
+        cmd = ["gh", "issue", "list", "--search", "rate limit"]
+        for diagnostic in ("", "\n", b"\n"):
+            with self.subTest(stderr=diagnostic):
+                journal = self.journal.with_name(f"empty-{type(diagnostic).__name__}-{len(diagnostic)}.jsonl")
+                with self.reads.scope(journal, "dispatch") as state, self.reads.item(7):
+                    self.reads.run(cmd, lambda diagnostic=diagnostic: subprocess.CompletedProcess(
+                        cmd, 1, "", diagnostic,
+                    ))
+                [skip] = [row for row in lifecycle.read_events(journal)
+                          if row.get("event") == "gh-read-skipped"]
+                self.assertEqual(skip["code"], "gh_read_failed")
+                self.assertIsNone(skip["reset"])
+                self.assertIsNone(state.reason)
+                self.assertIn("returned non-zero exit status 1", skip["stderr_tail"])
+                self.assertFalse(any(row.get("event") == "gh-read-backoff"
+                                     for row in lifecycle.read_events(journal)))
+
     def test_read_failure_never_enters_write_error_fallback(self):
         cmd = ["gh", "api", "repos/acme/widgets/issues/7/comments"]
         changed = []
