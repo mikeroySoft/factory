@@ -4,7 +4,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -91,6 +93,36 @@ class StatsCallerWitnessTest(unittest.TestCase):
 
         self.assertEqual(result, {"remaining": 5000})
         self.assertEqual(calls[0][0], ["gh", "api", "rate_limit"])
+
+    def test_timeline_reads_paginated_label_history_through_the_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(stats.__dict__):
+            root = Path(directory)
+            stats.configure(config.Config(root=root, repo="acme/widgets"))
+            payload = [[{
+                "event": "labeled",
+                "created_at": "2026-11-28T00:00:00Z",
+                "label": {"name": config.LABEL_HUMAN},
+                "actor": {"login": "operator", "type": "User"},
+            }]]
+            command = root / "gh"
+            command.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "if '--repo' in sys.argv:\n"
+                "    sys.exit('unknown flag: --repo')\n"
+                f"print({json.dumps(payload)!r})\n"
+            )
+            command.chmod(0o755)
+            with mock.patch.dict(os.environ, {
+                "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+            }):
+                history = stats.timeline(7)
+
+        self.assertEqual(history, [{
+            "__typename": "LabeledEvent",
+            "createdAt": "2026-11-28T00:00:00Z",
+            "label": {"name": config.LABEL_HUMAN},
+            "actor": {"login": "operator", "__typename": "User"},
+        }])
 
     def test_stale_issue_query_returns_items_from_captured_output(self) -> None:
         now = datetime(2026, 11, 28, tzinfo=UTC)
