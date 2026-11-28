@@ -105,7 +105,8 @@ class Pass:
         # Reuse the engine's bounded token redactor; stderr is evidence, not a diagnosis.
         from factory.dispatch import stderr_tail
 
-        detail = stderr_tail(getattr(exc, "stderr", None) or str(exc))
+        stderr = getattr(exc, "stderr", None)
+        detail = stderr_tail(stderr if stderr and stderr.strip() else str(exc))
         status = getattr(exc, "returncode", None)
         limited = status != 4 and bool(re.search(
             r"rate[ -]?limit|HTTP\s+429|status(?: code)?\s+429", detail, re.IGNORECASE,
