@@ -5,8 +5,9 @@ import subprocess
 import unittest
 from unittest import mock
 
-from factory import decisions, lifecycle, release
 from test_release import ReleaseTest
+
+from factory import decisions, lifecycle, release
 
 
 class ReleaseChannelsTest(ReleaseTest):
