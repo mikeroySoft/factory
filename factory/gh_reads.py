@@ -166,7 +166,7 @@ def _expected_result(cmd, result, check):
         if cmd[1:3] == ["pr", "view"] and "no pull requests found" in detail.lower():
             return True
         if cmd[1] == "api" and re.search(r"HTTP 404\b", detail) and any(
-            "/compare/" in arg or re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+/dependencies/blocked_by", arg)
+            re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+/dependencies/blocked_by", arg)
             for arg in cmd[2:]
         ):
             return True
