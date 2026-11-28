@@ -646,9 +646,12 @@ def _local_cleanup_target(cfg: Config, number: int, deadline: float) -> dict:
 
 
 def _approval_policy(cfg: Config, target: dict) -> None:
+    from factory import release
+
+    experimental = release.experimental_branch(target.get("head_branch", ""))
     ticket, head = target.get("ticket"), target.get("head")
     if (
-        type(ticket) is not int
+        (type(ticket) is not int and not experimental)
         or not isinstance(head, str)
         or _SHA.fullmatch(head) is None
         or target.get("state") != "OPEN"
@@ -658,7 +661,9 @@ def _approval_policy(cfg: Config, target: dict) -> None:
     ):
         raise DecisionError("PR is outside Factory's exact-head approval scope", "approval_scope")
     events = lifecycle.read_events(cfg.factory / "events.jsonl")
-    if not dispatch._head_evidence_matches(events, ticket, head):
+    evidence = (release.experimental_evidence(events, target["number"], head) if experimental
+                else dispatch._head_evidence_matches(events, ticket, head))
+    if not evidence:
         raise DecisionError("exact-head gate and independent review evidence is missing", "approval_evidence")
     if cfg.manager and cfg.manager_review == "all" and not dispatch.manager_approval(events, ticket, head):
         raise DecisionError("exact-head manager approval evidence is missing", "approval_evidence")

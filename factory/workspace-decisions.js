@@ -151,7 +151,7 @@
       else {
         current.requests = current.baseRequests.map(request => ({...request}));
         if (current.requests[0]?.op === 'issue') current.requests[0].comment = comment;
-        else current.requests.unshift({op: 'issue', number: current.number, comment});
+        else if (current.targetKind !== 'pr') current.requests.unshift({op: 'issue', number: current.number, comment});
         for (const request of current.requests) if (request.op === 'pr') request.comment = comment;
       }
       prepare();
@@ -225,6 +225,7 @@
     current = {
       repository: options.repository,
       number: Number(options.number),
+      targetKind: options.targetKind === 'pr' ? 'pr' : 'issue',
       title: text(options.title) || `Decision for #${options.number}`,
       mode: options.mode || 'action',
       effect: text(options.effect),

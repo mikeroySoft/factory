@@ -90,6 +90,65 @@ class ReleaseChannelsTest(ReleaseTest):
             with self.assertRaises(decisions.DecisionError):
                 decisions._approval_policy(self.cfg, {**target, "head": "b" * 40})
 
+    def test_gate_review_dashboard_approval_and_merge(self):
+        from factory import dashboard, dispatch
+
+        self.prepare()
+        (self.repo / "factory/__init__.py").write_text('__version__ = "0.4.15"\n')
+        self.git(self.repo, "add", "factory/__init__.py")
+        self.git(self.repo, "commit", "-qm", "Release 0.4.15")
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        self.git(self.repo, "push", "-q", "origin", "HEAD:refs/pull/7/head")
+        pull = {"number": 7, "state": "open", "draft": False, "labels": [],
+                "head": {"sha": head, "ref": "release/v0.4.15", "repo": {"full_name": self.cfg.repo}},
+                "base": {"ref": "main", "sha": self.git(self.origin, "rev-parse", "main")},
+                "mergeable": True, "mergeable_state": "clean"}
+        def review(number, base, sha, branch, author=""):
+            dispatch.record("review-result", pr=number, head=sha, verdict="APPROVE")
+        with mock.patch.object(release, "_pulls", side_effect=lambda cfg, branch: [{"number": 7}] if branch == "release/v0.4.15" else []), \
+             mock.patch.object(release, "_pull", return_value=pull), \
+             mock.patch.object(release, "gate_passes", return_value=True) as gate, \
+             mock.patch.object(dispatch, "review_external_pr", side_effect=review), \
+             mock.patch.object(release, "ci_passes", return_value=True), \
+             mock.patch.object(release, "_gh", return_value={"merged": True}) as gh:
+            self.assertIn("factory-approved missing", release.run(self.cfg))
+            gate.assert_called_once()
+            gh.assert_not_called()
+            target = {"number": 7, "ticket": None, "head_branch": "release/v0.4.15", "head": head,
+                      "state": "OPEN", "draft": False, "labels": ["factory-approved"], "base": "main"}
+            with mock.patch.object(decisions, "_mutation", return_value={"status": "applied"}), \
+                 mock.patch.object(decisions, "_pr_target", return_value=(target, {})):
+                decisions._approve(self.cfg, {"target": target}, 9999999999)
+            pull["labels"] = [{"name": "factory-approved"}]
+            self.assertIn("merged release PR #7", release.run(self.cfg))
+            self.assertIn(f"sha={head}", gh.call_args.args)
+        rows = lifecycle.read_events(self.cfg.factory / "events.jsonl")
+        projected = dashboard.review_queue([{
+            "number": 7, "title": "Release", "url": "https://github.com/acme/widgets/pull/7",
+            "headRefName": "release/v0.4.15", "headRefOid": head, "state": "OPEN",
+            "isDraft": False, "labels": {"nodes": []},
+        }], rows, "")
+        self.assertTrue(projected[0]["experimental"])
+        self.assertTrue(projected[0]["approval_ready"])
+
+    def test_merge_rejects_head_race(self):
+        pull = {"head": {"ref": "release/v0.4.16", "sha": "b" * 40}}
+        with mock.patch.object(release, "_pull", return_value=pull), mock.patch.object(release, "_gh") as gh:
+            result = release._merge_pull(self.cfg, 7, "Release", expected_head="a" * 40,
+                                         expected_branch="release/v0.4.15")
+        self.assertFalse(result["merged"])
+        gh.assert_not_called()
+
+    def test_public_uses_both_tags(self):
+        self.prepare()
+        self.git(self.repo, "tag", "-a", "v0.4.15", "HEAD~1", "-m", "experimental")
+        self.git(self.repo, "push", "-q", "origin", "v0.4.15")
+        with mock.patch.object(release, "_pulls", return_value=[]), mock.patch.object(release, "ci_passes", return_value=True):
+            self.assertIn("v0.4.16", release.run(self.cfg, dry_run=True))
+
 
 # Do not collect the imported fixture class a second time.
 del ReleaseTest
+
+if __name__ == "__main__":
+    unittest.main()

@@ -218,10 +218,60 @@ def _open_pull(cfg: config.Config, branch: str, title: str, body: str) -> dict[s
     )
 
 
-def _merge_pull(cfg: config.Config, number: int, title: str) -> dict[str, Any]:
+def experimental_branch(branch: str) -> bool:
+    match = SEMVER.fullmatch(branch.removeprefix("release/")) if branch.startswith("release/") else None
+    return bool(match and int(match[3]) % 2)
+
+
+def experimental_evidence(events: list[dict], number: int, head: str) -> bool:
+    gate = next((e for e in reversed(events) if e.get("event") == "release-gate"
+                 and e.get("pr") == number and e.get("head") == head), {})
+    review = next((e for e in reversed(events) if e.get("event") == "review-result"
+                   and e.get("pr") == number and e.get("head") == head), {})
+    return gate.get("gate") == "PASS" and review.get("verdict") == "APPROVE" and not review.get("reason")
+
+
+def _merge_pull(
+    cfg: config.Config, number: int, title: str, *, expected_head: str | None = None,
+    expected_branch: str | None = None,
+) -> dict[str, Any]:
+    pull = _pull(cfg, number)
+    labels = {label["name"] for label in pull.get("labels", [])}
+    reason = None
+    if "factory-held" in labels:
+        reason = "factory-held"
+    elif pull.get("draft"):
+        reason = "draft release PR"
+    head = pull.get("head", {})
+    if expected_head is not None and (
+        head.get("sha") != expected_head or head.get("ref") != expected_branch
+    ):
+        reason = "release PR head or branch changed"
+    experimental = experimental_branch(head.get("ref", ""))
+    if experimental and reason is None:
+        events = lifecycle.read_events(cfg.factory / "events.jsonl")
+        approved = next((e for e in reversed(events) if e.get("event") == "approved"
+                         and e.get("pr") == number), {})
+        sha = head.get("sha")
+        if (pull.get("state") != "open" or pull.get("base", {}).get("ref") != cfg.main
+                or head.get("repo", {}).get("full_name") != cfg.repo):
+            reason = "release PR scope changed"
+        elif not experimental_evidence(events, number, sha):
+            reason = "exact-head gate and review missing"
+        elif ("factory-approved" not in labels or approved.get("head") != sha
+              or approved.get("gate_head") != sha or approved.get("review_head") != sha):
+            reason = "exact-head factory-approved missing"
+        elif pull.get("mergeable") is not True or pull.get("mergeable_state") != "clean":
+            reason = "release PR not clean"
+        elif not ci_passes(cfg, sha):
+            reason = "waiting for CI"
+    if reason:
+        _record(cfg, "skipped", reason, None, None, pr=number, head=head.get("sha"))
+        return {"merged": False, "message": reason}
+    args = ("-f", f"sha={head['sha']}") if head.get("sha") else ()
     return _gh(
         cfg, f"repos/{cfg.repo}/pulls/{number}/merge", "-X", "PUT",
-        "-f", "merge_method=squash", "-f", f"commit_title={title}",
+        "-f", "merge_method=squash", "-f", f"commit_title={title}", *args,
     )
 
 
@@ -430,6 +480,80 @@ def _update_release_files(cfg: config.Config, worktree: Path, old: str, new: str
     page.write_text(page_text)
 
 
+def _experimental_evidence(cfg: config.Config, pull: dict, version: tuple[int, int, int]) -> None:
+    """Gate the immutable candidate, then use the existing independent PR reviewer."""
+    from factory import dispatch
+
+    dispatch.configure(cfg)
+    number, head = pull["number"], pull["head"]["sha"]
+    events = lifecycle.read_events(cfg.factory / "events.jsonl")
+    gate = next((e for e in reversed(events) if e.get("event") == "release-gate"
+                 and e.get("pr") == number and e.get("head") == head), {})
+    if gate.get("gate") != "PASS":
+        cfg.factory.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix="release-review-", dir=cfg.factory))
+        worktree = temporary / "worktree"
+        added = False
+        try:
+            _git(cfg.root, "fetch", "origin", f"refs/pull/{number}/head")
+            fetched = _git(cfg.root, "rev-parse", "FETCH_HEAD").stdout.strip()
+            if fetched != head:
+                raise ValueError("experimental release head changed before gate")
+            _git(cfg.root, "worktree", "add", "--detach", str(worktree), head)
+            added = True
+            if _version_at(cfg, head) != version:
+                raise ValueError("experimental release branch/version mismatch")
+            ok = gate_passes(worktree)
+            dispatch.record("release-gate", pr=number, head=head, gate="PASS" if ok else "FAIL")
+            if not ok:
+                return
+        finally:
+            if added:
+                _git(cfg.root, "worktree", "remove", "--force", str(worktree), check=False)
+            shutil.rmtree(temporary, ignore_errors=True)
+    if not any(e.get("event") == "review-result" and e.get("pr") == number
+               and e.get("head") == head for e in events):
+        dispatch.review_external_pr(number, pull["base"]["sha"], head, pull["head"]["ref"],
+                                    author=pull.get("user", {}).get("login", ""))
+
+
+def _experimental(cfg: config.Config, latest: dict, dry_run: bool) -> str | None:
+    major, minor, patch = latest["version"]
+    version = (major, minor, patch + (2 if patch % 2 else 1))
+    text = ".".join(map(str, version))
+    branch = f"release/v{text}"
+    pulls = _pulls(cfg, branch)
+    if not pulls:
+        return None
+    pull = _pull(cfg, pulls[0]["number"])
+    if pull.get("head", {}).get("ref") != branch:
+        return None
+    number = pull["number"]
+    reason = None
+    if pull.get("head", {}).get("repo", {}).get("full_name") != cfg.repo:
+        reason = "experimental release must belong to this repository"
+    elif pull.get("draft"):
+        reason = "draft release PR"
+    elif any(label["name"] == "factory-held" for label in pull.get("labels", [])):
+        reason = "factory-held"
+    elif pull.get("mergeable_state") != "clean" or pull.get("mergeable") is not True:
+        reason = "experimental release must be current with main and conflict-free"
+    elif dry_run:
+        return f"would check gate, review and exact-head approval for release PR #{number}"
+    if reason is None:
+        _experimental_evidence(cfg, pull, version)
+        result = _merge_pull(cfg, number, f"Release {text}",
+                             expected_head=pull["head"]["sha"], expected_branch=branch)
+        if result.get("merged"):
+            reason = f"merged release PR #{number}"
+            _record(cfg, "merged", reason, None, None, pr=number, head=pull["head"]["sha"])
+            return reason
+        return str(result.get("message") or "experimental release merge refused")
+    if not dry_run:
+        _record(cfg, "skipped", reason, None, None, pr=number, head=pull["head"]["sha"])
+    return reason
+
+
 def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
     """Advance the release PR, merge, tag, and stable branch from remote state. With
     `open_pr=False` (the dispatcher's start-of-pass call) a new release PR is never opened."""
@@ -498,14 +622,37 @@ def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
             finally:
                 if not pushed:
                     _git(cfg.root, "tag", "-d", tag, check=False)
-
         metrics = measure(cfg, latest["date"])
         head = _git(cfg.root, "rev-parse", f"origin/{cfg.main}").stdout.strip()
-        if head == latest["sha"] or not _git(
-                cfg.root, "rev-list", "--count", f"{latest_tag}..origin/{cfg.main}").stdout.strip().lstrip("0"):
+        no_changes = head == latest["sha"] or not _git(
+            cfg.root, "rev-list", "--count", f"{latest_tag}..origin/{cfg.main}"
+        ).stdout.strip().lstrip("0")
+        if no_changes and latest["version"][2] % 2 == 0:
             return _finish(cfg, dry_run, _reason(f"no changes since {latest_tag}", metrics, bar),
                            metrics, bar, latest_tag)
-        next_version = ".".join(map(str, (*latest["version"][:2], latest["version"][2] + 1)))
+
+        experimental = _experimental(cfg, latest, dry_run)
+        if experimental is not None:
+            return experimental
+        # The .13 -> .14 public transition is explicitly frozen; .15 unlocks .16.
+        remote_versions = [
+            tuple(map(int, match.groups()))
+            for line in _git(cfg.root, "ls-remote", "--tags", "origin").stdout.splitlines()
+            if len(parts := line.split()) == 2
+            and (match := SEMVER.fullmatch(parts[1].removeprefix("refs/tags/").removesuffix("^{}")))
+        ]
+        highest = max(remote_versions, default=latest["version"])
+        if highest == (0, 4, 13):
+            reason = "public release paused after v0.4.13; release/v0.4.14 is ineligible; await v0.4.15"
+            if not dry_run:
+                _record(cfg, "skipped", reason, None, bar)
+            return _finish(cfg, dry_run, reason, None, bar, latest_tag)
+
+        if no_changes:
+            return _finish(cfg, dry_run, _reason(f"no changes since {latest_tag}", metrics, bar),
+                           metrics, bar, latest_tag)
+        patch = highest[2] + (1 if highest[2] % 2 else 2)
+        next_version = ".".join(map(str, (*highest[:2], patch)))
         branch = f"release/v{next_version}"
         pulls = _pulls(cfg, branch)
         if pulls:

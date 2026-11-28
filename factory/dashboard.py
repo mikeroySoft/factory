@@ -879,6 +879,8 @@ def build_ticket(
 
 def review_queue(prs: list[dict], rows: list[dict], login: str) -> list[dict]:
     """Read-only projection of intake and SHA-bound review/required-CI evidence."""
+    from factory import release
+
     history: dict[int, list[dict]] = {}
     for row in rows:
         if row.get("pr") is not None:
@@ -923,6 +925,10 @@ def review_queue(prs: list[dict], rows: list[dict], login: str) -> list[dict]:
             "author": (pr.get("author") or {}).get("login"), "head": head,
             "review_head": review.get("head"), "verdict": review.get("verdict"),
             "ci_state": ci, "ci_at": readiness.get("at"), "state": state,
+            "experimental": release.experimental_branch(pr.get("headRefName", "")),
+            "approval_ready": release.experimental_evidence(rows, pr["number"], head)
+                              and "factory-held" not in labels,
+            "approved": FACTORY_APPROVED in labels,
             "reason": escalation.get("reason") or current.get("reason"),
         })
     return sorted(queue, key=lambda pr: pr["number"], reverse=True)
