@@ -1045,10 +1045,13 @@ def frontier_pass(dry_run: bool = False) -> None:
                     if execution:
                         execution.wait("ci_pending", mode="eligibility", pr=number)
                     continue
+                decided = handoff.manager_decisions(events, ticket=n, pr=number)
+                approved_by_manager = any(
+                    e.get("head") == head and e.get("decision") == "APPROVE" for e in decided
+                )
                 if cfg.manager_review != "all" or approved or not dispatch._head_evidence_matches(events, n, head) \
-                            or dispatch.manager_approval(events, n, head):
+                            or approved_by_manager:
                     continue
-                decided = [e for e in events if e.get("event") == "manage" and e.get("pr") == number]
                 if any(e.get("head") == head for e in decided):
                     # One decision per head; a non-APPROVE decision already acted, or waits for a worker.
                     pending = pending_fix(ticket_generation.rows, pr=number, head=head)
@@ -1056,7 +1059,7 @@ def frontier_pass(dry_run: bool = False) -> None:
                         execution.commit()
                         resume_fix(n, issue, pending, pr=number, head=head)
                     continue
-                spent = [e for e in ticket_generation.rows if e.get("event") == "manage" and e.get("pr") == number]
+                spent = handoff.manager_decisions(ticket_generation.rows, ticket=n, pr=number)
                 if len(spent) >= cfg.manager_rounds:
                     if dry_run:
                         dispatch.log(f"PR #{number}: would escalate (manager rounds exhausted)")
@@ -1100,20 +1103,29 @@ def frontier_pass(dry_run: bool = False) -> None:
                     n, decision, body, data, output, workers, packet, pr=number, head=head,
                     approval=True,
                 )
+                round_number = len(spent) + 1
                 dispatch.record("manage", ticket=n, pr=number, head=head, decision=decision,
-                                round=len(spent) + 1, packet=str(packet))
-                if decision != "CLOSE":
-                    dispatch.run(["gh", "pr", "comment", str(number), "--repo", cfg.repo, "--body", "Factory manager: " + body])
-                if decision == "APPROVE":
-                    if not dispatch.approve_pr(n, head):
-                        dispatch.escalate(n, f"PR #{number}: approval evidence, head, or human review state changed before manager approval", None,
-                                          code="approval_drift")
-                elif decision == "FIX":
-                    apply_fix(n, issue, data, packet, pr=number, head=head)
-                elif decision == "CLOSE":
-                    apply(n, issue, decision, body, data, packet)
-                else:
-                    dispatch.escalate(n, f"PR #{number}: manager requires a human: {body}", None, code="manager_human")
+                                round=round_number, packet=str(packet))
+                read_pass = gh_reads.current()
+                writes = read_pass.writes.get(n, 0)
+                try:
+                    if decision != "CLOSE":
+                        dispatch.run(["gh", "pr", "comment", str(number), "--repo", cfg.repo, "--body", "Factory manager: " + body])
+                    if decision == "APPROVE":
+                        if not dispatch.approve_pr(n, head):
+                            dispatch.escalate(n, f"PR #{number}: approval evidence, head, or human review state changed before manager approval", None,
+                                              code="approval_drift")
+                    elif decision == "FIX":
+                        apply_fix(n, issue, data, packet, pr=number, head=head)
+                    elif decision == "CLOSE":
+                        apply(n, issue, decision, body, data, packet)
+                    else:
+                        dispatch.escalate(n, f"PR #{number}: manager requires a human: {body}", None, code="manager_human")
+                except gh_reads.ReadFailed:
+                    if read_pass.writes.get(n, 0) == writes:
+                        dispatch.record("manage-deferred", ticket=n, pr=number, head=head,
+                                        round=round_number, reason="github_read_unavailable")
+                    raise
             except dispatch.WorkerUnavailable as exc:
                 if not dry_run:
                     execution.wait("worker_unavailable", mode="retry_next_pass", detail=str(exc))
