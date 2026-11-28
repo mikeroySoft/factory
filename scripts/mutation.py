@@ -499,7 +499,7 @@ def stale_equivalents(reviewed: dict[tuple, dict], disproven: set[tuple]) -> boo
 
 def replay_line_map(previous: str, current: str) -> dict[int, int]:
     """Map unchanged rows only when both diff directions and duplicate runs agree."""
-    before, after = previous.splitlines(), current.splitlines()
+    before, after = previous.split("\n"), current.split("\n")
 
     def runs(lines):
         spans = []
