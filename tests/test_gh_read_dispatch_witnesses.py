@@ -171,6 +171,7 @@ class MergeWitnessTest(unittest.TestCase):
 
 class TicketCapacityWitnessTest(unittest.TestCase):
     setUp = test_gh_read_merge.MergePassTest.setUp
+    _escalate = test_gh_read_merge.MergePassTest._escalate
 
     def test_ticket_pass_never_records_a_zero_capacity_pick_round(self) -> None:
         issues = [

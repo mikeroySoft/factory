@@ -282,10 +282,10 @@ class ClaimReadLifecycleTest(unittest.TestCase):
             ("GraphQL: API rate limit exceeded", "rate_limited"),
         ):
             with self.subTest(code=code):
-                module = self.connected_dispatcher("tank")
+                module = self.connected_dispatcher(f"tank-{code}")
                 self.github.comments.clear()
                 self.github.issue["labels"] = [{"name": module.LABEL_AGENT}]
-                self.github.add_claim("tank", datetime.now(UTC))
+                self.github.add_claim(module.cfg.host_name, datetime.now(UTC))
                 before = copy.deepcopy((self.github.issue, self.github.comments))
 
                 def fail(cmd):

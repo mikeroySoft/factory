@@ -9,20 +9,21 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, gh_reads, lifecycle, manage
-from tests.test_frontier import H, FrontierTest
+from tests import test_frontier
 
 
 REAL_RUN = dispatch.run
+H = test_frontier.H
 
 
 class FrontierManagerReadRetryTest(unittest.TestCase):
-    setUp = FrontierTest.setUp
-    read = FrontierTest.read
-    gh_json = FrontierTest.gh_json
-    fake_run = FrontierTest.fake_run
-    events = FrontierTest.events
-    quiet_provider = FrontierTest.quiet_provider
-    approved_head = FrontierTest.approved_head
+    setUp = test_frontier.FrontierTest.setUp
+    read = test_frontier.FrontierTest.read
+    gh_json = test_frontier.FrontierTest.gh_json
+    fake_run = test_frontier.FrontierTest.fake_run
+    events = test_frontier.FrontierTest.events
+    quiet_provider = test_frontier.FrontierTest.quiet_provider
+    approved_head = test_frontier.FrontierTest.approved_head
 
     @staticmethod
     def failed_read(args: list[str]):
