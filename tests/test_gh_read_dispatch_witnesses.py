@@ -62,9 +62,9 @@ class EscalationRecoveryWitnessTest(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 1, "", "edit rejected")
             raise AssertionError(cmd)
 
-        with mock.patch.object(module, "_run", side_effect=reject_edit):
-            with self.assertRaises(subprocess.CalledProcessError):
-                module._recover_escalation(7, escalation, [])
+        with mock.patch.object(module, "_run", side_effect=reject_edit), \
+                self.assertRaises(subprocess.CalledProcessError):
+            module._recover_escalation(7, escalation, [])
 
         self.assertEqual(
             [cmd for cmd in self.commands if cmd[:3] == ["gh", "issue", "comment"]],

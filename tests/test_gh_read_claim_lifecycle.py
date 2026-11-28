@@ -288,7 +288,7 @@ class ClaimReadLifecycleTest(unittest.TestCase):
                 self.github.add_claim(module.cfg.host_name, datetime.now(UTC))
                 before = copy.deepcopy((self.github.issue, self.github.comments))
 
-                def fail(cmd):
+                def fail(cmd, diagnostic=diagnostic):
                     if cmd[:3] == ["gh", "issue", "view"] and cmd[-1] == "labels,assignees":
                         return diagnostic
                     return None

@@ -11,7 +11,6 @@ from unittest import mock
 from factory import config, dispatch, gh_reads, lifecycle, manage
 from tests import test_frontier
 
-
 REAL_RUN = dispatch.run
 H = test_frontier.H
 
