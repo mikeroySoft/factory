@@ -42,6 +42,30 @@ class MutationReplayRelocationTest(replay_tests.MutationReplayTest):
         self.assertFalse(self.audit.exists())
         self.assertFalse(self.output_proof.exists())
 
+    def test_unicode_separators_preserve_moved_survivor_physical_lines(self):
+        source = "# before\nvalue = 1  # left\u2028middle\u0085right\n"
+        (self.root / "factory/example.py").write_text(source)
+        self.git("add", "factory/example.py")
+        self.git("commit", "-m", "survivor containing Unicode separators")
+        original = self.full_proof()
+        test = self.root / "tests/test_example.py"
+        test.write_text(test.read_text() + "        self.assertEqual(example.value, 1)\n")
+        for separator in ("\u2028", "\u0085"):
+            with self.subTest(separator=ascii(separator)):
+                (self.root / "factory/example.py").write_text(
+                    f"# inserted {separator} comment\n{source}"
+                )
+                code, report = self.cli("--replay", str(self.proof), proof=self.output_proof)
+                self.assertEqual(code, 0, report)
+                self.assertIn("factory/example.py:3: killed", report)
+                self.assertIn("replayed 1 of 1 applicable survivors", report)
+                self.assertNotIn("no longer applies", report)
+                self.assertNotIn("baseline:", report)
+                self.assertEqual(self.audit.read_text().splitlines(), ["related"])
+                self.audit.unlink()
+                self.assertFalse(self.output_proof.exists())
+                self.assertEqual(self.proof.read_bytes(), original)
+
 
 for _name in [name for name in dir(replay_tests.MutationReplayTest) if name.startswith("test_")]:
     if _name not in MutationReplayRelocationTest.__dict__:
