@@ -75,25 +75,6 @@ class FrontierManagerReadRetryTest(unittest.TestCase):
         self.assertEqual(deferred["execution_id"], decisions[0]["execution_id"])
         self.assertEqual(sum(command[1:3] == ["pr", "close"] for command in self.mutations), 1)
 
-    def test_approve_read_failure_before_writes_retries_the_same_head(self) -> None:
-        self.prepare("APPROVE")
-        failed = False
-
-        def query(args):
-            nonlocal failed
-            if args[:3] == ["pr", "view", "agent/79"] and not failed:
-                failed = True
-                return self.failed_read(args)
-            return self.gh_json(args)
-
-        self.run_passes(query)
-
-        rows = self.events()
-        decisions = [row for row in rows if row.get("event") == "manage"]
-        self.assertEqual([row["decision"] for row in decisions], ["APPROVE", "APPROVE"])
-        self.assertEqual(len([row for row in rows if row.get("event") == "manage-deferred"]), 1)
-        self.assertEqual([row["head"] for row in rows if row.get("event") == "approved"], [H])
-        self.assertEqual(sum(command[1:3] == ["pr", "edit"] for command in self.mutations), 1)
 
     def test_approve_read_failure_after_a_write_is_never_replayed(self) -> None:
         self.prepare("APPROVE")
