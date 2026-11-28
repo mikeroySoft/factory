@@ -532,6 +532,7 @@ def doctor(argv: list[str]) -> int:
     unset = unset_repo_keys(cfg.raw_repo)
     if unset:
         report(None, "defaults in effect", ", ".join(unset), info=True)
+    report(True, "dispatch.max_active", str(cfg.max_active), info=True)
     report_stage_success(cfg, report)
     if cfg.watch_bands:
         from factory import watch

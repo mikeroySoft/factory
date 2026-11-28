@@ -81,7 +81,7 @@ ENGINE_REPO = "mikeroySoft/factory"  # factory's own source repo: `[watch].engin
 # `leak_scan.extra` is read from both and concatenated: host terms only add to the scan.
 HOST_TABLES = frozenset({"triage", "workers", "worker_wrap", "manager", "install", "prices", "bot_owners"})
 HOST_KEYS = {"dashboard": ("port",), "gate": ("lock", "mutation_duration", "mutation_slots"),
-             "review": ("command", "second_command", "json_mode")}
+             "review": ("command", "second_command", "json_mode"), "dispatch": ("max_active_cap",)}
 HOST_SCALARS = ("host_name", "triage_host", "land_host", "release_host", "claim_ttl")
 
 # Every key the loader reads, by table; `factory doctor` reports anything else.
@@ -89,7 +89,7 @@ HOST_SCALARS = ("host_name", "triage_host", "land_host", "release_host", "claim_
 KNOWN_KEYS = {
     "repo": ("slug", "upstream", "main"),
     "dispatch": ("max_active", "max_attempts", "budget_min", "idle_timeout", "exit_grace",
-                 "review_rounds", "cost_pattern", "signoff"),
+                 "review_rounds", "cost_pattern", "signoff", "max_active_cap"),
     "engine": ("yield_for_update",),
     "workers": None,
     "worker_wrap": ("command",),
@@ -769,6 +769,15 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
     cfg.upstream = repo_t.get("upstream") or None
     cfg.main = repo_t.get("main", cfg.main)
     cfg.max_active = int(dispatch.get("max_active", cfg.max_active))
+    if "max_active_cap" in raw_repo.get("dispatch", {}):
+        raise ConfigError(f"{path}: dispatch.max_active_cap is host-only; set it in "
+                          f'{host_config_path()} [defaults.dispatch] or [repo."<slug>".dispatch]')
+    host_dispatch = layered.get("dispatch", {})
+    if "max_active_cap" in host_dispatch:
+        cap = host_dispatch["max_active_cap"]
+        if type(cap) is not int or cap < 1:
+            raise ConfigError("dispatch.max_active_cap must be a positive integer")
+        cfg.max_active = min(cfg.max_active, cap)
     cfg.max_attempts = int(dispatch.get("max_attempts", cfg.max_attempts))
     cfg.budget_min = int(dispatch.get("budget_min", cfg.budget_min))
     cfg.idle_timeout = float(dispatch.get("idle_timeout", cfg.idle_timeout))
