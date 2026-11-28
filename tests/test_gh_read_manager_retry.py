@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from factory import config, dispatch, gh_reads, lifecycle, manage
+from factory import config, dispatch, gh_reads, handoff, lifecycle, manage
 from tests import test_frontier
 
 REAL_RUN = dispatch.run
@@ -154,6 +154,47 @@ class ManagerEligibilityWitnessTest(unittest.TestCase):
             ]
             self.assertEqual(skipped["ticket"], 7)
             self.assertNotIn("pr", skipped)
+
+
+class ResolveReferenceReadTest(unittest.TestCase):
+    def test_absent_ref_resolves_but_failed_compare_of_existing_ref_defers(self) -> None:
+        for exists in (False, True):
+            with self.subTest(exists=exists), tempfile.TemporaryDirectory() as directory:
+                dispatch.configure(config.Config(Path(directory), "acme/widgets"))
+                calls = []
+
+                def command(cmd, *args, exists=exists, **kwargs):
+                    calls.append(cmd)
+                    if cmd[1:3] == ["pr", "view"]:
+                        raise subprocess.CalledProcessError(1, cmd, stderr="no pull requests found")
+                    if cmd[1] == "api":
+                        if "/git/ref/" in cmd[2] and exists:
+                            return subprocess.CompletedProcess(cmd, 0, '{"object":{"sha":"abc"}}', "")
+                        raise subprocess.CalledProcessError(1, cmd, stderr="gh: Not Found (HTTP 404)")
+                    return subprocess.CompletedProcess(cmd, 0, "https://example.test/comment", "")
+
+                probe = FrontierManagerReadRetryTest.probe_result()
+                with mock.patch.object(dispatch, "_run", side_effect=command), \
+                        mock.patch("factory.gh_reads.subprocess.run", return_value=probe), \
+                        gh_reads.scope(dispatch.EVENTS, "manage") as state, gh_reads.item(7):
+                    manage.apply(7, {"title": "Already shipped"}, "RESOLVE", "Present on main.", None, Path("unused"))
+                self.assertEqual(any(cmd[1:3] == ["issue", "close"] for cmd in calls), not exists)
+                self.assertEqual(state.failed_reads, int(exists))
+                if exists:
+                    self.assertFalse(any(cmd[1:3] in (["issue", "comment"], ["issue", "edit"]) for cmd in calls))
+                else:
+                    self.assertFalse(any("/compare/" in arg for cmd in calls for arg in cmd))
+
+    def test_incomplete_deferred_receipt_does_not_drop_legacy_decisions(self) -> None:
+        legacy = {"event": "manage", "ticket": 7, "decision": "HUMAN"}
+        deferred = {"event": "manage", "ticket": 7, "decision": "CLOSE", "execution_id": "failed"}
+        events = [
+            legacy, deferred,
+            {"event": "manage-deferred"},
+            {"event": "manage-deferred", "execution_id": None},
+            {"event": "manage-deferred", "execution_id": "failed"},
+        ]
+        self.assertEqual(handoff.manager_decisions(events, ticket=7), [legacy])
 
 
 if __name__ == "__main__":
