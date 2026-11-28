@@ -473,6 +473,31 @@ class ManagerReadRetryTest(unittest.TestCase):
     scenario = manager_fixture.ManagerCloseJournalTest.scenario
     run_manager = manager_fixture.ManagerCloseJournalTest.run_manager
 
+    def test_failed_manager_read_retains_redacted_terminal_diagnosis(self):
+        token = manager_fixture.TOKEN
+        for diagnostic, code, expected in (
+            ("discarded prefix\n" + "x " * 1200 + f"\nGraphQL denied {token}",
+             "gh_read_failed", "GraphQL denied [REDACTED]"),
+            ("", "gh_read_failed", "returned non-zero exit status 1"),
+            (f"GraphQL: API rate limit exceeded {token}",
+             "rate_limited", "GraphQL: API rate limit exceeded [REDACTED]"),
+        ):
+            with self.subTest(code=code, empty=not diagnostic):
+                repo, stubs, state_path = self.scenario(fail="pr view", error=diagnostic)
+                before = json.loads(state_path.read_text())
+                rows, state = self.run_manager(repo, stubs, state_path)
+                terminal = next(row for row in rows
+                                if row.get("kind") == "exit" and row.get("stage") == "manage")
+                [skip] = [row for row in rows if row.get("event") == "gh-read-skipped"]
+                self.assertEqual((terminal["outcome"], terminal["reason"]),
+                                 ("mechanism_failure", code))
+                self.assertIn(expected, terminal.get("error", ""))
+                self.assertEqual(terminal["error"], skip["stderr_tail"])
+                self.assertLessEqual(len(terminal["error"]), 2000)
+                self.assertNotIn("discarded prefix", terminal["error"])
+                self.assertNotIn(token, json.dumps(rows))
+                self.assertEqual(state, before)
+
     def test_close_read_failure_retries_next_pass_without_publishing_handoff(self):
         repo, stubs, state_path = self.scenario(fail="pr view", error="connection refused")
         before = json.loads(state_path.read_text())
