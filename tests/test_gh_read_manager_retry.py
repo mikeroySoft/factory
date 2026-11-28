@@ -163,7 +163,7 @@ class ResolveReferenceReadTest(unittest.TestCase):
                 dispatch.configure(config.Config(Path(directory), "acme/widgets"))
                 calls = []
 
-                def command(cmd, *args, exists=exists, **kwargs):
+                def command(cmd, *args, exists=exists, calls=calls, **kwargs):
                     calls.append(cmd)
                     if cmd[1:3] == ["pr", "view"]:
                         raise subprocess.CalledProcessError(1, cmd, stderr="no pull requests found")
