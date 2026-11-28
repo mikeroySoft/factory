@@ -1761,8 +1761,9 @@ and a bounded-time `gh api rate_limit` probe using the same credentials/host.
 Explicit rate-limit/HTTP 429 diagnostics use code `rate_limited`; network,
 authentication and other read errors use `gh_read_failed`, even if an unrelated
 API budget is exhausted. Probe failures are recorded, not treated as proof of
-rate limiting. Expected missing PRs, releases and unsupported issue-dependency
-endpoints retain their callers' absence handling; a compare-endpoint 404 or a 404
+rate limiting. Expected missing PRs, releases, optional `agent/N` Git refs and
+unsupported issue-dependency endpoints retain their callers' absence handling.
+RESOLVE checks the optional ref before comparing; a compare-endpoint 404 or a 404
 on required resources (including Actions jobs) is a read failure, not evidence of
 failed CI. Empty `gh pr checks` results with the provider's “no checks reported”
 or “no required checks reported” diagnostic retain advisory review and

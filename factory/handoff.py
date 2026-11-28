@@ -38,7 +38,8 @@ def timeline(n: int) -> list[dict]:
 
 
 def manager_decisions(events: list[dict], **identity: object) -> list[dict]:
-    deferred = {row["execution_id"] for row in events if row.get("event") == "manage-deferred"}
+    deferred = {row["execution_id"] for row in events if row.get("event") == "manage-deferred"
+                and isinstance(row.get("execution_id"), str)}
     return [row for row in events if row.get("event") == "manage"
             and row.get("execution_id") not in deferred
             and all(row.get(key) == value for key, value in identity.items())]

@@ -568,14 +568,16 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         except CalledProcessError as exc:
             if "no pull requests found" not in (exc.stderr or "").lower():
                 raise
-            # A push whose `gh pr create` failed leaves work on the branch with no PR.
+            # A missing ref is absence; a failed comparison is never proof of it.
             try:
-                ahead = dispatch.gh_json(["api", f"repos/{dispatch.REPO}/compare/{dispatch.cfg.main}...agent/{n}",
-                                          "--jq", "{ahead_by}"]).get("ahead_by")
+                dispatch.gh_json(["api", f"repos/{dispatch.REPO}/git/ref/heads/agent/{n}"])
             except CalledProcessError as missing:
                 if "404" not in (missing.stderr or ""):
                     raise
                 ahead = 0
+            else:
+                ahead = dispatch.gh_json(["api", f"repos/{dispatch.REPO}/compare/{dispatch.cfg.main}...agent/{n}",
+                                          "--jq", "{ahead_by}"]).get("ahead_by")
             if ahead != 0:
                 raise ValueError("RESOLVE refuses: agent branch has commits over main and no PR")
         message = "Factory manager: Resolved without a code change.\n\n" + body
