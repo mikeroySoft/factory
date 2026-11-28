@@ -142,6 +142,7 @@ class MergeWitnessTest(unittest.TestCase):
             [candidate],
             {candidate["number"]: [{"name": "unit", "bucket": "pass"}]},
             fresh={candidate["number"]: {"headRefName": candidate["headRefName"] + "z"}},
+            final={candidate["number"]: {"headRefName": candidate["headRefName"]}},
         )
 
         self.assertEqual(self._events("merged"), [])
