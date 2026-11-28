@@ -1,0 +1,95 @@
+"""Release channel admission and the .13 public-line freeze."""
+from __future__ import annotations
+
+import subprocess
+import unittest
+from unittest import mock
+
+from factory import decisions, lifecycle, release
+from test_release import ReleaseTest
+
+
+class ReleaseChannelsTest(ReleaseTest):
+    def prepare(self, patch=13):
+        self.tag_and_advance(None)
+        self.git(self.repo, "tag", "-a", f"v0.4.{patch}", "HEAD~1", "-m", "release")
+        self.git(self.repo, "push", "-q", "origin", f"v0.4.{patch}")
+        self.events()
+
+    def test_public_versions(self):
+        for patch, expected in ((12, "v0.4.14"), (13, "public release paused"), (15, "v0.4.16")):
+            with self.subTest(patch=patch):
+                self.new_repo()
+                self.prepare(patch)
+                with mock.patch.object(release, "_pulls", return_value=[]), mock.patch.object(release, "ci_passes", return_value=True):
+                    reason = release.run(self.cfg, dry_run=True)
+                self.assertIn(expected, reason)
+
+    def test_experimental_admission(self):
+        self.prepare()
+        head = "a" * 40
+        pull = {"number": 7, "state": "open", "draft": False,
+                "head": {"sha": head, "ref": "release/v0.4.15", "repo": {"full_name": self.cfg.repo}},
+                "base": {"ref": "main", "sha": "b" * 40}, "labels": [{"name": "factory-approved"}],
+                "mergeable": True, "mergeable_state": "clean", "user": {"login": "bot"}}
+        for event in (
+            {"event": "release-gate", "pr": 7, "head": head, "gate": "PASS"},
+            {"event": "review-result", "pr": 7, "head": head, "verdict": "APPROVE"},
+            {"event": "approved", "pr": 7, "head": head, "gate_head": head, "review_head": head},
+        ):
+            lifecycle.append(self.cfg.factory / "events.jsonl", event)
+        for change, allowed in (({}, True), ({"draft": True}, False),
+                                ({"labels": [{"name": "factory-held"}]}, False),
+                                ({"labels": []}, False), ({"head": {**pull["head"], "sha": "c" * 40}}, False)):
+            with self.subTest(change=change):
+                with mock.patch.object(release, "_pulls", side_effect=lambda cfg, branch: [{"number": 7}] if branch == "release/v0.4.15" else []), \
+                     mock.patch.object(release, "_pull", return_value={**pull, **change}), \
+                     mock.patch.object(release, "ci_passes", return_value=True), \
+                     mock.patch.object(release, "_experimental_evidence", return_value=None), \
+                     mock.patch.object(release, "_gh", return_value={"merged": True}) as gh:
+                    reason = release.run(self.cfg, open_pr=False)
+                self.assertEqual("merged release PR #7" in reason, allowed)
+                self.assertEqual(any("/merge" in call.args[1] for call in gh.call_args_list), allowed)
+
+    def test_merge_pull_refuses_hold_and_journals(self):
+        with mock.patch.object(release, "_pull", return_value={"labels": [{"name": "factory-held"}]}), \
+             mock.patch.object(release, "_gh") as gh:
+            result = release._merge_pull(self.cfg, 7, "Release 0.4.15")
+        self.assertFalse(result["merged"])
+        gh.assert_not_called()
+        rows = lifecycle.read_events(self.cfg.factory / "events.jsonl")
+        self.assertTrue(any("factory-held" in row.get("reason", "") for row in rows))
+
+    def test_obsolete_public_pr_is_not_merged(self):
+        self.prepare()
+        with mock.patch.object(release, "_pulls", side_effect=lambda cfg, branch: [{"number": 8}] if branch == "release/v0.4.14" else []), \
+             mock.patch.object(release, "_merge_pull") as merged:
+            reason = release.run(self.cfg)
+        self.assertIn("public release paused", reason)
+        merged.assert_not_called()
+        self.assertTrue(any("public release paused" in row.get("reason", "") for row in lifecycle.read_events(self.cfg.factory / "events.jsonl")))
+
+    def test_experimental_landed_version_is_tagged(self):
+        self.prepare()
+        (self.repo / "factory/__init__.py").write_text('__version__ = "0.4.15"\n')
+        self.git(self.repo, "add", "factory/__init__.py")
+        self.git(self.repo, "commit", "-qm", "Release 0.4.15")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        with mock.patch.object(release, "_gh_release", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            self.assertIn("released v0.4.15", release.run(self.cfg))
+        self.assertEqual(self.git(self.origin, "rev-parse", "v0.4.15^{}"), self.git(self.repo, "rev-parse", "HEAD"))
+
+    def test_dashboard_release_approval_uses_exact_evidence(self):
+        head = "a" * 40
+        target = {"number": 7, "ticket": None, "head_branch": "release/v0.4.15", "head": head,
+                  "state": "OPEN", "draft": False, "labels": [], "base": "main"}
+        events = [{"event": "release-gate", "pr": 7, "head": head, "gate": "PASS"},
+                  {"event": "review-result", "pr": 7, "head": head, "verdict": "APPROVE"}]
+        with mock.patch.object(lifecycle, "read_events", return_value=events):
+            decisions._approval_policy(self.cfg, target)
+            with self.assertRaises(decisions.DecisionError):
+                decisions._approval_policy(self.cfg, {**target, "head": "b" * 40})
+
+
+# Do not collect the imported fixture class a second time.
+del ReleaseTest
