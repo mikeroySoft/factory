@@ -31,12 +31,12 @@ class FrontierSnapshotTest(unittest.TestCase):
             with self.subTest(dry_run=dry_run):
                 calls, picked = [], []
 
-                def gh_json(args):
+                def gh_json(args, calls=calls):
                     calls.append(args)
                     self.assertEqual(args[:2], ["issue", "list"])
                     return copy.deepcopy(rows)
 
-                def work(issue, budget_min, dry_run):
+                def work(issue, budget_min, dry_run, picked=picked):
                     picked.append(issue["number"])
 
                 with patch.object(self.cfg, "host_name", "tank"), \
