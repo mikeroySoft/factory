@@ -137,7 +137,9 @@ class GitHubReadTransportTest(unittest.TestCase):
         accepted = (
             (["gh", "pr", "view", "agent/7"], result(1, err="No pull requests found for branch"), True),
             (["gh", "api", "repos/acme/widgets/compare/a...b"], result(1, err="HTTP 404"), True),
-            (["gh", bytearray(b"api").decode(), "repos/acme/widgets/issues/7/dependencies/blocked_by"],
+            (["gh", "api", "repos/acme/widgets/issues/7/dependencies/blocked_by"],
+             result(1, err="HTTP 404"), True),
+            (["gh", bytearray(b"api").decode(), "repos/acme/widgets/issues/8/dependencies/blocked_by"],
              result(1, err="HTTP 404"), True),
             (["gh", "release", "view", "v1.2.3"], result(1, err="Release not found."), False),
             (["gh", "pr", "checks", "7"], result(1, "[]"), False),
