@@ -105,8 +105,8 @@ class Pass:
         # Reuse the engine's bounded token redactor; stderr is evidence, not a diagnosis.
         from factory.dispatch import stderr_tail
 
-        stderr = getattr(exc, "stderr", None)
-        detail = stderr_tail(stderr if stderr and stderr.strip() else str(exc))
+        # Exception text includes argv, which is not provider rate-limit evidence.
+        detail = stderr_tail(getattr(exc, "stderr", None))
         status = getattr(exc, "returncode", None)
         limited = status != 4 and bool(re.search(
             r"rate[ -]?limit|HTTP\s+429|status(?: code)?\s+429", detail, re.IGNORECASE,
@@ -125,6 +125,7 @@ class Pass:
                 reset = budget["reset"]
             elif match := re.search(r"retry[- ]after[:= ]+(\d+)", detail, re.IGNORECASE):
                 reset = time.time() + int(match[1])
+        detail = detail if detail.strip() else stderr_tail(str(exc))
         identity = _identity(cmd)
         with self.lock:
             if identity.get("ticket") is not None:
