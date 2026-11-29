@@ -65,18 +65,18 @@ class DeferredItemTest(unittest.TestCase):
                 with mock.patch("factory.gh_reads.subprocess.run", return_value=probe):
                     with gh_reads.scope(journal, "dispatch"):
                         with gh_reads.item(**initial):
-                            gh_reads.run(command, lambda: subprocess.CompletedProcess(
+                            gh_reads.run(command, lambda command=command: subprocess.CompletedProcess(
                                 command, 1, "", "connection refused"))
                         for identity in later:
                             with gh_reads.item(**identity):
                                 gh_reads.run(["gh", "issue", "edit", "7"],
-                                             lambda: effects.append("failed work changed"))
+                                             lambda effects=effects: effects.append("failed work changed"))
                         with gh_reads.item(ticket=8, pr=80):
                             gh_reads.run(["gh", "issue", "edit", "8"],
-                                         lambda: effects.append("healthy work changed"))
+                                         lambda effects=effects: effects.append("healthy work changed"))
                     with gh_reads.scope(journal, "dispatch"), gh_reads.item(ticket=7, pr=70):
                         gh_reads.run(["gh", "issue", "edit", "7"],
-                                     lambda: effects.append("next pass recovered"))
+                                     lambda effects=effects: effects.append("next pass recovered"))
                 self.assertEqual(effects, ["healthy work changed", "next pass recovered"])
                 summaries = [row for row in lifecycle.read_events(journal)
                              if row.get("event") == "pass-summary"]

@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import copy
-from datetime import UTC, datetime, timedelta
 import fcntl
 import json
 import subprocess
 import unittest
+from datetime import UTC, datetime, timedelta
 from unittest import mock
 
 from factory import dispatch, lifecycle, schedule
@@ -237,6 +237,26 @@ class ReviewIntakeWitnessTest(unittest.TestCase):
             [(18, "APPROVE")],
         )
 
+    def test_large_pr_approval_history_prevents_duplicate_review(self) -> None:
+        candidate = self.pr(json.loads("1000"))
+        self.prs = [candidate]
+        dispatch.record(
+            "review-result", pr=json.loads("1000"), head="older-head", verdict="APPROVE",
+        )
+        dispatch.review_intake_pass(False)
+        self.assertEqual([(row["head"], row["verdict"]) for row in self.events("review-result")],
+                         [("older-head", "APPROVE")])
+        self.assertEqual(self.events("review-intake"), [])
+
+    def test_readiness_without_intake_recovers_a_missing_admission_receipt(self) -> None:
+        candidate = self.pr(17)
+        self.prs = [candidate]
+        dispatch.record("review-readiness", pr=17, head=candidate["headRefOid"], state="review_pending")
+        dispatch.review_intake_pass(False)
+        self.assertEqual([(row["pr"], row["head"]) for row in self.events("review-intake")],
+                         [(17, candidate["headRefOid"])])
+        self.assertEqual([row["verdict"] for row in self.events("review-result")], ["APPROVE"])
+
 
 class LandReadBoundaryWitnessTest(unittest.TestCase):
     setUp = test_gh_read_intake.GhReadIntakeTest.setUp
@@ -427,6 +447,15 @@ class MergeWitnessTest(unittest.TestCase):
         )
 
         self.assertEqual([row["pr"] for row in self._events("merged")], [mergeable["number"]])
+
+    def test_review_required_is_not_a_human_changes_requested_veto(self) -> None:
+        candidate = self._pr(44)
+        self._evidence(candidate)
+        self._execute(
+            [candidate], {candidate["number"]: [{"name": "unit", "bucket": "pass"}]},
+            final={candidate["number"]: {"reviewDecision": "REVIEW_REQUIRED"}},
+        )
+        self.assertEqual([row["pr"] for row in self._events("merged")], [candidate["number"]])
 
 
 class TicketCapacityWitnessTest(unittest.TestCase):

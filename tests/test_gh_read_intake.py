@@ -216,6 +216,8 @@ class GhReadIntakeTest(unittest.TestCase):
         packet.write_text("CI failure")
 
         def command(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "api", "repos/acme/widgets/issues/7/timeline"]:
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
             if cmd[:3] == ["gh", "issue", "view"]:
                 self.calls.append((cmd, None))
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(issue), "")
