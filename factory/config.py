@@ -775,7 +775,7 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
     host_dispatch = layered.get("dispatch", {})
     if "max_active_cap" in host_dispatch:
         cap = host_dispatch["max_active_cap"]
-        if type(cap) is not int or cap < 1:
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
             raise ConfigError("dispatch.max_active_cap must be a positive integer")
         cfg.max_active = min(cfg.max_active, cap)
     cfg.max_attempts = int(dispatch.get("max_attempts", cfg.max_attempts))

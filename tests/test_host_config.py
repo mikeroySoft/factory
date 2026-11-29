@@ -214,6 +214,13 @@ class HostDispatchCapTest(unittest.TestCase):
                 if host:
                     self.assertEqual(rows["host config"]["status"], "PASS")
 
+    def test_doctor_capacity_is_informational(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            host = {"defaults": {"dispatch": {"max_active_cap": 1}}}
+            cfg = self.load(Path(directory), host, self.repo_toml)
+            rows = self.doctor_rows(cfg, host)
+        self.assertEqual(rows["dispatch.max_active"]["status"], "INFO")
+
     def test_dispatch_admits_no_more_tickets_at_host_cap(self) -> None:
         from factory import dispatch
 
