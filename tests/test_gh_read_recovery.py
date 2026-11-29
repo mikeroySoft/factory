@@ -7,8 +7,8 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-from factory import config, dispatch, gh_reads, learn, lifecycle, manage
-from tests import test_auto_learn, test_gh_read_claim_lifecycle, test_watch_lifecycle
+from factory import config, dispatch, generation, gh_reads, learn, lifecycle, manage
+from tests import test_auto_learn, test_frontier, test_gh_read_claim_lifecycle, test_watch_lifecycle
 
 
 class DispatchRecoveryTest(unittest.TestCase):
@@ -133,6 +133,47 @@ class DispatchRecoveryTest(unittest.TestCase):
         [recovered] = [row for row in lifecycle.read_events(module.EVENTS)
                        if row.get("event") == "escalation-recovered"]
         self.assertEqual(recovered["escalation_execution_id"], "already-published")
+
+
+
+class DeferredEscalationFrontierRecoveryTest(test_frontier.FrontierTest):
+    def test_fresh_named_host_frontier_preserves_pending_escalation_until_recovery(self):
+        self.cfg.host_name = "worker-a"
+        dispatch.configure(self.cfg)
+        self.provider.reviews, self.provider.checks = [], []
+        self.provider.thread["isResolved"] = True
+        escalation = {
+            "event": "escalate", "ticket": 79, "execution_id": "durable-escalation",
+            "code": "gate_failed", "reason": "gate failed", "round": 2,
+            "packet": str(self.repo / ".factory" / "escalation.md"), "log": None,
+        }
+        for row in (
+            {"event": "claimed", "ticket": 79},
+            {"event": "attempt", "ticket": 79, "gate": "FAIL"},
+            escalation,
+            {"event": "ticket-read-deferred", "ticket": 79,
+             "execution_id": escalation["execution_id"], "code": "gh_read_failed"},
+        ):
+            lifecycle.append(dispatch.EVENTS, row)
+
+        dispatch.configure(self.cfg)  # a later process has no in-memory _ESCALATED guard
+        manage.frontier_pass()
+
+        self.assertEqual(generation.current(self.events(), 79).number, 0)
+        pending = dispatch._pending_escalation(79)
+        self.assertEqual((pending["execution_id"], pending["round"]),
+                         ("durable-escalation", 2))
+        self.assertTrue(self.provider.calls)  # healthy manager observation still completed
+
+        dispatch._recover_escalation(79, pending, [])
+        self.assertIsNone(dispatch._pending_escalation(79))
+        self.assertEqual(generation.current(self.events(), 79).number, 0)
+
+        dispatch.observe_owner_requeue(79, {
+            "labels": [{"name": config.LABEL_AGENT}], "assignees": [],
+        })
+        opened = generation.current(self.events(), 79)
+        self.assertEqual((opened.number, opened.intent), (1, "resume"))
 
 
 class ManageReadRecoveryTest(unittest.TestCase):
