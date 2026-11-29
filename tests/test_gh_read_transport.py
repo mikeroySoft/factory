@@ -162,6 +162,19 @@ class GitHubReadTransportTest(unittest.TestCase):
         self.assertEqual(state.failed_reads, 0)
         probe.assert_not_called()
 
+    def test_failed_graphql_read_journal_excludes_query_arguments(self) -> None:
+        query = "query { repository(owner: \"private-owner\", name: \"private-repo\") { id } }"
+        cmd = ["gh", "api", "graphql", f"-fquery={query}"]
+        with (
+            mock.patch("factory.gh_reads.subprocess.run", return_value=self.budget()),
+            gh_reads.scope(self.journal, "dispatch"), gh_reads.item(7),
+        ):
+            gh_reads.run(cmd, lambda: subprocess.CompletedProcess(cmd, 1, "", "connection refused"))
+        journal = self.journal.read_text()
+        self.assertIn("gh_read_failed", journal)
+        self.assertNotIn("private-owner", journal)
+        self.assertNotIn("private-repo", journal)
+
     def test_expected_absences_are_operation_specific(self) -> None:
         result = lambda code, out="", err="": subprocess.CompletedProcess([], code, out, err)
         accepted = (

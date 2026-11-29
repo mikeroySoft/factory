@@ -128,9 +128,10 @@ class Pass:
         detail = detail if detail.strip() else stderr_tail(str(exc))
         identity = _identity(cmd)
         with self.lock:
-            if identity.get("ticket") is not None:
-                self.failed_tickets.add((identity.get("repo"), identity["ticket"]))
-            self.skipped_items.add((identity.get("repo"), identity["ticket"]))
+            keys = {(identity.get("repo"), identity[name]) for name in ("ticket", "pr")
+                    if identity.get(name) is not None}
+            self.failed_tickets.update(keys)
+            self.skipped_items.update(keys or {(identity.get("repo"), None)})
             self.failed_reads += 1
             self.skipped += 1
             self.codes[code] += 1
@@ -198,15 +199,20 @@ def run(cmd, invoke, *, env=None, check=True):
         return invoke()
     identity = _identity(cmd)
     with state.lock:
-        key = (identity.get("repo"), identity["ticket"])
-        if state.stopped or key in state.failed_tickets:
+        keys = {(identity.get("repo"), identity[name]) for name in ("ticket", "pr")
+                if identity.get(name) is not None} or {(identity.get("repo"), None)}
+        blocked = keys & state.failed_tickets
+        if state.stopped or blocked:
+            # A later stage can supply the ticket/PR association the failed read lacked.
+            if blocked:
+                state.failed_tickets.update(keys)
             code = "rate_limited" if state.reason == "rate_limited" else "gh_read_failed"
-            if key not in state.skipped_items:
-                state.skipped_items.add(key)
+            if not keys & state.skipped_items:
                 state.skipped += 1
                 state.codes[code] += 1
                 state.emit("gh-read-skipped", code=code, reason=state.reason, deferred=True,
                            command=cmd[1:3], **identity)
+            state.skipped_items.update(keys)
             execution = lifecycle.current()
             if execution:
                 execution.outcome, execution.reason = "mechanism_failure", code

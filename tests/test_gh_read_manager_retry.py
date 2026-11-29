@@ -98,12 +98,14 @@ class FrontierManagerReadRetryTest(unittest.TestCase):
 
 
 
-    def test_equal_runtime_decoded_head_reuses_the_existing_decision(self) -> None:
+    def test_equal_runtime_decoded_head_and_decision_reuse_existing_approval(self) -> None:
         self.cfg.manager_review = "all"
         self.quiet_provider()
         current_head = json.loads(f'"{H}"')
         recorded_head = json.loads(f'"{H}"')
         self.assertIsNot(current_head, recorded_head)
+        recorded_decision = json.loads('"APPROVE"')
+        self.assertIsNot(recorded_decision, "APPROVE")
         self.pr = test_frontier.pr_row(head=current_head)
         self.approved_head(current_head)
         dispatch.record(
@@ -111,7 +113,7 @@ class FrontierManagerReadRetryTest(unittest.TestCase):
             ticket=79,
             pr=80,
             head=recorded_head,
-            decision="APPROVE",
+            decision=recorded_decision,
             round=1,
         )
 
@@ -171,7 +173,7 @@ class FrontierManagerReadRetryTest(unittest.TestCase):
 class EscalationManagerFixReadRetryTest(unittest.TestCase):
     TICKET = 7
     LEASE = "remote-head"
-    LOCAL = "local-head"
+    LOCAL = LEASE
 
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
@@ -293,6 +295,7 @@ class EscalationManagerFixReadRetryTest(unittest.TestCase):
         self.assertFalse(any(row.get("event") == "manage-deferred" for row in rows))
 
     def test_push_then_failed_read_is_not_replayed(self) -> None:
+        self.LOCAL = "local-head"
         self.issue["labels"].append({"name": "bug"})
         dispatch.record("attempt", ticket=self.TICKET, head=self.LOCAL, attempt=1)
         comment_reads = 0

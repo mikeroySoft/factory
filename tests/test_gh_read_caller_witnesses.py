@@ -146,6 +146,17 @@ class StatsCallerWitnessTest(unittest.TestCase):
 
         self.assertEqual([issue["number"] for issue in stale], [7])
 
+    def test_failed_stale_issue_read_reports_unavailable_outside_a_pass(self) -> None:
+        def completed(command, **kwargs):
+            if kwargs.get("check"):
+                raise subprocess.CalledProcessError(1, command, stderr="connection refused")
+            return subprocess.CompletedProcess(command, 1, "", "connection refused")
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(stats.__dict__):
+            stats.configure(config.Config(root=Path(directory), repo="acme/widgets"))
+            with mock.patch.object(stats.subprocess, "run", side_effect=completed):
+                self.assertEqual(stats.stuck_over_days(datetime.now(UTC)), "unavailable")
+
 
 class TriageCallerWitnessTest(unittest.TestCase):
     def test_gh_returns_decoded_text(self) -> None:
@@ -248,6 +259,33 @@ class WatchCallerWitnessTest(unittest.TestCase):
                 watch.run_pass(cfg)
 
         self.assertTrue(any(command[:3] == ["gh", "issue", "comment"] for command in commands))
+
+    def test_dry_run_closure_preview_obeys_the_cap_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(dispatch.__dict__):
+            cfg = config.Config(root=Path(directory), repo="acme/widgets")
+            cfg.factory.mkdir()
+            dispatch.configure(cfg)
+            for number in range(1, watch.MAX_ISSUES + 3):
+                lifecycle.append(dispatch.EVENTS, {
+                    "event": "watch", "at": "2026-11-01T00:00:00+00:00",
+                    "fingerprint": f"lifecycle:quiet-{number}", "issue": number,
+                    "repo": cfg.watch_engine_repo,
+                })
+            before = dispatch.EVENTS.read_bytes()
+            output = io.StringIO()
+            with (
+                mock.patch.object(watch, "signals", return_value=[]),
+                mock.patch.object(watch, "_age", return_value=watch.QUIET_PERIOD),
+                mock.patch.object(dispatch, "run", side_effect=AssertionError("dry run wrote")),
+                mock.patch.object(dispatch, "gh_json", side_effect=AssertionError("dry run read")),
+                contextlib.redirect_stdout(output),
+            ):
+                watch.run_pass(cfg, dry_run=True)
+            previews = [line for line in output.getvalue().splitlines() if "would close #" in line]
+            self.assertEqual(len(previews), watch.MAX_ISSUES)
+            for number, line in enumerate(previews, 1):
+                self.assertIn(f"would close #{number} ", line)
+            self.assertEqual(dispatch.EVENTS.read_bytes(), before)
 
 
 if __name__ == "__main__":

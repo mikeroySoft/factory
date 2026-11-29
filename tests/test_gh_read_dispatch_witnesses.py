@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import copy
+from datetime import UTC, datetime, timedelta
+import fcntl
+import json
 import subprocess
 import unittest
 from unittest import mock
@@ -41,6 +44,80 @@ class AssignmentWitnessTest(unittest.TestCase):
         )
 
         self.assertIs(module.recoverable_single_host_assignment(7, issue), False)
+
+    def test_recovery_rejects_greater_ticket_claim_rows(self) -> None:
+        module = self.connected_dispatcher(None)
+        issue = copy.deepcopy(self.github.issue)
+        issue["assignees"] = [{"login": "@me"}]
+        for row in (
+            {"event": "decision", "ticket": 7, "stage": "claim",
+             "chosen": "claimed", "execution_id": "local"},
+            {"event": "ticket-read-deferred", "ticket": 8, "execution_id": "local"},
+            {"event": "decision", "ticket": 8, "stage": "claim",
+             "chosen": "claimed", "execution_id": "foreign"},
+            {"event": "ticket-read-deferred", "ticket": 7, "execution_id": "foreign"},
+        ):
+            lifecycle.append(module.EVENTS, {"at": "2026-11-17T00:00:00Z", **row})
+
+        self.assertIs(module.recoverable_single_host_assignment(7, issue), False)
+
+    def test_recovery_rejects_malformed_foreign_and_mixed_assignees(self) -> None:
+        module = self.connected_dispatcher(None)
+        self.append(
+            module,
+            {"event": "decision", "stage": "claim", "chosen": "claimed",
+             "execution_id": "claim"},
+            {"event": "ticket-read-deferred", "execution_id": "claim"},
+        )
+
+        for assignees in (
+            [{"login": None}],
+            [{"login": "another-user"}],
+            [{"login": "@me"}, {"login": "another-user"}],
+        ):
+            with self.subTest(assignees=assignees):
+                issue = copy.deepcopy(self.github.issue)
+                issue["assignees"] = assignees
+                self.assertIs(module.recoverable_single_host_assignment(7, issue), False)
+
+    def test_recovery_rejects_malformed_current_identity(self) -> None:
+        module = self.connected_dispatcher(None)
+        issue = copy.deepcopy(self.github.issue)
+        issue["assignees"] = [{"login": "@me"}]
+        self.append(
+            module,
+            {"event": "decision", "stage": "claim", "chosen": "claimed",
+             "execution_id": "claim"},
+            {"event": "ticket-read-deferred", "execution_id": "claim"},
+        )
+
+        for current in ([], {"login": None}):
+            with self.subTest(current=current), \
+                    mock.patch.object(module, "gh_json", return_value=current):
+                self.assertIs(module.recoverable_single_host_assignment(7, issue), False)
+
+    def test_preclaim_deferred_marker_does_not_allow_open_pr_resume(self) -> None:
+        module = self.connected_dispatcher("tank")
+        self.github.add_claim("tank", datetime.now(UTC))
+        [claim] = module.host_claims(7)
+        module.record("ticket-read-deferred", ticket=7, execution_id="attempt")
+        module.record(
+            "claimed", ticket=7, execution_id="attempt", claim_nonce=claim["nonce"],
+        )
+        self.github.open_prs = [{"number": 9}]
+
+        with mock.patch.object(module, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(UTC) + timedelta(hours=3)
+            [issue] = module.frontier()
+            self.assertNotIn("held", issue)
+            module.process_ticket(issue, 1, False)
+
+        self.assertEqual(self.launched, [])
+        self.assertEqual(
+            [row["code"] for row in lifecycle.read_events(module.EVENTS)
+             if row.get("event") == "escalate"],
+            ["dispatcher_error"],
+        )
 
 
 class EscalationRecoveryWitnessTest(unittest.TestCase):
@@ -92,6 +169,113 @@ class ReviewIntakeWitnessTest(unittest.TestCase):
             [(row["pr"], row["verdict"]) for row in self.events("review-result")],
             [(17, "REQUEST_CHANGES"), (18, "APPROVE")],
         )
+
+    def test_lexically_greater_label_does_not_opt_in_a_pr(self) -> None:
+        candidate = self.pr(501)
+        candidate["labels"] = [{"name": f"{dispatch.LABEL_REVIEW}z"}]
+        self.assertGreater(candidate["labels"][0]["name"], dispatch.LABEL_REVIEW)
+        self.prs = [candidate]
+
+        dispatch.review_intake_pass(False)
+
+        self.assertEqual(self.events("review-intake"), [])
+        self.assertEqual(self.events("review-result"), [])
+
+    def test_large_pr_number_matches_separately_parsed_history(self) -> None:
+        listed_number = json.loads("1000")
+        recorded_number = json.loads("1000")
+        self.assertEqual(listed_number, recorded_number)
+        self.assertIsNot(listed_number, recorded_number)
+        candidate = self.pr(listed_number)
+        candidate["labels"] = []
+        self.prs = [candidate]
+        dispatch.record(
+            "review-result", pr=recorded_number, head="older-head",
+            verdict="REQUEST_CHANGES",
+        )
+
+        dispatch.review_intake_pass(False)
+
+        self.assertEqual(
+            [(row["pr"], row["head"], row["verdict"]) for row in self.events("review-result")],
+            [
+                (recorded_number, "older-head", "REQUEST_CHANGES"),
+                (listed_number, candidate["headRefOid"], "APPROVE"),
+            ],
+        )
+
+    def test_review_readiness_history_does_not_exhaust_intake_retries(self) -> None:
+        self.cfg.review_rounds = 1
+        candidate = self.pr(17)
+        self.prs = [candidate]
+        dispatch.record("review-intake", pr=17, head=candidate["headRefOid"])
+        dispatch.record(
+            "review-readiness", pr=17, head=candidate["headRefOid"],
+            state="review_pending",
+        )
+
+        dispatch.review_intake_pass(False)
+
+        self.assertEqual(len(self.events("review-intake")), 1)
+        self.assertEqual(
+            [(row["pr"], row["verdict"]) for row in self.events("review-result")],
+            [(17, "APPROVE")],
+        )
+        self.assertEqual(self.events("escalate"), [])
+
+    def test_held_pr_lock_skips_without_blocking_later_intake(self) -> None:
+        self.prs = [self.pr(17), self.pr(18)]
+        with dispatch.ticket_lock(17).open("w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                dispatch.review_intake_pass(False)
+            finally:
+                fcntl.flock(held, fcntl.LOCK_UN)
+
+        self.assertEqual(
+            [(row["pr"], row["verdict"]) for row in self.events("review-result")],
+            [(18, "APPROVE")],
+        )
+
+
+class LandReadBoundaryWitnessTest(unittest.TestCase):
+    setUp = test_gh_read_intake.GhReadIntakeTest.setUp
+    _run = test_gh_read_intake.GhReadIntakeTest._run
+    events = test_gh_read_intake.GhReadIntakeTest.events
+
+    def test_failed_sync_read_stops_merge_in_that_landing_pass(self) -> None:
+        failures = 1
+
+        def fail_once(cmd, cwd, check, stdout, stderr, env, timeout):
+            nonlocal failures
+            if cmd[:3] == ["gh", "pr", "list"] and failures:
+                failures -= 1
+                return subprocess.CompletedProcess(cmd, 1, "", "API rate limit exceeded")
+            return self._run(cmd, cwd, check, stdout, stderr, env, timeout)
+
+        @dispatch.gh_reads.guarded(lambda: dispatch.EVENTS, "sync-witness")
+        def sync(_dry_run):
+            dispatch.gh_json(["pr", "list", "--repo", dispatch.REPO])
+
+        merged = []
+
+        @dispatch.gh_reads.guarded(lambda: dispatch.EVENTS, "merge-witness")
+        def merge(dry_run):
+            dispatch.gh_json(["pr", "list", "--repo", dispatch.REPO])
+            merged.append(dry_run)
+
+        clock = [0]
+        with mock.patch.object(dispatch, "_run", side_effect=fail_once), \
+                mock.patch.object(dispatch, "sync_pass", side_effect=sync), \
+                mock.patch.object(dispatch, "merge_pass_locked", side_effect=merge), \
+                mock.patch("factory.gh_reads.time.time", side_effect=lambda: clock[0]):
+            dispatch.land_pass(False)
+            clock[0] = 4102444801
+            dispatch.land_pass(False)
+
+        [skip] = self.events("gh-read-skipped")
+        self.assertEqual((skip["stage"], skip["code"]), ("landing", "rate_limited"))
+        self.assertEqual(merged, [False])
 
 
 class MergeWitnessTest(unittest.TestCase):
@@ -167,6 +351,82 @@ class MergeWitnessTest(unittest.TestCase):
 
         self.assertEqual(self._events("merged"), [])
         self.assertEqual([row["code"] for row in self._events("escalate")], ["approval_missing"])
+
+    def test_first_unapproved_listing_does_not_stop_a_later_candidate(self) -> None:
+        skipped, mergeable = self._pr(34), self._pr(35)
+        skipped["labels"] = []
+        self._evidence(mergeable)
+
+        self._execute(
+            [skipped, mergeable],
+            {mergeable["number"]: [{"name": "unit", "bucket": "pass"}]},
+        )
+
+        self.assertEqual([row["pr"] for row in self._events("merged")], [mergeable["number"]])
+        self.assertEqual(self._events("escalate"), [])
+
+    def test_final_closed_and_review_vetoed_prs_do_not_stop_a_later_candidate(self) -> None:
+        closed, vetoed, mergeable = self._pr(36), self._pr(37), self._pr(38)
+        for candidate in (closed, vetoed, mergeable):
+            self._evidence(candidate)
+        checks = {
+            candidate["number"]: [{"name": "unit", "bucket": "pass"}]
+            for candidate in (closed, vetoed, mergeable)
+        }
+
+        self._execute(
+            [closed, vetoed, mergeable],
+            checks,
+            final={
+                closed["number"]: {"state": "CLOSED"},
+                vetoed["number"]: {"reviewDecision": "CHANGES_REQUESTED"},
+            },
+        )
+
+        self.assertEqual([row["pr"] for row in self._events("merged")], [mergeable["number"]])
+        self.assertEqual(self._events("escalate"), [])
+
+    def test_dry_run_escalation_row_cannot_impersonate_approval(self) -> None:
+        candidate = self._pr(39)
+        self._evidence(candidate, event="escalate")
+
+        self._execute(
+            [candidate],
+            {candidate["number"]: [{"name": "unit", "bucket": "pass"}]},
+            dry_run=True,
+        )
+
+        self.log.assert_any_call(
+            f"PR #{candidate['number']}: would refuse (missing SHA-bound approval evidence)"
+        )
+
+    def test_first_human_vetoed_listing_does_not_stop_a_later_candidate(self) -> None:
+        vetoed, mergeable = self._pr(40), self._pr(41)
+        vetoed["reviewDecision"] = "CHANGES_REQUESTED"
+        self._evidence(mergeable)
+
+        self._execute(
+            [vetoed, mergeable],
+            {mergeable["number"]: [{"name": "unit", "bucket": "pass"}]},
+        )
+
+        self.assertEqual([row["pr"] for row in self._events("merged")], [mergeable["number"]])
+
+    def test_latest_pending_checks_do_not_stop_a_later_candidate(self) -> None:
+        pending, mergeable = self._pr(42), self._pr(43)
+        for candidate in (pending, mergeable):
+            self._evidence(candidate)
+        passed = [{"name": "unit", "bucket": "pass"}]
+
+        self._execute(
+            [pending, mergeable],
+            {
+                pending["number"]: [passed, [*passed, {"name": "queue", "bucket": "pending"}]],
+                mergeable["number"]: passed,
+            },
+        )
+
+        self.assertEqual([row["pr"] for row in self._events("merged")], [mergeable["number"]])
 
 
 class TicketCapacityWitnessTest(unittest.TestCase):

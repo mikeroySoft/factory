@@ -451,6 +451,9 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                 else:
                     dispatch.escalate(n, reason, None, code="refresh_head")
                 return
+            if (reads := gh_reads.current()) is not None:
+                with reads.lock:
+                    reads.writes[n] = reads.writes.get(n, 0) + 1
             if dispatch.push_agent(wt, n, lease, check=False) is None:
                 reason = (
                     f"FIX could not push the worker's own commits: origin/agent/{n} moved since {lease}; "
@@ -472,6 +475,10 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                 ["issue", "view", str(n), "--repo", dispatch.REPO, "--json", "comments"]
             )
             comments = fresh.get("comments")
+        # Paid/local work is an application side effect even before any gh write.
+        if (reads := gh_reads.current()) is not None:
+            with reads.lock:
+                reads.writes[n] = reads.writes.get(n, 0) + 1
         ok, report, logfile, gate_head = dispatch.worker_round(
             n, wt, {data["worker"]} | {label["name"] for label in issue.get("labels", [])},
             issue["title"], extra, max(attempts, default=0) + 1,
