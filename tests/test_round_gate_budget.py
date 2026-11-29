@@ -50,6 +50,39 @@ class RoundGateBudgetTest(unittest.TestCase):
         self.assertEqual(row["gate_reserve_source"], "last_gate")
         self.assertFalse(row["admitted"])
 
+    def test_refused_round_records_nonlocal_zero_usage_despite_stale_log(self):
+        model = "openai-codex/gpt-6.1-sol"
+        self.write_config(worker=[sys.executable, str(self.worker), "--model", model])
+        with chdir(self.repo), mock.patch.dict(os.environ, self.env):
+            wt = self.configure_round()
+            logfile = dispatch.LOGS / "7-attempt-4.log"
+            logfile.write_text('{"prompt_tokens": 123, "completion_tokens": 456, "cost": 9}\n')
+            with mock.patch.object(dispatch, "run_worker") as worker, \
+                    mock.patch.object(dispatch, "run_gate") as gate, \
+                    mock.patch.object(dispatch, "worker_usage") as usage_reader:
+                ok, report, returned_log, head = dispatch.worker_round(
+                    7, wt, set(), "fix", "bounce", 4, 0,
+                )
+            self.assertFalse(ok)
+            self.assertIn("budget exceeded before work", report)
+            self.assertEqual(returned_log, logfile)
+            worker.assert_not_called()
+            gate.assert_not_called()
+            usage_reader.assert_not_called()
+        rows = lifecycle.read_events(self.events)
+        attempt, = [r for r in rows if r.get("event") == "attempt"]
+        usage, = [r for r in rows if r.get("event") == "llm-usage"]
+        self.assertEqual((attempt["gate"], attempt["timeout"], attempt["head"]),
+                         (None, "budget_min", head))
+        self.assertEqual((usage["ticket"], usage["stage"], usage["attempt"]),
+                         (7, "worker", 4))
+        self.assertEqual((usage["worker"], usage["worker_model"]), ("default", model))
+        self.assertIs(usage["local"], False)
+        self.assertEqual(
+            {field: usage[field] for field in config.USAGE_FIELDS},
+            {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost": 0},
+        )
+
     def test_bounce_stops_work_at_reserve_and_runs_full_gate(self):
         clock = [0]
         with chdir(self.repo), mock.patch.dict(os.environ, self.env):
