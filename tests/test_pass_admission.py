@@ -49,6 +49,8 @@ class PassAdmissionTest(unittest.TestCase):
             self.loaded = True
         elif action == "enable":
             self.disabled = False
+        elif action == "disable":
+            self.disabled = True
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def install(self, *args):
@@ -57,7 +59,7 @@ class PassAdmissionTest(unittest.TestCase):
                 patch.object(onboard.platform_identity, "darwin", return_value=True), \
                 patch.object(onboard, "launchd_dir", return_value=self.agents, create=True), \
                 patch.object(onboard, "sh", side_effect=self.command), \
-                patch.object(onboard.shutil, "which", side_effect=lambda name: f"/bin/{name}"), \
+                patch.object(onboard.shutil, "which", side_effect=lambda name: None if name == "systemctl" else f"/bin/{name}"), \
                 contextlib.redirect_stdout(output):
             self.assertEqual(onboard.install(list(args)), 0)
         return output.getvalue()
@@ -117,8 +119,8 @@ class PassAdmissionTest(unittest.TestCase):
                 self.assertEqual((self.loaded, self.disabled), (loaded, disabled))
                 self.assertEqual(plistlib.loads(self.plist.read_bytes())["StartInterval"], 600)
                 actions = [call[1] for call in self.calls]
-                self.assertNotIn("enable", actions)
-                self.assertNotIn("disable", actions)
+                self.assertEqual(actions.count("enable"), int(loaded and disabled))
+                self.assertEqual(actions.count("disable"), int(loaded and disabled))
                 self.assertEqual(actions.count("bootstrap"), int(loaded))
                 self.assertEqual(actions.count("bootout"), int(loaded))
 
@@ -135,6 +137,7 @@ class PassAdmissionTest(unittest.TestCase):
         self.cfg.workers = {}
         output = io.StringIO()
 
+        original_glob = Path.glob
         def command(argv, **kwargs):
             stdout = ""
             if argv[:3] == ["gh", "repo", "view"]:
@@ -146,6 +149,7 @@ class PassAdmissionTest(unittest.TestCase):
         with patch.object(onboard.config, "load", return_value=self.cfg), \
                 patch.object(onboard.config, "host_config", return_value={}), \
                 patch.object(onboard.config, "engine_drift", return_value=None), \
+                patch.object(Path, "glob", autospec=True, side_effect=lambda path, pattern: original_glob(path, pattern) if path in (self.units, self.agents) else iter(())), \
                 patch("factory.claims.repository_host_problem", return_value=None), \
                 patch.object(onboard, "ssh_signing_key_status", return_value=None), \
                 patch.object(onboard.platform_identity, "darwin", return_value=darwin), \
@@ -188,6 +192,47 @@ class PassAdmissionTest(unittest.TestCase):
         self.assertNotIn(dashboard.name, row["detail"])
         legacy.write_bytes(plistlib.dumps({**good, "Label": "com.example.factory-other"}))
         self.assertEqual(self.doctor_row(True)["status"], "PASS")
+
+    def test_doctor_rejects_launchd_comments_and_late_or_unguarded_checks(self):
+        self.rendered()
+        for script in (
+            "# python -m factory drain-check || exit 0\npython -m factory dispatch",
+            "python -m factory dispatch; python -m factory drain-check || exit 0",
+            "python -m factory drain-check; python -m factory dispatch",
+            "echo drain-check; python -m factory dispatch",
+            "true || python -m factory drain-check || exit 0; python -m factory dispatch",
+            "echo -m factory drain-check || exit 0; python -m factory dispatch",
+            "/some/path/factory-pass-guard.sh widgets",
+        ):
+            with self.subTest(script=script):
+                self.plist.write_bytes(plistlib.dumps({"Label": self.label, "ProgramArguments": ["/bin/sh", "-c", script]}))
+                self.assertEqual(self.doctor_row(True)["status"], "FAIL")
+
+    def test_doctor_rejects_ignored_systemd_admission(self):
+        good = onboard.units(self.cfg, "10min", "127.0.0.1")[f"{self.cfg.unit}.service"]
+        for replacement in ("#ExecCondition=", "ExecCondition=-"):
+            with self.subTest(replacement=replacement):
+                (self.units / f"{self.cfg.unit}.service").write_text(good.replace("ExecCondition=", replacement))
+                self.assertEqual(self.doctor_row(False)["status"], "FAIL")
+
+    def test_launchd_optional_jobs_keep_admission_and_dispatch_credentials_on_pass_only(self):
+        self.cfg.triage_service = "model.service"
+        self.cfg.eval_schedule = True
+        self.cfg.install["env"] = {"COMMON": "value with spaces"}
+        self.cfg.install["dispatch_env"] = {"GH_TOKEN": "dispatcher"}
+        output = self.install("--print", "--dashboard")
+        jobs = {job["Label"]: job for job in (plistlib.loads(body.encode()) for body in re.findall(r"<\?xml.*?</plist>", output, re.DOTALL))}
+        self.assertEqual(len(jobs), 4)
+        for label, job in jobs.items():
+            self.assertEqual(job["EnvironmentVariables"]["COMMON"], "value with spaces")
+            if label == self.label:
+                self.assertEqual(job["EnvironmentVariables"]["GH_TOKEN"], "dispatcher")
+                self.assertEqual(job["ProgramArguments"][-1].count("drain-check"), 1)
+            else:
+                self.assertNotIn("GH_TOKEN", job["EnvironmentVariables"])
+                self.assertNotIn("drain-check", " ".join(job["ProgramArguments"]))
+        self.assertEqual(jobs[f"{self.label}-triage-probe"]["StartInterval"], 120)
+        self.assertEqual(jobs[f"{self.label}-eval"]["StartInterval"], 604800)
 
 
 if __name__ == "__main__":
