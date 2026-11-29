@@ -147,6 +147,7 @@ class DoctorIdentityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cfg = make_cfg(Path(d), **install)
             with mock.patch.object(onboard.config, "load", return_value=cfg), \
+                    mock.patch.object(Path, "home", return_value=Path(d)), \
                     mock.patch.object(onboard.config, "host_config", return_value={}), \
                     mock.patch("factory.claims.repository_host_problem", return_value=None), \
                     mock.patch.object(onboard, "sh", side_effect=command), \

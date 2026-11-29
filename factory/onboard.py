@@ -862,7 +862,7 @@ def scheduled_pass_admission() -> tuple[bool, str]:
             try:
                 job = plistlib.loads(path.read_bytes())
                 if not isinstance(job, dict):
-                    raise ValueError("expected plist dictionary")
+                    raise TypeError("expected plist dictionary")
                 arguments = job.get("ProgramArguments", [])
                 if not isinstance(arguments, list) or not all(isinstance(arg, str) for arg in arguments):
                     raise ValueError("invalid ProgramArguments")

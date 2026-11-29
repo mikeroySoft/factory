@@ -103,7 +103,7 @@ class PassAdmissionTest(unittest.TestCase):
                     env["SKIP"] = "1"
                 else:
                     env.pop("SKIP", None)
-                proc = subprocess.run(job["ProgramArguments"], cwd=job["WorkingDirectory"], env=env, capture_output=True, text=True)
+                proc = subprocess.run(job["ProgramArguments"], cwd=job["WorkingDirectory"], env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(proc.returncode, 0 if skip else dispatch_exit, proc.stderr)
                 self.assertEqual(marker.read_text().splitlines(), expected)
                 if skip:

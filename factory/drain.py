@@ -32,7 +32,7 @@ def _paused(state: Path) -> bool:
             try:
                 data = json.loads(flag.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
-                    raise ValueError("expected JSON object")
+                    raise TypeError("expected JSON object")
                 owner, reason = data["owner"], data["reason"]
                 if not all(isinstance(value, str) and value.strip() for value in (owner, reason)):
                     raise ValueError("owner and reason must be nonempty strings")
