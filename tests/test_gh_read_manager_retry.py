@@ -365,6 +365,41 @@ class EscalationManagerFixReadRetryTest(unittest.TestCase):
         )
         self.assertFalse(any(row.get("event") == "manage-deferred" for row in rows))
 
+    def test_failed_read_after_local_fix_inspection_retries(self) -> None:
+        self.issue["labels"].append({"name": "bug"})
+        comment_reads = 0
+        self.worker_results = [
+            (False, "gate failed", self.cfg.factory / "worker.log", self.LOCAL),
+        ]
+
+        def query(args):
+            nonlocal comment_reads
+            if args[:2] == ["issue", "list"]:
+                return [self.issue]
+            if args[:3] == ["pr", "view", f"agent/{self.TICKET}"]:
+                return self.pr
+            if args[:3] == ["issue", "view", str(self.TICKET)]:
+                comment_reads += 1
+                if comment_reads == 1:
+                    return FrontierManagerReadRetryTest.failed_read(args)
+                return {"comments": []}
+            raise AssertionError(args)
+
+        self.run_passes(query)
+
+        rows = self.rows()
+        self.assertEqual(self.manager_commands, ["manager", "manager"])
+        self.assertEqual(self.worker_tickets, [self.TICKET])
+        self.assertEqual(self.pushes, [])
+        self.assertEqual(
+            [
+                row["event"]
+                for row in rows
+                if row.get("event") in {"manage", "manage-deferred"}
+            ],
+            ["manage", "manage-deferred", "manage"],
+        )
+
     def test_failed_read_before_fix_effects_retries(self) -> None:
         pr_views = 0
         self.worker_results = [

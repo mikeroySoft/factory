@@ -344,6 +344,31 @@ class WatchCallerWitnessTest(unittest.TestCase):
                              ["gh_read_failed"])
             self.assertEqual([row["issue"] for row in rows if row["event"] == "watch"], [8])
 
+    def test_rate_limited_attribution_does_not_advance_band_observations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(dispatch.__dict__):
+            cfg = config.Config(root=Path(directory), repo="acme/widgets")
+            cfg.watch_bands = [mock.Mock(metric="revert_rate_by_tier")]
+            cfg.factory.mkdir()
+            dispatch.configure(cfg)
+            signal = {**self.signal(), "tier": "log"}
+            command = ["gh", "pr", "list", "--state", "merged"]
+            probe = subprocess.CompletedProcess([], 0, json.dumps({"resources": {
+                name: {"remaining": 0, "reset": 4102444800}
+                for name in ("core", "graphql")
+            }}), "")
+            with mock.patch.object(watch.stats, "escapes", side_effect=lambda: gh_reads.run(
+                    command, lambda: subprocess.CompletedProcess(
+                        command, 1, "", "API rate limit exceeded",
+                    ))), \
+                    mock.patch("factory.gh_reads.subprocess.run", return_value=probe), \
+                    mock.patch.object(watch, "signals", return_value=[signal]):
+                filed = watch.run_pass(cfg)
+            self.assertEqual(filed, [])
+            rows = lifecycle.read_events(dispatch.EVENTS)
+            self.assertEqual([row for row in rows if row["event"] == "watch-band"], [])
+            self.assertEqual([row["code"] for row in rows if row["event"] == "gh-read-skipped"],
+                             ["rate_limited"])
+
     def test_old_repository_filing_does_not_block_later_signals(self) -> None:
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(dispatch.__dict__):
             cfg = config.Config(root=Path(directory), repo="acme/widgets")

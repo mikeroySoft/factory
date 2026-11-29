@@ -4485,7 +4485,7 @@ def observe_owner_requeue(n: int, issue: dict) -> None:
     """
     labels = {label["name"] for label in issue.get("labels", [])}
     # A read right after this pass's own escalation relabel may still show the old labels.
-    if LABEL_AGENT not in labels or LABEL_HUMAN in labels or n in _ESCALATED:
+    if LABEL_AGENT not in labels or LABEL_HUMAN in labels or n in _ESCALATED or _pending_escalation(n):
         return
     opened = generation.owner_requeue(lifecycle.read_events(EVENTS), n)
     if opened is None:

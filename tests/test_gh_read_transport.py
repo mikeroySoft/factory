@@ -334,6 +334,22 @@ class GitHubReadTransportTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), [{"number": 7}])
         self.assertEqual((state.reads, state.failed_reads), (1, 0))
 
+    def test_selected_mutation_after_query_defaults_remains_a_write(self) -> None:
+        document = (
+            "query Preview($first: Int! = 1) { viewer { starredRepositories(first: $first) { totalCount } } } "
+            "mutation AddStar($id: ID!) { addStar(input: {starrableId: $id}) { starrable { id } } }"
+        )
+        command = ["gh", "api", "graphql", "-f", f"query={document}",
+                   "-f", "operationName=AddStar", "-F", "id=R_123"]
+        with mock.patch("factory.gh_reads.subprocess.run") as probe, \
+                self.assertRaises(subprocess.CalledProcessError), \
+                gh_reads.scope(self.journal, "mutation") as state:
+            gh_reads.run(command, mock.Mock(side_effect=subprocess.CalledProcessError(
+                1, command, stderr="permission denied",
+            )))
+        self.assertEqual((state.reads, state.failed_reads), (0, 0))
+        probe.assert_not_called()
+
     def test_pass_stop_receipt_excludes_private_query_arguments(self) -> None:
         query = '-fquery=query { repository(owner:"private-owner",name:"private-repo") { id } }'
         with mock.patch("factory.gh_reads.subprocess.run", return_value=self.budget()), \
