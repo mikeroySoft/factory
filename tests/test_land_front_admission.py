@@ -21,7 +21,7 @@ class RefreshFrontAdmissionTest(unittest.TestCase):
         return subprocess.CompletedProcess(cmd, 0, stdout, "")
 
     def test_only_exact_refresh_start_for_equal_pr_and_tip_blocks(self):
-        pr = int("1000")
+        pr = int("10000")
         tip = bytearray(b"tip-b").decode()
         distractors = [
             {"event": "refreshed", "ticket": 7, "pr": pr, "main_head": tip},
@@ -54,8 +54,8 @@ class RefreshFrontAdmissionTest(unittest.TestCase):
             self.assertEqual(len(starts), 5)
 
     def test_equal_noninterned_pr_and_tip_block_a_second_refresh(self):
-        recorded_pr = int("1000")
-        requested_pr = int("1000")
+        recorded_pr = int("10000")
+        requested_pr = int("10000")
         recorded_tip = bytearray(b"immutable-main-tip").decode()
         fetched_tip = bytearray(b"immutable-main-tip").decode()
         self.assertIsNot(recorded_pr, requested_pr)
@@ -121,8 +121,8 @@ class RefreshCountReportTest(unittest.TestCase):
 
 class CandidateAdmissionTest(unittest.TestCase):
     def test_interrupted_admission_matches_dynamically_equal_large_pr(self):
-        recorded_pr = int("1000")
-        listed_pr = int("1000")
+        recorded_pr = int("10000")
+        listed_pr = int("10000")
         self.assertIsNot(recorded_pr, listed_pr)
         with tempfile.TemporaryDirectory() as directory:
             dispatch.configure(config.Config(root=Path(directory), repo="acme/widgets"))
