@@ -1,11 +1,12 @@
 """#888: explicit requeue pins, without changing escalation cleanup."""
 import copy
+import json
 import subprocess
 import unittest
 from datetime import UTC, datetime
 from unittest import mock
 
-from factory import decisions, lifecycle, manage
+from factory import config, decisions, lifecycle, manage
 from tests.test_actions import ActionPathsTest as ActionHarness
 from tests.test_host_claim_transitions import TimelineGitHub
 from tests.test_host_claims import HostClaimRaceTest as ClaimHarness
@@ -135,6 +136,29 @@ class HostRequeueActionTest(unittest.TestCase):
         second = self.via_dashboard("requeue_agent", {"number": 7})
         self.assertEqual(self.apply_dashboard(second)["status"], "success")
         self.assertIn({"name": "host:tank"}, self.issue["labels"])
+
+    def test_explicit_host_overrides_escalation_history(self):
+        history = [
+            {"event": "labeled", "label": {"name": config.LABEL_HUMAN}},
+            {"event": "unlabeled", "label": {"name": "host:ultron"}},
+        ]
+
+        def transport(argv, **kwargs):
+            if argv[:2] == ["gh", "api"] and any(arg.endswith("/events") for arg in argv):
+                page = next(int(arg[5:]) for arg in argv if arg.startswith("page="))
+                return subprocess.CompletedProcess(argv, 0, json.dumps(history if page == 1 else []), "")
+            return self.transport(argv, **kwargs)
+
+        for intent in ("resume", "fresh"):
+            with self.subTest(intent=intent), mock.patch.object(decisions, "_run", side_effect=transport):
+                self.issue["labels"] = [{"name": config.LABEL_HUMAN}]
+                preview = self.via_mcp("requeue_agent", {"number": 7, "host": "tank", "intent": intent})
+                self.assertNotIn("error", preview, preview)
+                self.assertEqual(self.apply_mcp(preview)["status"], "success")
+                self.assertEqual(
+                    {row["name"] for row in self.issue["labels"]},
+                    {config.LABEL_AGENT, "host:tank"},
+                )
 
     def test_failed_pin_is_uncertain_not_journaled_or_retried(self):
         preview = self.via_dashboard("requeue_agent", {"number": 7, "host": "tank"})
