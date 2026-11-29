@@ -167,11 +167,37 @@ class CandidateAdmissionTest(unittest.TestCase):
                 [(1, "not_eligible", "refresh_pending")],
             )
 
+    def test_pending_admission_does_not_admit_an_unapproved_replacement_pr(self):
+        for pending_pr in (999, 1001):
+            with self.subTest(pending_pr=pending_pr), tempfile.TemporaryDirectory() as directory:
+                dispatch.configure(config.Config(root=Path(directory), repo="acme/widgets"))
+                lifecycle.append(dispatch.EVENTS, {
+                    "event": "refresh-start", "ticket": 1, "pr": pending_pr, "main_head": "tip",
+                })
+                listing = [{
+                    "number": 1000, "headRefName": "agent/1", "headRefOid": "head",
+                    "baseRefName": "main", "isDraft": False, "labels": [], "reviewDecision": "",
+                }]
+                report = {"front_pr": None, "deferred_prs": []}
+                with (
+                    mock.patch.object(dispatch, "gh_json", return_value=listing),
+                    mock.patch.object(dispatch, "initiative_kind", return_value=None),
+                    mock.patch.object(dispatch, "pr_checks") as checks,
+                    mock.patch.object(dispatch, "run") as run,
+                    mock.patch("factory.learn.promote_pass"),
+                ):
+                    dispatch._merge_front(False, report)
+                self.assertIsNone(report["front_pr"])
+                checks.assert_not_called()
+                run.assert_not_called()
+
     def test_deferred_ci_reason_preserves_approval(self):
         cases = [
-            ([{"name": "ci", "bucket": "pass"}], "front_of_line"),
+            ([{"name": "ci", "bucket": bytearray(b"pass").decode()}], "front_of_line"),
             ([], "no_passing_ci"),
             ([{"name": "ci", "bucket": "pending"}], "ci_pending"),
+            ([{"name": "ci", "bucket": "fail"}], "no_passing_ci"),
+            ([{"name": "ci", "bucket": "skipping"}], "no_passing_ci"),
         ]
         for deferred_checks, expected_reason in cases:
             with self.subTest(reason=expected_reason), tempfile.TemporaryDirectory() as directory:
@@ -237,7 +263,9 @@ class SecondComparisonAdmissionTest(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
-    def exercise_refresh_result(self, refresh_result: bool, expected_outcome: str) -> None:
+    def exercise_refresh_result(
+        self, refresh_result: bool, expected_outcome: str, *, final_comparison: bool = True,
+    ) -> None:
         comparisons = 0
         moved_tip = None
 
@@ -245,9 +273,9 @@ class SecondComparisonAdmissionTest(unittest.TestCase):
             nonlocal comparisons, moved_tip
             if args[0] == "api" and "/compare/" in args[1]:
                 comparisons += 1
-                if comparisons == 1:
+                if comparisons == 1 and final_comparison:
                     return {"behind_by": 0}
-                if comparisons == 2:
+                if comparisons == (2 if final_comparison else 1):
                     moved_tip = self.fixture.move_main()
                     return {"behind_by": 1}
             return self.fixture.query(args)
@@ -260,7 +288,7 @@ class SecondComparisonAdmissionTest(unittest.TestCase):
         ):
             dispatch.merge_pass_locked(False)
 
-        self.assertEqual(comparisons, 2)
+        self.assertEqual(comparisons, 2 if final_comparison else 1)
         refresh.assert_called_once_with(1, 101, False, main_head=moved_tip)
         starts = self.fixture.rows("refresh-start")
         self.assertEqual(len(starts), 1)
@@ -280,3 +308,18 @@ class SecondComparisonAdmissionTest(unittest.TestCase):
 
     def test_main_move_at_final_comparison_records_unsuccessful_refresh(self):
         self.exercise_refresh_result(False, "completed")
+
+    def test_initial_stale_comparison_records_successful_refresh(self):
+        self.exercise_refresh_result(True, "refreshed", final_comparison=False)
+
+    def test_initial_stale_comparison_records_unsuccessful_refresh(self):
+        self.exercise_refresh_result(False, "completed", final_comparison=False)
+
+    def test_initiative_exclusion_does_not_hide_the_next_eligible_pr(self):
+        self.fixture.pending.add(2)
+        with mock.patch.object(dispatch, "initiative_kind", side_effect=lambda n: n == 1):
+            self.fixture.land()
+        self.assertEqual(self.fixture.rows("land-pass")[-1]["front_pr"], 102)
+        self.assertEqual(self.fixture.rows("land-pass")[-1]["deferred_prs"], [103])
+        self.fixture.assert_untouched(1, 2, 3)
+        self.fixture.gate.assert_not_called()
