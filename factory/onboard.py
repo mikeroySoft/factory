@@ -557,7 +557,7 @@ def doctor(argv: list[str]) -> int:
     if cfg.triage_host is not None:
         report(True, "triage_host", cfg.triage_host, info=True)
     if cfg.land_host is not None:
-        report(True, "land_host", cfg.land_host, info=True)
+        report(True, "land_host", f"{cfg.land_host} (deprecated, ignored; claim owner lands)", info=True)
     if cfg.release_host is not None:
         report(True, "release_host", cfg.release_host, info=True)
     if cfg.host_name is not None or any(

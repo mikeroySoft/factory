@@ -1724,14 +1724,11 @@ Unset `triage_host` keeps triage enabled everywhere. `claim_ttl` defaults to
 `"2h"` and accepts positive `s`, `m`, `h`, or `d` durations, including `"1h30m"`.
 `factory doctor` reports the effective host settings.
 
-Set the same `land_host = "tank"` on both Tank and Ultron before enabling
-Ultron's Factory timer. Only the matching `host_name` runs landing: upstream
-sync, merge and behind-main refresh. Other hosts skip before any landing git/gh
-calls or journal writes, including dry runs. Unset `land_host` keeps landing
-enabled everywhere. Like `triage_host`, it is host-only and uses the same host
-name syntax and per-repository override.
+Landing runs on every host. `land_host` is deprecated and ignored; existing
+host configurations still load, and doctor reports the ignored value. The
+host holding a ticket's live elected claim lands or refreshes its approved PR.
 
-`release_host` works the same way: set the same `release_host = "tank"` on every
+For releases, set the same `release_host = "tank"` on every
 host and only the matching `host_name` runs the release step; other hosts log
 `release: skipped, release host is <name>` before any git or `gh` call. Unset
 `release_host` keeps releasing enabled everywhere.
@@ -1746,10 +1743,12 @@ without a manager, and act only on this host's own `escalate` rows. A PR claimed
 only by the other host has no local `claimed` or `escalate` row, so those passes
 leave it alone.
 
-Independently, the ticket merge stage skips PRs whose elected claim belongs to
-another host, even after that claim expires. It neither refreshes those branches
-nor consumes local approval evidence, removes `factory-approved`, or escalates
-them. PRs without a claim retain ordinary eligibility checks.
+The ticket merge stage skips PRs with a live elected claim belonging to another
+host, without git or label mutations. Expired claims no longer reserve landing;
+the pass still requires local SHA-bound approval evidence and all ordinary
+eligibility checks. Without that evidence it leaves the foreign approval alone.
+Lessons promotion runs only on `triage_host` when configured, where its review
+evidence lives.
 
 Before any GitHub mutation, dispatch reads `gh api rate_limit` and requires at
 least **100 remaining** in both GraphQL and REST (`core`). Below either floor,

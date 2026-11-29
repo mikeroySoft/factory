@@ -4814,9 +4814,6 @@ def land_pass(dry_run: bool) -> None:
     merge queue: landing one PR makes the others stale, and the refresh path
     re-earns gate and fresh review evidence before they land.
     """
-    if cfg.host_name is not None and cfg.land_host is not None and cfg.host_name != cfg.land_host:
-        log(f"land: skipped, land host is {cfg.land_host}")
-        return
     # Serialize against concurrent dispatcher runs (timer + manual): two merge
     # stages rebasing the same worktree would corrupt it. Skip, don't wait —
     # the next timer pass retries.
@@ -4862,10 +4859,11 @@ def merge_pass_locked(dry_run: bool) -> None:
     )
     from factory.learn import promote_pass
 
-    try:
-        promote_pass(prs, dry_run)
-    except Exception as exc:  # noqa: BLE001 - a lessons merge failure never blocks ticket merges
-        log(f"promotion: failed ({type(exc).__name__}: {exc})")
+    if cfg.host_name is None or cfg.triage_host is None or cfg.host_name == cfg.triage_host:
+        try:
+            promote_pass(prs, dry_run)
+        except Exception as exc:  # noqa: BLE001 - a lessons merge failure never blocks ticket merges
+            log(f"promotion: failed ({type(exc).__name__}: {exc})")
     candidates = []
     for pr in prs:
         m = re.fullmatch(r"agent/(\d+)", pr["headRefName"])
@@ -4882,10 +4880,21 @@ def merge_pass_locked(dry_run: bool) -> None:
         candidates.append((pr["number"], int(m.group(1)), pr.get("headRefOid")))
     for pr_num, n, listed_head in sorted(candidates):
         if cfg.host_name is not None:
-            elected = elected_host_claim(host_claims(n))
+            claims = host_claims(n)
+            elected = elected_host_claim(claims)
             if elected is not None and elected["host"] != cfg.host_name:
-                log(f"PR #{pr_num}: skipped, elected claim belongs to host {elected['host']}")
-                continue
+                if live_host_claims(claims):
+                    log(f"PR #{pr_num}: skipped, elected claim belongs to host {elected['host']}")
+                    continue
+                # Expiry releases landing ownership, not SHA-bound evidence requirements.
+                # Without local evidence, leave the other host's approval untouched.
+                if not any(
+                    row.get("event") == "approved" and row.get("ticket") == n
+                    and row.get("pr") == pr_num and row.get("head") == listed_head
+                    for row in lifecycle.read_events(EVENTS)
+                ):
+                    log(f"PR #{pr_num}: skipped, missing local approval evidence for expired claim")
+                    continue
         with nullcontext() if dry_run else lifecycle.scope(
             EVENTS, "merge-eligibility", ticket=n, lock=FACTORY / "locks" / "merge.lock"
         ) as execution:
