@@ -1,4 +1,4 @@
-"""Release channel admission and the .13 public-line freeze."""
+"""Release channel admission and odd highest-tag public waits."""
 from __future__ import annotations
 
 import subprocess
@@ -18,7 +18,7 @@ class ReleaseChannelsTest(ReleaseTest):
         self.events()
 
     def test_public_versions(self):
-        for patch, expected in ((12, "v0.4.14"), (13, "public release paused"), (15, "v0.4.16")):
+        for patch, expected in ((12, "v0.4.14"), (13, "experimental (odd); public release waits"), (15, "experimental (odd); public release waits"), (16, "v0.4.18")):
             with self.subTest(patch=patch):
                 self.new_repo()
                 self.prepare(patch)
@@ -66,9 +66,9 @@ class ReleaseChannelsTest(ReleaseTest):
         with mock.patch.object(release, "_pulls", side_effect=lambda cfg, branch: [{"number": 8}] if branch == "release/v0.4.14" else []), \
              mock.patch.object(release, "_merge_pull") as merged:
             reason = release.run(self.cfg)
-        self.assertIn("public release paused", reason)
+        self.assertIn("experimental (odd); public release waits", reason)
         merged.assert_not_called()
-        self.assertTrue(any("public release paused" in row.get("reason", "") for row in lifecycle.read_events(self.cfg.factory / "events.jsonl")))
+        self.assertTrue(any("experimental (odd); public release waits" in row.get("reason", "") for row in lifecycle.read_events(self.cfg.factory / "events.jsonl")))
 
     def test_experimental_landed_version_is_tagged(self):
         self.prepare()
@@ -145,7 +145,7 @@ class ReleaseChannelsTest(ReleaseTest):
         self.git(self.repo, "tag", "-a", "v0.4.15", "HEAD~1", "-m", "experimental")
         self.git(self.repo, "push", "-q", "origin", "v0.4.15")
         with mock.patch.object(release, "_pulls", return_value=[]), mock.patch.object(release, "ci_passes", return_value=True):
-            self.assertIn("v0.4.16", release.run(self.cfg, dry_run=True))
+            self.assertIn("experimental (odd); public release waits", release.run(self.cfg, dry_run=True))
 
 
 # Do not collect the imported fixture class a second time.
