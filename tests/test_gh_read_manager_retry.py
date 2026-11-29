@@ -97,6 +97,267 @@ class FrontierManagerReadRetryTest(unittest.TestCase):
         self.assertFalse(any(row.get("event") == "approved" for row in rows))
 
 
+
+    def test_equal_runtime_decoded_head_reuses_the_existing_decision(self) -> None:
+        self.cfg.manager_review = "all"
+        self.quiet_provider()
+        current_head = json.loads(f'"{H}"')
+        recorded_head = json.loads(f'"{H}"')
+        self.assertIsNot(current_head, recorded_head)
+        self.pr = test_frontier.pr_row(head=current_head)
+        self.approved_head(current_head)
+        dispatch.record(
+            "manage",
+            ticket=79,
+            pr=80,
+            head=recorded_head,
+            decision="APPROVE",
+            round=1,
+        )
+
+        manage.frontier_pass()
+
+        self.assertEqual(
+            [(row["head"], row["decision"]) for row in self.events() if row.get("event") == "manage"],
+            [(recorded_head, "APPROVE")],
+        )
+        self.assertEqual(self.mutations, [])
+
+    def test_same_head_characters_in_a_different_order_do_not_match(self) -> None:
+        self.cfg.manager_review = "all"
+        self.cfg.manager_rounds = 2
+        self.quiet_provider()
+        current_head = json.loads('"0123456789abcdef0123456789abcdef01234567"')
+        prior_head = current_head[::-1]
+        self.pr = test_frontier.pr_row(head=current_head)
+        self.approved_head(current_head)
+        dispatch.record(
+            "manage",
+            ticket=79,
+            pr=80,
+            head=prior_head,
+            decision="APPROVE",
+            round=1,
+        )
+        self.manager_output = "DECISION: APPROVE\nSafe to proceed"
+
+        manage.frontier_pass()
+
+        self.assertEqual(
+            [(row["head"], row["decision"]) for row in self.events() if row.get("event") == "manage"],
+            [(prior_head, "APPROVE"), (current_head, "APPROVE")],
+        )
+        self.assertTrue(
+            any("--add-label" in command and "factory-approved" in command for command in self.mutations)
+        )
+
+    def test_runtime_decoded_approve_takes_the_approval_path(self) -> None:
+        self.prepare("APPROVE")
+        decision = json.loads('"APPROVE"')
+        self.assertIsNot(decision, "APPROVE")
+
+        with mock.patch.object(
+            manage,
+            "parse",
+            return_value=(decision, "Safe to proceed", None),
+        ):
+            manage.frontier_pass()
+
+        self.assertTrue(
+            any("--add-label" in command and "factory-approved" in command for command in self.mutations)
+        )
+
+
+class EscalationManagerFixReadRetryTest(unittest.TestCase):
+    TICKET = 7
+    LEASE = "remote-head"
+    LOCAL = "local-head"
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.cfg = config.Config(
+            self.root,
+            "acme/widgets",
+            manager=["manager"],
+            manager_rounds=1,
+            workers={"worker": ["worker"]},
+        )
+        self.cfg.factory.mkdir()
+        dispatch.configure(self.cfg)
+        dispatch.LOGS.mkdir()
+        (self.cfg.factory / f"wt-{self.TICKET}").mkdir()
+        self.packet = self.cfg.factory / "packet.md"
+        self.packet.write_text("Gate failed.")
+        self.issue = {
+            "number": self.TICKET,
+            "title": "Ticket",
+            "body": "",
+            "labels": [{"name": config.LABEL_HUMAN}],
+        }
+        dispatch.record(
+            "escalate",
+            ticket=self.TICKET,
+            round=1,
+            packet=str(self.packet),
+            reason="gate failed",
+            at="2026-11-28T00:00:00Z",
+        )
+        self.manager_commands: list[str] = []
+        self.worker_tickets: list[int] = []
+        self.pushes: list[int] = []
+        self.worker_results: list[tuple[bool, str, Path, str]] = []
+
+    @property
+    def pr(self) -> dict:
+        return {
+            "state": "OPEN",
+            "headRefName": f"agent/{self.TICKET}",
+            "headRefOid": self.LEASE,
+            "baseRefName": self.cfg.main,
+            "reviewDecision": None,
+        }
+
+    def command(self, command, *args, **kwargs):
+        if command[0] == "manager":
+            self.manager_commands.append(command[0])
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                'DECISION: FIX\n{"worker":"worker","guidance":"repair the gate"}',
+                "",
+            )
+        if command[:3] == ["git", "branch", "--show-current"]:
+            return subprocess.CompletedProcess(command, 0, f"agent/{self.TICKET}\n", "")
+        if command[:3] == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(command, 0, self.LOCAL + "\n", "")
+        if command[:3] == ["git", "merge-base", "--is-ancestor"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError(command)
+
+    def worker_round(self, ticket, *args, **kwargs):
+        self.worker_tickets.append(ticket)
+        dispatch.record("llm-usage", ticket=ticket, stage="worker", cost=0.25)
+        return self.worker_results.pop(0)
+
+    def push_agent(self, worktree, ticket, lease, check=True):
+        self.pushes.append(ticket)
+        return self.LOCAL
+
+    def run_passes(self, query) -> None:
+        with mock.patch.object(dispatch, "_run", side_effect=self.command), \
+                mock.patch.object(dispatch, "gh_json", side_effect=query), \
+                mock.patch.object(dispatch, "initiative_kind", return_value=False), \
+                mock.patch.object(dispatch, "worker_round", side_effect=self.worker_round), \
+                mock.patch.object(dispatch, "push_agent", side_effect=self.push_agent), \
+                mock.patch.object(manage, "human_activity", return_value=False), \
+                mock.patch.object(manage, "selectable_workers", return_value={"worker": []}), \
+                mock.patch(
+                    "factory.gh_reads.subprocess.run",
+                    return_value=FrontierManagerReadRetryTest.probe_result(),
+                ):
+            manage.escalation_pass()
+            manage.escalation_pass()
+
+    def rows(self) -> list[dict]:
+        return lifecycle.read_events(dispatch.EVENTS)
+
+    def test_paid_worker_then_failed_read_is_not_replayed(self) -> None:
+        pr_views = 0
+        self.worker_results = [
+            (True, "gate passed", self.cfg.factory / "worker.log", self.LOCAL),
+            (False, "gate failed", self.cfg.factory / "worker.log", self.LOCAL),
+        ]
+
+        def query(args):
+            nonlocal pr_views
+            if args[:2] == ["issue", "list"]:
+                return [self.issue]
+            if args[:3] == ["pr", "view", f"agent/{self.TICKET}"]:
+                pr_views += 1
+                if pr_views == 2:
+                    return FrontierManagerReadRetryTest.failed_read(args)
+                return self.pr
+            raise AssertionError(args)
+
+        self.run_passes(query)
+
+        rows = self.rows()
+        self.assertEqual(self.manager_commands, ["manager"])
+        self.assertEqual(self.worker_tickets, [self.TICKET])
+        self.assertEqual(
+            [row["decision"] for row in rows if row.get("event") == "manage"],
+            ["FIX"],
+        )
+        self.assertFalse(any(row.get("event") == "manage-deferred" for row in rows))
+
+    def test_push_then_failed_read_is_not_replayed(self) -> None:
+        self.issue["labels"].append({"name": "bug"})
+        dispatch.record("attempt", ticket=self.TICKET, head=self.LOCAL, attempt=1)
+        comment_reads = 0
+        self.worker_results = [
+            (False, "gate failed", self.cfg.factory / "worker.log", self.LOCAL),
+        ]
+
+        def query(args):
+            nonlocal comment_reads
+            if args[:2] == ["issue", "list"]:
+                return [self.issue]
+            if args[:3] == ["pr", "view", f"agent/{self.TICKET}"]:
+                return self.pr
+            if args[:3] == ["issue", "view", str(self.TICKET)]:
+                comment_reads += 1
+                if comment_reads == 1:
+                    return FrontierManagerReadRetryTest.failed_read(args)
+                return {"comments": []}
+            raise AssertionError(args)
+
+        self.run_passes(query)
+
+        rows = self.rows()
+        self.assertEqual(self.manager_commands, ["manager"])
+        self.assertEqual(self.pushes, [self.TICKET])
+        self.assertEqual(self.worker_tickets, [])
+        self.assertEqual(
+            [row["decision"] for row in rows if row.get("event") == "manage"],
+            ["FIX"],
+        )
+        self.assertFalse(any(row.get("event") == "manage-deferred" for row in rows))
+
+    def test_failed_read_before_fix_effects_retries(self) -> None:
+        pr_views = 0
+        self.worker_results = [
+            (False, "gate failed", self.cfg.factory / "worker.log", self.LOCAL),
+        ]
+
+        def query(args):
+            nonlocal pr_views
+            if args[:2] == ["issue", "list"]:
+                return [self.issue]
+            if args[:3] == ["pr", "view", f"agent/{self.TICKET}"]:
+                pr_views += 1
+                if pr_views == 1:
+                    return FrontierManagerReadRetryTest.failed_read(args)
+                return self.pr
+            raise AssertionError(args)
+
+        self.run_passes(query)
+
+        rows = self.rows()
+        self.assertEqual(self.manager_commands, ["manager", "manager"])
+        self.assertEqual(self.worker_tickets, [self.TICKET])
+        self.assertEqual(self.pushes, [])
+        self.assertEqual(
+            [
+                row["event"]
+                for row in rows
+                if row.get("event") in {"manage", "manage-deferred"}
+            ],
+            ["manage", "manage-deferred", "manage"],
+        )
+
+
 class ManagerEligibilityWitnessTest(unittest.TestCase):
     def test_escalation_round_zero_is_never_manager_eligible(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
