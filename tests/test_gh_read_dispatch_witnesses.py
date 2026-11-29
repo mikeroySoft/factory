@@ -182,8 +182,8 @@ class ReviewIntakeWitnessTest(unittest.TestCase):
         self.assertEqual(self.events("review-result"), [])
 
     def test_large_pr_number_matches_separately_parsed_history(self) -> None:
-        listed_number = json.loads("1000")
-        recorded_number = json.loads("1000")
+        listed_number = json.loads("1000000007")
+        recorded_number = json.loads("1000000007")
         self.assertEqual(listed_number, recorded_number)
         self.assertIsNot(listed_number, recorded_number)
         candidate = self.pr(listed_number)
@@ -238,10 +238,10 @@ class ReviewIntakeWitnessTest(unittest.TestCase):
         )
 
     def test_large_pr_approval_history_prevents_duplicate_review(self) -> None:
-        candidate = self.pr(json.loads("1000"))
+        candidate = self.pr(json.loads("1000000007"))
         self.prs = [candidate]
         dispatch.record(
-            "review-result", pr=json.loads("1000"), head="older-head", verdict="APPROVE",
+            "review-result", pr=json.loads("1000000007"), head="older-head", verdict="APPROVE",
         )
         dispatch.review_intake_pass(False)
         self.assertEqual([(row["head"], row["verdict"]) for row in self.events("review-result")],
