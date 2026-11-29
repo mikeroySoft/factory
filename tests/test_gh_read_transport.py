@@ -12,7 +12,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from factory import config, evidence, gh_reads, lifecycle, onboard, release, stats
+from factory import config, evidence, gh_reads, lifecycle, manage, onboard, release, stats
+from tests import test_viability as viability_fixture
 
 
 class GitHubReadTransportTest(unittest.TestCase):
@@ -324,12 +325,13 @@ class GitHubReadTransportTest(unittest.TestCase):
             )
         self.assertEqual(raised.exception.code, "collection_timeout")
 
-    def oversized_stderr_gh(self, status: int) -> dict[str, str]:
+    def oversized_stderr_gh(self, status: int, suffix: str | None = None) -> dict[str, str]:
         command = self.root / "gh"
+        suffix = suffix or f"token {'x' * 24}"
         command.write_text(
             f"#!{sys.executable}\nimport json, sys\n"
             "json.dump({'ok': True}, sys.stdout)\n"
-            f"sys.stderr.write('warning ' * 700 + ' token {'x' * 24}')\n"
+            f"sys.stderr.write('warning ' * 700 + {suffix!r})\n"
             f"raise SystemExit({status})\n"
         )
         command.chmod(0o755)
@@ -380,6 +382,34 @@ class GitHubReadTransportTest(unittest.TestCase):
         self.assertFalse(self.journal.exists())
 
 
+    def test_oversized_rate_limit_tail_uses_budget_probe(self) -> None:
+        command = ["gh", "api", "--method", "GET", "repos/acme/widgets/issues/7"]
+        with (
+            mock.patch.dict(
+                os.environ,
+                self.oversized_stderr_gh(3, "HTTP 429 rate limit exceeded"),
+                clear=True,
+            ),
+            mock.patch(
+                "factory.gh_reads.subprocess.run",
+                return_value=self.budget(core=(0, 1300)),
+            ),
+            gh_reads.scope(self.journal, "viability", persistent=True) as state,
+            gh_reads.item(7),
+            self.assertRaises(gh_reads.ReadFailed),
+        ):
+            evidence._github_read(command, command[-1], float("inf"))
+
+        self.assertEqual((state.reason, state.reset), ("rate_limited", 1300))
+        [skipped] = [row for row in lifecycle.read_events(self.journal)
+                     if row["event"] == "gh-read-skipped"]
+        self.assertEqual(skipped["code"], "rate_limited")
+        self.assertIn("HTTP 429 rate limit exceeded", skipped["stderr_tail"])
+        self.assertEqual(skipped["rate_limit"]["core"], {"remaining": 0, "reset": 1300})
+
+
+
+
     def test_consumer_wrappers_keep_subprocess_error_and_output_contracts(self) -> None:
         cfg = config.Config(self.root, "acme/widgets")
         command = self.root / "gh"
@@ -417,5 +447,65 @@ class GitHubReadTransportTest(unittest.TestCase):
             self.assertEqual(diagnostic.getvalue(), "permission denied\n")
 
 
+class ViabilityOversizedStderrTest(unittest.TestCase):
+    setUp = viability_fixture.ViabilityTest.setUp
+    configure = viability_fixture.ViabilityTest.configure
+    save = viability_fixture.ViabilityTest.save
+    load = viability_fixture.ViabilityTest.load
+    add = viability_fixture.ViabilityTest.add
+    events = viability_fixture.ViabilityTest.events
+    labels = viability_fixture.ViabilityTest.labels
+    viability_sources = viability_fixture.ViabilityTest.viability_sources
+
+    def test_optional_evidence_failure_skips_mutations_and_next_ticket_continues(self) -> None:
+        gh = self.bin / "gh"
+        gh.write_text(gh.read_text().replace(
+            'save()\nprint("unexpected gh fixture call: " + repr(args), file=sys.stderr)',
+            '''if args and args[0] == "api" and args[-1].endswith("/optional-evidence"):
+    number = int(args[-1].split("/")[-2])
+    print("warning " * 700, end="", file=sys.stderr)
+    if number == 7:
+        print("connection refused", file=sys.stderr)
+        save()
+        raise SystemExit(3)
+    print("[]")
+    save()
+    raise SystemExit
+
+save()
+print("unexpected gh fixture call: " + repr(args), file=sys.stderr)''',
+        ))
+        original = self.viability_sources
+
+        def collect(cfg, target, kind="issue"):
+            wire = {"ok": True, "errors": [], "coverage": {"notices": []}, "sources": []}
+            reader = evidence.GitHub(
+                {"repository": cfg.repo},
+                wire,
+                float("inf"),
+            )
+            reader.optional_page(
+                "Optional evidence",
+                f"issues/{target['number']}/optional-evidence",
+                cite=False,
+            )
+            return original(cfg, target, kind)
+
+        self.sources.side_effect = collect
+        self.add("issue", 7, "Broken optional evidence", "VERDICT: BUILD")
+        self.add("issue", 8, "Healthy optional evidence", "Useful [S1]\nVERDICT: BUILD")
+
+        manage.viability_pass()
+
+        state = self.load()
+        self.assertEqual(
+            [(row["action"], row["number"]) for row in state["mutations"]],
+            [("comment", 8), ("edit", 8)],
+        )
+        self.assertEqual(self.labels("issue", 7), {"needs-viability"})
+        self.assertEqual(self.labels("issue", 8), {"needs-triage"})
+        skipped = [row for row in self.events() if row.get("event") == "gh-read-skipped"]
+        self.assertEqual([(row["ticket"], row["code"]) for row in skipped],
+                         [(7, "gh_read_failed")])
 if __name__ == "__main__":
     unittest.main()
