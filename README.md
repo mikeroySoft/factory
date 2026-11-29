@@ -79,10 +79,11 @@ refresh through the same landing checks and nonblocking merge lock as a normal
 dispatch. A long-running ticket worker or gate does not hold up this service.
 The land service uses the dispatcher identity and drain admission; reinstall
 preserves its timer's paused state independently of the ticket timer.
-Normal dispatch still lands first; `--land-only` does not run ticket admission,
-worker probes, review intake, manager, learning or release work, and cannot be
-combined with `--ticket`. No landing approval, exact-head CI, freshness or host
-ownership requirement changes.
+Normal dispatch still lands first. Before landing, `--land-only` advances or merges
+a pending release and can tag, advance `stable` and publish a GitHub Release, but
+never opens a new release PR. It does not run ticket admission, worker probes,
+review intake, manager or learning, and cannot be combined with `--ticket`.
+No landing approval, exact-head CI, freshness or host ownership requirement changes.
 
 `doctor` checks the configured dashboard bind address and port; `install --dashboard`
 refuses a foreign or unidentified holder before writing units. Each factory needs

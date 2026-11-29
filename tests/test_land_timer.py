@@ -94,6 +94,68 @@ class LandTimerTest(unittest.TestCase):
                 release_run.assert_not_called()
                 land.assert_called_once_with(dry_run)
 
+    def test_land_only_lands_approved_ticket_after_release_failure(self):
+        module = self.dispatcher("tank")
+        module.cfg.release_auto = True
+        module.cfg.release_host = "tank"
+        self.claim("tank")
+        self.approve(module)
+        self.main_context(module)
+        with mock.patch("factory.release.run", side_effect=RuntimeError("release unavailable")):
+            self.assertEqual(module.main(["--land-only"]), 0)
+        self.assertTrue(self.github.merged)
+        self.assertEqual(fixtures.git(self.origin, "show", "main:feature.txt"), "feature")
+
+    def test_land_only_does_not_open_eligible_release_before_landing_ticket(self):
+        from factory import release
+
+        (self.origin / "version.py").write_text('__version__ = "0.0.1"\n')
+        (self.origin / "CHANGELOG.md").write_text("## Unreleased\n\n- shipped work\n")
+        (self.origin / "README.md").write_text(
+            "uv tool install git+https://github.com/mikeroySoft/factory@v0.0.1"
+            "   # a specific release\n"
+        )
+        (self.origin / "docs").mkdir(exist_ok=True)
+        (self.origin / "docs" / "index.html").write_text(
+            "uv tool install git+https://github.com/mikeroySoft/factory@v0.0.1</code>\n"
+            "Latest release: v0.0.1 · November 1, 2026\n"
+            '<ol class="history">\n<span class="chip chip-success">Latest release</span>\n'
+        )
+        fixtures.git(self.origin, "add", ".")
+        fixtures.git(self.origin, "commit", "-qm", "release metadata")
+        fixtures.git(self.origin, "tag", "-a", "v0.0.1", "-m", "Release 0.0.1")
+        (self.origin / "work.txt").write_text("eligible release work\n")
+        fixtures.git(self.origin, "add", "work.txt")
+        fixtures.git(self.origin, "commit", "-qm", "work since release")
+        fixtures.git(self.origin, "checkout", "-q", "agent/9")
+        fixtures.git(self.origin, "rebase", "main")
+        fixtures.git(self.origin, "checkout", "-q", "main")
+        module = self.dispatcher("tank")
+        module.cfg.release_auto = True
+        module.cfg.release_host = "tank"
+        module.cfg.release_version_file = "version.py"
+        module.cfg.release_min_tickets = 1
+        self.claim("tank")
+        self.approve(module)
+        run_release = release.run
+        self.main_context(module)
+        with mock.patch.object(release, "run", new=run_release), \
+                mock.patch.object(release, "measure", return_value={
+                    "tickets": 1, "human_rate": 0.0, "first_pass": 1.0,
+                }), \
+                mock.patch.object(release, "_pulls", return_value=[]), \
+                mock.patch.object(release, "ci_passes", return_value=True), \
+                mock.patch.object(release, "gate_passes", return_value=True), \
+                mock.patch.object(release, "_open_pull", return_value={"number": 7}) as opened:
+            self.assertEqual(module.main(["--land-only"]), 0)
+        opened.assert_not_called()
+        self.assertEqual(
+            fixtures.git(self.origin, "for-each-ref", "--format=%(refname)", "refs/heads/release/"),
+            "",
+        )
+        self.assertTrue(self.github.merged)
+        self.assertEqual(fixtures.git(self.origin, "show", "main:feature.txt"), "feature")
+
     def test_land_only_merges_while_ticket_pool_waits_for_gate(self):
         module = self.dispatcher("tank")
         self.claim("tank")
