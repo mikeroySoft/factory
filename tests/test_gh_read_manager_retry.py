@@ -191,6 +191,21 @@ class FrontierManagerReadRetryTest(unittest.TestCase):
         self.assertEqual([row for row in self.events() if row.get("event") == "manage"], [])
         self.assertEqual(self.mutations, [])
 
+    def test_large_pr_approval_is_reused_after_journal_round_trip(self) -> None:
+        from tests import test_feedback
+
+        self.prepare("APPROVE")
+        number = json.loads("1000000007")
+        self.pr["number"] = number
+        dispatch.record("manage", ticket=79, pr=number, head=H, decision="APPROVE", round=1)
+        with mock.patch.dict(test_feedback.PR, {"number": number}), \
+                mock.patch.object(manage, "parse") as parse:
+            manage.frontier_pass()
+        parse.assert_not_called()
+        self.assertEqual([(row["pr"], row["decision"]) for row in self.events()
+                          if row.get("event") == "manage"], [(number, "APPROVE")])
+        self.assertEqual(self.mutations, [])
+
 
 class EscalationManagerFixReadRetryTest(unittest.TestCase):
     TICKET = 7
@@ -381,10 +396,6 @@ class EscalationManagerFixReadRetryTest(unittest.TestCase):
             ],
             ["manage", "manage-deferred", "manage"],
         )
-
-
-class LargeTicketManagerReadRetryTest(EscalationManagerFixReadRetryTest):
-    TICKET = 1000000007
 
 
 class ManagerEligibilityWitnessTest(unittest.TestCase):
