@@ -2221,8 +2221,9 @@ branches, or merge state.
   `journalctl --user -u factory-<repo>.service` for dispatcher passes.
 - **Re-run one ticket by hand**: `factory dispatch --ticket N` (bypasses the
   frontier and its label checks; respects the in-flight lock).
-- **Stop everything**: `systemctl --user disable --now factory-<repo>.timer`.
-  In-flight tickets finish their current pass; nothing new is claimed.
+- **Stop everything**: disable both the ticket and landing timers:
+  `systemctl --user disable --now factory-<repo>.timer factory-<repo>-land.timer`.
+  In-flight tickets and landing work finish their current pass; nothing new is claimed.
 - **Tear down a ticket**: verify any accepted handoff is retained before manually
   removing `.factory/wt-<n>` with `git worktree remove --force`, deleting `agent/<n>`,
   and re-labelling the issue. Manual removal bypasses the dispatcher's retention guard.
