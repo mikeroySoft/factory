@@ -365,6 +365,43 @@ class EscalationManagerFixReadRetryTest(unittest.TestCase):
         )
         self.assertFalse(any(row.get("event") == "manage-deferred" for row in rows))
 
+    def test_worker_and_one_comment_before_failed_approval_read_are_not_replayed(self) -> None:
+        self.worker_results = [
+            (True, "gate passed", self.cfg.factory / "worker.log", self.LOCAL),
+            (False, "gate failed", self.cfg.factory / "worker.log", self.LOCAL),
+        ]
+        comments = []
+        original = self.command
+
+        def command(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "pr", "comment"]:
+                comments.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return original(cmd, *args, **kwargs)
+
+        def query(args):
+            if args[:2] == ["issue", "list"]:
+                return [self.issue]
+            if args[:3] == ["pr", "view", f"agent/{self.TICKET}"]:
+                return self.pr
+            raise AssertionError(args)
+
+        with mock.patch.object(self, "command", side_effect=command), \
+                mock.patch.object(dispatch, "record_risk"), \
+                mock.patch.object(dispatch, "pr_gate_and_review",
+                                  return_value=("APPROVE", "Reviewed", False)), \
+                mock.patch.object(dispatch, "pr_comment", side_effect=lambda n, text: dispatch.run(
+                    ["gh", "pr", "comment", str(n), "--body", text],
+                )), \
+                mock.patch.object(dispatch, "approve_pr", side_effect=lambda n, head:
+                                  FrontierManagerReadRetryTest.failed_read(["pr", "view", str(n)])):
+            self.run_passes(query)
+
+        self.assertEqual(self.manager_commands, ["manager"])
+        self.assertEqual(self.worker_tickets, [self.TICKET])
+        self.assertEqual(len(comments), 1)
+        self.assertFalse(any(row.get("event") == "manage-deferred" for row in self.rows()))
+
     def test_failed_read_after_local_fix_inspection_retries(self) -> None:
         self.issue["labels"].append({"name": "bug"})
         comment_reads = 0
