@@ -1449,8 +1449,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    existing merge decisions and eligibility waits, including drafts, holds,
    missing approval, human vetoes, behind-main heads, and foreign host claims.
    Journaled approvals absent from the bounded PR listing receive an
-   `outside_listing` skip (not a claim that the PR remains open); approvals
-   already journaled as merged are excluded. Listing pagination is unchanged.
+   `outside_listing` skip at most once per PR and approval head (not a claim that
+   the PR remains open); approvals already journaled as merged are excluded.
+   Listing pagination is unchanged.
    With `[eval] schedule = true`, a PR changing worker configuration/routing,
    standing prompts, lessons, or skills also needs an `eval-summary` `keep`
    verdict bound to that exact head; a missing or `revert` claim waits without

@@ -4872,18 +4872,21 @@ def merge_pass_locked(dry_run: bool) -> None:
         if not dry_run:
             record("merge-skip", ticket=n, pr=pr, head=head, reason=reason)
 
-    # Audit known approvals omitted by the bounded listing without expanding it
-    # or assuming that an absent PR is still open.
+    # Audit omitted approvals once per PR/head, without assuming they remain open.
     listed = {pr["number"] for pr in prs}
     outside = {}
+    reported = set()
     for event in lifecycle.read_events(EVENTS):
         pr_num = event.get("pr")
         if event.get("event") == "approved" and pr_num and pr_num not in listed:
             outside[pr_num] = event
         elif event.get("event") == "merged":
             outside.pop(pr_num, None)
+        elif event.get("event") == "merge-skip" and event.get("reason") == "outside_listing":
+            reported.add((pr_num, event.get("head")))
     for pr_num, approval in sorted(outside.items()):
-        skip(approval.get("ticket"), pr_num, approval.get("head"), "outside_listing")
+        if (pr_num, approval.get("head")) not in reported:
+            skip(approval.get("ticket"), pr_num, approval.get("head"), "outside_listing")
 
     candidates = []
     for pr in prs:
