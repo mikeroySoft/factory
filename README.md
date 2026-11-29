@@ -1451,8 +1451,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    closure. A `refresh-start` journal row admits at most one refresh per PR/main
    SHA; the immutable recorded main tip is the rebase/merge target. Refreshed heads
    awaiting exact-head gate, review or reapproval wait rather than refreshing again.
-   Each `land-pass` journal report and landing log names `front_pr`, `deferred_prs`
-   and `refresh_counts` (`pr`, `main_head`, `count`), including unsuccessful attempts.
+   Nonempty land passes journal a `land-pass` report naming `front_pr`,
+   `deferred_prs` and `refresh_counts` (`pr`, `main_head`, `count`), including
+   unsuccessful attempts. Empty passes report to the landing log only, preserving
+   the idle journal's no-op contract.
    With `[eval] schedule = true`, a PR changing worker configuration/routing,
    standing prompts, lessons, or skills also needs an `eval-summary` `keep`
    verdict bound to that exact head; a missing or `revert` claim waits without

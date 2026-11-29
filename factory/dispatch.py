@@ -4885,7 +4885,7 @@ def merge_pass_locked(dry_run: bool) -> None:
         ]
         log(f"land: front PR #{report['front_pr']}; deferred {report['deferred_prs']}; "
             f"refresh counts {refresh_counts}")
-        if not dry_run:
+        if not dry_run and report["front_pr"] is not None:
             record("land-pass", **report, refresh_counts=refresh_counts)
 
 
