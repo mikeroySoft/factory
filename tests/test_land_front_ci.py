@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -180,6 +181,64 @@ class LandFrontCITest(unittest.TestCase):
         self.assertEqual(self.front.closed, set())
         self.front.gate.assert_not_called()
         self.front.assert_untouched(2, 3)
+
+    def test_same_tip_label_failure_still_records_nonprogress_escalation(self):
+        front = self.front
+        tip = test_land_front.git(front.origin, "rev-parse", "main")
+        dispatch.record("refresh-start", ticket=1, pr=101, main_head=tip)
+        front.proof(1)  # A worker reapproved the stale head after its admission.
+
+        def fail_label_removal(cmd, **kwargs):
+            if cmd[:4] == ["gh", "pr", "edit", "101"] and "--remove-label" in cmd:
+                return front.real_run(
+                    [sys.executable, "-c", "raise SystemExit('label removal unavailable')"],
+                    **kwargs,
+                )
+            return front.run_command(cmd, **kwargs)
+
+        with mock.patch.object(dispatch, "run", side_effect=fail_label_removal):
+            front.land()
+
+        self.assertEqual(
+            [(row["ticket"], row["code"]) for row in front.rows("escalate")],
+            [(1, "refresh_head")],
+        )
+        self.assertEqual(
+            [(row["pr"], row["main_head"]) for row in front.rows("refresh-start")],
+            [(101, tip)],
+        )
+        report = front.rows("land-pass")[-1]
+        self.assertEqual((report["front_pr"], report["deferred_prs"]), (101, [102, 103]))
+        self.assertEqual(report["refresh_counts"], [{"pr": 101, "main_head": tip, "count": 1}])
+        self.assertEqual(front.closed, set())
+        front.assert_untouched(1, 2, 3)
+        front.gate.assert_not_called()
+        front.reviewer.assert_not_called()
+
+    def test_every_deferred_pr_retains_read_only_ci_diagnostics(self):
+        def checks(pr, _head):
+            bucket = {101: "pending", 102: "pass", 103: "infra"}[pr]
+            return [{"name": "ci", "bucket": bucket}]
+
+        with mock.patch.object(dispatch, "pr_checks", side_effect=checks):
+            output = self.front.land()
+
+        eligibility = [
+            (row["ticket"], row["outcome"], row["reason"])
+            for row in self.front.rows("lifecycle")
+            if row.get("stage") == "merge-eligibility" and row.get("kind") == "exit"
+        ]
+        self.assertEqual(eligibility, [
+            (1, "not_eligible", "ci_pending"),
+            (2, "not_eligible", "front_of_line"),
+            (3, "not_eligible", "ci_pending"),
+        ])
+        self.assertIn("PR #103: deferred behind front PR #101 (ci_pending)", output)
+        self.assertEqual(self.front.rows("escalate"), [])
+        self.assertEqual(self.front.rows("refresh-start"), [])
+        self.assertEqual(self.front.closed, set())
+        self.front.assert_untouched(1, 2, 3)
+        self.front.gate.assert_not_called()
 
 
 if __name__ == "__main__":
