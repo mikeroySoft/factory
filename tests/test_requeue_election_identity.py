@@ -48,6 +48,26 @@ class RequeueElectionIdentityTest(unittest.TestCase):
         self.assertEqual(tank.owned_host_claim(7)["id"], 2)
         self.assertEqual(self.github.comments[0]["id"], claim.comment["id"])
 
+    def test_cleanup_preserves_other_same_host_claim_on_either_side_of_id(self):
+        from factory import lifecycle
+
+        tank = self.dispatcher("tank")
+        for other_first in (False, True):
+            with self.subTest(other_first=other_first):
+                self.github.comments.clear()
+                first = self.github.add_claim("tank", datetime.now(UTC))
+                second = self.github.add_claim("tank", datetime.now(UTC))
+                own, other = (second, first) if other_first else (first, second)
+                before = len([row for row in lifecycle.read_events(tank.EVENTS)
+                              if row.get("event") == "claim-label-removed"])
+                tank.delete_host_claim(7, {**own, "host": "tank"})
+                self.assertEqual(self.github.comments, [other])
+                self.assertIn({"name": "host:tank"}, self.github.issue["labels"])
+                self.assertEqual(
+                    len([row for row in lifecycle.read_events(tank.EVENTS)
+                         if row.get("event") == "claim-label-removed"]), before,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

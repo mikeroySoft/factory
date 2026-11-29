@@ -272,4 +272,116 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
                 self.assert_admitted_target_rechecked(release_before_recheck=released)
 
 
+    def test_stale_unpinned_target_cleanup_cannot_unpin_successful_requeue(self):
+        for named_action in (False, True):
+            for before_pin in (False, True):
+                with self.subTest(named_action=named_action, before_pin=before_pin):
+                    self.assert_stale_target_cleanup_safe(named_action, before_pin)
+
+    def assert_stale_target_cleanup_safe(self, named_action, before_pin):
+        from factory import decisions
+        import json
+
+        tank = self.tank
+        self.issue["labels"] = [{"name": config.LABEL_HUMAN}, {"name": config.LABEL_AGENT}]
+        self.issue["assignees"] = []
+        self.github.comments.clear()
+        stale = copy.deepcopy(self.issue)
+        preview = self.via_mcp("requeue_agent", {"number": 7, "host": "tank"}) if named_action else None
+        posting, resume_post = threading.Event(), threading.Event()
+        releasing, resume_release = threading.Event(), threading.Event()
+        read, run, release, append = tank.gh_json, tank.run, tank.HostClaim.release, lifecycle.append
+        errors = []
+
+        def read_claim(args):
+            if "--method" in args and args[args.index("--method") + 1] == "POST":
+                posting.set()
+                self.assertTrue(resume_post.wait(5))
+            return read(args)
+
+        def pause_release(claim, **kwargs):
+            releasing.set()
+            self.assertTrue(resume_release.wait(5))
+            return release(claim, **kwargs)
+
+        def contend():
+            try:
+                self.assertIsNone(tank.acquire_host_claim(7, stale, []))
+            except Exception as exc:
+                errors.append(exc)
+
+        def start_cleanup():
+            resume_post.set()
+            self.assertTrue(releasing.wait(5))
+
+        def edit(cmd, *args, **kwargs):
+            if before_pin and "--add-label" in cmd and "host:tank" in cmd:
+                start_cleanup()
+            return run(cmd, *args, **kwargs)
+
+        def transport(argv, **kwargs):
+            if argv[:2] == ["gh", "api"] and any("/comments" in arg for arg in argv):
+                pages = [[{**row, "user": {"login": "alice"}} for row in self.github.comments]]
+                return subprocess.CompletedProcess(argv, 0, json.dumps(pages), "")
+            if before_pin and "--add-label" in argv and "host:tank" in argv:
+                start_cleanup()
+            return self.transport(argv, **kwargs)
+
+        def audit(path, row):
+            if not before_pin and row.get("event") == "requeue-host-pinned":
+                start_cleanup()
+            return append(path, row)
+
+        with mock.patch.object(tank, "gh_json", side_effect=read_claim), \
+                mock.patch.object(tank, "run", side_effect=edit), \
+                mock.patch.object(tank.HostClaim, "release", pause_release), \
+                mock.patch.object(decisions, "_run", side_effect=transport), \
+                mock.patch.object(lifecycle, "append", side_effect=audit):
+            contender = threading.Thread(target=contend)
+            contender.start()
+            try:
+                self.assertTrue(posting.wait(5))
+                if named_action:
+                    receipt = self.apply_mcp(preview)
+                    self.assertEqual(receipt["status"], "uncertain" if before_pin else "success")
+                elif before_pin:
+                    with self.assertRaisesRegex(ValueError, "unresolved host claim"):
+                        tank.unclaim(7, "--remove-label", config.LABEL_HUMAN,
+                                     "--add-label", config.LABEL_AGENT, host="tank")
+                else:
+                    tank.unclaim(7, "--remove-label", config.LABEL_HUMAN,
+                                 "--add-label", config.LABEL_AGENT, host="tank")
+            finally:
+                resume_post.set()
+                resume_release.set()
+                contender.join(5)
+                self.assertFalse(contender.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(self.github.comments, [])
+        labels = {row["name"] for row in self.issue["labels"]}
+        if before_pin:
+            self.assertNotIn(config.LABEL_AGENT, labels)
+        else:
+            self.assertEqual(labels, {config.LABEL_AGENT, "host:tank"})
+            self.dispatcher("ultron").process_ticket(copy.deepcopy(self.issue), 1, False)
+            self.assertEqual(self.launched, [])
+
+    def test_failed_claim_post_cannot_remove_a_concurrent_explicit_pin(self):
+        tank = self.tank
+        read = tank.gh_json
+
+        def fail_post(args):
+            if "--method" in args and args[args.index("--method") + 1] == "POST":
+                tank.unclaim(7, "--remove-label", config.LABEL_HUMAN,
+                             "--add-label", config.LABEL_AGENT, host="tank")
+                raise subprocess.CalledProcessError(1, args)
+            return read(args)
+
+        with mock.patch.object(tank, "gh_json", side_effect=fail_post), \
+                self.assertRaises(subprocess.CalledProcessError):
+            tank.acquire_host_claim(7, copy.deepcopy(self.issue), [])
+        self.assertEqual({row["name"] for row in self.issue["labels"]},
+                         {config.LABEL_AGENT, "host:tank"})
+        self.assertEqual(self.github.comments, [])
+
 del ActionHarness, ClaimHarness
