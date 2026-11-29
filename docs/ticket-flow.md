@@ -113,6 +113,7 @@ flowchart TB
   REF -->|"pr-tier mutation proof base moved: no worker or review round charged: dispatch.defer_mutation_proof"| RFA
   REF -->|"protected paths, exhausted rounds, closed ticket, reject, non-actionable REVISE, or head moved: dispatch.refresh_pr_branch"| ESC
   REF -->|"interrupted without a durable worker continuation, approval withdrawn on next land pass: dispatch._merge_front"| ESC
+  REF -->|"reapproved head still behind the already-refreshed main tip, approval withdrawn: dispatch._refresh_front_pr"| ESC
   CI -->|"front only, pass, missing SHA-bound approval evidence: dispatch._merge_front"| ESC
   CI -->|"front only, pass, up to date, no human CHANGES_REQUESTED: dispatch._merge_front"| MERGE
   MERGE -->|"dispatch.cleanup_after_merge"| MERGED
@@ -210,6 +211,7 @@ One row per function that edits labels (`--add-label`, `--remove-label`, or
 | `dispatch.defer_mutation_proof` | `ready-for-human` | `ready-for-agent` | Mutation-proof base moved during review, refresh or manager FIX: claim released and requeued for the next pass without charging worker or review budget |
 | `dispatch.escalate` | `ready-for-agent` | `ready-for-human` | Every escalation |
 | `dispatch._merge_front` | `factory-approved` | — | Front PR only: CI fail, or cancel after steps ran; missing approval evidence; journaled REQUEST_CHANGES or REVISE |
+| `dispatch._refresh_front_pr` | `factory-approved` | — | Reapproved head still behind the already-admitted main tip; withdraw approval and escalate without refreshing twice |
 | `dispatch.push_and_pr` | — | `*` | Caller's PR label; ticket PRs pass none |
 | `dispatch.refresh_pr_branch` | `factory-approved`, `ready-for-human` | `ready-for-agent` | Behind main: approval withdrawn before refresh; eligible conflict and repeated-gate requeues restore agent flow |
 | `dispatch.review_intake_pass` | — | `ready-for-human` | New issue for an unresolved opted-in PR review |
@@ -257,6 +259,7 @@ model and run a new worker attempt.
 | `dispatch._merge_front` | ``PR #{}: missing approval evidence bound to {}; `{}` label removed`` | Front PR CI pass, missing evidence → escalate |
 | `dispatch._merge_front` | ``PR #{}: journaled {} at {}; `{}` label removed`` | Front PR journaled REQUEST_CHANGES or REVISE at the listed head (including COMMENT-posted reviews) → escalate (`review_revise`); `factory-approved` removed |
 | `dispatch._merge_front` | ``PR #{}: interrupted refresh has no worker continuation; worktree kept at {}; `{}` label removed`` | Abandoned refresh admission → escalate (`dispatcher_error`) on the next land pass; keep worktree, release front |
+| `dispatch._refresh_front_pr` | ``PR #{}: approved head is still behind {} {} after its admitted refresh; worktree kept at {}; `{}` label removed`` | Same-tip continuation made no progress → escalate (`refresh_head`), retaining worktree and admission history |
 | `dispatch.refresh_pr_branch` | ``PR #{}: could not remove stale `{}` approval`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``PR #{}: {}; `{}` label removed`` | refresh → escalate (wraps the reasons below) |
 | `dispatch.refresh_pr_branch` | ``kept worktree head {} differs from remote head {}`` | refresh → escalate |
