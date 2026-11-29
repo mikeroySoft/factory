@@ -385,6 +385,7 @@ class GitHubReadTransportTest(unittest.TestCase):
     def test_oversized_rate_limit_tail_uses_budget_probe(self) -> None:
         command = ["gh", "api", "--method", "GET", "repos/acme/widgets/issues/7"]
         with (
+            mock.patch("factory.gh_reads.time.time", return_value=1000),
             mock.patch.dict(
                 os.environ,
                 self.oversized_stderr_gh(3, "HTTP 429 rate limit exceeded"),

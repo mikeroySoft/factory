@@ -210,7 +210,8 @@ class TriageCallerWitnessTest(unittest.TestCase):
                 decision = {"decision": config.LABEL_INFO}
                 with mock.patch.object(triage, "identity_mismatch", return_value=None), \
                         mock.patch.object(triage, "list_needs_triage", return_value=[1, 2]), \
-                        mock.patch.object(triage, "fetch_issue", side_effect=lambda n, **kw: issues[n]), \
+                        mock.patch.object(triage, "fetch_issue",
+                                          side_effect=lambda n, issues=issues, **kw: issues[n]), \
                         mock.patch.object(triage, "unchanged_since_triage",
                                           side_effect=lambda issue: issue["number"] == 1), \
                         mock.patch.object(triage, "triage_issue", return_value=decision) as model, \
