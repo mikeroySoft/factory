@@ -132,6 +132,36 @@ class GitHubReadTransportTest(unittest.TestCase):
                 self.assertEqual(state.reason, "rate_limited")
                 self.assertEqual(state.reset, expected)
 
+    def test_retry_after_preserves_fractional_clock_and_defers_the_next_pass(self) -> None:
+        cmd = ["gh", "issue", "view", "7"]
+        with (
+            mock.patch("factory.gh_reads.time.time", return_value=1001.5),
+            mock.patch("factory.gh_reads.subprocess.run", return_value=self.budget(graphql=(0, 900))),
+            gh_reads.scope(self.journal, "dispatch"), gh_reads.item(7),
+        ):
+            gh_reads.run(cmd, lambda: subprocess.CompletedProcess(
+                cmd, 1, "", "HTTP 429; Retry-After: 17"))
+        later = mock.Mock()
+        with (
+            mock.patch("factory.gh_reads.time.time", return_value=1018),
+            gh_reads.scope(self.journal, "dispatch") as state,
+        ):
+            gh_reads.run(cmd, later)
+        self.assertEqual(state.reset, 1018.5)
+        later.assert_not_called()
+
+    def test_signal_termination_is_not_a_read_failure_or_successful_data(self) -> None:
+        cmd = ["gh", "pr", "view", "7"]
+        with (
+            mock.patch("factory.gh_reads.subprocess.run") as probe,
+            gh_reads.scope(self.journal, "dispatch") as state,
+            self.assertRaises(subprocess.CalledProcessError) as raised,
+        ):
+            gh_reads.run(cmd, lambda: subprocess.CompletedProcess(cmd, -15, "", ""), check=False)
+        self.assertEqual(raised.exception.returncode, -15)
+        self.assertEqual(state.failed_reads, 0)
+        probe.assert_not_called()
+
     def test_expected_absences_are_operation_specific(self) -> None:
         result = lambda code, out="", err="": subprocess.CompletedProcess([], code, out, err)
         accepted = (

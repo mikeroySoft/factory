@@ -48,3 +48,37 @@ class DeferredItemTest(unittest.TestCase):
                              if row["ticket"] == 3)
             self.assertEqual((execution["outcome"], execution["reason"]),
                              ("mechanism_failure", "gh_read_failed"))
+
+    def test_ticket_and_pr_failure_aliases_survive_stage_changes(self):
+        for initial, later in (
+            ({"pr": 70}, ({"ticket": 7, "pr": 70}, {"ticket": 7})),
+            ({"ticket": 7, "pr": 70}, ({"pr": 70}, {"ticket": 7})),
+        ):
+            with self.subTest(initial=initial), tempfile.TemporaryDirectory() as directory:
+                journal = Path(directory) / "events.jsonl"
+                command = ["gh", "pr", "view", "70"]
+                effects = []
+                probe = subprocess.CompletedProcess([], 0, json.dumps({"resources": {
+                    name: {"remaining": 5000, "reset": 4102444800}
+                    for name in ("core", "graphql")
+                }}), "")
+                with mock.patch("factory.gh_reads.subprocess.run", return_value=probe):
+                    with gh_reads.scope(journal, "dispatch"):
+                        with gh_reads.item(**initial):
+                            gh_reads.run(command, lambda: subprocess.CompletedProcess(
+                                command, 1, "", "connection refused"))
+                        for identity in later:
+                            with gh_reads.item(**identity):
+                                gh_reads.run(["gh", "issue", "edit", "7"],
+                                             lambda: effects.append("failed work changed"))
+                        with gh_reads.item(ticket=8, pr=80):
+                            gh_reads.run(["gh", "issue", "edit", "8"],
+                                         lambda: effects.append("healthy work changed"))
+                    with gh_reads.scope(journal, "dispatch"), gh_reads.item(ticket=7, pr=70):
+                        gh_reads.run(["gh", "issue", "edit", "7"],
+                                     lambda: effects.append("next pass recovered"))
+                self.assertEqual(effects, ["healthy work changed", "next pass recovered"])
+                summaries = [row for row in lifecycle.read_events(journal)
+                             if row.get("event") == "pass-summary"]
+                self.assertEqual([(row["failed_reads"], row["skipped"]) for row in summaries],
+                                 [(1, 1)])

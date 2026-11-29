@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from factory import config, dispatch, gh_reads, lifecycle
+from factory import config, dispatch, gh_reads, lifecycle, manage
 
 APPROVAL = (
     '```json\n{"verdict":"APPROVE","findings":[]}\n```\n'
@@ -199,6 +199,60 @@ class GhReadIntakeTest(unittest.TestCase):
         created = [cmd for cmd, _env in self.calls if cmd[:3] == ["gh", "issue", "create"]]
         self.assertEqual(len(created), 1)
         self.assertIn("PR #17: unresolved after 1 automated review attempt(s)", created[0])
+
+    def test_failed_intake_cannot_escalate_its_ticket_in_the_same_pass(self) -> None:
+        self.prs = [{
+            **self.pr(70), "headRefName": "agent/7", "baseRefName": self.cfg.main,
+            "isCrossRepository": False, "reviewDecision": "",
+            "updatedAt": lifecycle._now(),
+        }]
+        issue = {
+            "number": 7, "title": "Kept ticket", "body": "", "state": "OPEN",
+            "labels": [{"name": config.LABEL_AGENT}], "assignees": [{"login": "factory-bot"}],
+        }
+        self.checks = subprocess.CompletedProcess([], 1, "", "connection refused")
+        packet = self.cfg.factory / "packet.md"
+        packet.parent.mkdir(parents=True, exist_ok=True)
+        packet.write_text("CI failure")
+
+        def command(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "issue", "view"]:
+                self.calls.append((cmd, None))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(issue), "")
+            if cmd[:3] in (["gh", "issue", "edit"], ["gh", "issue", "comment"]):
+                self.calls.append((cmd, None))
+                if "--add-label" in cmd:
+                    issue["labels"] = [{"name": config.LABEL_HUMAN}]
+                if "--remove-assignee" in cmd:
+                    issue["assignees"] = []
+                return subprocess.CompletedProcess(cmd, 0, "https://example.test/comment/1", "")
+            return self._run(cmd, *args, **kwargs)
+
+        with (
+            mock.patch.object(dispatch, "_run", side_effect=command),
+            mock.patch.object(manage, "observe_pr", return_value={
+                "owner": {"relation": "factory_issue"}, "observation_id": "observation",
+            }),
+            mock.patch.object(manage, "undelivered", return_value=[]),
+            mock.patch.object(dispatch, "pr_checks", return_value=[
+                {"name": "ci", "bucket": "fail"},
+            ]),
+            mock.patch.object(dispatch, "escalation_packet", return_value=(packet, 1)),
+        ):
+            with gh_reads.scope(dispatch.EVENTS, "dispatch"):
+                dispatch.review_intake_pass(False)
+                manage.frontier_pass()
+            self.assertEqual(self.events("escalate"), [])
+            self.assertEqual(issue["labels"], [{"name": config.LABEL_AGENT}])
+            self.assertEqual(issue["assignees"], [{"login": "factory-bot"}])
+            self.assertFalse(any(cmd[:3] in (["gh", "issue", "edit"], ["gh", "issue", "comment"])
+                                 for cmd, _env in self.calls))
+
+            # A fresh pass must still discover the real CI failure and escalate.
+            manage.frontier_pass()
+        self.assertEqual([row["ticket"] for row in self.events("escalate")], [7])
+        self.assertEqual(issue["labels"], [{"name": config.LABEL_HUMAN}])
+        self.assertEqual(issue["assignees"], [])
 
 
 if __name__ == "__main__":
