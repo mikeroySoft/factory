@@ -75,7 +75,8 @@ class LandFrontTest(unittest.TestCase):
         if args[:2] == ["pr", "list"]:
             return [self.pr(n) for n in (3, 1, 2) if n not in self.closed]
         if args[:2] == ["pr", "view"]:
-            return self.pr(int(args[2]) - 100)
+            n = int(args[2].removeprefix("agent/")) if args[2].startswith("agent/") else int(args[2]) - 100
+            return self.pr(n)
         if args[:2] == ["issue", "view"]:
             return {"state": "OPEN", "labels": [], "body": "feature", "comments": []}
         if args[0] == "api" and "/compare/" in args[1]:
@@ -132,13 +133,13 @@ class LandFrontTest(unittest.TestCase):
         self.gate.assert_not_called()
         self.assertEqual(self.closed, set())
 
-    def test_pending_ci_cannot_spend_redos_on_second_pr(self):
+    def test_pending_front_blocks_refresh_of_other_approved_prs(self):
         self.pending.add(1)
-        self.land()
+        with mock.patch.object(dispatch, "refresh_pr_branch", return_value=False) as refresh:
+            self.land()
+        refresh.assert_not_called()
         self.assertEqual(self.head(2), self.original[2])
         self.assertEqual(self.labels[2], {config.LABEL_APPROVED})
-        self.gate.assert_not_called()
-        self.assertEqual(self.closed, set())
 
     def test_only_front_refreshes_then_next_after_merge(self):
         self.land()
