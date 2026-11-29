@@ -131,3 +131,34 @@ class BounceBudgetTest(unittest.TestCase):
         self.assertEqual(escalation['code'], 'budget')
         self.assertIn('last PR-tier result: FAIL', escalation['reason'])
         self.assertIn('bounce-proof-evidence', Path(escalation['packet']).read_text())
+
+    def test_passing_pr_fixup_then_failed_attempt_then_budget(self):
+        original_load = config.load
+        original_gate = dispatch.run_gate
+
+        def load(*args, **kwargs):
+            cfg = original_load(*args, **kwargs)
+            cfg.fixups = [["fixture-fixup"]]
+            return cfg
+
+        def repair(wt, ticket, report, head, **kwargs):
+            (wt / "fixed.txt").write_text("mechanical repair\n")
+            self.git("add", "fixed.txt", cwd=wt)
+            self.git("commit", "-m", "repair", cwd=wt)
+            candidate = self.git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+            return True, "- pr-proof: PASS\nrepaired-pr-evidence", candidate
+
+        def gate(wt, ticket, **kwargs):
+            if ticket == 7 and (wt / "fixed.txt").exists():
+                return False, "- code: FAIL\ncandidate attempt failed"
+            return original_gate(wt, ticket, **kwargs)
+
+        with mock.patch.object(config, "load", side_effect=load), \
+                mock.patch.object(dispatch, "retry_gate_fixups", side_effect=repair), \
+                mock.patch.object(dispatch, "run_gate", side_effect=gate):
+            _, escalation, gates = self.exercise_bounce(True)
+        self.assertEqual(escalation["code"], "budget")
+        self.assertIn("last PR-tier result: PASS", escalation["reason"])
+        self.assertIn("after review bounce 1", escalation["reason"])
+        self.assertIn("repaired-pr-evidence", Path(escalation["packet"]).read_text())
+        self.assertEqual(gates, [7, "7-pr", 7])
