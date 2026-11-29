@@ -83,13 +83,13 @@ max_active = 4
 # about 1750 s on Ultron, so working workers were killed as hung_after_done (6 of 9 Ultron attempts,
 # plus #731 on Tank). 3600 matches the gate timeout above and is about twice the measured suite time;
 # idle_timeout is raised below. The real fix (no exit_grace while the worker has a live child) stays in #761.
-exit_grace = 3600
+exit_grace = 900
 # budget_min is one wall-clock deadline for the whole ticket: worker time plus the dispatcher's own
 # gate, across all max_attempts (3). Measured per attempt on Ultron: about 8 min of work, one worker
 # gate run (about 29 min) and the dispatcher gate (about 29 min), so 3 x (8 + 29 + 29 + 1) = 202 min;
 # 90 min escalated #517 and #609 as "budget" while their gates were still running (#801). Tank's
 # suite is about 10 min, so this only loosens the bound there.
-budget_min = 210
+budget_min = 300
 # Minutes of worker quiet before "stuck"; the quiet clock killed #567 attempts 2 and 3 at 1849 s during gates (#801, #567).
 idle_timeout = 90
 
