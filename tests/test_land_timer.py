@@ -1,13 +1,20 @@
 """#926: landing does not wait for the ticket pool or its gates."""
+# ruff: noqa: BLE001
+# The reproducing test relays ticket-thread failures to the main test thread.
 from __future__ import annotations
 
 import fcntl
+import subprocess
+import sys
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from factory import config, lifecycle
+from factory import config, lifecycle, onboard
 from tests import test_land_host as fixtures
+from tests import test_onboard as install_fixtures
 
 
 class LandTimerTest(unittest.TestCase):
@@ -15,6 +22,20 @@ class LandTimerTest(unittest.TestCase):
     dispatcher = fixtures.LandHostTest.dispatcher
     claim = fixtures.LandHostTest.claim
     approve = fixtures.LandHostTest.approve
+
+    def main_context(self, module):
+        self.enterContext(mock.patch.object(module, "pin_root", return_value=[]))
+        self.enterContext(mock.patch.object(config, "load", return_value=module.cfg))
+        self.enterContext(mock.patch.object(config, "engine_commit", return_value=None))
+        self.enterContext(mock.patch.object(config, "engine_target", return_value=None))
+        self.enterContext(mock.patch.object(module, "github_preflight", return_value=None))
+        # These can be slow or mutate unrelated pipeline state; landing must not call them.
+        for name in ("worker_health_pass", "ticket_pass", "review_intake_pass",
+                     "_sweep_stale_factory_tempdirs"):
+            self.enterContext(mock.patch.object(module, name, side_effect=AssertionError(name)))
+        for name in ("factory.results.prune", "factory.manage.manage_pass",
+                     "factory.learn.learn_pass", "factory.release.run"):
+            self.enterContext(mock.patch(name, side_effect=AssertionError(name)))
 
     def test_land_only_merges_while_ticket_pool_waits_for_gate(self):
         module = self.dispatcher("tank")
@@ -72,6 +93,159 @@ class LandTimerTest(unittest.TestCase):
                 pool.join(2)
             self.assertFalse(pool.is_alive())
             self.assertEqual(errors, [])
+
+    def test_land_only_preserves_foreign_claim_and_host_boundaries(self):
+        module = self.dispatcher("tank")
+        self.main_context(module)
+        self.approve(module)
+        self.claim("ultron")
+        self.assertEqual(module.main(["--land-only"]), 0)
+        self.assertFalse(self.github.merged)
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertFalse(any(cmd[:3] == ["gh", "pr", "checks"]
+                             for cmd in self.commands["tank"]))
+        self.commands["tank"].clear()
+        self.reads["tank"].clear()
+        module.cfg.land_host = "ultron"
+        self.assertEqual(module.main(["--land-only"]), 0)
+        self.assertEqual(self.commands["tank"], [])
+        self.assertEqual(self.reads["tank"], [])
+
+    def test_land_only_requires_sha_bound_approval(self):
+        module = self.dispatcher("tank")
+        self.main_context(module)
+        self.assertEqual(module.main(["--land-only"]), 0)
+        self.assertFalse(self.github.merged)
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+        rows = lifecycle.read_events(module.EVENTS)
+        self.assertTrue(any(row.get("event") == "escalate"
+                            and row.get("code") == "approval_missing" for row in rows))
+
+    def test_land_only_waits_for_exact_head_ci(self):
+        module = self.dispatcher("tank")
+        self.main_context(module)
+        head = self.approve(module)
+        with mock.patch.object(module, "pr_checks", return_value=[
+            {"name": "ci", "bucket": "pending"},
+        ]) as checks:
+            self.assertEqual(module.main(["--land-only"]), 0)
+        checks.assert_called_once_with(102, head)
+        self.assertFalse(self.github.merged)
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+
+    def test_land_only_refreshes_stale_head_instead_of_merging(self):
+        module = self.dispatcher("tank")
+        self.main_context(module)
+        self.approve(module)
+        (self.origin / "main.txt").write_text("moved main")
+        fixtures.git(self.origin, "add", "main.txt")
+        fixtures.git(self.origin, "commit", "-qm", "main moved")
+        with mock.patch.object(module, "refresh_pr_branch", return_value=True) as refresh:
+            self.assertEqual(module.main(["--land-only"]), 0)
+        refresh.assert_called_once_with(9, 102, False)
+        self.assertFalse(self.github.merged)
+
+    def test_land_only_skips_contended_merge_lock_without_waiting(self):
+        module = self.dispatcher("tank")
+        self.main_context(module)
+        self.approve(module)
+        locks = module.FACTORY / "locks"
+        locks.mkdir(exist_ok=True)
+        with (locks / "merge.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.commands["tank"].clear()
+            self.reads["tank"].clear()
+            self.assertEqual(module.main(["--land-only"]), 0)
+        self.assertFalse(self.github.merged)
+        self.assertEqual(self.commands["tank"], [])
+        self.assertEqual(self.reads["tank"], [])
+
+    def test_land_only_dry_run_and_stale_engine_skip_ticket_stages(self):
+        module = self.dispatcher("tank")
+        self.main_context(module)
+        with mock.patch.object(module, "sync_pass") as sync, \
+                mock.patch.object(module, "merge_pass_locked") as merge:
+            self.assertEqual(module.main(["--land-only", "--dry-run"]), 0)
+            sync.assert_called_once_with(True)
+            merge.assert_called_once_with(True)
+        self.assertFalse(module.FACTORY.exists())
+        module.cfg.engine_yield_for_update = True
+        with mock.patch.object(config, "engine_commit", return_value="a" * 40), \
+                mock.patch.object(config, "engine_target", return_value="b" * 40), \
+                mock.patch.object(module, "land_pass") as land:
+            self.assertEqual(module.main(["--land-only"]), 0)
+            land.assert_called_once_with(False)
+
+    def test_land_only_cannot_bypass_preflight_or_dirty_root(self):
+        module = self.dispatcher("tank")
+        self.main_context(module)
+        with mock.patch.object(module, "github_preflight", return_value=1), \
+                mock.patch.object(module, "land_pass") as land:
+            self.assertEqual(module.main(["--land-only"]), 1)
+            land.assert_not_called()
+        with mock.patch.object(module, "pin_root", return_value=["dirty.txt"]), \
+                mock.patch.object(config, "repo_root", return_value=module.ROOT), \
+                mock.patch.object(module, "land_pass") as land:
+            self.assertEqual(module.main(["--land-only"]), 1)
+            land.assert_not_called()
+
+    def test_land_only_rejects_ticket_and_public_help_describes_mode(self):
+        module = self.dispatcher("tank")
+        with self.assertRaises(SystemExit) as error:
+            module.main(["--land-only", "--ticket", "9"])
+        self.assertEqual(error.exception.code, 2)
+        result = subprocess.run(
+            [sys.executable, "-m", "factory", "dispatch", "--help"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--land-only", result.stdout)
+
+
+class LandingUnitTest(unittest.TestCase):
+    def test_two_minute_timer_has_independent_service_and_dispatch_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = config.Config(Path(directory), "acme/widgets")
+            cfg.install = {"env": {"BASE": "shared"}, "python": "/venv with space/bin/python",
+                           "dispatch_env": {"GH_CONFIG_DIR": "/bot/gh"}}
+            units = onboard.units(cfg, "10min", "127.0.0.1")
+        service = units[f"{cfg.unit}-land.service"]
+        timer = units[f"{cfg.unit}-land.timer"]
+        self.assertIn('ExecStart="/venv with space/bin/python" -P -m factory dispatch --land-only\n', service)
+        self.assertIn('ExecCondition="/venv with space/bin/python" -P -m factory drain-check\n', service)
+        self.assertIn("Type=oneshot\n", service)
+        self.assertIn(f"WorkingDirectory={cfg.root}\n", service)
+        self.assertIn("Environment=BASE=shared\nEnvironment=GH_CONFIG_DIR=/bot/gh\n", service)
+        self.assertNotIn("/bot/gh", units[f"{cfg.unit}-dashboard.service"])
+        self.assertIn("OnBootSec=2min\nOnUnitInactiveSec=2min\n", timer)
+        self.assertIn("WantedBy=timers.target\n", timer)
+        self.assertNotIn("Requires=", service)
+        self.assertNotIn("After=", service)
+        self.assertNotIn("Conflicts=", service)
+
+
+class LandingInstallTest(unittest.TestCase):
+    setUp = install_fixtures.InstallStateTest.setUp
+    existing = install_fixtures.InstallStateTest.existing
+    command = install_fixtures.InstallStateTest.command
+    install = install_fixtures.InstallStateTest.install
+
+    def test_fresh_landing_timer_is_enabled_alongside_ticket_timer(self):
+        self.install()
+        name = f"{self.cfg.unit}-land.timer"
+        self.assertTrue((self.udir / name).is_file())
+        self.assertTrue((self.udir / f"{self.cfg.unit}-land.service").is_file())
+        self.assertIn(["systemctl", "--user", "enable", "--now", name], self.calls)
+
+    def test_paused_landing_timer_stays_paused_independently(self):
+        name = f"{self.cfg.unit}-land.timer"
+        self.existing(name, "disabled", "inactive")
+        output = self.install()
+        self.assertIn(f"left paused {name}", output)
+        self.assertNotIn(["systemctl", "--user", "enable", "--now", name], self.calls)
+        self.assertIn(["systemctl", "--user", "enable", "--now", self.timer], self.calls)
+        self.install("--enable")
+        self.assertIn(["systemctl", "--user", "enable", "--now", name], self.calls)
 
 
 if __name__ == "__main__":

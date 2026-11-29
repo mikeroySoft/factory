@@ -58,7 +58,7 @@ factory init            # .factory.toml, .gitignore, issue template, labels
 $EDITOR .factory.toml   # put your real test/lint commands in [[gate.check]]
 git add .factory.toml .gitignore .github/ISSUE_TEMPLATE && git commit
 factory doctor          # tools, auth, remotes, model, dashboard port and .factory safety
-factory install --dashboard   # systemd user timer every 10 min + dashboard on :8765
+factory install --dashboard   # ticket timer every 10 min, land timer every 2 min + dashboard
 ```
 
 `factory install` enables and starts new units. On reinstall it snapshots each
@@ -72,6 +72,17 @@ explicitly enable and start all installed units.
 If `is-enabled` fails without stdout (as on older systemd versions), install
 checks `LoadState` to confirm a missing unit. An inconclusive query aborts before
 unit files are changed, rather than treating a query failure as a fresh install.
+
+Landing also has its own `factory-<repo>-land.service` and two-minute timer.
+It runs `factory dispatch --land-only`: upstream sync, merge and behind-main
+refresh through the same landing checks and nonblocking merge lock as a normal
+dispatch. A long-running ticket worker or gate does not hold up this service.
+The land service uses the dispatcher identity and drain admission; reinstall
+preserves its timer's paused state independently of the ticket timer.
+Normal dispatch still lands first; `--land-only` does not run ticket admission,
+worker probes, review intake, manager, learning or release work, and cannot be
+combined with `--ticket`. No landing approval, exact-head CI, freshness or host
+ownership requirement changes.
 
 `doctor` checks the configured dashboard bind address and port; `install --dashboard`
 refuses a foreign or unidentified holder before writing units. Each factory needs
@@ -207,7 +218,7 @@ To act on GitHub under a separate machine account, set host-owned
 `[install].dispatch_env` (same shape as `[install].env`), for example
 `GH_CONFIG_DIR` pointing at a gh config logged in as that account, plus
 `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`.
-Its lines are rendered only into the triage+dispatcher unit, after `[install].env`;
+Its lines are rendered into the triage+dispatcher and landing units, after `[install].env`;
 the dashboard unit keeps the human identity. The token stays in gh's store and is
 never written into a unit. `doctor` then reports both logins (`gh api user`) and
 fails when they are equal; unset, nothing changes. Worker and reviewer agents never

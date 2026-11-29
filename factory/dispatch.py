@@ -6143,7 +6143,12 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="AI-factory dispatcher (one pass, stateless)"
     )
-    parser.add_argument("--ticket", type=int, help="process exactly this open issue")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ticket", type=int, help="process exactly this open issue")
+    mode.add_argument(
+        "--land-only", action="store_true",
+        help="run only upstream sync, merge and refresh; do not launch ticket work",
+    )
     parser.add_argument(
         "--budget-min",
         type=int,
@@ -6165,7 +6170,7 @@ def main(argv: list[str]) -> int:
                 execution.emit("result", paths=dirty)
             return 1
     configure(config.load())  # from the tree now pinned at origin/<main>
-    if not args.dry_run:
+    if not args.dry_run and not args.land_only:
         _sweep_stale_factory_tempdirs()
     if args.budget_min is None:
         args.budget_min = cfg.budget_min
@@ -6185,6 +6190,9 @@ def main(argv: list[str]) -> int:
             if not args.dry_run:
                 record("engine-stale", installed_commit=installed, target_commit=target,
                        yield_for_update=cfg.engine_yield_for_update)
+        if args.land_only:
+            land_pass(args.dry_run)
+            return 0
         if not args.dry_run:
             from factory import results
 

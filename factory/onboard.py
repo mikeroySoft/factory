@@ -954,7 +954,7 @@ def units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
     # At boot the user manager's PATH is the systemd default (no ~/.local/bin),
     # so gh/omp/codex vanish; carry the installing shell's PATH into the units.
     # [install].env (host config) adds one line each: policy such as UV_EXCLUDE_NEWER.
-    # [install].dispatch_env goes only into the triage+dispatcher unit: its GitHub identity.
+    # [install].dispatch_env goes into ticket and landing units: their GitHub identity.
     env = f"Environment=PATH={os.environ['PATH']}\n"
     env += "".join(systemd_environment(k, v) for k, v in cfg.install["env"].items())
     dispatch_env = env + "".join(systemd_environment(k, v) for k, v in cfg.install.get("dispatch_env", {}).items())
@@ -973,6 +973,17 @@ def units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
             f"[Unit]\nDescription=Run the factory pass for {cfg.repo} every {every}\n\n"
             f"[Timer]\nOnBootSec=5min\nOnUnitActiveSec={every}\nRandomizedDelaySec=90\n\n"
             f"[Install]\nWantedBy=timers.target\n"
+        ),
+        f"{cfg.unit}-land.service": (
+            f"[Unit]\nDescription=factory landing for {cfg.repo} (one pass)\n\n"
+            f"[Service]\nType=oneshot\nWorkingDirectory={cfg.root}\n{dispatch_env}"
+            f"ExecCondition={exe} drain-check\n"
+            f"ExecStart={exe} dispatch --land-only\n"
+        ),
+        f"{cfg.unit}-land.timer": (
+            f"[Unit]\nDescription=Land approved factory PRs for {cfg.repo} every 2 minutes\n\n"
+            "[Timer]\nOnBootSec=2min\nOnUnitInactiveSec=2min\n\n"
+            "[Install]\nWantedBy=timers.target\n"
         ),
         f"{cfg.unit}-dashboard.service": (
             f"[Unit]\nDescription=factory dashboard for {cfg.repo}\nAfter=network.target\n\n"
@@ -1028,7 +1039,7 @@ def systemctl(*args: str) -> None:
 def install(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="factory install",
-        description="Install systemd user units: a dispatcher timer and, optionally, the dashboard. "
+        description="Install systemd user units: dispatcher and landing timers and, optionally, the dashboard. "
         "Defaults come from [install] in the host config; [install].python selects the service "
         "interpreter. --print only renders units and does not validate the interpreter.",
     )
@@ -1118,7 +1129,7 @@ def install(argv: list[str]) -> int:
                 (udir / name).unlink()
                 print(f"removed {udir / name}")
     systemctl("daemon-reload")
-    activation = [f"{cfg.unit}.timer"]
+    activation = [f"{cfg.unit}.timer", f"{cfg.unit}-land.timer"]
     if cfg.triage_service:
         activation.append(probe_timer)
     if cfg.eval_schedule:
