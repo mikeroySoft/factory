@@ -242,6 +242,23 @@ class LandDrainTest(unittest.TestCase):
                 self.assertNotIn(pr["number"], self.merged)
                 pr["state"] = "CLOSED"
 
+    def test_outside_listing_receipt_is_once_per_pr_and_head(self):
+        self.evidence(13, 130, "unlisted-head")
+        dispatch.land_pass(False)
+        dispatch.land_pass(False)
+        self.assertEqual(
+            [(row["pr"], row["head"]) for row in self.events("merge-skip")],
+            [(130, "unlisted-head")],
+        )
+        self.evidence(13, 130, "new-head")
+        self.evidence(14, 140, "new-head")
+        dispatch.land_pass(False)
+        dispatch.land_pass(False)
+        self.assertEqual(
+            [(row["pr"], row["head"]) for row in self.events("merge-skip")],
+            [(130, "unlisted-head"), (130, "new-head"), (140, "new-head")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
