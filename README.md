@@ -645,15 +645,17 @@ Factory gates its immutable head with the release gate, runs the independent
 PR reviewer, then waits for dashboard approval at that exact head (System →
 External PR review queue → Approve experimental release). Drafts,
 `factory-held`, failed CI, missing approval and approval for an older head cannot
-merge. Refresh a behind/conflicting experimental branch before retrying; the
-new head needs new gate, review and dashboard approval. Merging retains the
-existing next-pass tagging and publishing behavior.
+merge. Its diff may touch only the configured version file, `CHANGELOG.md`,
+`README.md` and `docs/index.html` release pins. Refresh a behind/conflicting
+experimental branch before retrying; the new head needs new gate, review and
+dashboard approval. Merging retains next-pass tagging and publishing.
 
-Public candidates use the next even patch above the highest remote semver tag:
-`.12` → `.14`, and `.15` → `.16`. The `v0.4.13` transition has an explicit public
-freeze: Factory journals a skip instead of opening or merging `release/v0.4.14`,
-including a PR left by an older engine. This is release policy, not a claim
-that `.14` is numerically below `.13`. Tagging `v0.4.15` unlocks public `.16`.
+Public candidates use the next even patch above the highest semver tag reachable
+from `origin/main`, but only when that highest tag is even: `.12` → `.14`,
+and `.16` → `.18`. Every odd highest tag (including `.13` and `.15`) journals
+a skip instead of opening or merging a public PR, including PRs left by older
+engines. This is release policy, not numeric ordering. Experimental discovery
+continues while the public line waits.
 
 Routing distinguishes absent optional information from invalid declarations. A missing
 ticket `Decision owner` section permits fallback; an empty or malformed section stops

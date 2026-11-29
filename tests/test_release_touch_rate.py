@@ -68,7 +68,7 @@ class ReleaseTouchRateTest(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.email", "release@example.invalid"], check=True)
             (repo / "factory").mkdir()
-            (repo / "factory" / "__init__.py").write_text('__version__ = "0.0.1"\n')
+            (repo / "factory" / "__init__.py").write_text('__version__ = "0.0.0"\n')
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-qm", "initial"], check=True)
             bar = {
@@ -81,8 +81,8 @@ class ReleaseTouchRateTest(unittest.TestCase):
                 "pending_attempts": 0,
             }
             message = json.dumps(bar, separators=(",", ":"))
-            subprocess.run(["git", "-C", str(repo), "tag", "-a", "v0.0.1", "-m", f"Release\n\n```json\n{message}\n```"], check=True)
-            subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "main", "v0.0.1"], check=True)
+            subprocess.run(["git", "-C", str(repo), "tag", "-a", "v0.0.0", "-m", f"Release\n\n```json\n{message}\n```"], check=True)
+            subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "main", "v0.0.0"], check=True)
             (repo / "change").write_text("change\n")
             subprocess.run(["git", "-C", str(repo), "add", "change"], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-qm", "change"], check=True)

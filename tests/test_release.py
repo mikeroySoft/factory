@@ -29,7 +29,7 @@ class ReleaseTest(unittest.TestCase):
         self.git(self.repo, "config", "user.name", "Release Test")
         self.git(self.repo, "config", "user.email", "release@example.invalid")
         (self.repo / "factory").mkdir()
-        (self.repo / "factory" / "__init__.py").write_text('__version__ = "0.0.1"\n')
+        (self.repo / "factory" / "__init__.py").write_text('__version__ = "0.0.0"\n')
         (self.repo / "CHANGELOG.md").write_text("# Changelog\n\n## Unreleased\n\n- shipped work\n")
         self.write_release_docs()
         (self.repo / ".gitignore").write_text(".factory/\n")
@@ -37,17 +37,18 @@ class ReleaseTest(unittest.TestCase):
         self.git(self.repo, "add", ".")
         self.git(self.repo, "commit", "-q", "-m", "initial")
         self.cfg = config.Config(root=self.repo, repo="acme/widgets", release_min_tickets=1)
+        self.enterContext(mock.patch.object(release, "_pulls", return_value=[]))
 
     def git(self, cwd: Path, *args: str) -> str:
         return subprocess.run(["git", *args], cwd=cwd, check=True, text=True,
                               capture_output=True).stdout.strip()
 
     def tag_and_advance(self, bar: dict | None) -> None:
-        message = "Release 0.0.1"
+        message = "Release 0.0.0"
         if bar is not None:
             message += f"\n\n```json\n{json.dumps(bar, separators=(',', ':'))}\n```"
-        self.git(self.repo, "tag", "-a", "v0.0.1", "-m", message)
-        self.git(self.repo, "push", "-q", "origin", "main", "v0.0.1")
+        self.git(self.repo, "tag", "-a", "v0.0.0", "-m", message)
+        self.git(self.repo, "push", "-q", "origin", "main", "v0.0.0")
         (self.repo / "work.txt").write_text("change\n")
         self.git(self.repo, "add", "work.txt")
         self.git(self.repo, "commit", "-q", "-m", "work")
@@ -214,7 +215,7 @@ class ReleaseTest(unittest.TestCase):
     def test_landed_tags_release_moves_stable_and_next_run_is_noop(self) -> None:
         self.tag_and_advance({"human_rate": 0.0, "first_pass": 1.0, "tickets": 1})
         self.events()
-        release._update_release_files(self.cfg, self.repo, "0.0.1", "0.0.2")
+        release._update_release_files(self.cfg, self.repo, "0.0.0", "0.0.2")
         self.git(self.repo, "add", "factory/__init__.py", "CHANGELOG.md")
         self.git(self.repo, "commit", "-q", "-m", "Release 0.0.2")
         landed = self.git(self.repo, "rev-parse", "HEAD")
@@ -269,7 +270,7 @@ class ReleaseTest(unittest.TestCase):
         lifecycle.append(self.cfg.factory / "events.jsonl",
                          {"at": "2099-01-01T00:00:00Z", "event": "merged", "ticket": 1})
         reason, report = self.verdict()
-        self.assertIn("no first-attempt evidence since v0.0.1", reason)
+        self.assertIn("no first-attempt evidence since v0.0.0", reason)
         self.assertIsNone(report["metrics"]["first_pass"])
 
     def test_skipped_check_run_passes_ci(self) -> None:
@@ -308,7 +309,7 @@ class ReleaseTest(unittest.TestCase):
     def land_release(self) -> None:
         self.tag_and_advance({"human_rate": 0.0, "first_pass": 1.0, "tickets": 1})
         self.events()
-        release._update_release_files(self.cfg, self.repo, "0.0.1", "0.0.2")
+        release._update_release_files(self.cfg, self.repo, "0.0.0", "0.0.2")
         self.git(self.repo, "add", "factory/__init__.py", "CHANGELOG.md")
         self.git(self.repo, "commit", "-q", "-m", "Release 0.0.2")
         self.git(self.repo, "push", "-q", "origin", "HEAD:main")
@@ -366,18 +367,18 @@ class ReleaseTest(unittest.TestCase):
         (self.repo / "README.md").write_text(
             "```sh\n"
             "uv tool install git+https://github.com/mikeroySoft/factory@stable   # stable\n"
-            "uv tool install git+https://github.com/mikeroySoft/factory@v0.0.1   # a specific release\n"
+            "uv tool install git+https://github.com/mikeroySoft/factory@v0.0.0   # a specific release\n"
             "```\n"
         )
         (self.repo / "docs").mkdir(exist_ok=True)
         (self.repo / "docs" / "index.html").write_text(
-            "<code>uv tool install git+https://github.com/mikeroySoft/factory@v0.0.1</code>\n"
+            "<code>uv tool install git+https://github.com/mikeroySoft/factory@v0.0.0</code>\n"
             '<p class="release-note"><a href="#changelog">'
-            "Latest release: v0.0.1 · January 1, 2026</a></p>\n"
+            "Latest release: v0.0.0 · January 1, 2026</a></p>\n"
             '<ol class="history">\n'
             '  <li class="release">\n'
             '    <span class="chip chip-success">Latest release</span>\n'
-            '    <a href="/v0.0.1">v0.0.1</a>\n'
+            '    <a href="/v0.0.0">v0.0.0</a>\n'
             "  </li>\n"
             "</ol>\n"
         )
@@ -405,7 +406,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("factory@v0.0.2   # a specific release", readme)
         self.assertIn("factory@v0.0.2</code>", page)
         self.assertRegex(page, r"Latest release: v0\.0\.2 · [A-Z][a-z]+ \d{1,2}, \d{4}")
-        self.assertLess(page.index(">v0.0.2</a>"), page.index(">v0.0.1</a>"))
+        self.assertLess(page.index(">v0.0.2</a>"), page.index(">v0.0.0</a>"))
         self.assertIn("<li>shipped work</li>", page)
         self.assertIn(r"<li>matches \d and C:\new</li>", page)
         self.assertEqual(page.count('<span class="chip chip-success">Latest release</span>'), 1)
@@ -413,10 +414,10 @@ class ReleaseTest(unittest.TestCase):
     def test_release_bump_fails_when_a_documentation_spot_is_missing(self) -> None:
         missing_spots = {
             "README.md specific-release install pin": (
-                "README.md", "factory@v0.0.1", "factory@main"
+                "README.md", "factory@v0.0.0", "factory@main"
             ),
             "docs/index.html install-command version pin": (
-                "docs/index.html", "factory@v0.0.1</code>", "factory@main</code>"
+                "docs/index.html", "factory@v0.0.0</code>", "factory@main</code>"
             ),
             "docs/index.html latest-release line": (
                 "docs/index.html", "Latest release:", "Current release:"
@@ -432,7 +433,7 @@ class ReleaseTest(unittest.TestCase):
                 path = self.repo / relative
                 path.write_text(path.read_text().replace(present, replacement))
                 with self.assertRaisesRegex(ValueError, expected):
-                    release._update_release_files(self.cfg, self.repo, "0.0.1", "0.0.2")
+                    release._update_release_files(self.cfg, self.repo, "0.0.0", "0.0.2")
 
 
 if __name__ == "__main__":
