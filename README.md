@@ -1448,9 +1448,11 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    landing stage. Skips are journaled with reasons in `merge-skip` rows or the
    existing merge decisions and eligibility waits, including drafts, holds,
    missing approval, human vetoes, behind-main heads, and foreign host claims.
-   Journaled approvals absent from the bounded PR listing receive an
-   `outside_listing` skip at most once per PR and approval head (not a claim that
-   the PR remains open); approvals already journaled as merged are excluded.
+   Every `merge-skip` receipt is journaled at most once per PR, head, and reason,
+   across landing stages; diagnostic skip logging still occurs on every pass.
+   Dry runs never write receipts. Journaled approvals absent from the bounded PR
+   listing receive an `outside_listing` skip (not a claim that the PR remains
+   open); approvals already journaled as merged are excluded.
    Listing pagination is unchanged.
    With `[eval] schedule = true`, a PR changing worker configuration/routing,
    standing prompts, lessons, or skills also needs an `eval-summary` `keep`

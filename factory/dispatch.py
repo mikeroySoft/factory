@@ -4869,10 +4869,12 @@ def merge_pass_locked(dry_run: bool) -> None:
 
     def skip(n: int | None, pr: int, head: str | None, reason: str) -> None:
         log(f"PR #{pr}: skipped ({reason})")
-        if not dry_run:
+        key = (pr, head, reason)
+        if not dry_run and key not in reported:
             record("merge-skip", ticket=n, pr=pr, head=head, reason=reason)
+            reported.add(key)
 
-    # Audit omitted approvals once per PR/head, without assuming they remain open.
+    # Reuse durable receipts for all skips, including omitted historical approvals.
     listed = {pr["number"] for pr in prs}
     outside = {}
     reported = set()
@@ -4882,11 +4884,10 @@ def merge_pass_locked(dry_run: bool) -> None:
             outside[pr_num] = event
         elif event.get("event") == "merged":
             outside.pop(pr_num, None)
-        elif event.get("event") == "merge-skip" and event.get("reason") == "outside_listing":
-            reported.add((pr_num, event.get("head")))
+        elif event.get("event") == "merge-skip":
+            reported.add((pr_num, event.get("head"), event.get("reason")))
     for pr_num, approval in sorted(outside.items()):
-        if (pr_num, approval.get("head")) not in reported:
-            skip(approval.get("ticket"), pr_num, approval.get("head"), "outside_listing")
+        skip(approval.get("ticket"), pr_num, approval.get("head"), "outside_listing")
 
     candidates = []
     for pr in prs:
