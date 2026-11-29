@@ -79,6 +79,21 @@ its own `[repo."owner/name".dashboard] port` in the host config. The preflight c
 reserve the port until systemd starts the service: a later bind failure exits 1
 with a one-line diagnostic, and the existing systemd restart policy still applies.
 
+**Per-host concurrency cap.** In `~/.config/factory/config.toml` (or
+`$XDG_CONFIG_HOME/factory/config.toml`), set a positive integer:
+
+```toml
+[repo."owner/name".dispatch]
+max_active_cap = 2
+```
+
+`[defaults.dispatch] max_active_cap` supplies a host-wide default; the matching
+per-repository host value overrides it. Effective `dispatch.max_active` is the
+minimum of the repository limit (built-in default: 2) and the host cap. An absent
+or higher cap leaves the repository limit unchanged. The cap is host-only;
+`factory doctor` reports the effective `dispatch.max_active`. Already-running
+tickets are not stopped when the cap is lowered.
+
 **District drain (host-wide scheduled-pass admission).** `factory install` puts
 `ExecCondition=<python> -P -m factory drain-check` first in each pass service,
 before triage. Exit 0 admits the whole pass; exit 1 skips it without failing the
@@ -1094,9 +1109,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    engine version/commit; a transition to or from an observable timer also resets it.
    Journals predating session tracking are not reused. Each `scheduling` row
    records its `fairness_session`. Triage briefs, manager recommendations and
-   experiment results never set priority. A pass re-reads
-   and re-ranks the frontier before each pick, so a Plan baseline re-bound while
-   an earlier pick was claimed is honored. Each pick with eligible work and spare
+   experiment results never set priority. A pass fetches the frontier once and
+   re-ranks the remaining snapshot in memory before each pick. Mid-pass changes
+   to unpicked tickets affect ranking next pass; the picked issue is still read
+   fresh before claiming. Each pick with eligible work and spare
    capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
