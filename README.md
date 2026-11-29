@@ -1127,6 +1127,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    A `round-budget` journal row records gate-reserved seconds, source
    (`last_gate` or `floor`), `stop_reserve_seconds`, remaining work window and admission.
    If no work window remains, no worker or gate starts; the worktree is preserved.
+   Refused attempts retain the selected worker's pinned identity and record zero
+   usage without reading any previous worker log.
    An earlier failed gate keeps its failure classification; otherwise the round
    ends as `budget`. Admission is checked again immediately before each process
    launch, including fallbacks, after prompt and worker setup.

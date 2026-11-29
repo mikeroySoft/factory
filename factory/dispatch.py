@@ -5351,15 +5351,20 @@ def worker_round(
            remaining_seconds=max(0, deadline - started) if math.isfinite(deadline) else None,
            work_seconds=max(0, work_deadline - started) if math.isfinite(deadline) else None, admitted=admitted)
 
-    def budget_stop() -> tuple[bool, str, Path, str]:
+    def budget_stop(worker: str) -> tuple[bool, str, Path, str]:
+        spec = cfg.worker_spec(worker, wt / ".factory-prompt.md", wt)
+        identity = {"worker": worker, "worker_version": spec.version, "worker_model": spec.model}
         head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
         record("attempt", ticket=n, attempt=attempt, worker_exit=None, gate=None,
-               log=str(logfile), head=head, timeout="budget_min", reason="budget_exceeded")
+               log=str(logfile), head=head, timeout="budget_min", reason="budget_exceeded", **identity)
+        # No process launched: usage is zero, regardless of any previous log at this path.
+        record("llm-usage", ticket=n, stage="worker", attempt=attempt, local=False,
+               **identity, **dict.fromkeys(USAGE_FIELDS, 0))
         report = f"budget exceeded before work: {reserve:g}s reserved for gate ({reserve_source})"
         return False, report, logfile, head
 
     if not admitted:
-        return budget_stop()
+        return budget_stop(selected_worker or cfg.worker_key(labels))
     plan_dir = attempt_plan_dir(wt, attempt)
     shutil.rmtree(plan_dir, ignore_errors=True)
     promptfile = wt / ".factory-prompt.md"
@@ -5402,7 +5407,7 @@ def worker_round(
                 raise
             continue
         if code is None:
-            return budget_stop()
+            return budget_stop(worker)
         failure = None if code == 0 or fired else _launch_failure(wt, logfile, offset, launch_head, code)
         if failure is None:
             break
