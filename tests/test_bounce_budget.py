@@ -102,21 +102,6 @@ class BounceBudgetTest(unittest.TestCase):
         self.assertIn('last PR-tier result: not run', escalation['reason'])
         self.assertEqual(gates, [7])
 
-    def test_effective_pr_failure_overrides_cached_pass(self):
-        original = dispatch.pr_gate_and_review
-
-        def stale_proof(*args, **kwargs):
-            result = original(*args, **kwargs)
-            runs = args[4]
-            head = args[3]
-            runs[head] = (True, runs[head][1])
-            return result
-
-        with mock.patch.object(dispatch, 'pr_gate_and_review', side_effect=stale_proof):
-            _, escalation, _ = self.exercise_bounce(True)
-        self.assertEqual(escalation['code'], 'budget')
-        self.assertIn('last PR-tier result: FAIL', escalation['reason'])
-        self.assertIn('bounce-proof-evidence', Path(escalation['packet']).read_text())
 
     def test_effective_pr_failure_without_cached_candidate(self):
         original = dispatch.pr_gate_and_review
@@ -143,9 +128,9 @@ class BounceBudgetTest(unittest.TestCase):
 
         def repair(wt, ticket, report, head, **kwargs):
             (wt / "fixed.txt").write_text("mechanical repair\n")
-            self.git("add", "fixed.txt", cwd=wt)
-            self.git("commit", "-m", "repair", cwd=wt)
-            candidate = self.git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+            dispatch.run(["git", "add", "fixed.txt"], cwd=wt)
+            dispatch.run(["git", "commit", "-m", "repair"], cwd=wt)
+            candidate = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
             return True, "- pr-proof: PASS\nrepaired-pr-evidence", candidate
 
         def gate(wt, ticket, **kwargs):

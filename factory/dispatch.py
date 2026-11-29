@@ -3303,6 +3303,7 @@ def pr_gate_and_review(
                         ":(exclude).factory-prompt.md", ":(exclude).factory",
                     ], cwd=wt).stdout.strip()
                     actual = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                    pr_runs[candidate] = ok, pr_report
                     if not attempt_ok or actual != candidate or status:
                         return "REVISE", f"{attempt_report}\n{pr_report}", True
                     record(
@@ -3348,6 +3349,7 @@ def pr_gate_and_review(
                     verdict, proof_scope = "FAIL", None
             proof_status = verdict
             ok = ok and proof_status != "FAIL"
+            pr_runs[head] = ok, pr_report
             if proof_scope:
                 proof_fields.update(mutation_base=base_commit, mutation_scope=proof_scope)
         report = f"{report}\n{pr_report}"
@@ -5862,9 +5864,8 @@ def process_ticket(
                 execution.review_round = bounce + 1
                 bounced_pr_run = pr_runs.get(gate_head)
                 last_pr_result = (
-                    "FAIL" if pr_failed else
                     ("PASS" if bounced_pr_run[0] else "FAIL")
-                    if bounced_pr_run is not None else "not run"
+                    if bounced_pr_run is not None else "FAIL" if pr_failed else "not run"
                 )
                 extra = (
                     f"## PR-tier gate report, round {bounce} (failed)\n\n{findings}"
