@@ -630,8 +630,17 @@ def host_claims(n: int) -> list[dict]:
 
 def live_host_claims(claims: list[dict]) -> list[dict]:
     now = datetime.now(UTC)
-    return [claim for claim in claims
+    live = [claim for claim in claims
             if (now - claim["heartbeat"]).total_seconds() < cfg.claim_ttl_seconds]
+    if live:
+        return live
+    # A running local pipeline outlives failed remote heartbeats, but cannot
+    # revive a stopped holder or displace a live replacement.
+    active = {(local.comment["id"], local.comment["nonce"])
+              for local in tuple(_HOST_CLAIMS.values())
+              if local.thread.is_alive() and not local.stopped.is_set()}
+    return [claim for claim in claims
+            if claim["host"] == cfg.host_name and (claim["id"], claim["nonce"]) in active]
 
 
 def elected_host_claim(claims: list[dict]) -> dict | None:
