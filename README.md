@@ -79,6 +79,21 @@ its own `[repo."owner/name".dashboard] port` in the host config. The preflight c
 reserve the port until systemd starts the service: a later bind failure exits 1
 with a one-line diagnostic, and the existing systemd restart policy still applies.
 
+**Per-host concurrency cap.** In `~/.config/factory/config.toml` (or
+`$XDG_CONFIG_HOME/factory/config.toml`), set a positive integer:
+
+```toml
+[repo."owner/name".dispatch]
+max_active_cap = 2
+```
+
+`[defaults.dispatch] max_active_cap` supplies a host-wide default; the matching
+per-repository host value overrides it. Effective `dispatch.max_active` is the
+minimum of the repository limit (built-in default: 2) and the host cap. An absent
+or higher cap leaves the repository limit unchanged. The cap is host-only;
+`factory doctor` reports the effective `dispatch.max_active`. Already-running
+tickets are not stopped when the cap is lowered.
+
 **District drain (host-wide scheduled-pass admission).** `factory install` puts
 `ExecCondition=<python> -P -m factory drain-check` first in each pass service,
 before triage. Exit 0 admits the whole pass; exit 1 skips it without failing the
