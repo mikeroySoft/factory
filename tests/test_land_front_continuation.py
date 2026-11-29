@@ -51,6 +51,21 @@ class LandFrontContinuationTest(unittest.TestCase):
         self.assertNotEqual(front.head(2), front.original[2])
         front.assert_untouched(3)
 
+    def test_approval_on_main_tip_is_not_a_refresh_admission(self):
+        front = self.front
+        head = front.head(1)
+        tip = test_land_front.git(front.origin, "rev-parse", "main")
+        dispatch.record(
+            "approved", ticket=1, pr=101, head=head, gate_head=head,
+            review_head=head, main_head=tip,
+        )
+        front.land()
+        self.assertNotEqual(front.head(1), head)
+        self.assertEqual([(row["pr"], row["main_head"]) for row in front.rows("refresh-start")],
+                         [(101, tip)])
+        self.assertEqual(front.rows("escalate"), [])
+        front.assert_untouched(2, 3)
+
     def assert_yield_report(self, tickets, *, eval_missing=False):
         front = self.front
         front.closed.update({1, 2, 3} - set(tickets))

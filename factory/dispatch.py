@@ -4467,7 +4467,18 @@ def _refresh_front_pr(n: int, pr: int, carries_upstream: bool) -> bool:
         and event.get("main_head") == main_head
         for event in lifecycle.read_events(EVENTS)
     ):
-        log(f"PR #{pr}: already refreshed for {cfg.main} {main_head}; waiting")
+        run(
+            ["gh", "pr", "edit", str(pr), "--repo", REPO,
+             "--remove-label", FACTORY_APPROVED],
+            check=False,
+        )
+        escalate(
+            n,
+            f"PR #{pr}: approved head is still behind {cfg.main} {main_head} after its "
+            f"admitted refresh; worktree kept at {FACTORY / f'wt-{n}'}; "
+            f"`{FACTORY_APPROVED}` label removed",
+            None, code="refresh_head",
+        )
         return False
     # A later land pass recovers admissions without a durable worker continuation.
     record("refresh-start", ticket=n, pr=pr, main_head=main_head)
@@ -4475,7 +4486,7 @@ def _refresh_front_pr(n: int, pr: int, carries_upstream: bool) -> bool:
 
 
 def refresh_pr_branch(
-    n: int, pr: int, carries_upstream: bool, *, main_head: str | None = None,
+    n: int, pr: int, carries_upstream: bool, main_head: str | None = None,
 ) -> bool:
     """Refresh, gate, push, and independently review the resulting immutable head."""
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
@@ -4958,16 +4969,12 @@ def _merge_front(dry_run: bool, report: dict) -> None:
             continue
         candidates.append((pr["number"], n, pr.get("headRefOid")))
     candidates.sort()
-    report["front_pr"] = candidates[0][0] if candidates else None
-    report["deferred_prs"] = [pr for pr, _, _ in candidates[1:]]
-    for pr_num, n, listed_head in candidates:
+    front_selected = False
+    for index, (pr_num, n, listed_head) in enumerate(candidates):
         with nullcontext() if dry_run else lifecycle.scope(
             EVENTS, "merge-eligibility", ticket=n, lock=FACTORY / "locks" / "merge.lock"
         ) as execution:
-            if report["front_pr"] is None:
-                report["front_pr"] = pr_num
-                report["deferred_prs"] = [number for number, _, _ in candidates if number > pr_num]
-            if pr_num != report["front_pr"]:
+            if front_selected:
                 # Keep read-only CI diagnostics; deferred PRs never rerun CI or lose approval.
                 checks = pr_checks(pr_num, listed_head)
                 reason = (
@@ -4980,6 +4987,9 @@ def _merge_front(dry_run: bool, report: dict) -> None:
                     execution.outcome, execution.reason = "not_eligible", reason
                     execution.wait(reason, mode="eligibility", pr=pr_num)
                 continue
+            front_selected = True
+            report["front_pr"] = pr_num
+            report["deferred_prs"] = [number for number, _, _ in candidates[index + 1:]]
             if waiting.get(n) == pr_num:
                 # The merge lock excludes a live landing refresh. Only a durable
                 # worker continuation can still produce a verdict for this admission.
@@ -5080,7 +5090,7 @@ def _merge_front(dry_run: bool, report: dict) -> None:
                         n, pr_num, "ci-infra", "CI runner infrastructure is unavailable",
                         listed_head, listed_head, checks,
                     )
-                report["front_pr"] = None
+                front_selected = False
                 continue
             if buckets.get("pending"):
                 log(f"PR #{pr_num}: CI pending {buckets}; waiting")
@@ -5209,7 +5219,7 @@ def _merge_front(dry_run: bool, report: dict) -> None:
                 execution.wait(
                     "eval_required", mode="eligibility", pr=pr_num, head=head, command=command,
                 )
-                report["front_pr"] = None
+                front_selected = False
                 continue
             if not approved and (not behind or pr_num in refreshed_prs):
                 record_merge_decision(
@@ -5229,8 +5239,6 @@ def _merge_front(dry_run: bool, report: dict) -> None:
                     None, code="approval_missing",
                 )
                 execution.outcome, execution.reason = "project_escalation", "state_changed"
-                if pr_num in refreshed_prs:
-                    return
                 continue
             if behind:
                 record_merge_decision(
@@ -5268,7 +5276,7 @@ def _merge_front(dry_run: bool, report: dict) -> None:
                         n, pr_num, "ci-infra", "CI runner infrastructure became unavailable",
                         head, head, latest_checks,
                     )
-                report["front_pr"] = None
+                front_selected = False
                 continue
             if any(c["bucket"] == "pending" for c in latest_checks):
                 execution.outcome, execution.reason = "not_eligible", "ci_pending"
