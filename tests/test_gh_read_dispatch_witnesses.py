@@ -119,6 +119,78 @@ class AssignmentWitnessTest(unittest.TestCase):
             ["dispatcher_error"],
         )
 
+    def test_only_a_read_deferral_can_recover_a_single_host_assignment(self) -> None:
+        module = self.connected_dispatcher(None)
+        self.github.issue["assignees"] = [{"login": "@me"}]
+        self.append(
+            module,
+            {"event": "decision", "stage": "claim", "chosen": "claimed", "execution_id": "claim"},
+            {"event": "attempt", "execution_id": "claim"},
+        )
+        self.assertFalse(module.recoverable_single_host_assignment(7, self.github.issue))
+        [issue] = module.frontier()
+        self.assertEqual(issue["held"], "assigned")
+        self.assertEqual(self.launched, [])
+
+    def test_standalone_frontier_classifies_listing_failure_and_recovers_next_pass(self) -> None:
+        module = self.connected_dispatcher(None)
+        self.failure = lambda cmd: "connection refused" if cmd[1:3] == ["issue", "list"] else None
+        self.assertEqual(module.frontier(), [])
+        [skip] = [row for row in lifecycle.read_events(module.EVENTS)
+                  if row.get("event") == "gh-read-skipped"]
+        self.assertEqual(skip["code"], "gh_read_failed")
+        self.failure = None
+        self.assertEqual([issue["number"] for issue in module.frontier()], [7])
+
+    def test_pending_escalation_does_not_remove_a_lexically_smaller_human_assignee(self) -> None:
+        module = self.connected_dispatcher("tank")
+        self.github.add_claim("tank", datetime.now(UTC))
+        self.github.issue["assignees"] = [{"login": "@ma"}]
+        with lifecycle.scope(module.EVENTS, "ticket", ticket=7):
+            module.record(
+                "escalate", ticket=7, code="dispatcher_error", reason="worker crashed",
+                packet=str(module.FACTORY / "escalations" / "7.md"), round=1, log=None,
+            )
+            module.record("ticket-read-deferred", ticket=7, code="gh_read_failed")
+        before = copy.deepcopy((self.github.issue, self.github.comments))
+        module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
+        self.assertEqual((self.github.issue, self.github.comments), before)
+        self.assertEqual(self.launched, [])
+        self.assertFalse(any(row.get("event") == "escalation-recovered"
+                             for row in lifecycle.read_events(module.EVENTS)))
+
+    def test_heartbeat_resumes_after_not_only_at_its_rate_limit_reset(self) -> None:
+        module = self.connected_dispatcher("tank")
+        self.github.add_claim("tank", datetime.now(UTC))
+        [comment] = module.host_claims(7)
+        heartbeat = module.HostClaim(7, comment)
+        self.reset, self.remaining = 200, 0
+        failed = False
+
+        def fail_once(cmd):
+            nonlocal failed
+            if not failed and any(arg.endswith("/comments") for arg in cmd):
+                failed = True
+                return "API rate limit exceeded"
+            return None
+
+        self.failure = fail_once
+        clock = [100]
+        ticks = iter([100, 101, 201, None])
+
+        def wait(_interval):
+            tick = next(ticks)
+            if tick is None:
+                return True
+            clock[0] = tick
+            return False
+
+        with mock.patch.object(heartbeat.stopped, "wait", side_effect=wait), \
+                mock.patch("factory.gh_reads.time.time", side_effect=lambda: clock[0]):
+            heartbeat.heartbeat()
+        self.assertEqual(self.github.patch_count, 1)
+
+
 
 class EscalationRecoveryWitnessTest(unittest.TestCase):
     setUp = test_gh_read_recovery.DispatchRecoveryTest.setUp
@@ -151,6 +223,15 @@ class EscalationRecoveryWitnessTest(unittest.TestCase):
             row.get("event") == "escalation-recovered"
             for row in lifecycle.read_events(module.EVENTS)
         ))
+
+    def test_a_different_comment_kind_cannot_suppress_escalation_publication(self) -> None:
+        module = self.connected_dispatcher(None)
+        escalation = self.escalation("pending-publication")
+        module.record("comment", ticket=7, kind="decision", round=escalation["round"])
+        module._recover_escalation(7, escalation, [])
+        posted = [cmd for cmd in self.commands if cmd[:3] == ["gh", "issue", "comment"]]
+        self.assertEqual(len(posted), 1)
+        self.assertIn(escalation["reason"], posted[0][-1])
 
 
 class ReviewIntakeWitnessTest(unittest.TestCase):
@@ -455,6 +536,47 @@ class MergeWitnessTest(unittest.TestCase):
             [candidate], {candidate["number"]: [{"name": "unit", "bucket": "pass"}]},
             final={candidate["number"]: {"reviewDecision": "REVIEW_REQUIRED"}},
         )
+        self.assertEqual([row["pr"] for row in self._events("merged")], [candidate["number"]])
+
+    def test_fresh_review_required_is_not_a_changes_requested_veto(self) -> None:
+        candidate = self._pr(45)
+        self._evidence(candidate)
+        self._execute(
+            [candidate], {candidate["number"]: [{"name": "unit", "bucket": "pass"}]},
+            fresh={candidate["number"]: {"reviewDecision": "REVIEW_REQUIRED"}},
+        )
+        self.assertEqual([row["pr"] for row in self._events("merged")], [candidate["number"]])
+
+    def test_final_lexically_smaller_head_cannot_use_old_approval(self) -> None:
+        candidate = self._pr(46)
+        self._evidence(candidate)
+        changed_head = "0" * 40
+        self.assertLess(changed_head, candidate["headRefOid"])
+        self._execute(
+            [candidate], {candidate["number"]: [{"name": "unit", "bucket": "pass"}]},
+            final={candidate["number"]: {"headRefOid": changed_head}},
+        )
+        self.assertEqual(self._events("merged"), [])
+
+    def test_smaller_ticket_approval_cannot_authorize_another_ticket(self) -> None:
+        candidate = self._pr(47)
+        self._evidence(candidate, ticket=self._ticket(candidate) - 1)
+        with mock.patch.object(dispatch, "_head_evidence_matches", return_value=True):
+            self._execute(
+                [candidate], {candidate["number"]: [{"name": "unit", "bucket": "pass"}]},
+            )
+        self.assertEqual(self._events("merged"), [])
+        self.assertEqual([row["code"] for row in self._events("escalate")], ["approval_missing"])
+
+    def test_incomplete_file_metadata_cannot_enter_approval_evidence_paths(self) -> None:
+        candidate = self._pr(48)
+        candidate["files"] = [{"path": None}, {"path": 7}, {}, {"path": "factory/dispatch.py"}]
+        self._evidence(candidate)
+        with mock.patch.object(dispatch, "_head_evidence_matches", return_value=True) as evidence:
+            self._execute(
+                [candidate], {candidate["number"]: [{"name": "unit", "bucket": "pass"}]},
+            )
+        self.assertEqual(evidence.call_args.kwargs["changed_paths"], ["factory/dispatch.py"])
         self.assertEqual([row["pr"] for row in self._events("merged")], [candidate["number"]])
 
 

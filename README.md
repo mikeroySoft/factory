@@ -1745,9 +1745,9 @@ it skips the whole pass (exit 0), logs the reason and reset time when available,
 and journals `pass-skipped` with reason `github_rate_limit` and code `rate_limited`.
 Malformed budgets use `pass-skipped` / `gh_read_failed`; failed commands use the
 `gh-read-skipped` receipt described below. Dry-run budget preflight logs without
-journaling. This is a pass-start safety margin, not a
-reservation: other hosts and clients can consume the shared account's budget
-after the check.
+journaling. This is a pass-local safety margin, not a reservation or provider
+backoff: it does not suspend later stages or explicit single-ticket dispatch.
+Other hosts and clients can consume the shared account's budget after the check.
 
 During engine passes, a failed `gh` read aborts only its ticket/PR/signal. It does
 not initiate label edits, claim release, or escalation; writes already completed

@@ -193,6 +193,35 @@ class TriageCallerWitnessTest(unittest.TestCase):
         self.assertEqual(result, 0)
         execute.assert_not_called()
 
+    def test_ineligible_tickets_do_not_stop_later_triage(self) -> None:
+        import argparse
+
+        for skip in ("initiative", "unchanged"):
+            with self.subTest(skip=skip), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.dict(triage.__dict__):
+                cfg = config.Config(root=Path(directory), repo="acme/widgets")
+                cfg.factory.mkdir()
+                triage.configure(cfg)
+                issues = {
+                    number: {"number": number, "labels": [{"name": config.LABEL_INITIATIVE}]
+                             if number == 1 and skip == "initiative" else []}
+                    for number in (1, 2)
+                }
+                decision = {"decision": config.LABEL_INFO}
+                with mock.patch.object(triage, "identity_mismatch", return_value=None), \
+                        mock.patch.object(triage, "list_needs_triage", return_value=[1, 2]), \
+                        mock.patch.object(triage, "fetch_issue", side_effect=lambda n, **kw: issues[n]), \
+                        mock.patch.object(triage, "unchanged_since_triage",
+                                          side_effect=lambda issue: issue["number"] == 1), \
+                        mock.patch.object(triage, "triage_issue", return_value=decision) as model, \
+                        mock.patch.object(triage, "apply_decision") as apply:
+                    result = triage.execute(
+                        argparse.Namespace(issue=None, replay=None, dry_run=False), None,
+                    )
+                self.assertEqual(result, 0)
+                model.assert_called_once_with(issues[2], execution=None)
+                apply.assert_called_once_with(2, decision, False, execution=None, issue=issues[2])
+
 
 class WatchCallerWitnessTest(unittest.TestCase):
     @staticmethod
@@ -286,6 +315,79 @@ class WatchCallerWitnessTest(unittest.TestCase):
             for number, line in enumerate(previews, 1):
                 self.assertIn(f"would close #{number} ", line)
             self.assertEqual(dispatch.EVENTS.read_bytes(), before)
+
+    def test_failed_escape_attribution_preserves_independent_signal_filing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(dispatch.__dict__):
+            cfg = config.Config(root=Path(directory), repo="acme/widgets")
+            cfg.watch_bands = [mock.Mock(metric="revert_rate_by_tier")]
+            cfg.factory.mkdir()
+            dispatch.configure(cfg)
+            signal = self.signal()
+            command = ["gh", "pr", "list", "--state", "merged"]
+            probe = subprocess.CompletedProcess([], 0, json.dumps({"resources": {
+                name: {"remaining": 5000, "reset": 4102444800}
+                for name in ("core", "graphql")
+            }}), "")
+            with mock.patch.object(watch.stats, "escapes", side_effect=lambda: gh_reads.run(
+                    command, mock.Mock(side_effect=OSError("connection refused")))), \
+                    mock.patch("factory.gh_reads.subprocess.run", return_value=probe), \
+                    mock.patch.object(watch, "signals", return_value=[signal]), \
+                    mock.patch.object(watch, "open_filings", return_value={}), \
+                    mock.patch.object(dispatch, "run", return_value=subprocess.CompletedProcess(
+                        [], 0, "https://github.com/acme/widgets/issues/8\n", "",
+                    )):
+                filed = watch.run_pass(cfg)
+            self.assertEqual([row["fingerprint"] for row in filed], [signal["fingerprint"]])
+            rows = lifecycle.read_events(dispatch.EVENTS)
+            self.assertEqual([row["code"] for row in rows if row["event"] == "gh-read-skipped"],
+                             ["gh_read_failed"])
+            self.assertEqual([row["issue"] for row in rows if row["event"] == "watch"], [8])
+
+    def test_old_repository_filing_does_not_block_later_signals(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(dispatch.__dict__):
+            cfg = config.Config(root=Path(directory), repo="acme/widgets")
+            cfg.factory.mkdir()
+            dispatch.configure(cfg)
+            old, new = self.signal(), {**self.signal(), "fingerprint": "lifecycle:new"}
+            lifecycle.append(dispatch.EVENTS, {
+                "event": "watch", "at": "2026-11-01T00:00:00+00:00",
+                "fingerprint": old["fingerprint"], "issue": 7, "repo": "old/engine",
+            })
+            with mock.patch.object(watch, "signals", return_value=[old, new]), \
+                    mock.patch.object(watch, "open_filings", return_value={}), \
+                    mock.patch.object(dispatch, "gh_json", return_value={"state": "OPEN", "body": ""}), \
+                    mock.patch.object(dispatch, "run", return_value=subprocess.CompletedProcess(
+                        [], 0, "https://github.com/acme/widgets/issues/8\n", "",
+                    )):
+                filed = watch.run_pass(cfg)
+            self.assertEqual([row["fingerprint"] for row in filed], [new["fingerprint"]])
+            self.assertEqual([row["issue"] for row in lifecycle.read_events(dispatch.EVENTS)
+                              if row["event"] == "watch"], [7, 8])
+
+    def test_newer_issue_is_not_suppressed_by_old_issue_quiet_period(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(dispatch.__dict__):
+            cfg = config.Config(root=Path(directory), repo="acme/widgets")
+            cfg.factory.mkdir()
+            dispatch.configure(cfg)
+            signal = self.signal(latest="2026-11-29T00:00:00+00:00")
+            lifecycle.append(dispatch.EVENTS, {
+                "event": "watch", "at": "2026-11-28T00:00:00+00:00",
+                "fingerprint": signal["fingerprint"], "issue": 7, "repo": cfg.watch_engine_repo,
+            })
+            with mock.patch.object(watch, "signals", return_value=[signal]), \
+                    mock.patch.object(watch, "_age", return_value=timedelta(0)), \
+                    mock.patch.object(watch, "open_filings", return_value={
+                        signal["fingerprint"]: {"number": 8, "body": ""},
+                    }), \
+                    mock.patch.object(dispatch, "gh_json", return_value={
+                        "state": "CLOSED", "closedAt": "2026-11-28T00:00:00+00:00",
+                    }), \
+                    mock.patch.object(dispatch, "run", return_value=subprocess.CompletedProcess(
+                        [], 0, "", "",
+                    )) as run:
+                watch.run_pass(cfg)
+            self.assertTrue(any(call.args[0][:4] == ["gh", "issue", "comment", "8"]
+                                for call in run.call_args_list))
 
 
 if __name__ == "__main__":

@@ -408,13 +408,16 @@ def _bounded_github_read(command: list[str], endpoint: str, deadline: float, *, 
                 for key, _ in ready:
                     target = key.data
                     limit = cap if target is data else REQUEST_CAP
-                    chunk = os.read(key.fd, min(65536, limit + 1 - len(target)))
+                    size = min(65536, limit + 1 - len(target)) if target is data else 65536
+                    chunk = os.read(key.fd, size)
                     if not chunk:
                         selector.unregister(key.fileobj)
                         continue
                     target.extend(chunk)
-                    if len(target) > limit:
-                        if target is data and text:
+                    if target is diagnostic and len(target) > limit:
+                        del target[:-limit]
+                    elif len(target) > limit:
+                        if text:
                             truncated = True
                             break
                         raise EvidenceError("response_too_large", "A GitHub response exceeded its bounded read limit.", endpoint)

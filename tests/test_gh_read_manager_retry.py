@@ -149,6 +149,8 @@ class FrontierManagerReadRetryTest(unittest.TestCase):
             [(row["head"], row["decision"]) for row in self.events() if row.get("event") == "manage"],
             [(prior_head, "APPROVE"), (current_head, "APPROVE")],
         )
+        self.assertEqual([row["round"] for row in self.events() if row.get("event") == "manage"],
+                         [1, 2])
         self.assertTrue(
             any("--add-label" in command and "factory-approved" in command for command in self.mutations)
         )
@@ -168,6 +170,15 @@ class FrontierManagerReadRetryTest(unittest.TestCase):
         self.assertTrue(
             any("--add-label" in command and "factory-approved" in command for command in self.mutations)
         )
+
+    def test_existing_factory_approval_does_not_launch_another_manager_review(self) -> None:
+        self.prepare("APPROVE")
+        self.pr["labels"] = [{"name": config.LABEL_APPROVED}]
+        with mock.patch.object(manage, "parse") as parse:
+            manage.frontier_pass()
+        parse.assert_not_called()
+        self.assertEqual([row for row in self.events() if row.get("event") == "manage"], [])
+        self.assertEqual(self.mutations, [])
 
 
 class EscalationManagerFixReadRetryTest(unittest.TestCase):

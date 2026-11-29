@@ -6307,11 +6307,6 @@ def github_preflight(dry_run: bool, *, bulk: bool = True) -> int | None:
             if remaining < floor:
                 detail = f"{name} has {remaining} remaining (floor {floor}), reset {budget.get('reset', 'unknown')}"
                 code = "rate_limited"
-                reset = budget.get("reset")
-                reads = gh_reads.current()
-                if not dry_run and reads is not None and type(reset) is int and reset > time.time():
-                    reads.reason, reads.reset = code, reset
-                    reads.emit("gh-read-backoff", code=code, reset=reset)
                 break
     except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as exc:
         detail = f"cannot read GitHub rate limits ({exc})"

@@ -93,8 +93,21 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
     )
     if escalation is None:
         return None
+    after = rows[escalation + 1:]
+    execution_id = rows[escalation].get("execution_id")
+    if execution_id and any(
+        row.get("event") == "ticket-read-deferred"
+        and row.get("execution_id") == execution_id
+        for row in after
+    ) and not any(
+        (row.get("event") == "escalation-recovered"
+         and row.get("escalation_execution_id") == execution_id)
+        or row.get("event") in {"manage", "human-decision"}
+        for row in after
+    ):
+        return None
     release = None
-    for row in rows[escalation + 1:]:
+    for row in after:
         if row.get("event") == "generation" or _factory_release(row) or _owner_decision(row):
             release = row
     if release is not None and not _owner_decision(release):
