@@ -1443,6 +1443,16 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    head, target branch, label, and veto are then re-read immediately before
    `gh pr merge --match-head-commit <sha>`. Missing,
    unbound, legacy, or stale approval evidence never merges.
+   Front of line is the lowest PR number among eligible approved ticket PRs
+   (excluding foreign-host claims, initiatives, drafts, wrong-base PRs and human vetoes).
+   Only that PR is refreshed or considered for landing; later PRs retain their
+   approval labels and stale heads while the front waits for CI. An interrupted
+   refresh or worker requeue retains its place until reapproval, escalation or
+   closure. A `refresh-start` journal row admits at most one refresh per PR/main
+   SHA; the immutable recorded main tip is the rebase/merge target. Refreshed heads
+   awaiting exact-head gate, review or reapproval wait rather than refreshing again.
+   Each `land-pass` journal report and landing log names `front_pr`, `deferred_prs`
+   and `refresh_counts` (`pr`, `main_head`, `count`), including unsuccessful attempts.
    With `[eval] schedule = true`, a PR changing worker configuration/routing,
    standing prompts, lessons, or skills also needs an `eval-summary` `keep`
    verdict bound to that exact head; a missing or `revert` claim waits without

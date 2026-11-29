@@ -4457,7 +4457,26 @@ def refresh_requeue_context(n: int) -> str:
     )
 
 
-def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
+def _refresh_front_pr(n: int, pr: int, carries_upstream: bool) -> bool:
+    """Admit one landing refresh per PR/main tip, before approval withdrawal."""
+    run(["git", "fetch", "origin", cfg.main], cwd=ROOT)
+    main_head = run(["git", "rev-parse", f"origin/{cfg.main}"], cwd=ROOT).stdout.strip()
+    if any(
+        event.get("event") == "refresh-start"
+        and event.get("pr") == pr
+        and event.get("main_head") == main_head
+        for event in lifecycle.read_events(EVENTS)
+    ):
+        log(f"PR #{pr}: already refreshed for {cfg.main} {main_head}; waiting")
+        return False
+    # An interrupted refresh still owns its place until reapproval or escalation.
+    record("refresh-start", ticket=n, pr=pr, main_head=main_head)
+    return refresh_pr_branch(n, pr, carries_upstream, main_head=main_head)
+
+
+def refresh_pr_branch(
+    n: int, pr: int, carries_upstream: bool, *, main_head: str | None = None,
+) -> bool:
     """Refresh, gate, push, and independently review the resulting immutable head."""
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
     if target.get("baseRefName") != cfg.main:
@@ -4516,6 +4535,9 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             evidence_ref=evidence_ref,
         )
 
+    run(["git", "fetch", "origin"], cwd=wt)
+    if main_head is None:
+        main_head = run(["git", "rev-parse", f"origin/{cfg.main}"], cwd=wt).stdout.strip()
     removed = run(
         ["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED],
         check=False,
@@ -4523,16 +4545,16 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
     if removed.returncode:
         escalate(n, f"PR #{pr}: could not remove stale `{FACTORY_APPROVED}` approval", None, code="gh_failed")
         return False
-    run(["git", "fetch", "origin"], cwd=wt)
+    # The refresh target is the immutable tip recorded above, even if main moves again.
     local_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     remote_head = run(["git", "rev-parse", f"origin/agent/{n}"], cwd=wt).stdout.strip()
     if local_head != remote_head:
         withdraw(f"kept worktree head {local_head} differs from remote head {remote_head}", "refresh_head")
         return False
     verb, cmd = (
-        ("merge", ["git", "merge", f"origin/{cfg.main}", "--no-edit", *(["--signoff"] if cfg.signoff else [])])
+        ("merge", ["git", "merge", main_head, "--no-edit", *(["--signoff"] if cfg.signoff else [])])
         if carries_upstream
-        else ("rebase", ["git", "rebase", f"origin/{cfg.main}"])
+        else ("rebase", ["git", "rebase", main_head])
     )
     if run(cmd, cwd=wt, check=False).returncode != 0:
         unmerged = run(["git", "diff", "--name-only", "-z", "--diff-filter=U"], cwd=wt, check=False).stdout
@@ -4810,9 +4832,9 @@ def land_pass(dry_run: bool) -> None:
     A merge requires independently produced gate and reviewer evidence bound
     to the same head, a matching durable approval plus `factory-approved`,
     green GitHub CI for that unchanged head, a head containing the current
-    main tip, and no human requested-changes veto. One merge per pass is the
-    merge queue: landing one PR makes the others stale, and the refresh path
-    re-earns gate and fresh review evidence before they land.
+    main tip, and no human requested-changes veto. Only the lowest-number
+    eligible approved PR may refresh; later PRs keep their heads and approvals
+    while it re-earns exact-head evidence and waits for CI.
     """
     if cfg.host_name is not None and cfg.land_host is not None and cfg.host_name != cfg.land_host:
         log(f"land: skipped, land host is {cfg.land_host}")
@@ -4847,7 +4869,28 @@ def land_pass(dry_run: bool) -> None:
 
 
 def merge_pass_locked(dry_run: bool) -> None:
-    """Ticket PR merge stage; `factory learn` PRs in the same listing go to `learn.promote_pass` first."""
+    """Land the front PR and report ordering and refresh counts, including interrupted work."""
+    report = {"front_pr": None, "deferred_prs": []}
+    try:
+        _merge_front(dry_run, report)
+    finally:
+        counts: dict[tuple[int, str], int] = {}
+        for event in lifecycle.read_events(EVENTS):
+            if event.get("event") == "refresh-start":
+                key = (event["pr"], event["main_head"])
+                counts[key] = counts.get(key, 0) + 1
+        refresh_counts = [
+            {"pr": pr, "main_head": main_head, "count": count}
+            for (pr, main_head), count in sorted(counts.items())
+        ]
+        log(f"land: front PR #{report['front_pr']}; deferred {report['deferred_prs']}; "
+            f"refresh counts {refresh_counts}")
+        if not dry_run:
+            record("land-pass", **report, refresh_counts=refresh_counts)
+
+
+def _merge_front(dry_run: bool, report: dict) -> None:
+    """Ticket PR merge stage; lessons promotion remains independent."""
     prs = gh_json(
         [
             "pr",
@@ -4867,6 +4910,15 @@ def merge_pass_locked(dry_run: bool) -> None:
     except Exception as exc:  # noqa: BLE001 - a lessons merge failure never blocks ticket merges
         log(f"promotion: failed ({type(exc).__name__}: {exc})")
     candidates = []
+    events = lifecycle.read_events(EVENTS)
+    waiting = {}
+    refreshed_prs = set()
+    for event in events:
+        if event.get("event") == "refresh-start":
+            waiting[event["ticket"]] = event["pr"]
+            refreshed_prs.add(event["pr"])
+        elif event.get("event") in {"approved", "escalate", "merged"}:
+            waiting.pop(event.get("ticket"), None)
     for pr in prs:
         m = re.fullmatch(r"agent/(\d+)", pr["headRefName"])
         if not m or pr["isDraft"]:
@@ -4874,26 +4926,44 @@ def merge_pass_locked(dry_run: bool) -> None:
         if pr.get("baseRefName") != cfg.main:
             log(f"PR #{pr['number']}: targets {pr.get('baseRefName')!r}, not {cfg.main!r}; not merging")
             continue
-        if FACTORY_APPROVED not in {label["name"] for label in pr["labels"]}:
+        n = int(m.group(1))
+        if (
+            FACTORY_APPROVED not in {label["name"] for label in pr["labels"]}
+            and waiting.get(n) != pr["number"]
+        ):
             continue
         if pr["reviewDecision"] == "CHANGES_REQUESTED":
             log(f"PR #{pr['number']}: human requested changes; not merging")
             continue
-        candidates.append((pr["number"], int(m.group(1)), pr.get("headRefOid")))
-    for pr_num, n, listed_head in sorted(candidates):
         if cfg.host_name is not None:
             elected = elected_host_claim(host_claims(n))
             if elected is not None and elected["host"] != cfg.host_name:
-                log(f"PR #{pr_num}: skipped, elected claim belongs to host {elected['host']}")
+                log(f"PR #{pr['number']}: skipped, elected claim belongs to host {elected['host']}")
                 continue
+        if initiative_kind(n):
+            log(f"PR #{pr['number']}: refused (ticket #{n} is an initiative record); not merging")
+            continue
+        candidates.append((pr["number"], n, pr.get("headRefOid")))
+    candidates.sort()
+    report["front_pr"] = candidates[0][0] if candidates else None
+    report["deferred_prs"] = [pr for pr, _, _ in candidates[1:]]
+    for pr_num, n, listed_head in candidates[:1]:
         with nullcontext() if dry_run else lifecycle.scope(
             EVENTS, "merge-eligibility", ticket=n, lock=FACTORY / "locks" / "merge.lock"
         ) as execution:
-            if initiative_kind(n):
-                log(f"PR #{pr_num}: refused (ticket #{n} is an initiative record); not merging")
+            if pr_num in refreshed_prs and (
+                waiting.get(n) == pr_num
+                or (
+                    latest_head_review_verdict(events, n, pr_num, listed_head)
+                    not in {"REQUEST_CHANGES", "REVISE"}
+                    and not _head_evidence_matches(events, n, listed_head)
+                )
+            ):
+                log(f"PR #{pr_num}: refreshed head is awaiting gate/review/approval; waiting")
                 if execution:
-                    execution.outcome, execution.reason = "not_eligible", "initiative"
-                continue
+                    execution.outcome, execution.reason = "not_eligible", "refresh_pending"
+                    execution.wait("refresh_pending", mode="eligibility", pr=pr_num, head=listed_head)
+                return
             verdict = latest_head_review_verdict(
                 lifecycle.read_events(EVENTS), n, pr_num, listed_head,
             )
@@ -5070,7 +5140,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                     f"approval head {head} is stale because the branch is behind {cfg.main}",
                     head, head, checks,
                 )
-                if refresh_pr_branch(n, pr_num, carries_upstream):
+                if _refresh_front_pr(n, pr_num, carries_upstream):
                     execution.outcome = "refreshed"
                 return
             events = lifecycle.read_events(EVENTS)
@@ -5166,7 +5236,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                     f"approval head {head} became stale because the branch moved behind {cfg.main}",
                     head, head, latest_checks,
                 )
-                if refresh_pr_branch(n, pr_num, carries_upstream):
+                if _refresh_front_pr(n, pr_num, carries_upstream):
                     execution.outcome = "refreshed"
                 return
             final = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
