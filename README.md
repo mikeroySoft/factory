@@ -79,6 +79,21 @@ its own `[repo."owner/name".dashboard] port` in the host config. The preflight c
 reserve the port until systemd starts the service: a later bind failure exits 1
 with a one-line diagnostic, and the existing systemd restart policy still applies.
 
+**Per-host concurrency cap.** In `~/.config/factory/config.toml` (or
+`$XDG_CONFIG_HOME/factory/config.toml`), set a positive integer:
+
+```toml
+[repo."owner/name".dispatch]
+max_active_cap = 2
+```
+
+`[defaults.dispatch] max_active_cap` supplies a host-wide default; the matching
+per-repository host value overrides it. Effective `dispatch.max_active` is the
+minimum of the repository limit (built-in default: 2) and the host cap. An absent
+or higher cap leaves the repository limit unchanged. The cap is host-only;
+`factory doctor` reports the effective `dispatch.max_active`. Already-running
+tickets are not stopped when the cap is lowered.
+
 **District drain (host-wide scheduled-pass admission).** `factory install` puts
 `ExecCondition=<python> -P -m factory drain-check` first in each pass service,
 before triage. Exit 0 admits the whole pass; exit 1 skips it without failing the
@@ -640,8 +655,10 @@ row until the bar value changes.
 
 Routing distinguishes absent optional information from invalid declarations. A missing
 ticket `Decision owner` section permits fallback; an empty or malformed section stops
-with `invalid`. A missing initiative `Owner` section permits configured requirements
-ownership and fallback, but an explicitly empty or malformed Owner stops routing.
+with `invalid`. Host-configured bot roles are resolved before login validation; unknown
+role names use the host bot fallback (see [Routed human handoffs](#routed-human-handoffs)).
+A missing initiative `Owner` section permits configured requirements ownership and
+fallback, but an explicitly empty or malformed Owner stops routing.
 On user-owned repositories, mixed team/login destinations remain invalid with no
 selection; provenance retains the original destinations and rejected teams for
 diagnosis. Unavailable verification remains unknown, never authorization.
@@ -820,6 +837,12 @@ unassigned after its latest escalation, with none of those rows after it, was re
 by a human. A journal with no `generation` row is generation 0 and counts exactly as
 before.
 
+`requeue_agent` restores the host labels present at the latest `ready-for-human`
+transition, unless the ticket already has a host pin. It reads GitHub's shared label
+events one projected, bounded page at a time, so either host can requeue, large event
+payloads do not block preparation, and later manager failures do not hide the pin.
+Unpinned tickets stay unpinned; unavailable history refuses preparation.
+
 `requeue_agent` takes an optional `intent`. With `resume` (the default, and what a
 plain relabel means), the branch, worktree and refresh context are kept. Before
 reusing a worktree (or its local branch), dispatch fetches origin and explicitly
@@ -878,6 +901,35 @@ delivery of a mention is not asserted.
 Explanatory text escapes mention syntax, including rejected destinations, routing
 provenance and previous owners; only the current validated owner or candidates receive
 native mentions.
+
+Named bot owners are configured only in `$XDG_CONFIG_HOME/factory/config.toml`:
+
+```toml
+[defaults.bot_owners]
+fallback = "mikeroysoft-grok"
+[defaults.bot_owners.roles]
+"Factory PM" = "mikeroysoft-grok"
+```
+
+Per-repository host overrides use `[repo."owner/name".bot_owners]` and its
+`roles` subtable. Tickets keep `**Decision owner**` followed by `Factory PM`;
+`Decision owner: Factory PM` on its own line is also accepted when bot settings
+are configured; malformed inline values are ignored. Role names are case-sensitive.
+The mapping is checked before login syntax. With bot settings, unknown bare role
+names (letters, digits, spaces and hyphens, starting with a letter) log a warning
+and route to the required bot `fallback`, even if the name could be a login.
+Use `@login` or `@org/team` for explicit destinations on these hosts. Unknown names
+are recorded in public routing provenance. Empty, multiline or malformed bold
+sections remain invalid. Without host bot settings, inline declarations are ignored
+and existing bold-section explicit-login/team routing is unchanged.
+
+Role targets and the fallback accept only the vetted non-human account
+`mikeroysoft-grok`; adding another account requires extending
+`factory.config.BOT_OWNER_LOGINS` after verifying bot ownership. Arbitrary human
+logins, teams and repository-supplied bot mappings are refused. This bot-only
+constraint applies to role mappings and their fallback; existing explicit
+login/team overrides and collaboration owners retain their contracts. Mapping
+does not edit ticket bodies, labels or assignees.
 
 Human-takeover detection uses only the factory's own recorded comment ids: the
 escalation comment, manager comments and handoff requests are journaled as `comment`
@@ -1150,6 +1202,19 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    runs only pr checks (release ones SKIP) and `--tier release` only release
    checks, with no built-ins. This attempt gate is what the worker and the
    dispatcher run after each attempt, and what the merge-stage refresh re-runs.
+   Attempt-tier reports record the starting `Head SHA` and retain a `## <check>
+   test evidence` section for passing unittest checks: the `Ran N tests` summary
+   and skipped-test identities with reasons, without the failure-output tail
+   limit. Direct Python and `uv run` Python invocations with only the recognized uv
+   flags (`--frozen`, `--no-managed-python`, `--no-project`, `--offline`) use an
+   injected unittest result class. Its `addSkip` callback records each test identity
+   and reason; `stopTestRun` records `testsRun` in a gate-created temporary JSON file
+   passed through `FACTORY_UNITTEST_RESULT`. The report reads this file, never
+   stdout diagnostics or progress text. Other commands (including coverage, pytest,
+   and uv commands with value-taking or unknown options) are left unchanged.
+   PR creation preserves bodies up to 60,000 characters; larger
+   bodies carry that prefix and a truncation notice. The full gate report remains
+   in the worktree.
    Repositories may opt into mechanical repairs with `[gate].fixups`, an array of
    argv arrays (for example `fixups = [["cargo", "xtask", "manifest"]]`). Factory
    never infers commands. Before escalating the last failed worker gate (including
@@ -1251,6 +1316,16 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    guards and new literal-false flag declarations, with no unguarded executable
    additions or existing flag bindings. Uncertain cases stay Medium.
 
+   Worker identity comes from the recorded launch spec (`attempt.worker_model`),
+   never the current worker configuration. Both High review packets and the
+   published result name the worker and reviewer models; the same journal lookup
+   governs review and merge eligibility, including requeues, owner claims and
+   refreshed heads. The built-in chore worker pins Droid's `gpt-6-sol`.
+   Missing worker provenance stops review before either reviewer launches and
+   machine-escalates as `missing_worker_provenance`, naming the missing
+   `worker_model` and requesting an explicit model plus a new worker attempt.
+   This is not an additional approval gate for runs with recorded identity.
+
    A High PR merges without human approval when the full current-head gate
    (including all PR-tier checks) passes, both reviewers approve, and mutation
    is `PASS` or `SKIP (no changed factory code)`. Both reviewers
@@ -1324,17 +1399,18 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    identity has not changed. Matching survivors remain in the report as
    **accepted equivalent**, with the argument and reviewer, but do not block.
    Invalid entries fail in both blocking and report-only modes. Before selecting
-   mutants, committed registries resolve every entry using its complete `original`
-   text plus the three source lines before and after it, from the registry's last
-   committed revision. That protected registry revision is the review snapshot
-   for all entries; updating it reanchors their contexts. At file boundaries,
-   missing neighbours must remain BOF/EOF. Exactly one identical window must exist
-   in the current file: zero or multiple matches, changed context, rewritten or
-   deleted source, unreadable files, and shallow history fail closed. Pure line
-   drift uses the resolved line in every identity comparison without editing the
-   registry; each relocation reports old/new lines, operator, source and context
-   revision. Ad-hoc uncommitted registries remain strictly line-pinned and cannot
-   relocate without a committed review snapshot.
+   mutants, committed registries resolve each entry from the registry's last
+   committed revision, the protected review snapshot. Within a function or class,
+   matching uses the complete `original` text and qualified lexical owner
+   (including enclosing classes and outer functions). Inserting code above a
+   mutant or changing neighbouring lines does not invalidate that identity.
+   Exactly one source match must remain in the same owner; renamed owners,
+   rewritten/deleted source and ambiguous matches fail closed. Module-level
+   entries retain exact three-line before/after context and BOF/EOF boundaries.
+   Unreadable or invalid Python files and shallow history also fail closed.
+   Resolved lines govern every exact operator/original/mutated identity comparison
+   without editing the registry. Each relocation reports old/new lines, operator,
+   source and context revision. Ad-hoc uncommitted registries remain line-pinned.
    The attempt gate runs `mutation-equivalents` validation for configured
    `scripts/mutation.py --equivalents FILE` commands, even when mutation itself
    belongs to the PR tier. Relocations are journaled as `equivalent-relocation`
@@ -1351,10 +1427,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    an ordinary worker diff. The registry ships empty (`[]`); #541 adds its own
    reviewed entries pinned to its gated head. No survivor is pre-approved by this
    mechanism.
-   The built-in OMP worker pins `openai-codex/gpt-5.6-sol`; custom worker
-   profiles must also name a model. `factory doctor` warns when any of the
-   worker, primary-reviewer, or second-reviewer models is missing or not
-   distinct, or when the second reviewer cannot launch.
+   The built-in OMP worker pins `openai-codex/gpt-6.1-sol`; custom worker
+   profiles must also name a model. `factory doctor` FAILs missing worker models
+   and warns when primary/second-reviewer models are missing or not distinct,
+   or when the second reviewer cannot launch.
    `factory stats --by-risk` and the dashboard report human interventions,
    human-wait minutes, rounds, disagreement rate, and escape rate per tier.
 
@@ -1490,13 +1566,13 @@ review_rounds = 1                # REVISE -> worker -> re-review cycles
 # cost_pattern = 'Total cost:\s*\$([0-9.]+)'   # $ from the worker log (Claude Code prints this)
 
 [workers]                        # ticket label/profile -> argv; {prompt} file, {cwd} worktree
-default = ["omp", "-p", "--model", "openai-codex/gpt-5.6-sol", "--cwd", "{cwd}", "@{prompt}"]
-chore   = ["droid", "exec", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
+default = ["omp", "-p", "--model", "openai-codex/gpt-6.1-sol", "--cwd", "{cwd}", "@{prompt}"]
+chore   = ["droid", "exec", "--model", "gpt-6-sol", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
 
 # A differently named OMP-compatible worker selected by a separate pilot label:
 # [workers.prime]
 # when = { label = "harness-pilot" }
-# command = ["factory-prime-agent", "-p", "--cwd", "{cwd}", "@{prompt}", "--mode", "json"]
+# command = ["factory-prime-agent", "-p", "--model", "openai-codex/gpt-6.1-sol", "--cwd", "{cwd}", "@{prompt}", "--mode", "json"]
 # transcript = "omp-session"
 # version = "0.10.0"
 # env = { DO_NOT_TRACK = "1", PRIME_AGENT_TELEMETRY = "0", PRIME_AGENT_CODING_AGENT_DIR = "{root}/.factory/prime-agent" }
@@ -1814,6 +1890,30 @@ failure lists each hit as `path:line: [matched term] line`.
 extra = ["\\bbluefin\\b", "\\.example-corp\\.com\\b"]
 ```
 
+Every worker profile pins `--model` in argv, including non-OMP workers;
+`factory doctor` FAILs implicit profiles even when `usage.model` is configured.
+`claimed`, `attempt` and worker `llm-usage` rows record this admission-time
+identity as `worker_model`. Runtime `usage.model` is only a cross-check:
+disagreement emits `worker-model-mismatch` with the pinned and reported IDs.
+OMP transcript providers qualify that comparison but do not rewrite the raw
+`model` used for pricing, token grouping or local-token attribution. Without
+a reported provider, an unqualified model may match the pinned model's suffix.
+Missing runtime usage leaves pinned identity intact; history is never amended.
+
+`factory stats --week [--json]` reports post-FIX outcomes by `worker_model`:
+merged, re-escalated, pending and merged/resolved. The cohort is manager FIX
+decisions in the seven-day window, followed through the available journal end.
+The first worker usage/attempt identifies execution (including fallback or a
+direct manager FIX without a claim); otherwise the first claim supplies identity.
+Later retries never replace it or fill missing historical models. A new FIX
+leaves an unresolved earlier round pending. Missing-model and no-worker cohorts
+remain separate. This is observational, not controlled: case mix can differ;
+the historical default-worker baseline is 6/35 merged (17%).
+Terminal FIX failures count as re-escalated. On already-human tickets, a
+`decision` receipt (`stage = "manager"`, `chosen = "FIX_FAILED"`) supplies that
+outcome without repeating escalation or spending another manager round.
+Older log-only failures lack this evidence and remain unresolved in the journal.
+
 Each worker attempt journals one `llm-usage` event (`stage = "worker"`) with
 `model`, `prompt_tokens` (cached included), `completion_tokens`,
 `cached_tokens`, `cost`, and `local`; anything the worker does not report is
@@ -1830,7 +1930,7 @@ those totals to the worker's claim label; workers with neither source remain
 
 ```toml
 [workers.claude]   # Claude Code `-p --output-format json` prints one result object (paths checked on 2.1.292)
-command = ["claude-worker", "--output-format", "json", "{prompt}"]
+command = ["claude-worker", "--model", "claude-opus-5-5", "--output-format", "json", "{prompt}"]
 
 [workers.claude.usage]
 match = { type = "result" }
