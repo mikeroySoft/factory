@@ -3400,8 +3400,9 @@ To resume unpublished work on Tank, prepare `{"action": "requeue_agent",
 letters/digits, `.`, `_`, `-`; first character alphanumeric). The explicit pin is
 visible in the proposal and records `requeue-host-pinned` with host, ticket,
 actor, caller and decision ID. It does not transfer commits or replace other
-host labels. Omit `host` for the existing unpinned requeue behavior. An existing
-pin with no claim survives another named requeue. The dispatcher's `unclaim(...,
+host labels. An explicit `host` suppresses restoration of historical host pins.
+Omit `host` to keep the existing requeue behavior, including historical pin recovery.
+An existing pin with no claim survives another named requeue. The dispatcher's `unclaim(...,
 host=...)` API likewise re-pins after claim cleanup; automated callers do not
 select a replacement host. Both explicit-host paths refuse an unretired target-host
 claim, expired or live, before any GitHub mutation and record `requeue-host-refused`.

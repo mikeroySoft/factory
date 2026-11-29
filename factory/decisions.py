@@ -1015,6 +1015,8 @@ def _prepare_action_request(cfg, request, target, action, guard, deadline):
         label.startswith("host:") for label in target["labels"]
     ):
         return
+    if "host" in action["args"]:
+        return
     # Shared provider history, not the MCP host's potentially older local journal.
     # Project before capture and cap each page, not the ticket's complete history.
     events = []
