@@ -4942,15 +4942,33 @@ def _merge_front(dry_run: bool, report: dict) -> None:
                 continue
         if initiative_kind(n):
             log(f"PR #{pr['number']}: refused (ticket #{n} is an initiative record); not merging")
+            if not dry_run:
+                with lifecycle.scope(
+                    EVENTS, "merge-eligibility", ticket=n, lock=FACTORY / "locks" / "merge.lock",
+                ) as execution:
+                    execution.outcome, execution.reason = "not_eligible", "initiative"
             continue
         candidates.append((pr["number"], n, pr.get("headRefOid")))
     candidates.sort()
     report["front_pr"] = candidates[0][0] if candidates else None
     report["deferred_prs"] = [pr for pr, _, _ in candidates[1:]]
-    for pr_num, n, listed_head in candidates[:1]:
+    for pr_num, n, listed_head in candidates:
         with nullcontext() if dry_run else lifecycle.scope(
             EVENTS, "merge-eligibility", ticket=n, lock=FACTORY / "locks" / "merge.lock"
         ) as execution:
+            if pr_num != report["front_pr"]:
+                # Keep read-only CI diagnostics; deferred PRs never rerun CI or lose approval.
+                checks = pr_checks(pr_num, listed_head)
+                reason = (
+                    "ci_pending" if any(c["bucket"] in {"pending", "infra"} for c in checks)
+                    else "no_passing_ci" if not any(c["bucket"] == "pass" for c in checks)
+                    else "front_of_line"
+                )
+                log(f"PR #{pr_num}: deferred behind front PR #{report['front_pr']} ({reason})")
+                if execution:
+                    execution.outcome, execution.reason = "not_eligible", reason
+                    execution.wait(reason, mode="eligibility", pr=pr_num)
+                continue
             if pr_num in refreshed_prs and (
                 waiting.get(n) == pr_num
                 or (

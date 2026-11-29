@@ -235,3 +235,12 @@ class LandFrontTest(unittest.TestCase):
         self.assertIn("103", output)
         self.assertEqual(dispatch.EVENTS.read_bytes(), before)
         self.assert_untouched(1, 2, 3)
+
+    def test_deferred_red_ci_does_not_withdraw_approval_or_rerun_checks(self):
+        with mock.patch.object(dispatch, "pr_checks", side_effect=lambda pr, head: [
+            {"name": "ci", "bucket": "pending" if pr == 101 else "fail"}
+        ]):
+            self.land()
+        self.assert_untouched(1, 2, 3)
+        self.assertFalse(any(cmd[1:3] == ["run", "rerun"] for cmd in self.calls))
+        self.gate.assert_not_called()
