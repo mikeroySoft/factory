@@ -5862,6 +5862,7 @@ def process_ticket(
                 execution.review_round = bounce + 1
                 bounced_pr_run = pr_runs.get(gate_head)
                 last_pr_result = (
+                    "FAIL" if pr_failed else
                     ("PASS" if bounced_pr_run[0] else "FAIL")
                     if bounced_pr_run is not None else "not run"
                 )
