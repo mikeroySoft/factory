@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Host-only `[defaults.dispatch] max_active_cap` and per-repository host overrides bound each host's ticket concurrency without raising the repository's `dispatch.max_active`; doctor reports the effective limit (#796).
+- Dispatcher passes fetch the ready frontier once and re-rank remaining tickets in memory for each capacity slot, retaining the fresh picked-ticket read before claiming. Four slots with 20 ready issues now perform one list and 20 claim/blocker reads each instead of four lists and 80 reads each (#743).
 - Host-only `bot_owners` maps `Factory PM` and other decision-owner roles to a vetted bot account. Unknown bare role names, including login-shaped names, log a warning and retain handoff delivery through a required bot fallback; handoff claim/reassign instructions specify `@login` or `@org/team` for explicit destinations. Inline declarations are opt-in and malformed inline values cannot block existing routing. Role mappings cannot target personal logins. Ticket bodies and labels are unchanged (#961).
 - Mutation equivalents inside functions and classes re-match by exact source and qualified enclosing scope after line shifts, without requiring unchanged neighbouring lines or a protected registry edit. Operator and replacement text remain exact; renamed scopes and ambiguous matches fail closed. Module-level context checks and protected-path rules are unchanged (#928).
 - Tools-enabled reviewer calibration sends prompts through stdin instead of argv, avoiding E2BIG on large diffs (#940).
