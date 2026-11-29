@@ -785,9 +785,6 @@ class HostClaim:
         self.stop()
         if "id" in self.comment:
             delete_host_claim(self.n, {**self.comment, "host": cfg.host_name}, remove_label=remove_label)
-        elif remove_label and not any(row["host"] == cfg.host_name for row in host_claims(self.n)):
-            run(["gh", "issue", "edit", str(self.n), "--repo", REPO,
-                 "--remove-label", f"host:{cfg.host_name}"])
 
 
 def acquire_host_claim(n: int, issue: dict, claims: list[dict], *, forced: bool = False) -> HostClaim | None:
@@ -800,31 +797,34 @@ def acquire_host_claim(n: int, issue: dict, claims: list[dict], *, forced: bool 
     pinned = any(row["name"] == label for row in admission["labels"])
     run(["gh", "label", "create", label, "--repo", REPO, "--color", "ededed", "--force"])
     claim = HostClaim(n, {"nonce": str(uuid.uuid4())})
+    # No advisory label has been published yet; failed reads cannot authorize removal.
+    remove_label = False
     try:
         comment = gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                            "-f", f"body={claim.body()}"])
         claim.comment.update(comment)
-        claims = host_claim_state(n, require_shared_login=True)[0]
         current = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels"])
+        remove_label = not pinned and not any(row["name"] == label for row in current["labels"])
+        claims = host_claim_state(n, require_shared_login=True)[0]
         elected = live_host_claims(claims)
         # Recheck explicit pins at final admission; expired claim labels remain recoverable.
         foreign = {row["name"][5:] for row in current["labels"] if row["name"].startswith("host:")}
         foreign -= {row["host"] for row in claims} | {cfg.host_name}
         ready = forced or any(label["name"] == LABEL_AGENT for label in current["labels"])
         if foreign or not ready or not elected or elected[0]["id"] != claim.comment["id"]:
-            claim.release(remove_label=not pinned)
+            claim.release(remove_label=remove_label)
             record("claim_lost", ticket=n, host=cfg.host_name,
                    winner=elected[0]["host"] if elected else None)
             return None
         # Publish the advisory label only after election and readiness admit this host.
         run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label])
     except HostSetupError as exc:
-        claim.release(remove_label=not pinned)
+        claim.release(remove_label=remove_label)
         log(f"#{n}: refused ({exc})")
         record("claim_lost", ticket=n, host=cfg.host_name, reason=str(exc))
         return None
     except BaseException:
-        claim.release(remove_label=not pinned)
+        claim.release(remove_label=remove_label)
         raise
     _HOST_CLAIMS[n] = claim
     claim.thread.start()
@@ -894,6 +894,13 @@ def unclaim(
         return
     if owned is not None:
         delete_host_claim(n, owned)
+    if host is not None:
+        label = f"host:{host}"
+        run(["gh", "label", "create", label, "--repo", REPO, "--color", "ededed", "--force"],
+            check=True)
+        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label], check=True)
+    # A pre-pin contender keeps its comment until label cleanup finishes. Post-pin
+    # contenders observe the pin at final admission and cannot remove it.
     if host is not None and host_claims(n):
         reason = "cannot pin requeue with an unresolved host claim"
         lifecycle.append(EVENTS, {
@@ -902,10 +909,6 @@ def unclaim(
         })
         raise ValueError(reason)
     if host is not None:
-        label = f"host:{host}"
-        run(["gh", "label", "create", label, "--repo", REPO, "--color", "ededed", "--force"],
-            check=True)
-        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label], check=True)
         record("requeue-host-pinned", ticket=n, host=host)
         run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", LABEL_AGENT],
             check=check)

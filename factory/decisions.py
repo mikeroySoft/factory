@@ -1374,12 +1374,13 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                             step = {**step, "actor": actor, "caller": preview.get("caller")}
                             step_results.append(_approve(cfg, step, deadline))
                         elif step.get("kind") == "command":
+                            step_results.append(_mutation(cfg, step, deadline))
                             if step["action"] == "requeue_host_pin":
+                                # Check after pinning: a claimant admitted before the pin
+                                # must finish cleanup before readiness can be published.
                                 _check_requeue_host(
                                     cfg, step["number"], step["host"], deadline, preview["caller"],
                                 )
-                            step_results.append(_mutation(cfg, step, deadline))
-                            if step["action"] == "requeue_host_pin":
                                 try:
                                     lifecycle.append(cfg.factory / "events.jsonl", {
                                         "at": _format_time(_now()), "event": "requeue-host-pinned",

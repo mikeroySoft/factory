@@ -1784,7 +1784,8 @@ Inside the existing per-ticket lock, dispatch posts a comment whose first line i
 Only comments authored by the authenticated dispatcher account count as claims.
 After fresh label/comment reads, the earliest live comment wins, ordered by
 GitHub creation time and then numeric comment ID. A loser records `claim_lost`
-and removes only its own comment: it has not acquired the shared host label.
+and removes its own comment and host label, except an own-host pin observed at
+either admission read. Cleanup failures retain the comment as recovery evidence.
 The winner adds `host:<name>`, assigns `@me` and refreshes its comment every TTL/4 while the ticket
 pipeline runs. Unclaim always applies escalation/requeue labels; only the owning
 host can remove an existing claim's `@me`, host label and comment, even after expiry.

@@ -1,11 +1,12 @@
 """Explicit host requeues win against admissions already in flight."""
 import copy
+import json
 import subprocess
 import threading
 import unittest
 from unittest import mock
 
-from factory import config, lifecycle
+from factory import config, decisions, lifecycle
 from tests.test_host_claims import FakeGitHub
 from tests.test_host_claims import HostClaimRaceTest as ClaimHarness
 from tests.test_host_pin_retention import HostRequeueActionTest as ActionHarness
@@ -279,9 +280,6 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
                     self.assert_stale_target_cleanup_safe(named_action, before_pin)
 
     def assert_stale_target_cleanup_safe(self, named_action, before_pin):
-        from factory import decisions
-        import json
-
         tank = self.tank
         self.issue["labels"] = [{"name": config.LABEL_HUMAN}, {"name": config.LABEL_AGENT}]
         self.issue["assignees"] = []
@@ -307,7 +305,7 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
         def contend():
             try:
                 self.assertIsNone(tank.acquire_host_claim(7, stale, []))
-            except Exception as exc:
+            except (AssertionError, subprocess.CalledProcessError) as exc:
                 errors.append(exc)
 
         def start_cleanup():
@@ -363,7 +361,9 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
             self.assertNotIn(config.LABEL_AGENT, labels)
         else:
             self.assertEqual(labels, {config.LABEL_AGENT, "host:tank"})
-            self.dispatcher("ultron").process_ticket(copy.deepcopy(self.issue), 1, False)
+            self.dispatcher("thor" if named_action else "ultron").process_ticket(
+                copy.deepcopy(self.issue), 1, False,
+            )
             self.assertEqual(self.launched, [])
 
     def test_failed_claim_post_cannot_remove_a_concurrent_explicit_pin(self):
