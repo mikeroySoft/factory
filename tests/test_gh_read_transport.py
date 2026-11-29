@@ -325,6 +325,32 @@ class GitHubReadTransportTest(unittest.TestCase):
             )
         self.assertEqual(raised.exception.code, "collection_timeout")
 
+    def test_repository_listing_without_a_ticket_has_successful_read_accounting(self) -> None:
+        command = ["gh", "issue", "list"]
+        with gh_reads.scope(self.journal, "listing") as state:
+            result = gh_reads.run(command, lambda: subprocess.CompletedProcess(
+                command, 0, '[{"number":7}]', "",
+            ))
+        self.assertEqual(json.loads(result.stdout), [{"number": 7}])
+        self.assertEqual((state.reads, state.failed_reads), (1, 0))
+
+    def test_pass_stop_receipt_excludes_private_query_arguments(self) -> None:
+        query = '-fquery=query { repository(owner:"private-owner",name:"private-repo") { id } }'
+        with mock.patch("factory.gh_reads.subprocess.run", return_value=self.budget()), \
+                gh_reads.scope(self.journal, "dispatch") as state:
+            with gh_reads.item(7):
+                gh_reads.run(["gh", "issue", "view", "7"], lambda: subprocess.CompletedProcess(
+                    [], 1, "", "HTTP 429 rate limit exceeded",
+                ))
+            with gh_reads.item(8):
+                gh_reads.run(["gh", "api", "graphql", query],
+                             mock.Mock(side_effect=AssertionError("provider called during backoff")))
+        self.assertEqual(state.skipped, 2)
+        rows = lifecycle.read_events(self.journal)
+        self.assertEqual([row["ticket"] for row in rows if row["event"] == "gh-read-skipped"], [7, 8])
+        self.assertNotIn("private-owner", self.journal.read_text())
+        self.assertNotIn("private-repo", self.journal.read_text())
+
     def oversized_stderr_gh(self, status: int, suffix: str | None = None) -> dict[str, str]:
         command = self.root / "gh"
         suffix = suffix or f"token {'x' * 24}"

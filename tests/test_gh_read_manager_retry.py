@@ -180,6 +180,17 @@ class FrontierManagerReadRetryTest(unittest.TestCase):
         self.assertEqual([row for row in self.events() if row.get("event") == "manage"], [])
         self.assertEqual(self.mutations, [])
 
+    def test_unverified_head_cannot_launch_manager_approval(self) -> None:
+        self.cfg.manager_review = "all"
+        self.quiet_provider()
+        dispatch.record("claimed", ticket=79)
+        self.manager_output = "DECISION: APPROVE\nSafe to proceed"
+        with mock.patch.object(manage, "parse") as parse:
+            manage.frontier_pass()
+        parse.assert_not_called()
+        self.assertEqual([row for row in self.events() if row.get("event") == "manage"], [])
+        self.assertEqual(self.mutations, [])
+
 
 class EscalationManagerFixReadRetryTest(unittest.TestCase):
     TICKET = 7
@@ -370,6 +381,10 @@ class EscalationManagerFixReadRetryTest(unittest.TestCase):
             ],
             ["manage", "manage-deferred", "manage"],
         )
+
+
+class LargeTicketManagerReadRetryTest(EscalationManagerFixReadRetryTest):
+    TICKET = 1000000007
 
 
 class ManagerEligibilityWitnessTest(unittest.TestCase):
