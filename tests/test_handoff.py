@@ -436,7 +436,16 @@ class HandoffCli(unittest.TestCase):
         self.reset()
         self.configure(collaboration='[collaboration.reasons]\nci = "@acme/ci"\n')
         self.escalate("PR #9: CI failed (unit)", 1)
-        self.manage(mode="HUMAN", fail_repo=True)  # owner type unreadable: unknown, not authorization
+        labels = list(self.state["issue"]["labels"])
+        self.manage(mode="HUMAN", fail_repo=True)
+        self.assertEqual((self.requests(), self.events("handoff")), ([], []))
+        self.assertFalse(any("factory-handoff" in call[-1] for call in self.calls("issue", "comment")))
+        self.assertEqual(self.calls("issue", "edit"), [])
+        self.assertEqual(self.state["issue"]["labels"], labels)
+        self.assertEqual(self.events("gh-read-skipped")[-1]["code"], "gh_read_failed")
+        self.assertEqual(self.events("pass-summary")[-1]["skipped"], 1)
+        # A successful but unrecognized owner type remains unverified, never mentioned.
+        self.manage(owner_type="")
         body = self.requests()[0]["body"]
         self.assertIn("&#64;acme/ci: team destinations could not be verified", body)
         self.assertNotIn("@acme/ci", body)
@@ -530,8 +539,11 @@ class HandoffCli(unittest.TestCase):
         self.assertEqual(self.events("handoff")[0]["target"], "invalid")
 
     def test_unreadable_routing_defers_publication_until_the_ticket_can_be_read(self) -> None:
-        proc = self.manage(mode="HUMAN", fail_read=True)
-        self.assertIn("deferred; the ticket could not be read for routing", proc.stdout)
+        self.manage(mode="HUMAN", fail_read=True)
+        self.assertEqual(self.events("gh-read-skipped")[-1]["code"], "gh_read_failed")
+        self.assertEqual(self.events("pass-summary")[-1]["skipped"], 1)
+        self.assertFalse(any("factory-handoff" in call[-1] for call in self.calls("issue", "comment")))
+        self.assertEqual(self.calls("issue", "edit"), [])
         self.assertEqual((self.requests(), self.events("handoff")), ([], []))
         self.manage()
         self.assertEqual(len(self.requests()), 1)

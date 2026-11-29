@@ -136,7 +136,6 @@ class GitHubReadTransportTest(unittest.TestCase):
         result = lambda code, out="", err="": subprocess.CompletedProcess([], code, out, err)
         accepted = (
             (["gh", "pr", "view", "agent/7"], result(1, err="No pull requests found for branch"), True),
-            (["gh", "api", "repos/acme/widgets/compare/a...b"], result(1, err="HTTP 404"), True),
             (["gh", "api", "repos/acme/widgets/issues/7/dependencies/blocked_by"], result(1, err="HTTP 404"), True),
             (["gh", bytearray(b"api").decode(), "repos/acme/widgets/issues/8/dependencies/blocked_by"],
              result(1, err="HTTP 404"), True),
@@ -152,6 +151,7 @@ class GitHubReadTransportTest(unittest.TestCase):
                 self.assertTrue(gh_reads._expected_result(cmd, completed, check))
 
         rejected = (
+            (["gh", "api", "repos/acme/widgets/compare/a...b"], result(1, err="HTTP 404"), True),
             (["gh", "issue", "view", "7"], result(1, err="No pull requests found"), True),
             (["gh", "issue", "view", "repos/acme/widgets/compare/a...b"], result(1, err="HTTP 404"), True),
             (["gh", "api", "repos/acme/widgets/issues/7"], result(1, err="HTTP 404"), True),

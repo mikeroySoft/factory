@@ -123,7 +123,7 @@ class ManagerCloseJournalTest(unittest.TestCase):
                 ))
                 terminal = next(row for row in rows if row.get("kind") == "exit" and row.get("stage") == "manage")
                 self.assertEqual((terminal["outcome"], terminal["reason"]),
-                                 ("mechanism_failure", "github_command_failed"))
+                                 ("mechanism_failure", "gh_read_failed" if command == "pr view" else "github_command_failed"))
                 self.assertIn("GraphQL denied [REDACTED]", terminal.get("error", ""))
                 self.assertLessEqual(len(terminal["error"]), 2000)
                 self.assertNotIn("discarded prefix", terminal["error"])
@@ -133,7 +133,7 @@ class ManagerCloseJournalTest(unittest.TestCase):
         rows, _ = self.run_manager(*self.scenario(fail="pr view"))
         terminal = next(row for row in rows if row.get("kind") == "exit" and row.get("stage") == "manage")
         self.assertEqual((terminal["outcome"], terminal["reason"]),
-                         ("mechanism_failure", "github_command_failed"))
+                         ("mechanism_failure", "gh_read_failed"))
         self.assertTrue(terminal.get("error"))
 
     def test_merged_or_other_base_pr_requires_human_without_mutation(self):

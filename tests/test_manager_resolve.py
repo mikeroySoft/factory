@@ -57,7 +57,9 @@ class ManagerResolveTest(unittest.TestCase):
 
     def test_apply_refuses_pushed_branch_without_pr(self) -> None:
         no_pr = subprocess.CalledProcessError(1, ["gh"], stderr='no pull requests found for branch "agent/7"')
-        with mock.patch.object(dispatch, "gh_json", side_effect=[no_pr, {"ahead_by": 2}]), \
+        with mock.patch.object(dispatch, "gh_json", side_effect=[
+                no_pr, {"object": {"sha": "a" * 40}}, {"ahead_by": 2},
+        ]), \
                 mock.patch.object(dispatch, "run") as run, \
                 self.assertRaisesRegex(ValueError, "no PR"):
             manage.apply(7, {"title": "Already fixed"}, "RESOLVE", "Present on main.", None, Path("unused"))
