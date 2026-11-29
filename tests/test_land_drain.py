@@ -259,6 +259,43 @@ class LandDrainTest(unittest.TestCase):
             [(130, "unlisted-head"), (130, "new-head"), (140, "new-head")],
         )
 
+    def test_listed_skip_receipts_are_once_per_pr_head_and_reason(self):
+        first = self.add_pr(7)
+        first["isDraft"] = True
+        second = self.add_pr(8)
+        second.update(isDraft=True, headRefOid=first["headRefOid"])
+        head = first["headRefOid"]
+        with mock.patch.object(dispatch, "log") as log:
+            dispatch.land_pass(True)
+            self.assertEqual(self.events("merge-skip"), [])
+            dispatch.land_pass(False)
+            dispatch.land_pass(False)
+            self.assertEqual(log.call_args_list.count(mock.call("PR #70: skipped (draft)")), 3)
+        self.assertEqual(
+            sorted((row["pr"], row["head"], row["reason"]) for row in self.events("merge-skip")),
+            [(70, head, "draft"), (80, head, "draft")],
+        )
+        first["headRefOid"] = "new-head"
+        dispatch.land_pass(False)
+        first.update(isDraft=False, labels=[])
+        dispatch.land_pass(False)
+        dispatch.land_pass(False)
+        self.assertEqual(
+            sorted((row["pr"], row["head"], row["reason"]) for row in self.events("merge-skip")),
+            [(70, head, "draft"), (70, "new-head", "draft"),
+             (70, "new-head", "not_approved"), (80, head, "draft")],
+        )
+
+    def test_duplicate_listing_skips_receive_one_receipt_within_stage(self):
+        pr = self.add_pr(7)
+        pr["isDraft"] = True
+        with mock.patch.object(dispatch, "gh_json", return_value=[pr, pr]):
+            dispatch.land_pass(False)
+        self.assertEqual(
+            [(row["pr"], row["reason"]) for row in self.events("merge-skip")],
+            [(70, "draft")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
