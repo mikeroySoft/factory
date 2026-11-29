@@ -191,7 +191,7 @@ class CandidateAdmissionTest(unittest.TestCase):
                     },
                 ]
 
-                def checks(pr, _head):
+                def checks(pr, _head, front_pr=front_pr, deferred_checks=deferred_checks):
                     if pr == front_pr:
                         return [{"name": "ci", "bucket": "pending"}]
                     return deferred_checks

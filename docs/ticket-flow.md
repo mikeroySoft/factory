@@ -112,6 +112,7 @@ flowchart TB
   REV -->|"pr-tier mutation proof base moved: no worker or review round charged: dispatch.defer_mutation_proof"| RFA
   REF -->|"pr-tier mutation proof base moved: no worker or review round charged: dispatch.defer_mutation_proof"| RFA
   REF -->|"protected paths, exhausted rounds, closed ticket, reject, non-actionable REVISE, or head moved: dispatch.refresh_pr_branch"| ESC
+  REF -->|"interrupted without a durable worker continuation, approval withdrawn on next land pass: dispatch._merge_front"| ESC
   CI -->|"front only, pass, missing SHA-bound approval evidence: dispatch._merge_front"| ESC
   CI -->|"front only, pass, up to date, no human CHANGES_REQUESTED: dispatch._merge_front"| MERGE
   MERGE -->|"dispatch.cleanup_after_merge"| MERGED
@@ -255,6 +256,7 @@ model and run a new worker attempt.
 | `dispatch.runner_unavailable` | ``PR #{}: CI runner unavailable ({}) in run {}; `{}` kept`` | CI no runner after rerun → escalate |
 | `dispatch._merge_front` | ``PR #{}: missing approval evidence bound to {}; `{}` label removed`` | Front PR CI pass, missing evidence → escalate |
 | `dispatch._merge_front` | ``PR #{}: journaled {} at {}; `{}` label removed`` | Front PR journaled REQUEST_CHANGES or REVISE at the listed head (including COMMENT-posted reviews) → escalate (`review_revise`); `factory-approved` removed |
+| `dispatch._merge_front` | ``PR #{}: interrupted refresh has no worker continuation; worktree kept at {}; `{}` label removed`` | Abandoned refresh admission → escalate (`dispatcher_error`) on the next land pass; keep worktree, release front |
 | `dispatch.refresh_pr_branch` | ``PR #{}: could not remove stale `{}` approval`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``PR #{}: {}; `{}` label removed`` | refresh → escalate (wraps the reasons below) |
 | `dispatch.refresh_pr_branch` | ``kept worktree head {} differs from remote head {}`` | refresh → escalate |

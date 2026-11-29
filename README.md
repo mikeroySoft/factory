@@ -1446,11 +1446,15 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Front of line is the lowest PR number among eligible approved ticket PRs
    (excluding foreign-host claims, initiatives, drafts, wrong-base PRs and human vetoes).
    Only that PR is refreshed or considered for landing; later PRs retain their
-   approval labels and stale heads while the front waits for CI. An interrupted
-   refresh or worker requeue retains its place until reapproval, escalation or
-   closure. A `refresh-start` journal row admits at most one refresh per PR/main
-   SHA; the immutable recorded main tip is the rebase/merge target. Refreshed heads
-   awaiting exact-head gate, review or reapproval wait rather than refreshing again.
+   approval labels and stale heads while the front waits for CI. Runner outages
+   requiring human action and missing eval claims yield the front to the next
+   eligible PR; recovered PRs can re-enter the line. A worker requeue retains
+   its place until reapproval, escalation or closure. An interrupted refresh
+   without a durable worker continuation is escalated on the next land pass,
+   with its worktree preserved and stale approval withdrawn. A `refresh-start`
+   journal row admits at most one refresh per PR/main SHA; the immutable recorded
+   main tip is the rebase/merge target. A foreign head without exact-head proofs
+   loses stale approval and escalates rather than waiting for a nonexistent verdict.
    Nonempty land passes journal a `land-pass` report naming `front_pr`,
    `deferred_prs` and `refresh_counts` (`pr`, `main_head`, `count`), including
    unsuccessful attempts. Empty passes report to the landing log only, preserving
