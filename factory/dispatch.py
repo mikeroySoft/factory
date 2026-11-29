@@ -6190,7 +6190,22 @@ def main(argv: list[str]) -> int:
             if not args.dry_run:
                 record("engine-stale", installed_commit=installed, target_commit=target,
                        yield_for_update=cfg.engine_yield_for_update)
+
+        def release_step(open_pr: bool) -> None:
+            if not cfg.release_auto or args.dry_run:
+                return
+            if cfg.host_name is not None and cfg.release_host is not None and cfg.host_name != cfg.release_host:
+                log(f"release: skipped, release host is {cfg.release_host}")
+                return
+            try:
+                from factory import release
+
+                log(f"release: {release.run(cfg, open_pr=open_pr)}")
+            except Exception as exc:  # noqa: BLE001 - release failure never fails the dispatcher pass
+                log(f"release: failed ({type(exc).__name__}: {exc})")
+
         if args.land_only:
+            release_step(open_pr=False)
             land_pass(args.dry_run)
             return 0
         if not args.dry_run:
@@ -6220,19 +6235,6 @@ def main(argv: list[str]) -> int:
             if not args.dry_run and result == 0:
                 lifecycle.record_stage_success(EVENTS, "dispatch")
             return result
-
-        def release_step(open_pr: bool) -> None:
-            if not cfg.release_auto or args.dry_run:
-                return
-            if cfg.host_name is not None and cfg.release_host is not None and cfg.host_name != cfg.release_host:
-                log(f"release: skipped, release host is {cfg.release_host}")
-                return
-            try:
-                from factory import release
-
-                log(f"release: {release.run(cfg, open_pr=open_pr)}")
-            except Exception as exc:  # noqa: BLE001 - release failure never fails the dispatcher pass
-                log(f"release: failed ({type(exc).__name__}: {exc})")
 
         # A release PR merges before this pass lands a ticket (every ticket edits CHANGELOG.md,
         # which GitHub cannot union-merge), and a new one opens only after landing.
