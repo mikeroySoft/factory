@@ -36,7 +36,7 @@ class LandFrontTest(unittest.TestCase):
         self.move_main()
         self.original = {n: self.head(n) for n in self.labels}
         self.real_run = dispatch.run
-        self.enterContext(mock.patch.object(dispatch, "run", side_effect=self.run))
+        self.enterContext(mock.patch.object(dispatch, "run", side_effect=self.run_command))
         self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=self.query))
         self.enterContext(mock.patch.object(dispatch, "pr_checks", side_effect=self.checks))
         self.enterContext(mock.patch.object(dispatch, "initiative_kind", return_value=None))
@@ -86,7 +86,7 @@ class LandFrontTest(unittest.TestCase):
     def checks(self, pr, head):
         return [{"name": "ci", "bucket": "pending" if pr - 100 in self.pending else "pass"}]
 
-    def run(self, cmd, **kwargs):
+    def run_command(self, cmd, **kwargs):
         if cmd[0] != "gh":
             return self.real_run(cmd, **kwargs)
         self.calls.append(cmd)
@@ -132,6 +132,14 @@ class LandFrontTest(unittest.TestCase):
         self.gate.assert_not_called()
         self.assertEqual(self.closed, set())
 
+    def test_pending_ci_cannot_spend_redos_on_second_pr(self):
+        self.pending.add(1)
+        self.land()
+        self.assertEqual(self.head(2), self.original[2])
+        self.assertEqual(self.labels[2], {config.LABEL_APPROVED})
+        self.gate.assert_not_called()
+        self.assertEqual(self.closed, set())
+
     def test_only_front_refreshes_then_next_after_merge(self):
         self.land()
         self.assertNotEqual(self.head(1), self.original[1])
@@ -159,22 +167,28 @@ class LandFrontTest(unittest.TestCase):
         self.assertEqual(report["deferred_prs"], [102, 103])
         self.assertEqual(report["refresh_counts"], [{"pr": 101, "main_head": tip, "count": 1}])
 
-    def test_same_tip_is_not_refreshed_twice_even_after_a_new_head(self):
-        with mock.patch.object(dispatch, "refresh_pr_branch", return_value=False) as refresh:
+    def test_same_tip_is_not_refreshed_twice(self):
+        self.land()
+        def still_behind(args):
+            if args[0] == "api" and "/compare/" in args[1]:
+                return {"behind_by": 1}
+            return self.query(args)
+        with mock.patch.object(dispatch, "gh_json", side_effect=still_behind):
             self.land()
-            self.land()
-            refresh.assert_called_once()
+        self.assertEqual(self.gate.call_count, 1)
+        self.assertEqual(len(self.rows("refresh-start")), 1)
         self.assert_untouched(2, 3)
 
     def test_unapproved_refresh_keeps_the_front_until_a_verdict(self):
-        def interrupted(n, pr, carries_upstream):
-            self.labels[n].clear()
-            return False
-        with mock.patch.object(dispatch, "refresh_pr_branch", side_effect=interrupted) as refresh:
+        self.gate.side_effect = RuntimeError("interrupted refresh")
+        with self.assertRaisesRegex(RuntimeError, "interrupted refresh"):
             self.land()
-            self.move_main()
-            self.land()
-            refresh.assert_called_once()
+        self.gate.side_effect = None
+        calls = self.gate.call_count
+        self.move_main()
+        self.land()
+        self.assertEqual(self.gate.call_count, calls)
+        self.assertEqual(len(self.rows("refresh-start")), 1)
         self.assert_untouched(2, 3)
 
     def test_new_head_without_gate_and_review_is_not_refreshed_or_merged(self):
