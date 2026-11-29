@@ -37,6 +37,63 @@ class LandTimerTest(unittest.TestCase):
                      "factory.learn.learn_pass", "factory.release.run"):
             self.enterContext(mock.patch(name, side_effect=AssertionError(name)))
 
+    def test_land_only_merges_pending_release_before_ticket(self):
+        from factory import release
+
+        fixtures.git(self.origin, "tag", "-a", "v0.0.1", "-m", "Release 0.0.1")
+        (self.origin / "version.py").write_text('__version__ = "0.0.1"\n')
+        fixtures.git(self.origin, "add", "version.py")
+        fixtures.git(self.origin, "commit", "-qm", "work since release")
+        fixtures.git(self.origin, "checkout", "-q", "agent/9")
+        fixtures.git(self.origin, "rebase", "main")
+        fixtures.git(self.origin, "checkout", "-q", "main")
+        module = self.dispatcher("tank")
+        module.cfg.release_auto = True
+        module.cfg.release_host = "tank"
+        module.cfg.release_version_file = "version.py"
+        self.claim("tank")
+        self.approve(module)
+        run_release = release.run
+        self.main_context(module)
+        merged_releases = []
+
+        def merge_release(cfg, number, title):
+            # A ticket landing first makes the pending release conflict on CHANGELOG.md.
+            if self.github.merged:
+                return {"merged": False, "message": "CHANGELOG.md conflict"}
+            merged_releases.append(number)
+            return {"merged": True}
+
+        with mock.patch.object(release, "run", new=run_release), \
+                mock.patch.object(release, "_pulls", return_value=[{"number": 7}]), \
+                mock.patch.object(release, "_pull", return_value={
+                    "number": 7, "head": {"sha": "release-head"},
+                    "mergeable": True, "mergeable_state": "clean",
+                }), \
+                mock.patch.object(release, "ci_passes", return_value=True), \
+                mock.patch.object(release, "_merge_pull", side_effect=merge_release), \
+                mock.patch.object(release, "_open_pull") as opened:
+            self.assertEqual(module.main(["--land-only"]), 0)
+        self.assertEqual(merged_releases, [7])
+        self.assertTrue(self.github.merged)
+        opened.assert_not_called()
+
+    def test_land_only_preserves_release_auto_dry_run_and_host_guards(self):
+        module = self.dispatcher("tank")
+        self.main_context(module)
+        for enabled, host, dry_run in (
+            (False, "tank", False), (True, "tank", True), (True, "ultron", False),
+        ):
+            with self.subTest(enabled=enabled, host=host, dry_run=dry_run):
+                module.cfg.release_auto = enabled
+                module.cfg.release_host = host
+                with mock.patch("factory.release.run") as release_run, \
+                        mock.patch.object(module, "land_pass") as land:
+                    args = ["--land-only"] + (["--dry-run"] if dry_run else [])
+                    self.assertEqual(module.main(args), 0)
+                release_run.assert_not_called()
+                land.assert_called_once_with(dry_run)
+
     def test_land_only_merges_while_ticket_pool_waits_for_gate(self):
         module = self.dispatcher("tank")
         self.claim("tank")
