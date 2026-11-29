@@ -12,7 +12,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from factory import config, evidence, gh_reads, onboard, release, stats
+from factory import config, evidence, gh_reads, lifecycle, onboard, release, stats
 
 
 class GitHubReadTransportTest(unittest.TestCase):
@@ -323,6 +323,62 @@ class GitHubReadTransportTest(unittest.TestCase):
                 deadline=9,
             )
         self.assertEqual(raised.exception.code, "collection_timeout")
+
+    def oversized_stderr_gh(self, status: int) -> dict[str, str]:
+        command = self.root / "gh"
+        command.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            "json.dump({'ok': True}, sys.stdout)\n"
+            f"sys.stderr.write('warning ' * 700 + ' token {'x' * 24}')\n"
+            f"raise SystemExit({status})\n"
+        )
+        command.chmod(0o755)
+        return {**os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}"}
+
+    def test_oversized_failed_stderr_reaches_classifier_and_blocks_mutation(self) -> None:
+        command = ["gh", "api", "--method", "GET", "repos/acme/widgets/issues/7"]
+        mutate = mock.Mock()
+        with (
+            mock.patch.dict(os.environ, self.oversized_stderr_gh(3), clear=True),
+            mock.patch("factory.gh_reads.subprocess.run", return_value=self.budget()) as probe,
+            gh_reads.scope(self.journal, "viability", persistent=True) as state,
+            gh_reads.item(7),
+        ):
+            with self.assertRaises(gh_reads.ReadFailed):
+                evidence._github_read(command, command[-1], float("inf"))
+            with self.assertRaises(gh_reads.ReadFailed):
+                gh_reads.run(["gh", "issue", "edit", "7"], mutate)
+
+        mutate.assert_not_called()
+        probe.assert_called_once()
+        self.assertEqual((state.codes, state.failed_reads, state.skipped),
+                         ({"rate_limited": 0, "gh_read_failed": 1}, 1, 1))
+        [skipped] = [row for row in lifecycle.read_events(self.journal)
+                     if row["event"] == "gh-read-skipped"]
+        self.assertEqual(skipped["code"], "gh_read_failed")
+        self.assertLessEqual(len(skipped["stderr_tail"]), 2000)
+        self.assertIn("[REDACTED]", skipped["stderr_tail"])
+        self.assertNotIn("x" * 24, skipped["stderr_tail"])
+        self.assertEqual(skipped["rate_limit"], {
+            "core": {"remaining": 0, "reset": 1200},
+            "graphql": {"remaining": 0, "reset": 1200},
+        })
+
+    def test_oversized_success_warning_is_not_a_failed_read(self) -> None:
+        command = ["gh", "api", "--method", "GET", "repos/acme/widgets/issues/7"]
+        with (
+            mock.patch.dict(os.environ, self.oversized_stderr_gh(0), clear=True),
+            mock.patch("factory.gh_reads.subprocess.run") as probe,
+            gh_reads.scope(self.journal, "viability", persistent=True) as state,
+            gh_reads.item(7),
+        ):
+            value, truncated = evidence._github_read(command, command[-1], float("inf"))
+
+        self.assertEqual((value, truncated), ({"ok": True}, False))
+        self.assertEqual((state.reads, state.failed_reads, state.skipped), (1, 0, 0))
+        probe.assert_not_called()
+        self.assertFalse(self.journal.exists())
+
 
     def test_consumer_wrappers_keep_subprocess_error_and_output_contracts(self) -> None:
         cfg = config.Config(self.root, "acme/widgets")
