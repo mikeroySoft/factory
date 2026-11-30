@@ -61,3 +61,24 @@ class MissingPrHandoff(unittest.TestCase):
                 self.assertEqual(len(comments), len(tickets))
                 rows = lifecycle.read_events(events)
                 self.assertEqual([e['ticket'] for e in rows if e.get('event') == 'handoff'], list(tickets))
+                # The same escalation remains routed once even after its PR appears.
+                handoff.handoff_pass()
+                self.assertEqual(len(comments), len(tickets))
+                lifecycle.append(events, {'event': 'generation', 'ticket': 815, 'generation': 1, 'intent': 'resume'})
+                lifecycle.append(events, {'event': 'escalate', 'ticket': 815, 'round': 1,
+                                         'packet': str(root / '815.md'), 'reason': 'gate failed again'})
+                handoff.handoff_pass()
+                self.assertEqual(len(comments), len(tickets) + 1)
+                self.assertIn('815/g1/1', comments[-1][-1])
+                # Upgrade an already-routed ticket whose old receipt has no no-PR observation.
+                import json
+                events.write_text(''.join(json.dumps(e) + '\n' for e in lifecycle.read_events(events)
+                                          if e.get('event') != 'handoff-pr-missing'))
+                before = len(comments)
+                before_lookups = len(lookups)
+                handoff.handoff_pass()
+                after_upgrade = len(lookups)
+                handoff.handoff_pass()
+                self.assertEqual(after_upgrade - before_lookups, len(tickets))
+                self.assertEqual(lookups[after_upgrade:], [888])
+                self.assertEqual(len(comments), before)

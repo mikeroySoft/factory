@@ -84,7 +84,7 @@ def pending_fix(rows: list[dict], **decided: object) -> dict | None:
     return marks[-1] if marks and marks[-1]["event"] == "manage-pending" else None
 
 
-def observe(cfg, n: int, escalation: dict) -> dict | None:
+def observe(cfg, n: int, escalation: dict, *, missing_pr: bool = False) -> dict | None:
     """Read-only routing plus the PR link; None when the ticket cannot be read (no owner is guessed)."""
     from factory import plan
     from factory.evidence import EvidenceError
@@ -93,8 +93,12 @@ def observe(cfg, n: int, escalation: dict) -> dict | None:
     reason = "ci" if code == "ci_failed" else "implementation"
     pr, paths = None, []
     try:
-        pr = dispatch.gh_json(["pr", "view", f"agent/{n}", "--repo", cfg.repo, "--json", "url,files"])
-        paths = [f["path"] for f in pr.get("files") or [] if isinstance(f, dict) and f.get("path")][:plan.PATHS]
+        if missing_pr:
+            prs = dispatch.gh_json(["pr", "list", "--repo", cfg.repo, "--head", f"agent/{n}",
+                                    "--state", "all", "--json", "number"])
+        if not missing_pr or prs:
+            pr = dispatch.gh_json(["pr", "view", f"agent/{n}", "--repo", cfg.repo, "--json", "url,files"])
+        paths = [f["path"] for f in (pr or {}).get("files") or [] if isinstance(f, dict) and f.get("path")][:plan.PATHS]
     except (CalledProcessError, ValueError, AttributeError):
         pr = None
     result = {"ok": True, "sources": [], "errors": []}
@@ -226,10 +230,14 @@ def handoff_pass(dry_run: bool = False) -> None:
                             receipts.append({"token": intent["token"], "target": intent["target"]})
                 # ponytail: ~2 GETs per parked terminal ticket per pass to notice owner changes;
                 # add an issue-updatedAt short-circuit if rate limits ever bite.
-                observed = observe(cfg, n, escalation)
+                missing_pr = any(e.get("event") == "handoff-pr-missing" and e.get("request") == request
+                                 for e in events)
+                observed = observe(cfg, n, escalation, missing_pr=missing_pr)
                 if observed is None:
                     dispatch.log(f"#{n}: handoff request {request} deferred; the ticket could not be read for routing")
                     continue
+                if observed["pr_url"] is None and not missing_pr and not dry_run:
+                    dispatch.record("handoff-pr-missing", ticket=n, request=request)
                 route = observed["route"]
                 current = target(route)
                 previous = receipts[-1]["target"] if receipts else None
