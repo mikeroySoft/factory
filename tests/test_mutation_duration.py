@@ -88,7 +88,7 @@ class RunnerDurationTest(unittest.TestCase):
 
     def run_runner(self, argv: list[str], *, result=KILLED, sampled=([SPEC], 1),
                    scope_cost: float = 0.0, sample_cost: float = 0.0, clone_cost: float = 0.0,
-                   baseline_cost: float = 0.0, mutant_cost: float = 0.0):
+                   baseline_cost: float = 0.0, mutant_cost: float = 0.0, workers: int = 1):
         """`(code, stdout, stderr, seen, record)`; code is `("exit", n)` on SystemExit."""
         self.proof.unlink(missing_ok=True)
         os.environ[mutation.PROOF_ENV] = str(self.proof)
@@ -138,7 +138,7 @@ class RunnerDurationTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(sys.modules, modules), \
                 mock.patch.object(mutation.time, "monotonic", clock), \
-                mock.patch.object(mutation, "WORKERS", 1), \
+                mock.patch.object(mutation, "WORKERS", workers), \
                 mock.patch.object(mutation, "sample", sample), \
                 mock.patch.object(mutation.subprocess, "run", process), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -158,6 +158,65 @@ class RunnerDurationTest(unittest.TestCase):
 
     def assert_budgets(self, seen: dict, clone: list, baseline: list, mutant: list) -> None:
         self.assertEqual((seen["clone"], seen["baseline"], seen["mutant"]), (clone, baseline, mutant))
+
+    def test_slow_baseline_keeps_three_baseline_timeout(self) -> None:
+        self.build()
+        code, out, _, seen, record = self.run_runner(
+            ["--blocking", "--duration", "10800"], baseline_cost=2200)
+        self.assertEqual(seen["mutant"], [6600.0])
+        self.assertIn("baseline: 2200s, per-mutant timeout 6600s", out)
+        self.assertEqual((code, record["status"]), (0, "complete"))
+
+    def test_window_too_small_stops_before_any_mutant_and_records_total_duration(self) -> None:
+        self.build()
+        code, _, _, seen, record = self.run_runner(
+            ["--blocking", "--duration", "10800"], baseline_cost=2200,
+            sampled=([SPEC, SPEC2, SPEC], 3), workers=2, sample_cost=5, clone_cost=7)
+        self.assertEqual((code, record["status"], record["reason"]),
+                         (1, "incomplete", "window-too-small"))
+        self.assertEqual(seen["mutant"], [])
+        self.assertEqual(record["required_duration"], 15479.0)
+        self.assertEqual((record["counts"]["planned"], record["counts"]["not_started"],
+                          record["counts"]["ran"]), (3, 3, 0))
+
+    def test_hot_set_worker_waves_admit_exact_fit_and_reject_short_window(self) -> None:
+        self.build()
+        for workers in (1, 2, 3):
+            required = 10 + ((3 + workers - 1) // workers) * 60 + mutation.RESERVE
+            for short in (0, 0.25):
+                with self.subTest(workers=workers, short=short):
+                    code, _, _, seen, record = self.run_runner(
+                        ["--blocking", "--duration", str(required - short)],
+                        baseline_cost=10, sampled=([SPEC, SPEC2, SPEC], 3), workers=workers)
+                    if short:
+                        self.assertEqual((code, record["reason"]), (1, "window-too-small"))
+                        self.assertEqual(record["required_duration"], required)
+                        self.assertEqual(seen["mutant"], [])
+                    else:
+                        self.assertEqual((code, record["status"]), (0, "complete"))
+                        self.assertEqual(seen["mutant"], [60.0] * 3)
+
+    def test_report_only_admission_requires_hot_set_not_cold_sample(self) -> None:
+        self.build()
+        code, _, _, seen, record = self.run_runner(
+            ["--duration", "130"], baseline_cost=10, sampled=([SPEC, SPEC2], 1))
+        self.assertEqual((code, record["status"]), (0, "complete"))
+        self.assertEqual(seen["mutant"], [60.0, 60.0])
+
+    def test_cut_short_mutant_record_names_file_line_and_operator(self) -> None:
+        self.build()
+        cut_spec = SimpleNamespace(**{**vars(SPEC2), "start_pos": (2, 0),
+                                      "operator_name": "BooleanReplacer"})
+        _, _, _, seen, record = self.run_runner(
+            ["--blocking", "--duration", "240"], baseline_cost=10, mutant_cost=200,
+            sampled=([cut_spec, SPEC], 2), result=outcome(TestOutcome.KILLED, "timeout"))
+        self.assertEqual(seen["mutant"], [60.0])
+        self.assertEqual(record["counts"]["cut_short"], 1)
+        self.assertEqual(record["counts"]["not_started"], 1)
+        self.assertEqual((record["counts"]["killed"], record["counts"]["timeouts"]), (0, 0))
+        self.assertEqual(record["cut_short_mutants"], [
+            {"file": "factory/example.py", "line": 2, "operator": "BooleanReplacer"},
+        ])
 
     # -- controls: absent duration is the legacy budget, exactly ----------------------
     def test_control_absent_duration_keeps_default_1200_and_deadline_1140(self) -> None:
