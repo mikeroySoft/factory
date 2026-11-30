@@ -217,6 +217,55 @@ def stderr_tail(err: str | bytes | None) -> str:
     return _TOKEN.sub("[REDACTED]", err or "")[-STDERR_TAIL:]
 
 
+_FRONTIER_READS = contextvars.ContextVar("frontier_github_reads", default=False)
+_TRANSIENT_GITHUB = re.compile(r"\bHTTP(?:/\d(?:\.\d)?)?\s+(?:5\d\d|429)\b|\brate[ -]limit", re.IGNORECASE)
+
+
+@contextmanager
+def retry_github_reads():
+    """Retry individual read commands in this context, never the enclosing decision."""
+    token = _FRONTIER_READS.set(True)
+    try:
+        yield
+    finally:
+        _FRONTIER_READS.reset(token)
+
+
+def retry_github_read(read, *, errors=(subprocess.CalledProcessError,)):
+    """Three attempts for a transient gh read; other errors retain their original behavior."""
+    for attempt in range(3):
+        try:
+            return read()
+        except errors as exc:
+            error = exc.stderr if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+            if attempt == 2 or not _TRANSIENT_GITHUB.search(error or ""):
+                raise
+            delay = 2 ** attempt
+            log(f"transient GitHub read failure; retrying in {delay}s (attempt {attempt + 2}/3)")
+            time.sleep(delay)
+
+
+def _github_read_command(cmd: list[str]) -> bool:
+    if len(cmd) < 3 or cmd[0] != "gh":
+        return False
+    if cmd[1] in ("issue", "pr") and cmd[2] in ("list", "view", "checks"):
+        return True
+    if cmd[1] != "api":
+        return False
+    # Fields imply POST in gh; only an explicit GET or a GraphQL query is a read.
+    method = next((cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg in ("-X", "--method")), None)
+    if any(arg.startswith(("--method=", "-X", "--input")) and arg != "-X" for arg in cmd[2:]):
+        return False
+    fields = [cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg in ("-f", "-F", "--field", "--raw-field")]
+    if cmd[2] == "graphql":
+        queries = [field[6:] for field in fields if field.startswith("query=")]
+        return (len(queries) == 1 and re.match(r"\s*(?:query\b|\{)", queries[0]) is not None
+                and re.search(r"\bmutation\b", queries[0]) is None)
+    if method is not None:
+        return method.upper() == "GET"
+    return not fields and not any(arg.startswith(("-f", "-F", "--field=", "--raw-field=")) for arg in cmd[2:])
+
+
 
 
 def run(
@@ -233,6 +282,17 @@ def run(
     A failed checked command logs its redacted stderr tail, then raises as before.
     """
     try:
+        if _FRONTIER_READS.get() and _github_read_command(cmd):
+            def read():
+                result = _run(cmd, cwd, False, stdout, stderr, env, timeout)
+                if result.returncode and _TRANSIENT_GITHUB.search(result.stderr or ""):
+                    result.check_returncode()
+                return result
+
+            result = retry_github_read(read)
+            if check:
+                result.check_returncode()
+            return result
         return _run(cmd, cwd, check, stdout, stderr, env, timeout)
     except subprocess.CalledProcessError as exc:
         tail = stderr_tail(exc.stderr)

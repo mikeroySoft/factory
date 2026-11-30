@@ -53,9 +53,7 @@ class FrontierGithubFailures(unittest.TestCase):
                          "title": "Ticket", "body": "Scope", "labels": [], "state": "OPEN"}
             elif key == ("api", "repos/example/project"):
                 value = {"id": "R_1"}
-            elif key == ("pr", "checks"):
-                value = []
-            elif key[0] == "api" and key[1].endswith("/timeline"):
+            elif key == ("pr", "checks") or key[0] == "api" and key[1].endswith("/timeline"):
                 value = []
             else:
                 raise AssertionError(cmd)
@@ -98,6 +96,7 @@ class FrontierGithubFailures(unittest.TestCase):
                 self.error = message
                 self.counts.clear()
                 self.sleep.reset_mock()
+                self.provider.heads = [self.pr["headRefOid"]] * 2
                 manage.frontier_pass()
                 self.assertEqual(self.counts[("pr", "checks")], 1)
                 self.assertEqual(self.sleep.call_args_list, [mock.call(1)])
@@ -190,12 +189,12 @@ class HandoffGithubFailures(unittest.TestCase):
                 route = {"route": {"status": "owned", "owner": "owner", "candidates": [],
                                    "verification": "verified"}, "pr_url": None}
 
-                def initiative(n):
+                def initiative(n, failing=failing):
                     if n == 79 and failing == "initiative":
                         raise self.error
                     return False
 
-                def observe(cfg, n, escalation):
+                def observe(cfg, n, escalation, failing=failing, route=route):
                     if n == 79 and failing == "observe":
                         raise self.error
                     return route
@@ -221,6 +220,55 @@ class HandoffGithubFailures(unittest.TestCase):
                 receipts = [e for e in lifecycle.read_events(dispatch.EVENTS)
                             if e.get("event") == "comment" and e.get("kind") == "handoff"]
                 self.assertEqual([e["ticket"] for e in receipts], [80])
+
+    def test_failed_pr_link_read_does_not_guess_a_route(self):
+        with (
+            mock.patch.object(dispatch, "gh_json", side_effect=self.error),
+            mock.patch("factory.plan.Reader") as reader,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            handoff.observe(self.cfg, 79, {"reason": "gate failed"})
+        reader.assert_not_called()
+
+
+class FrontierReadIsolation(unittest.TestCase):
+    def test_only_safe_reads_retry_and_nonfrontier_commands_do_not(self):
+        reads = (
+            ["gh", "pr", "view", "80"],
+            ["gh", "api", "repos/example/project"],
+            ["gh", "api", "--paginate", "--slurp", "repos/example/project/issues/79/comments"],
+            ["gh", "api", "--method", "GET", "repos/example/project", "-f", "page=1"],
+            ["gh", "api", "graphql", "-f", "query=query { viewer { login } }"],
+        )
+        mutations = (
+            ["gh", "issue", "comment", "79"],
+            ["gh", "issue", "edit", "79"],
+            ["gh", "api", "repos/example/project/issues", "-f", "title=Ticket"],
+            ["gh", "api", "--method", "POST", "repos/example/project/issues"],
+            ["gh", "api", "--method=DELETE", "repos/example/project/issues/79"],
+            ["gh", "api", "graphql", "-f", "query=mutation { addComment(input: {}) { clientMutationId } }"],
+            ["gh", "api", "graphql", "--input", "mutation.json"],
+        )
+        def launch(cmd, cwd, check, *args):
+            result = subprocess.CompletedProcess(cmd, 1, "", "HTTP 504")
+            if check:
+                result.check_returncode()
+            return result
+
+        for cmd in (*reads, *mutations):
+            with (
+                self.subTest(cmd=cmd),
+                mock.patch.object(dispatch, "_run", side_effect=launch) as run,
+                mock.patch.object(dispatch.time, "sleep") as sleep,
+            ):
+                with dispatch.retry_github_reads(), self.assertRaises(subprocess.CalledProcessError):
+                    dispatch.run(cmd)
+                self.assertEqual(run.call_count, 3 if cmd in reads else 1)
+                self.assertEqual(sleep.call_args_list, [mock.call(1), mock.call(2)] if cmd in reads else [])
+                run.reset_mock()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    dispatch.run(cmd)
+                self.assertEqual(run.call_count, 1)
 
 
 if __name__ == "__main__":
