@@ -1972,8 +1972,22 @@ Prompts exceeding 120 KiB (UTF-8, including the diff) are skipped before reviewe
 execution and recorded as `unknown` with reason `prompt_too_large`; intake
 continues with the next PR. The recorded revision is not automatically retried.
 Dispatch records SHA-specific required-CI readiness for admitted PRs and escalates
-exhausted review attempts to a human issue. This lane does not change contributor
-branches or merge external PRs.
+exhausted review attempts to a human issue. Review requests alone remain review-only.
+
+To land an operator/config PR on any non-`agent/<n>` branch, add `needs-review`.
+After independent review approves that head, the landing stage runs the attempt
+and PR gates in an isolated detached worktree. Protected paths and add-only rules
+use the base revision's policy; only `factory-protected-override` and
+`factory-add-only-override` grant their usual exemptions. Gate evidence is cached
+only for the same PR, head, base and override labels. The branch is never rebased
+or force-pushed: update a behind-main branch and earn fresh review and approval.
+
+Use the decision API's `approve_pr` action after gate and review pass. It records
+the exact-head merge authorization and applies `factory-approved`; adding that
+label by hand is insufficient. The next landing pass requires this receipt,
+current non-held/non-draft state, no requested-changes veto, passing required CI,
+and a head containing current main. The merge is SHA-matched. A push invalidates
+gate, review and approval evidence; no issue number is invented or closed.
 
 The dashboard's **Ops → External PR review queue** lists open, non-draft opted-in
 PRs, including review-request admissions after GitHub consumes the request.

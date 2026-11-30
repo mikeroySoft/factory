@@ -972,7 +972,9 @@ def review_intake_pass(dry_run: bool) -> None:
             if not dry_run:
                 review_readiness(n, head, history)
             if any(e.get("event") == "review-result" and e.get("verdict") == "APPROVE"
-                   for e in history):
+                   and (e.get("head") == head or not any(
+                       label["name"] == LABEL_REVIEW for label in pr["labels"]
+                   )) for e in history):
                 continue
             if any(e.get("event") == "escalate" for e in history):
                 continue
@@ -4846,6 +4848,125 @@ def land_pass(dry_run: bool) -> None:
             execution.resource("released", lock_path, scope="repository")
 
 
+def operator_head_evidence(events: list[dict], pr: int, head: str, labels) -> bool:
+    """Ticketless evidence is PR/head scoped, including current policy overrides."""
+    overrides = sorted(set(labels) & {LABEL_PROTECTED_OVERRIDE, LABEL_ADD_ONLY_OVERRIDE})
+    gate = next((e for e in reversed(events) if e.get("event") == "operator-gate"
+                 and e.get("pr") == pr and e.get("head") == head), {})
+    review = next((e for e in reversed(events) if e.get("event") == "review-result"
+                   and e.get("pr") == pr and e.get("head") == head), {})
+    return (
+        gate.get("gate") == "PASS" and gate.get("actual_head") == head
+        and gate.get("overrides") == overrides
+        and review.get("verdict") == "APPROVE" and not review.get("reason")
+    )
+
+
+def merge_operator_pr(pr: dict, dry_run: bool) -> bool:
+    """Gate and land an opted-in ticketless PR without touching an issue or branch."""
+    n, head, branch = pr["number"], pr.get("headRefOid"), pr["headRefName"]
+    labels = {label["name"] for label in pr["labels"]}
+    if (
+        re.fullmatch(r"agent/\d+", branch) or LESSONS_BRANCH.match(branch)
+        or pr["isDraft"] or pr.get("baseRefName") != cfg.main
+        or pr.get("reviewDecision") == "CHANGES_REQUESTED" or "factory-held" in labels
+        or not head or LABEL_REVIEW not in labels
+    ):
+        return False
+    events = lifecycle.read_events(EVENTS)
+    review = next((e for e in reversed(events) if e.get("event") == "review-result"
+                   and e.get("pr") == n and e.get("head") == head), {})
+    if review.get("verdict") != "APPROVE" or review.get("reason"):
+        return False
+    if dry_run:
+        log(f"PR #{n}: would gate and evaluate operator landing at {head}")
+        return False
+    fields = "number,state,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,isCrossRepository,labels,reviewDecision,title"
+
+    def current() -> dict | None:
+        fresh = gh_json(["pr", "view", str(n), "--repo", REPO, "--json", fields])
+        fresh_labels = {label["name"] for label in fresh.get("labels", [])}
+        if (
+            fresh.get("state") != "OPEN" or fresh.get("headRefName") != branch
+            or fresh.get("headRefOid") != head or fresh.get("baseRefName") != cfg.main
+            or fresh.get("isDraft") or "factory-held" in fresh_labels
+            or LABEL_REVIEW not in fresh_labels
+            or fresh.get("reviewDecision") == "CHANGES_REQUESTED"
+            or (fresh_labels & {LABEL_PROTECTED_OVERRIDE, LABEL_ADD_ONLY_OVERRIDE})
+            != (labels & {LABEL_PROTECTED_OVERRIDE, LABEL_ADD_ONLY_OVERRIDE})
+        ):
+            return None
+        return fresh
+
+    fresh = current()
+    if fresh is None:
+        return False
+    base = fresh["baseRefOid"]
+    if gh_json(["api", f"repos/{REPO}/compare/{cfg.main}...{head}"])["behind_by"]:
+        log(f"PR #{n}: operator branch behind {cfg.main}; update branch and request review")
+        return False
+    prior_gate = next((e for e in reversed(events) if e.get("event") == "operator-gate"
+                       and e.get("pr") == n and e.get("head") == head), {})
+    ok = prior_gate.get("base") == base and operator_head_evidence(events, n, head, labels)
+    if not ok:
+        run(["git", "fetch", "origin", cfg.main, f"refs/pull/{n}/head"], cwd=ROOT)
+        with tempfile.TemporaryDirectory(prefix=f"operator-{n}-", dir=FACTORY) as directory:
+            wt = Path(directory) / "tree"
+            run(["git", "worktree", "add", "--detach", str(wt), head], cwd=ROOT)
+            try:
+                flags = {
+                    "protected_override": LABEL_PROTECTED_OVERRIDE in labels,
+                    "add_only_override": LABEL_ADD_ONLY_OVERRIDE in labels,
+                }
+                ok, report = run_gate(wt, f"operator-{n}", base=base, **flags)
+                if ok:
+                    ok, pr_report = run_gate(wt, f"operator-{n}-pr", base=base, tier="pr", **flags)
+                    report += "\n" + pr_report
+                actual = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                clean = not run(
+                    ["git", "status", "--porcelain", "--untracked-files=all", "--", ".",
+                     ":(exclude).factory"], cwd=wt,
+                ).stdout.strip()
+                ok = ok and actual == head and clean
+                record("operator-gate", pr=n, head=head, base=base, actual_head=actual,
+                       gate="PASS" if ok else "FAIL",
+                       overrides=sorted(labels & {LABEL_PROTECTED_OVERRIDE, LABEL_ADD_ONLY_OVERRIDE}),
+                       report=report)
+            finally:
+                run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT)
+    if not ok or current() is None:
+        return False
+    checks = pr_checks(n, head)
+    if not checks or any(c["bucket"] != "pass" for c in checks):
+        return False
+    if gh_json(["api", f"repos/{REPO}/compare/{cfg.main}...{head}"])["behind_by"]:
+        return False
+    fresh = current()
+    if fresh is None or fresh["baseRefOid"] != base:
+        return False
+    if not operator_head_evidence(lifecycle.read_events(EVENTS), n, head, labels):
+        return False
+    approved = any(
+        e.get("event") == "approved" and e.get("pr") == n
+        and e.get("ticket") is None and e.get("head") == head
+        and e.get("gate_head") == head and e.get("review_head") == head
+        for e in lifecycle.read_events(EVENTS)
+    )
+    if not approved or FACTORY_APPROVED not in {label["name"] for label in fresh["labels"]}:
+        log(f"PR #{n}: gate and review passed; approve this head through approve_pr to land")
+        return False
+    final = current()
+    if (final is None or final["baseRefOid"] != base
+            or FACTORY_APPROVED not in {label["name"] for label in final["labels"]}):
+        return False
+    record("merge-decision", pr=n, head=head, decision="merge", gate_head=head, review_head=head)
+    run(["gh", "pr", "merge", str(n), "--repo", REPO, "--squash",
+         "--match-head-commit", head, "--subject", fresh["title"],
+         "--body", signoff() if cfg.signoff else ""])
+    record("merged", pr=n, head=head, method="squash")
+    return True
+
+
 def merge_pass_locked(dry_run: bool) -> None:
     """Ticket PR merge stage; `factory learn` PRs in the same listing go to `learn.promote_pass` first."""
     prs = gh_json(
@@ -4866,6 +4987,9 @@ def merge_pass_locked(dry_run: bool) -> None:
         promote_pass(prs, dry_run)
     except Exception as exc:  # noqa: BLE001 - a lessons merge failure never blocks ticket merges
         log(f"promotion: failed ({type(exc).__name__}: {exc})")
+    for pr in prs:
+        if merge_operator_pr(pr, dry_run):
+            return
     candidates = []
     for pr in prs:
         m = re.fullmatch(r"agent/(\d+)", pr["headRefName"])

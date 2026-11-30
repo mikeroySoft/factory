@@ -648,7 +648,7 @@ def _local_cleanup_target(cfg: Config, number: int, deadline: float) -> dict:
 def _approval_policy(cfg: Config, target: dict) -> None:
     ticket, head = target.get("ticket"), target.get("head")
     if (
-        type(ticket) is not int
+        (ticket is not None and type(ticket) is not int)
         or not isinstance(head, str)
         or _SHA.fullmatch(head) is None
         or target.get("state") != "OPEN"
@@ -658,10 +658,16 @@ def _approval_policy(cfg: Config, target: dict) -> None:
     ):
         raise DecisionError("PR is outside Factory's exact-head approval scope", "approval_scope")
     events = lifecycle.read_events(cfg.factory / "events.jsonl")
-    if not dispatch._head_evidence_matches(events, ticket, head):
-        raise DecisionError("exact-head gate and independent review evidence is missing", "approval_evidence")
-    if cfg.manager and cfg.manager_review == "all" and not dispatch.manager_approval(events, ticket, head):
-        raise DecisionError("exact-head manager approval evidence is missing", "approval_evidence")
+    if ticket is None:
+        if not dispatch.operator_head_evidence(
+            events, target["number"], head, target["labels"],
+        ):
+            raise DecisionError("exact-head operator gate and review evidence is missing", "approval_evidence")
+    else:
+        if not dispatch._head_evidence_matches(events, ticket, head):
+            raise DecisionError("exact-head gate and independent review evidence is missing", "approval_evidence")
+        if cfg.manager and cfg.manager_review == "all" and not dispatch.manager_approval(events, ticket, head):
+            raise DecisionError("exact-head manager approval evidence is missing", "approval_evidence")
 
 
 def _sync_routing(request: dict, issue: dict) -> None:
@@ -816,8 +822,8 @@ def prepare(
         _prepare_action_request(
             cfg, request, target, action=action, guard=guard, deadline=deadline)
         if kind == "pr":
-            ticket = target.get("ticket") or number
-            locks.add(("ticket", ticket))
+            ticket = target.get("ticket")
+            locks.add(("ticket", ticket) if ticket is not None else ("pr", number))
             if LABEL_APPROVED in request.get("add", []) or LABEL_APPROVED in request.get("remove", []):
                 merge_lock = True
         else:
@@ -1004,6 +1010,8 @@ def _coordination_locks(cfg: Config, locks: list[dict]):
                 name = "merge.lock"
             elif kind == "ticket" and set(lock) == {"kind", "number"} and type(number) is int and number > 0:
                 name = f"{number}.lock"
+            elif kind == "pr" and set(lock) == {"kind", "number"} and type(number) is int and number > 0:
+                name = f"pr-{number}.lock"
             else:
                 raise DecisionError("stored coordination scope is invalid", "unsafe_storage")
             fd = _lock_file(directory, name)
@@ -1149,7 +1157,7 @@ def _approve(cfg: Config, step: dict, deadline: float) -> dict:
         lifecycle.append(cfg.factory / "events.jsonl", {
             "at": _format_time(_now()),
             "event": "approved",
-            "ticket": target["ticket"],
+            **({"ticket": target["ticket"]} if target["ticket"] is not None else {}),
             "pr": target["number"],
             "head": target["head"],
             "gate_head": target["head"],
@@ -1163,14 +1171,15 @@ def _approve(cfg: Config, step: dict, deadline: float) -> dict:
         except (DecisionError, _AmbiguousCommand):
             raise _AmbiguousCommand("approval audit failed and label withdrawal is uncertain") from exc
         raise _FailedStep("approval audit failed; approval label withdrawn") from exc
-    try:
-        from factory import results
+    if target["ticket"] is not None:
+        try:
+            from factory import results
 
-        results.retain(
-            cfg, target["ticket"], target["head"], lifecycle.read_events(cfg.factory / "events.jsonl"),
-        )
-    except (OSError, ValueError, TypeError):
-        pass
+            results.retain(
+                cfg, target["ticket"], target["head"], lifecycle.read_events(cfg.factory / "events.jsonl"),
+            )
+        except (OSError, ValueError, TypeError):
+            pass
     return receipt
 
 
