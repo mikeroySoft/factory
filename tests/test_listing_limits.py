@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from factory import config, dispatch, lifecycle, triage
+from factory import config, dispatch, lifecycle, runtime_events, triage
 
 
 class ListingLimitsTest(unittest.TestCase):
@@ -116,3 +116,24 @@ class ListingLimitsTest(unittest.TestCase):
                 if warnings:
                     self.assertEqual(warnings[0]["listing"], "needs-triage")
                     self.assertEqual(warnings[0]["limit"], 1000)
+
+    def test_triage_saturation_preserves_runtime_history(self):
+        issues = [{"number": n} for n in range(1000, 0, -1)]
+        with mock.patch.object(triage, "gh", return_value=json.dumps(issues)), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(runtime_events._Observation, "process_state", return_value="alive"):
+            with lifecycle.scope(self.events, "worker") as worker:
+                with lifecycle.scope(self.events, "triage", lazy=True) as execution:
+                    triage.list_needs_triage(execution=execution)
+                    active = runtime_events.project(self.events)
+            completed = runtime_events.project(self.events)
+
+        self.assertTrue(active["history"]["complete"], active["history"])
+        self.assertEqual([row["kind"] for row in active["events"]].count("warning"), 1)
+        runs = {row["execution_id"]: row for row in active["executions"]}
+        for identity in (worker.execution_id, execution.execution_id):
+            self.assertEqual(runs[identity]["state"], "active")
+            self.assertEqual(runs[identity]["observation"], "fresh")
+        self.assertTrue(completed["history"]["complete"], completed["history"])
+        self.assertEqual([row["state"] for row in completed["executions"]],
+                         ["completed", "completed"])
