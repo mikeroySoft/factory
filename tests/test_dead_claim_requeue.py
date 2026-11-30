@@ -278,3 +278,80 @@ class DeadClaimRequeueTest(TestCase):
                 self.assertEqual(module.frontier()[0].get("held"), "open PR")
                 self.assertFalse(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
                                      for row in self.github.comments))
+
+    def test_sweep_reads_only_unresolved_latest_escalations(self):
+        module, _ = self.prepare()
+        for n in range(100, 200):
+            module.record("escalate", ticket=n, reason="historical escalation")
+            module.comment_receipt(
+                n, "escalation", f"https://github.com/local/claims/issues/{n}#issuecomment-{n}"
+            )
+        # A receipt before the latest escalation cannot retire that escalation.
+        module.record("escalate", ticket=6, reason="old escalation")
+        module.comment_receipt(6, "escalation", "https://github.com/local/claims/issues/6#issuecomment-6")
+        module.record("escalate", ticket=6, reason="new escalation")
+        # Neither an unrelated comment nor a failed POST is a completion receipt.
+        module.record("escalate", ticket=8, reason="pending escalation")
+        module.comment_receipt(8, "manager", "https://github.com/local/claims/issues/8#issuecomment-8")
+        module.comment_receipt(8, "escalation", "")
+        with mock.patch.object(module, "host_claims", return_value=[]) as reads, mock.patch.object(
+            module, "active_tickets", return_value=list(range(module.MAX_ACTIVE))
+        ):
+            module.ticket_pass(1, False)
+            module.ticket_pass(1, False)
+        self.assertEqual(reads.call_args_list, [mock.call(n) for n in (6, 7, 8) * 2])
+
+    def test_successful_repair_receipt_retires_sweep_candidate_after_retry(self):
+        module, nonce = self.prepare()
+        original = module.gh_json
+        attempts = []
+
+        def post(args):
+            if "POST" not in args:
+                return original(args)
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise subprocess.CalledProcessError(1, args, stderr="rate limit")
+            result = original(args)
+            return {**result, "html_url": (
+                f"https://github.com/local/claims/issues/7#issuecomment-{result['id']}"
+            )}
+
+        with mock.patch.object(module, "gh_json", side_effect=post), mock.patch.object(
+            module, "host_claims", wraps=module.host_claims
+        ) as reads, mock.patch.object(
+            module, "active_tickets", return_value=list(range(module.MAX_ACTIVE))
+        ):
+            module.ticket_pass(1, False)
+            self.assertFalse(any(row.get("event") == "comment"
+                                 for row in module.lifecycle.read_events(module.EVENTS)))
+            module.ticket_pass(1, False)
+            module.ticket_pass(1, False)
+            self.assertEqual(reads.call_args_list, [mock.call(7), mock.call(7)])
+        self.assertEqual(len(attempts), 2)
+        receipts = [row for row in module.lifecycle.read_events(module.EVENTS)
+                    if row.get("event") == "comment"]
+        self.assertEqual([(row["ticket"], row["kind"], row["round"]) for row in receipts],
+                         [(7, "escalation", 1)])
+        self.assertEqual(receipts[0]["url"], (
+            f"https://github.com/local/claims/issues/7#issuecomment-{receipts[0]['comment']}"
+        ))
+        self.assertTrue(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
+                            for row in self.github.comments))
+        self.assertNotIn("held", module.frontier()[0])
+
+    def test_successful_escalation_post_needs_no_repair_sweep_read(self):
+        module = self.dispatcher("tank")
+        self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
+        with mock.patch.object(module, "unclaim"), mock.patch.object(
+            module, "escalation_packet", return_value=(module.FACTORY / "packet.md", 1)
+        ), mock.patch.object(module, "run", return_value=subprocess.CompletedProcess(
+            [], 0, "https://github.com/local/claims/issues/7#issuecomment-2\n", ""
+        )):
+            module.escalate(7, "review failed", None, code="gh_failed")
+        with mock.patch.object(module, "host_claims") as reads, mock.patch.object(
+            module, "active_tickets", return_value=list(range(module.MAX_ACTIVE))
+        ):
+            module.ticket_pass(1, False)
+            module.ticket_pass(1, False)
+        reads.assert_not_called()
