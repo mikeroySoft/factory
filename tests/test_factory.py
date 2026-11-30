@@ -500,6 +500,13 @@ class HostConfigTest(unittest.TestCase):
     def test_install_print_uses_host_defaults_and_env(self) -> None:
         host_file('[defaults.install]\nevery = "5min"\ndashboard = true\n[defaults.install.env]\nUV_EXCLUDE_NEWER = "2026-01-01T00:00:00Z"\n')
         with tempfile.TemporaryDirectory() as d:
+            from unittest import mock
+            systemctl = Path(d) / "systemctl"
+            systemctl.write_text("#!/bin/sh\nexit 0\n")
+            systemctl.chmod(0o755)
+            scheduler_path = mock.patch.dict(os.environ, {"PATH": f"{d}:{os.environ['PATH']}"})
+            scheduler_path.start()
+            self.addCleanup(scheduler_path.stop)
             proc = factory(make_repo(Path(d)), "install", "--print")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("OnUnitActiveSec=5min", proc.stdout)
@@ -5238,6 +5245,7 @@ class TriageProbeOnboardingTest(unittest.TestCase):
                     mock.patch.object(onboard.config, "engine_drift", return_value=None), \
                     mock.patch.object(onboard, "sh", side_effect=command), \
                     mock.patch.object(onboard, "unit_dir", return_value=root / "units"), \
+                    mock.patch.object(Path, "home", return_value=root), \
                     mock.patch.object(onboard.shutil, "which", return_value="/bin/tool"), \
                     mock.patch.object(onboard, "_dashboard_port_check", return_value=(True, "available")), \
                     mock.patch.object(triage, "probe_endpoint", return_value=(True, "loading model")), \

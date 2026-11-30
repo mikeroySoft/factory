@@ -203,6 +203,7 @@ class DoctorHostClaimsTest(unittest.TestCase):
                 return "factory-bot" if environment.get("GH_CONFIG_DIR") == "/service/gh" else "human"
 
             with mock.patch.object(onboard.config, "load", return_value=cfg), \
+                    mock.patch.object(Path, "home", return_value=root), \
                     mock.patch.object(onboard.config, "host_config", return_value={}), \
                     mock.patch.object(onboard, "sh", side_effect=command), \
                     mock.patch.object(onboard, "gh_login", side_effect=login), \

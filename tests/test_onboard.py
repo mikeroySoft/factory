@@ -241,6 +241,7 @@ class DoctorTimerTest(unittest.TestCase):
 
             output = io.StringIO()
             with patch.object(onboard.config, "load", return_value=cfg), \
+                    patch.object(Path, "home", return_value=root), \
                     patch.object(onboard.config, "host_config", return_value={}), \
                     patch("factory.claims.repository_host_problem", return_value=None), \
                     patch.object(onboard.config, "engine_drift", return_value=None), \

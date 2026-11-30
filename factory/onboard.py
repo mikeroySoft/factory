@@ -10,6 +10,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import urllib.request
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from factory import __version__, claims, config, lifecycle, platform_identity
 from factory.config import BANDS_NAME, CONFIG_NAME, LABELS, ConfigError
@@ -572,7 +574,10 @@ def doctor(argv: list[str]) -> int:
         foreign = [f"{name}.{k}" for name, sec in sections if isinstance(sec, dict) for k in foreign_host_keys(sec, defaults=name == "defaults")]
         report(None if foreign else True, "host config", f"ignored (not host-owned): {', '.join(foreign)}" if foreign else str(config.host_config_path()))
     if cfg.install.get("python") is not None:
-        ok, detail = interpreter_probe(cfg)
+        if platform_identity.darwin() and shutil.which("systemctl") is None:
+            ok, detail = interpreter_probe(cfg, launchd=True)
+        else:
+            ok, detail = interpreter_probe(cfg)
         report(ok, "service interpreter", detail)
     if drift := config.engine_drift(cfg):
         report(None, "installed engine", drift)
@@ -640,6 +645,9 @@ def doctor(argv: list[str]) -> int:
             ", ".join(release_flows) if release_flows
             else f'{CONFIG_NAME} has `when = "release"` checks but no workflow runs `factory gate --tier release` on a v* tag',
         )
+
+    admission_ok, admission_detail = scheduled_pass_admission()
+    report(admission_ok, "scheduled pass admission", admission_detail)
 
     if cfg.upstream:
         ok = sh(["git", "remote", "get-url", cfg.upstream], cwd=cfg.root).returncode == 0
@@ -765,6 +773,271 @@ def doctor(argv: list[str]) -> int:
 def unit_dir() -> Path:
     return config.host_config_path().parents[1] / "systemd" / "user"
 
+
+def launchd_dir() -> Path:
+    return Path.home() / "Library" / "LaunchAgents"
+
+
+def _factory_stage(arguments: list[str]) -> str | None:
+    if not arguments:
+        return None
+    if Path(arguments[0].lstrip("-")).name == "factory":
+        return arguments[1] if len(arguments) > 1 else None
+    for index in range(1, len(arguments) - 2):
+        if arguments[index:index + 2] == ["-m", "factory"] and all(arg.startswith("-") for arg in arguments[1:index]):
+            return arguments[index + 2]
+    return None
+
+
+def _admission_command(arguments: list[str], stages: list[list[str]]) -> bool:
+    if _factory_stage(arguments) != "drain-check" or arguments[-1] != "drain-check":
+        return False
+    return any(
+        arguments[:-1] == command[:command.index(stage)]
+        for command in stages
+        if (stage := _factory_stage(command)) in ("triage", "dispatch", "watch")
+    )
+
+
+def _pass_label(label: str) -> bool:
+    return bool(re.search(r"(?:^|\.)factory(?:[-.]|$)", label)) and not label.endswith(("-dashboard", "-triage-probe", "-eval"))
+
+
+def _shell_commands(script: str) -> list[tuple[list[str], str]]:
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    commands = []
+    arguments: list[str] = []
+    for token in lexer:
+        if token and all(char in ";&|()\n" for char in token):
+            if arguments:
+                commands.append((arguments, token))
+                arguments = []
+        else:
+            arguments.append(token)
+    if arguments:
+        commands.append((arguments, ""))
+    return commands
+
+
+def scheduled_pass_admission() -> tuple[bool, str]:
+    """Audit every installed repository's pass, not only the selected repository."""
+    missing = []
+    checked = 0
+    service_dirs = {
+        unit_dir(), Path("/etc/systemd/user"), Path("/usr/local/lib/systemd/user"),
+        Path("/usr/lib/systemd/user"), Path(f"/run/user/{os.getuid()}/systemd/user"),
+        Path.home() / ".config/systemd/user", Path.home() / ".local/share/systemd/user",
+        Path("/run/systemd/user"), Path("/etc/systemd/system"), Path("/run/systemd/system"),
+        Path("/usr/local/lib/systemd/system"), Path("/usr/lib/systemd/system"),
+    }
+    plist_dirs = {launchd_dir(), Path("/Library/LaunchAgents"), Path("/Library/LaunchDaemons")}
+    for directory in sorted(service_dirs):
+        for path in sorted(directory.glob("*.service")):
+            try:
+                commands: dict[str, list[list[str]]] = {}
+                section = ""
+                for line in path.read_text().splitlines():
+                    line = line.strip()
+                    if line.startswith("["):
+                        section = line
+                    key, separator, value = line.partition("=")
+                    if section != "[Service]" or not separator or key not in ("ExecCondition", "ExecStart", "ExecStopPost"):
+                        continue
+                    if not value:
+                        commands[key] = []
+                    else:
+                        commands.setdefault(key, []).append(shlex.split(value))
+                stages = commands.get("ExecStart", []) + commands.get("ExecStopPost", [])
+                if not _pass_label(path.stem) and not any(_factory_stage(command) in ("triage", "dispatch", "watch") for command in stages):
+                    continue
+                checked += 1
+                if not any(command and not command[0].startswith("-") and _admission_command(command, stages)
+                           for command in commands.get("ExecCondition", [])):
+                    missing.append(str(path))
+            except (OSError, ValueError) as exc:
+                if _pass_label(path.stem):
+                    missing.append(f"{path} (could not audit: {exc})")
+    for directory in sorted(plist_dirs):
+        for path in sorted(directory.glob("*.plist")):
+            try:
+                job = plistlib.loads(path.read_bytes())
+                if not isinstance(job, dict):
+                    raise TypeError("expected plist dictionary")
+                arguments = job.get("ProgramArguments", [])
+                if not isinstance(arguments, list) or not all(isinstance(arg, str) for arg in arguments):
+                    raise ValueError("invalid ProgramArguments")
+                if arguments and Path(arguments[0]).name in ("sh", "bash", "zsh") and "-c" in arguments:
+                    commands = _shell_commands(arguments[arguments.index("-c") + 1])
+                else:
+                    commands = [(arguments, "")]
+                first_stage = next((index for index, (command, _) in enumerate(commands)
+                                    if _factory_stage(command) in ("triage", "dispatch", "watch")), None)
+                if first_stage is None and not _pass_label(str(job.get("Label", path.stem))):
+                    continue
+                checked += 1
+                admitted = first_stage is not None and any(
+                    _admission_command(command, [entry for entry, _ in commands[first_stage:]]) and separator == "||"
+                    and (index == 0 or commands[index - 1][1] in (";", "\n"))
+                    and commands[index + 1][0] == ["exit", "0"]
+                    for index, (command, separator) in enumerate(commands[:first_stage])
+                )
+                if not admitted:
+                    missing.append(str(path))
+            except (OSError, ValueError, TypeError, IndexError, ExpatError, plistlib.InvalidFileException) as exc:
+                if _pass_label(path.stem):
+                    missing.append(f"{path} (could not audit: {exc})")
+    if missing:
+        return False, "missing pre-pass admission: " + ", ".join(missing)
+    return True, f"all {checked} installed passes check admission before stages"
+
+
+def _launchd_interval(every: str) -> int:
+    scales = {"": 1, "s": 1, "sec": 1, "second": 1, "seconds": 1,
+              "m": 60, "min": 60, "minute": 60, "minutes": 60,
+              "h": 3600, "hr": 3600, "hour": 3600, "hours": 3600,
+              "d": 86400, "day": 86400, "days": 86400, "w": 604800, "week": 604800, "weeks": 604800}
+    total = 0.0
+    rest = every.strip()
+    while rest:
+        match = re.match(r"(\d+(?:\.\d+)?)\s*([a-z]*)\s*", rest)
+        if match is None or match[2] not in scales:
+            raise ConfigError(f"launchd interval must be a duration such as 10min: {every}")
+        total += float(match[1]) * scales[match[2]]
+        rest = rest[match.end():]
+    if total < 1 or not total.is_integer():
+        raise ConfigError(f"launchd interval must be a positive whole number of seconds: {every}")
+    return int(total)
+
+
+def plists(cfg: config.Config, every: str, host: str) -> dict[str, str]:
+    executable = [str(service_python(cfg)), "-P", "-m", "factory"]
+    command = shlex.join(executable)
+    environment = {"PATH": os.environ["PATH"], **cfg.install["env"]}
+    script = (
+        f"{command} drain-check || exit 0\n"
+        f"{command} triage\n{command} dispatch\n"
+        "status=$?\nSERVICE_RESULT=success\n"
+        '[ "$status" -eq 0 ] || SERVICE_RESULT=exit-code\nexport SERVICE_RESULT\n'
+        f'{command} watch\nexit "$status"\n'
+    )
+    jobs = {
+        cfg.unit: {
+            "ProgramArguments": ["/bin/sh", "-c", script],
+            "StartInterval": _launchd_interval(every),
+            "EnvironmentVariables": {**environment, **cfg.install.get("dispatch_env", {})},
+        },
+        f"{cfg.unit}-dashboard": {
+            "ProgramArguments": [*executable, "dashboard", "--host", host, "--port", str(cfg.dashboard_port), "--no-open"],
+            "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
+        },
+    }
+    if cfg.triage_service:
+        jobs[f"{cfg.unit}-triage-probe"] = {"ProgramArguments": [*executable, "triage-probe"], "StartInterval": 120}
+    if cfg.eval_schedule:
+        jobs[f"{cfg.unit}-eval"] = {
+            "ProgramArguments": [*executable, "eval", "--profile", cfg.eval_profile, "--scheduled"],
+            "StartInterval": 604800,
+        }
+    result = {}
+    for label, values in jobs.items():
+        log = str(cfg.factory / f"{label}.log")
+        job = {"Label": label, "WorkingDirectory": str(cfg.root), "EnvironmentVariables": environment,
+               "StandardOutPath": log, "StandardErrorPath": log, **values}
+        result[f"{label}.plist"] = plistlib.dumps(job, sort_keys=False).decode()
+    return result
+
+
+def _launchctl(*arguments: str) -> None:
+    proc = sh(["launchctl", *arguments])
+    if proc.returncode != 0:
+        raise ConfigError(f"launchctl {' '.join(arguments)}: {proc.stderr.strip() or proc.returncode}")
+
+
+def install_launchd(cfg: config.Config, args: argparse.Namespace) -> int:
+    wanted = plists(cfg, args.every, args.host)
+    if not args.dashboard:
+        wanted.pop(f"{cfg.unit}-dashboard.plist")
+    if args.print:
+        for name, body in wanted.items():
+            print(f"# {name}\n{body}")
+        return 0
+    if shutil.which("launchctl") is None:
+        raise ConfigError("launchctl not found")
+    if cfg.install.get("python") is not None:
+        ok, detail = interpreter_probe(cfg, launchd=True)
+        if not ok:
+            raise ConfigError(f"service interpreter: {detail}")
+        print(f"validated service interpreter: {detail}")
+    if args.dashboard:
+        port_ok, port_detail = _dashboard_port_check(cfg, args.host, cfg.dashboard_port)
+        if not port_ok:
+            print(port_detail, file=sys.stderr)
+            return 1
+    directory = launchd_dir()
+    domain = f"gui/{os.getuid()}"
+    disabled = sh(["launchctl", "print-disabled", domain])
+    if disabled.returncode != 0:
+        raise ConfigError(f"cannot determine disabled launchd jobs: {disabled.stderr.strip()}")
+    overrides = dict(re.findall(r'"([^"]+)"\s*=>\s*(true|false)', disabled.stdout))
+    prior = {}
+    optional = {f"{cfg.unit}-{suffix}.plist" for suffix in ("dashboard", "triage-probe", "eval")}
+    names = set(wanted) | {name for name in optional if (directory / name).exists()}
+    for name in sorted(names):
+        path = directory / name
+        label = name.removesuffix(".plist")
+        state = sh(["launchctl", "print", f"{domain}/{label}"])
+        if state.returncode != 0 and "Could not find service" not in state.stderr:
+            raise ConfigError(f"cannot determine prior state of {label}: {state.stderr.strip() or state.returncode}")
+        was_disabled = overrides.get(label) == "true"
+        if label not in overrides and path.exists():
+            try:
+                was_disabled = bool(plistlib.loads(path.read_bytes()).get("Disabled", False))
+            except (OSError, ValueError, ExpatError, plistlib.InvalidFileException) as exc:
+                raise ConfigError(f"cannot determine prior state of {path}: {exc}") from exc
+        prior[name] = (path.exists() or state.returncode == 0 or was_disabled, state.returncode == 0, was_disabled)
+    directory.mkdir(parents=True, exist_ok=True)
+    cfg.factory.mkdir(parents=True, exist_ok=True)
+    for name in sorted(names):
+        path = directory / name
+        label = name.removesuffix(".plist")
+        target = f"{domain}/{label}"
+        existed, loaded, was_disabled = prior[name]
+        if name not in wanted:
+            if loaded:
+                _launchctl("bootout", target)
+            path.unlink()
+            print(f"removed {path}")
+            continue
+        body = wanted[name]
+        if was_disabled and label not in overrides and not args.enable:
+            job = plistlib.loads(body.encode())
+            job["Disabled"] = True
+            body = plistlib.dumps(job, sort_keys=False).decode()
+        changed = not path.exists() or path.read_text() != body
+        if changed:
+            path.write_text(body)
+            print(f"wrote {path}")
+        activate = args.enable or not existed or loaded
+        if not activate:
+            print(f"left paused {label}; resume with: factory install --enable")
+            continue
+        if loaded and changed:
+            _launchctl("bootout", target)
+        temporary_enable = was_disabled and loaded and changed and not args.enable
+        if args.enable or temporary_enable:
+            _launchctl("enable", target)
+        try:
+            if not loaded or changed:
+                _launchctl("bootstrap", domain, str(path))
+        finally:
+            if temporary_enable:
+                _launchctl("disable", target)
+        print(f"loaded {label}")
+    print(f"stop with: launchctl bootout {domain}/{cfg.unit}")
+    return 0
+
 INTERPRETER_PROBE = """
 import importlib
 import importlib.util
@@ -818,7 +1091,7 @@ def systemd_argument(value: str) -> str:
     return f'"{escaped}"'
 
 
-def interpreter_probe(cfg: config.Config) -> tuple[bool, str]:
+def interpreter_probe(cfg: config.Config, *, launchd: bool = False) -> tuple[bool, str]:
     """Validate a configured interpreter under the generated services' cwd and environment."""
     python = service_python(cfg)
     try:
@@ -833,17 +1106,19 @@ def interpreter_probe(cfg: config.Config) -> tuple[bool, str]:
         return False, f"{python} is not executable"
 
     command = "systemctl --user show-environment"
-    try:
-        manager = sh(["systemctl", "--user", "show-environment"])
-    except (OSError, UnicodeError) as exc:
-        return False, f"{command} failed: {exc}; check the user systemd manager"
-    if manager.returncode:
-        return False, (
-            f"{command} failed: {manager.stderr.strip() or manager.returncode}; "
-            "check the user systemd manager"
-        )
+    lines = []
+    if not launchd:
+        try:
+            manager = sh(["systemctl", "--user", "show-environment"])
+        except (OSError, UnicodeError) as exc:
+            return False, f"{command} failed: {exc}; check the user systemd manager"
+        if manager.returncode:
+            return False, (
+                f"{command} failed: {manager.stderr.strip() or manager.returncode}; "
+                "check the user systemd manager"
+            )
+        lines = manager.stdout.removesuffix("\n").split("\n") if manager.stdout else []
     env = {}
-    lines = manager.stdout.removesuffix("\n").split("\n") if manager.stdout else []
     for number, line in enumerate(lines, 1):
         try:
             name, separator, value = line.partition("=")
@@ -1022,9 +1297,9 @@ def systemctl(*args: str) -> None:
 def install(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="factory install",
-        description="Install systemd user units: a dispatcher timer and, optionally, the dashboard. "
-        "Defaults come from [install] in the host config; [install].python selects the service "
-        "interpreter. --print only renders units and does not validate the interpreter.",
+        description="Install systemd user units or macOS launchd agents for scheduled passes and "
+        "the optional dashboard. Defaults come from [install] in the host config; "
+        "[install].python selects the service interpreter. --print renders without validation.",
     )
     parser.add_argument("--every", help="dispatcher interval, systemd time span (default 10min)")
     parser.add_argument(
@@ -1042,6 +1317,9 @@ def install(argv: list[str]) -> int:
     cfg = config.load()
     parser.set_defaults(**{k: cfg.install[k] for k in ("every", "dashboard", "host")})
     args = parser.parse_args(argv)
+
+    if platform_identity.darwin() and shutil.which("systemctl") is None:
+        return install_launchd(cfg, args)
 
     wanted = units(cfg, args.every, args.host)
     dash_unit = f"{cfg.unit}-dashboard.service"

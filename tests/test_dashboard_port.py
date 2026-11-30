@@ -27,6 +27,7 @@ class DashboardPortTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.enterContext(patch.object(Path, "home", return_value=self.root))
         (self.root / config.CONFIG_NAME).write_text('[repo]\nslug = "acme/widgets"\n')
         self.cfg = config.Config(self.root, "acme/widgets", signoff=False)
         self.cfg.install = {"every": "10min", "dashboard": False, "host": "127.0.0.1", "env": {}}

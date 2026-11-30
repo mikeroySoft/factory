@@ -136,17 +136,22 @@ flag blocks only until the mtime cap; `district doctor` diagnoses stale/malforme
 flags and `district drain --clear` removes them. `FACTORY_NOW` injects RFC 3339 UTC
 wall time for deterministic `drain-check` regression tests; leave it unset in service.
 
-For hand-maintained launchd plists, begin the pass's shell script with this guard
-(Factory's installer here only renders systemd units):
+**Host pause.** Every scheduled pass also checks
+`${XDG_STATE_HOME:-$HOME/.local/state}/factory/pause`. Write a UTF-8 JSON object:
 
-```sh
-factory drain-check || { echo "=== skipped: district drain"; exit 0; }
-factory triage; factory dispatch; factory watch
+```json
+{"owner": "operator", "reason": "engine install", "timestamp": "2026-11-29T12:00:00Z"}
 ```
 
-Rollout: the new condition arrives through `factory install`, which still
-re-enables an operator-stopped timer (factory#549). District deploys this through
-its normal apply path (district#149); drain itself does not operate timers.
+`timestamp` must be RFC 3339 UTC. A pause has no expiry; remove it to resume.
+Missing or invalid metadata logs `WARN unowned pause` and still skips the pass.
+The legacy `factory-guard/factory.pause` under the same state directory also
+pauses every repository. A pause logs `skip: paused` and `drain-check` exits 1.
+Launchd pass jobs translate that skip to exit 0 before running any stage.
+`factory doctor` audits installed pass jobs across repositories and names any
+service/plist missing admission. Re-run `factory install` in each affected
+repository to update it without resuming an operator-paused schedule.
+
 
 The liveness timer is opt-in. Set the systemd user service that owns the local
 model in the host config, then rerun `factory install`:

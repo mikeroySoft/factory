@@ -18,11 +18,41 @@ def _timestamp(value: str) -> datetime:
     return datetime.fromisoformat(value.upper())
 
 
+def _paused(state: Path) -> bool:
+    # The old factory guard's factory.pause is a host-wide maintenance pause.
+    for flag in (state / "factory" / "pause", state / "factory-guard" / "factory.pause"):
+        try:
+            flag.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            print(f"WARN pause unreadable {flag}: {exc}; ignoring", file=sys.stderr)
+            continue
+        else:
+            try:
+                data = json.loads(flag.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise TypeError("expected JSON object")
+                owner, reason = data["owner"], data["reason"]
+                if not all(isinstance(value, str) and value.strip() for value in (owner, reason)):
+                    raise ValueError("owner and reason must be nonempty strings")
+                _timestamp(data["timestamp"])
+                print(f"skip: paused ({owner}: {reason}, {flag})", file=sys.stderr)
+                return True
+            except (OSError, UnicodeError, ValueError, TypeError, KeyError):
+                print(f"WARN unowned pause {flag}: requires owner, reason and UTC timestamp", file=sys.stderr)
+        print(f"skip: paused (unowned, {flag})", file=sys.stderr)
+        return True
+    return False
+
+
 def main(argv: list[str]) -> int:
     # ExecCondition interprets even an accidental SystemExit as a skip. Fail open.
     try:
         now = _timestamp(os.environ["FACTORY_NOW"]) if "FACTORY_NOW" in os.environ else datetime.now(UTC)
         state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+        if _paused(state):
+            return 1
         flag = state / "district" / "drain"
         try:
             mtime = datetime.fromtimestamp(flag.stat().st_mtime, UTC)
