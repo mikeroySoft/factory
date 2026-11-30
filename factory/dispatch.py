@@ -4906,7 +4906,7 @@ def merge_pass_locked(dry_run: bool) -> None:
             "--state",
             "open",
             "--json",
-            "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
+            "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision,mergeable,mergeStateStatus",
         ]
     )
     from factory.learn import promote_pass
@@ -4928,8 +4928,8 @@ def merge_pass_locked(dry_run: bool) -> None:
         if pr["reviewDecision"] == "CHANGES_REQUESTED":
             log(f"PR #{pr['number']}: human requested changes; not merging")
             continue
-        candidates.append((pr["number"], int(m.group(1)), pr.get("headRefOid")))
-    for pr_num, n, listed_head in sorted(candidates):
+        candidates.append((pr["number"], int(m.group(1)), pr.get("headRefOid"), pr))
+    for pr_num, n, listed_head, listed in sorted(candidates):
         if cfg.host_name is not None:
             elected = elected_host_claim(host_claims(n))
             if elected is not None and elected["host"] != cfg.host_name:
@@ -4981,23 +4981,18 @@ def merge_pass_locked(dry_run: bool) -> None:
                 "number,state,headRefName,headRefOid,baseRefName,isDraft,labels,"
                 "reviewDecision,title,files,mergeable,mergeStateStatus"
             )
-            fresh = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
-            labels = {label["name"] for label in fresh.get("labels", [])}
-            head = fresh.get("headRefOid")
-            if (
-                fresh.get("state") != "OPEN"
-                or fresh.get("headRefName") != f"agent/{n}"
-                or fresh.get("baseRefName") != cfg.main
-                or fresh.get("isDraft")
-                or FACTORY_APPROVED not in labels
-                or fresh.get("reviewDecision") == "CHANGES_REQUESTED"
-            ):
-                log(f"PR #{pr_num}: state changed during eligibility check; not merging")
-                continue
-            if not head or head != listed_head:
-                log(f"PR #{pr_num}: head changed during eligibility check; retrying next pass")
-                continue
-            if fresh.get("mergeable") == "CONFLICTING" or fresh.get("mergeStateStatus") == "DIRTY":
+            if listed.get("mergeable") == "CONFLICTING" or listed.get("mergeStateStatus") == "DIRTY":
+                fresh = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
+                if (
+                    not listed_head or fresh.get("state") != "OPEN"
+                    or any(fresh.get(key) != listed.get(key) for key in (
+                        "headRefName", "headRefOid", "baseRefName", "isDraft", "labels", "reviewDecision",
+                    ))
+                    or not (fresh.get("mergeable") == "CONFLICTING"
+                            or fresh.get("mergeStateStatus") == "DIRTY")
+                ):
+                    log(f"PR #{pr_num}: state changed during conflict check; retrying next pass")
+                    continue
                 if dry_run:
                     log(f"PR #{pr_num}: would refresh (merge conflict, before CI)")
                 else:
@@ -5059,8 +5054,21 @@ def merge_pass_locked(dry_run: bool) -> None:
                     execution.outcome, execution.reason = "not_eligible", "no_passing_ci"
                     execution.wait("no_passing_ci", mode="eligibility", pr=pr_num)
                 continue
-            if gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields]) != fresh:
-                log(f"PR #{pr_num}: state changed during CI check; retrying next pass")
+            fresh = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
+            labels = {label["name"] for label in fresh.get("labels", [])}
+            head = fresh.get("headRefOid")
+            if (
+                fresh.get("state") != "OPEN"
+                or fresh.get("headRefName") != f"agent/{n}"
+                or fresh.get("baseRefName") != cfg.main
+                or fresh.get("isDraft")
+                or FACTORY_APPROVED not in labels
+                or fresh.get("reviewDecision") == "CHANGES_REQUESTED"
+            ):
+                log(f"PR #{pr_num}: state changed during eligibility check; not merging")
+                continue
+            if not head or head != listed_head:
+                log(f"PR #{pr_num}: head changed during eligibility check; retrying next pass")
                 continue
             behind = gh_json(["api", f"repos/{REPO}/compare/{cfg.main}...{head}"])["behind_by"]
             from factory import eval as eval_suite

@@ -99,6 +99,7 @@ flowchart TB
   CLAIM -->|"any other dispatcher exception after the claim, then re-raised: dispatch.process_ticket"| ESC
   MAPP -->|"FIX or CLOSE: manage.apply"| MGR
   FA -->|"dispatch.pr_checks"| CI
+  FA -->|"DIRTY/CONFLICTING before CI, once per head/main pair, host pin kept: dispatch.refresh_pr_branch"| REF
   CI -->|"pending: dispatch.merge_pass_locked waits"| FA
   CI -->|"fail or cancel after steps ran, approval removed: dispatch.merge_pass_locked"| ESC
   CI -->|"cancel before any runner: rerun once, wait: dispatch.triage_cancelled"| FA
@@ -258,6 +259,8 @@ model and run a new worker attempt.
 | `dispatch.refresh_pr_branch` | ``PR #{}: could not remove stale `{}` approval`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``PR #{}: {}; `{}` label removed`` | refresh → escalate (wraps the reasons below) |
 | `dispatch.refresh_pr_branch` | ``kept worktree head {} differs from remote head {}`` | refresh → escalate |
+| `dispatch.refresh_pr_branch` | ``GitHub reported a conflict, but {} failed without unmerged files; worktree {}`` | Reported dirty PR could not refresh for a non-conflict reason → escalate without a conflict round |
+| `dispatch.refresh_pr_branch` | ``GitHub reported a conflict, but {} found no conflicts`` | Reported dirty PR refreshed without conflicts → restore PR head and escalate without a conflict round |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (protected paths without `{}`); worktree {}`` | refresh → escalate immediately, conflict file list in the packet |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (after {} conflict-resolution round(s)); worktree {}`` | refresh → escalate once `review_rounds` conflict requeues are used up, conflict file list in the packet |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (ticket is not open); worktree {}`` | refresh → escalate (ticket is no longer open) |

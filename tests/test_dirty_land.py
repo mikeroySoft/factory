@@ -225,3 +225,39 @@ class DirtyLandTest(unittest.TestCase):
         self.assertEqual(self.events("conflict-requeue"), [])
         self.assertEqual(git(self.dispatch.FACTORY / "wt-9", "rev-parse", "HEAD"), original_head)
         self.assertEqual(self.github.head(), original_head)
+
+    def test_new_pr_head_gets_another_conflict_round(self):
+        self.dispatch.cfg.review_rounds = 2
+        self.assert_routed()
+        git(self.origin, "checkout", "agent/9")
+        (self.origin / "extra.txt").write_text("additional PR change\n")
+        git(self.origin, "add", "extra.txt")
+        git(self.origin, "commit", "-qm", "new PR head")
+        git(self.origin, "checkout", "main")
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        self.land()
+        self.assertEqual([row["head"] for row in self.events("conflict-requeue")],
+                         [self.fixture.old_head, self.github.head()])
+
+    def test_dirty_snapshot_races_do_not_refresh_or_withdraw_approval(self):
+        original_json = self.dispatch.gh_json.side_effect
+        changes = [
+            {"state": "CLOSED"}, {"headRefName": "agent/8"}, {"headRefOid": "new-head"},
+            {"baseRefName": "other"}, {"isDraft": True}, {"labels": []},
+            {"reviewDecision": "CHANGES_REQUESTED"},
+            {"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"},
+        ]
+        for changed in changes:
+            def gh_json(args, changed=changed):
+                value = original_json(args)
+                return {**value, **changed} if args[:2] == ["pr", "view"] else value
+
+            with self.subTest(changed=changed), \
+                    mock.patch.object(self.dispatch, "gh_json", side_effect=gh_json), \
+                    mock.patch.object(self.dispatch, "refresh_pr_branch") as refresh:
+                output = self.land()
+            refresh.assert_not_called()
+            self.assertIn("state changed during conflict check", output)
+            self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.events("escalate"), [])
