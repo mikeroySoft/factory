@@ -32,6 +32,7 @@ class RefreshFailureTest(unittest.TestCase):
     def refresh(self, merge=False, runner=None):
         with mock.patch.multiple(dispatch, gh_json=self.github.gh_json,
                                  run=runner or self.github.run), \
+                mock.patch.object(dispatch, "ensure_worktree", return_value=self.wt), \
                 mock.patch.object(dispatch, "record") as events, \
                 mock.patch.object(dispatch, "record_merge_decision"), \
                 mock.patch.object(dispatch, "log") as logs, \
@@ -53,10 +54,11 @@ class RefreshFailureTest(unittest.TestCase):
         self.assertIn(stderr, failures[0].kwargs["stderr"])
         self.assertFalse(any(c.args[0] == "conflict-requeue" for c in events.call_args_list))
         self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
-        self.assertTrue(any(stderr in str(c) for c in logs.call_args_list))
+        self.assertTrue(any(stderr in c.args[0] for c in logs.call_args_list))
         unclaim.assert_not_called()
 
     def test_untracked_merge_blocker_preserves_approval(self):
+        self.commit("shared.txt", "agent\n")
         self.commit("blocker.txt", "tracked on main\n")
         (self.wt / "blocker.txt").write_text("local evidence\n")
         self.assert_failed(self.refresh(merge=True), "untracked working tree files")
@@ -109,6 +111,12 @@ class RefreshFailureTest(unittest.TestCase):
             result = dispatch.run(["git", "config", "--get", key], cwd=self.wt)
             self.assertEqual(result.stdout.strip(), "false")
             self.assertEqual(git(self.wt, "config", "--get", key), "true")
+
+    def test_refresh_conflict_requests_host_retention(self):
+        result, events, _, unclaim = self.refresh()
+        self.assertFalse(result)
+        self.assertTrue(any(c.args[0] == "conflict-requeue" for c in events.call_args_list))
+        self.assertTrue(unclaim.call_args.kwargs["preserve_host"])
 
     def test_conflict_requeue_keeps_owned_host_pin(self):
         claim = {"host": "tank", "id": 1, "nonce": "owned"}
