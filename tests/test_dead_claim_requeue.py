@@ -189,3 +189,67 @@ class DeadClaimRequeueTest(TestCase):
         self.assertNotIn("held", module.frontier()[0])
         self.assertTrue(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
                             for row in self.github.comments))
+
+    def test_foreign_expired_escalation_is_never_repaired_or_superseded(self):
+        for host in ("aardvark", "zulu"):
+            with self.subTest(host=host):
+                module = self.dispatcher(host)
+                raw = self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
+                nonce = raw["body"].split("nonce=", 1)[1].split()[0]
+                self.github.open_prs = [{"number": 954}]
+                with mock.patch.object(module, "unclaim"), mock.patch.object(
+                    module, "run", return_value=subprocess.CompletedProcess([], 1, "", "rate limit")
+                ):
+                    module.escalate(7, "review failed", None, code="gh_failed")
+                module.record("generation", ticket=7, generation=1, intent="resume",
+                              cause="owner_requeue", source="requeue_agent")
+                self.assertEqual(module.frontier()[0].get("held"), "open PR")
+                self.assertFalse(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
+                                     for row in self.github.comments))
+
+    def test_noninterned_ticket_escalation_repairs_its_marker(self):
+        module = self.dispatcher("tank")
+        self.github.issue["number"] = int("1000")
+        raw = self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
+        nonce = raw["body"].split("nonce=", 1)[1].split()[0]
+        self.github.open_prs = [{"number": 954}]
+        module.record("escalate", ticket=int("1000"), claim_nonce=nonce,
+                      code="gh_failed", reason="review failed")
+        self.assertNotIn("held", module.frontier()[0])
+        self.assertTrue(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
+                            for row in self.github.comments))
+
+    def test_legacy_escalation_cannot_release_a_different_execution(self):
+        module = self.dispatcher("tank")
+        raw = self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
+        nonce = raw["body"].split("nonce=", 1)[1].split()[0]
+        self.github.open_prs = [{"number": 954}]
+        module.record("claimed", ticket=7, claim_nonce=nonce, execution_id="completed")
+        module.record("approved", ticket=7, execution_id="completed")
+        module.record("claimed", ticket=7, claim_nonce="other", execution_id="failed")
+        module.record("escalate", ticket=7, execution_id="failed",
+                      code="gh_failed", reason="different execution")
+        self.assertEqual(module.frontier()[0].get("held"), "open PR")
+        self.assertFalse(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
+                             for row in self.github.comments))
+
+    def test_only_a_later_guarded_owner_generation_releases_the_hold(self):
+        module, _ = self.prepare()
+        rows = module.lifecycle.read_events(module.EVENTS)
+        for source, position in (("label", "after"), ("requeue_agent", "before")):
+            with self.subTest(source=source, position=position):
+                opened = {"event": "generation", "ticket": 7, "generation": 1,
+                          "intent": "resume", "cause": "owner_requeue", "source": source}
+                history = [opened, *rows] if position == "before" else [*rows, opened]
+                with mock.patch.object(module.lifecycle, "read_events", return_value=history):
+                    self.assertEqual(module.frontier(repair_markers=False)[0].get("held"), "open PR")
+
+    def test_dry_run_never_posts_pending_markers_with_or_without_capacity(self):
+        module, _ = self.prepare()
+        comments = list(self.github.comments)
+        for active in (list(range(module.MAX_ACTIVE)), []):
+            with self.subTest(active=active), mock.patch.object(
+                module, "active_tickets", return_value=active
+            ):
+                module.ticket_pass(1, True)
+                self.assertEqual(self.github.comments, comments)
