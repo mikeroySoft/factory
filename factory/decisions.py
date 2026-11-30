@@ -923,9 +923,39 @@ def _lock_file(directory: int, name: str) -> int:
     return fd
 
 
+def _verify_requeue_head(cfg: Config, action: dict | None, deadline: float) -> None:
+    if not action or action.get("name") != "requeue_agent":
+        return
+    args = action["args"]
+    if args.get("intent") != "verify":
+        return
+    branch = f"agent/{args['number']}"
+    prs = _read_json(cfg, [
+        "gh", "pr", "list", "--repo", cfg.repo, "--head", branch, "--state", "open",
+        "--limit", "2", "--json", "number,state,headRefName,headRefOid",
+    ], deadline)
+    if not isinstance(prs, list) or any(
+        not isinstance(pr, dict)
+        or not isinstance(pr.get("state"), str)
+        or not isinstance(pr.get("headRefName"), str)
+        or not isinstance(pr.get("headRefOid"), str)
+        or _SHA.fullmatch(pr["headRefOid"]) is None
+        for pr in prs
+    ):
+        raise DecisionError("provider returned an incomplete pull request list", "provider_unavailable")
+    if (
+        len(prs) != 1
+        or prs[0]["state"] != "OPEN"
+        or prs[0]["headRefName"] != branch
+        or prs[0]["headRefOid"].casefold() != args["head"].casefold()
+    ):
+        raise DecisionError("verify requires the requested head of an open agent PR", "precondition_failed")
+
+
 def _prepare_action_request(cfg, request, target, action, guard, deadline):
     if guard is not None:
         guard(target)
+    _verify_requeue_head(cfg, action, deadline)
     if not action or action.get("name") not in {"requeue_agent"} or any(
         label.startswith("host:") for label in target["labels"]
     ):
@@ -1250,6 +1280,7 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                 for target in preview["targets"]:
                     if _live_target(cfg, target, deadline) != target:
                         raise DecisionError("target changed after prepare", "stale_target")
+                _verify_requeue_head(cfg, preview.get("action"), deadline)
                 for step in document["steps"]:
                     if step.get("kind") == "approve":
                         _approval_policy(cfg, step["target"])

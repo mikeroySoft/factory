@@ -2471,6 +2471,7 @@ ESCALATION_CODES = frozenset({
     "refresh_empty", "gh_failed", "review_intake", "manager_failed",
     "manager_exhausted", "manager_human", "pr_feedback", "pr_stale",
     "lease_refused", "dispatcher_error", "no_change", "risk_disagreement", "missing_worker_provenance",
+    "verify_head_mismatch",
 })
 
 
@@ -3252,7 +3253,7 @@ def risk_disagreement_transition(
 def pr_gate_and_review(
     wt: Path, n: int, report: str, head: str, pr_runs: dict[str, tuple[bool, str]],
     mutation_duration: float | None = None,
-    *, fixups: bool = True,
+    *, fixups: bool = True, verify: bool = False,
 ) -> tuple[str | None, str, bool]:
     """Apply the per-head Low, Medium, or High gate and review policy.
 
@@ -3261,7 +3262,7 @@ def pr_gate_and_review(
     it is ignored. On the opted path it always starts a new gate run, never a cached one."""
     _PENDING_RISK.pop(n, None)
     tier, rules = risk_for_head(n, head)
-    policy_tier = "Medium" if tier == "Low" and n in _LOW_FALLBACK else tier
+    policy_tier = "Medium" if tier == "Low" and (n in _LOW_FALLBACK or verify) else tier
     ok, pr_report = True, ""
     proof = policy_tier == "High" and _mutation_proof_opted()
     caller_base = f"origin/{cfg.main}"  # what run_gate passes as --base
@@ -3276,7 +3277,7 @@ def pr_gate_and_review(
             proof and (_mutation_proof(pr_runs[head][1], head, base_commit) or ("STALE",))[0] == "STALE"
         ):
             pr_runs[head] = run_gate(
-                wt, f"{n}-pr", tier="pr", blocking_mutation=policy_tier == "High",
+                wt, f"{n}-pr", tier="pr", blocking_mutation=policy_tier == "High" or verify,
                 base=caller_base, mutation_proof=proof, mutation_duration=duration if duration is not None else cfg.mutation_duration if proof else None,
             )
             ok, pr_report = pr_runs[head]
@@ -3398,7 +3399,16 @@ def pr_gate_and_review(
     if tier == "Low" and primary != "APPROVE":
         _LOW_FALLBACK.add(n)
     if policy_tier != "High":
-        return primary, primary_findings, False
+        if not verify:
+            return primary, primary_findings, False
+        second, second_findings = review(
+            wt, n, report, head, role="second", reviewer=cfg.second_reviewer,
+        )
+        second_row = _PENDING_SECOND_REVIEWS.get(n) or {}
+        if second_row.get("verdict") is None:
+            return None, second_findings, False
+        verdict = "APPROVE" if primary == second == "APPROVE" else "REVISE"
+        return verdict, f"{primary_findings}\n\n{second_findings}", False
 
     primary_model = primary_row.get("model")
     configured_second_model = config.command_model(cfg.second_reviewer)
@@ -3734,6 +3744,66 @@ def gate_flags(
     return flags
 
 
+def verify_ticket(n: int, wt: Path, labels: set[str], issue: dict, head: str) -> None:
+    """Verify an owner's pinned PR without publishing, repair, or worker rework."""
+    def matching_head() -> dict | None:
+        pr = gh_json([
+            "pr", "view", f"agent/{n}", "--repo", REPO,
+            "--json", "number,state,headRefName,headRefOid,baseRefName",
+        ])
+        actual = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        if (
+            pr.get("state") == "OPEN" and pr.get("headRefName") == f"agent/{n}"
+            and pr.get("baseRefName") == cfg.main and pr.get("headRefOid") == head
+            and actual == head
+        ):
+            return pr
+        escalate(n, f"verify requested {head}; live PR or worktree head differs", None,
+                 code="verify_head_mismatch")
+        return None
+
+    if matching_head() is None:
+        return
+    handoff = wt / ".factory" / f"handoff-{n}.md"
+    flags = gate_flags(
+        sync_event(n), labels, issue.get("body") or "",
+        handoff.read_text() if handoff.exists() else "", comments=issue.get("comments"),
+    )
+    ok, report = run_gate(wt, n, **flags)
+    actual = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+    clean = not run([
+        "git", "status", "--porcelain", "--untracked-files=all", "--", ".",
+        ":(exclude).factory-prompt.md", ":(exclude).factory",
+    ], cwd=wt).stdout.strip()
+    record("verify-gate", ticket=n, head=head, actual_head=actual, clean=clean,
+           gate="PASS" if ok and actual == head and clean else "FAIL", worker_ran=False)
+    if matching_head() is None:
+        return
+    if not ok or not clean:
+        escalate(n, "verify dispatcher gate failed; no worker repair permitted", None,
+                 extra=report, code="gate_failed")
+        return
+    record_risk(wt, n, head)
+    verdict, findings, failed = pr_gate_and_review(
+        wt, n, report, head, {}, fixups=False, verify=True,
+    )
+    pr_comment(n, findings)
+    pr = matching_head()
+    if pr is None:
+        return
+    if verdict != "APPROVE":
+        escalate(n, "verify checks or reviews did not approve; no worker rework permitted", None,
+                 extra=findings, code="pr_checks_failed" if failed else "review_revise")
+        return
+    checks = pr_checks(pr["number"], head)
+    ci_ok = bool(checks) and all(row.get("bucket") == "pass" for row in checks)
+    record("verify-ci", ticket=n, head=head, passed=ci_ok, worker_ran=False)
+    if not ci_ok:
+        escalate(n, "verify exact-head CI is not green", None, code="ci_failed")
+    elif matching_head() is not None and not approve_pr(n, head):
+        escalate(n, "verify approval evidence changed", None, code="approval_drift")
+
+
 def sync_staged(n: int, wt: Path) -> tuple[str, str] | None:
     """Return a passed report for an unchanged dispatcher or proof-deferred head."""
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
@@ -3953,6 +4023,23 @@ def _head_evidence_matches(
         and any(risk.high_rule(path) for path in changed_paths)
     ):
         return False
+    worker_model = _worker_model_for_head(n, head, events)
+    current = generation.current(events, n)
+    if current.intent == "verify":
+        if current.rows[0].get("head") != head:
+            return False
+        events = current.rows
+        second = next((
+            row for row in reversed(events)
+            if row.get("event") == "review" and row.get("role") == "second"
+        ), {})
+        ci = next((row for row in reversed(events) if row.get("event") == "verify-ci"), {})
+        if not (
+            second.get("head") == head and second.get("actual_head") == head
+            and second.get("accepted") is True and second.get("verdict") == "APPROVE"
+            and ci.get("head") == head and ci.get("passed") is True
+        ):
+            return False
     gate = None
     reviews: dict[str, dict] = {}
     mutation = None
@@ -3962,7 +4049,7 @@ def _head_evidence_matches(
         if event.get("ticket") != n:
             continue
         if (
-            event.get("event") == "attempt" and event.get("head") == head
+            event.get("event") in {"attempt", "verify-gate"} and event.get("head") == head
             or event.get("event") == "refreshed" and event.get("gate_head") == head
             or event.get("event") == "gate-fixup" and event.get("head") == head
         ):
@@ -3975,7 +4062,6 @@ def _head_evidence_matches(
             scope = event.get("mutation_scope")
             bound = isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope)
             mutation_proof = event.get("mutation_proof") if bound else None
-    worker_model = _worker_model_for_head(n, head, events)
     primary = reviews.get("primary") or {}
     primary_ok = (
         primary.get("accepted") is True
@@ -4462,6 +4548,10 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
     if target.get("baseRefName") != cfg.main:
         log(f"PR #{pr}: targets {target.get('baseRefName')!r}, not {cfg.main!r}; not refreshing")
+        return False
+    if generation.current(lifecycle.read_events(EVENTS), n).intent == "verify":
+        run(["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED])
+        escalate(n, "verify-only generation cannot refresh the requested head", None, code="verify_head_mismatch")
         return False
     try:
         wt = ensure_worktree(n)
@@ -5651,16 +5741,17 @@ def process_ticket(
                     return
             labels = {label["name"] for label in fresh["labels"]}
             observe_owner_requeue(n, fresh)
+            verify_only = generation.current(lifecycle.read_events(EVENTS), n).intent == "verify"
             profile = cfg.worker_key(labels)
-            launch = fallback_worker(profile)
-            if not forced and launch is None:
+            launch = None if verify_only else fallback_worker(profile)
+            if not verify_only and not forced and launch is None:
                 log(f"#{n}: skipped (worker `{profile}` unavailable: {UNAVAILABLE_WORKERS[profile]}); retry next pass")
                 execution.wait("worker_unavailable", mode="retry_next_pass", worker=profile)
                 return
             launch_spec = None if launch is None else cfg.worker_spec(launch, wt / ".factory-prompt.md", wt)
             # The PATH the launch itself gets: the host's, overridden by the profile's `env`.
             missing = launch_spec and worker_missing(launch_spec, {**os.environ, **launch_spec.env})
-            if not forced and missing:
+            if not verify_only and not forced and missing:
                 # Frontier claims only: `--ticket` is an operator's explicit ask and fails loudly.
                 # ponytail: PATH probe only; a binary swapped out between here and Popen still
                 # fails the launch. Not claimed, so the next pass retries once it is back.
@@ -5669,7 +5760,7 @@ def process_ticket(
                 return
             if forced and admission_id is None:
                 admission_id = record_direct_admission({**fresh, "number": n})
-            worker_key = record_worker_selection(n, labels, cause=admission_id)
+            worker_key = profile if verify_only else record_worker_selection(n, labels, cause=admission_id)
             from factory import binding
 
             try:
@@ -5725,9 +5816,13 @@ def process_ticket(
                 base=replay_base, generation=ticket_generation.number,
                 claim_nonce=host_claim.comment["nonce"] if host_claim is not None else None,
                 issue={key: fresh.get(key) for key in ("title", "body", "comments")},
+                **({"worker_ran": False, "intent": "verify"} if verify_only else {}),
             )
             if admitted := issue.get("_factory_admitted"):
                 admitted.set()
+            if verify_only:
+                verify_ticket(n, wt, labels, fresh, ticket_generation.rows[0]["head"])
+                return
             lease = agent_lease(wt, n, preserved=receipt["remote"]) if receipt else agent_lease(wt, n)
             # Until the fresh generation first publishes, the remote still holds the preserved head.
             restart = receipt is not None and lease == receipt["remote"]

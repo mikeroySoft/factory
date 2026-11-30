@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-INTENTS = ("resume", "fresh")
+INTENTS = ("resume", "fresh", "verify")
 # `manage.apply` relabels the ticket ready-for-agent after these decisions; their `manage`
 # row is journaled before the edit.
 RELEASING_DECISIONS = frozenset({"RETRY", "REWRITE", "AUTHORIZE", "ROUTE"})
@@ -108,4 +108,5 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
         "actor": release.get("actor") if release else None,
         "decision": release.get("proposal_id") if release else None,
         "escalation_at": rows[escalation].get("at"),
+        **({"head": args["head"], "worker_ran": False} if intent == "verify" else {}),
     }

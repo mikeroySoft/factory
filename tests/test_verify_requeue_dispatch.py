@@ -64,3 +64,60 @@ class VerifyDispatchTest(unittest.TestCase):
         repair.assert_not_called()
         self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
         self.assertEqual(self.events("escalate")[-1]["code"], "gate_failed")
+
+    def test_revise_never_starts_a_review_bounce(self):
+        self.requeue()
+        self.cfg.second_reviewer = self.cfg.reviewer
+        with self.patched(), mock.patch.object(dispatch, "run_gate", return_value=(True, "gate ok")), \
+                mock.patch.object(dispatch, "review", return_value=("REVISE", "required fix")), \
+                mock.patch.object(dispatch, "worker_round") as worker:
+            self.process()
+        worker.assert_not_called()
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("escalate")[-1]["code"], "review_revise")
+
+    def test_non_green_exact_head_ci_prevents_approval(self):
+        head = self.requeue()
+        self.cfg.second_reviewer = self.cfg.reviewer
+        with self.patched(), mock.patch.object(dispatch, "run_gate", return_value=(True, "gate ok")), \
+                mock.patch.object(dispatch, "worker_round") as worker, \
+                mock.patch.object(dispatch, "pr_checks", return_value=[{"bucket": "pending"}]) as ci:
+            self.process()
+        worker.assert_not_called()
+        ci.assert_called_once_with(102, head)
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("escalate")[-1]["code"], "ci_failed")
+
+    def test_head_changed_during_gate_refuses_reviews_and_approval(self):
+        self.requeue()
+
+        def changed(*args, **kwargs):
+            fixture.git(self.origin, "checkout", "-q", "agent/9")
+            fixture.git(self.origin, "commit", "-q", "--allow-empty", "-m", "racing push")
+            fixture.git(self.origin, "checkout", "-q", "main")
+            return True, "gate ok"
+
+        with self.patched(), mock.patch.object(dispatch, "run_gate", side_effect=changed), \
+                mock.patch.object(dispatch, "review") as review, \
+                mock.patch.object(dispatch, "worker_round") as worker:
+            self.process()
+        worker.assert_not_called()
+        review.assert_not_called()
+        self.assertEqual(self.events("escalate")[-1]["code"], "verify_head_mismatch")
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+
+    def test_verify_does_not_require_an_available_worker(self):
+        self.requeue()
+        with self.patched(), mock.patch.object(dispatch, "run_gate", return_value=(False, "gate failed")) as gate, \
+                mock.patch.object(dispatch, "fallback_worker", side_effect=AssertionError("worker selection forbidden")):
+            self.process()
+        gate.assert_called_once()
+        self.assertEqual(self.events("escalate")[-1]["code"], "gate_failed")
+
+    def test_verify_generation_never_refreshes_to_a_new_head(self):
+        self.requeue()
+        with self.patched():
+            dispatch.observe_owner_requeue(9, self.github.issue())
+            self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertEqual(self.events("escalate")[-1]["code"], "verify_head_mismatch")

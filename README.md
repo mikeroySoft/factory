@@ -861,6 +861,14 @@ interrupted restart never replaces them. A `generation-restart` row (`local`, `r
 of recutting it, and until the generation first publishes, its push may replace exactly
 the preserved `remote` sha and nothing else. A remote that moved after the restart is
 leased as usual, so the push is refused (`lease_refused`) and the newer commit stays.
+With `verify`, a full `head` SHA is required. Prepare, apply and dispatch refuse a
+different live PR head. Dispatch runs its gate, the complete PR-tier checks
+(including blocking mutation), two fresh reviews and exact-head CI without a
+worker, repair commit, push, review bounce or refresh. Failure returns to the
+owner rather than starting another implementation attempt. The generation
+records `head` and `worker_ran: false`; `verify-gate`, reviews and `verify-ci`
+bind the new evidence to that head. High-risk worker provenance still comes
+from the existing implementation attempt.
 The `claimed` row records `generation` and `base`. Until the generation's first worker
 attempt, the PR frontier does not re-escalate feedback that was already undelivered when
 it first saw the requeue. That set is journaled as a `feedback-watermark` row with the
@@ -3382,7 +3390,7 @@ two MCP tools call that same function. Nothing else composes these label edits.
 
 | Action | `args` | Preconditions | Effect |
 |---|---|---|---|
-| `requeue_agent` | `number`, `intent?` (`resume` or `fresh`), `comment?` | issue open and `ready-for-human`; not an `upstream sync:` issue (`routing_refused`) | add `ready-for-agent`, remove `ready-for-human`, unassign the actor; opens a [ticket generation](#owner-requeues-and-ticket-generations) |
+| `requeue_agent` | `number`, `intent?` (`resume`, `fresh` or `verify`), `head` (required for `verify`), `comment?` | issue open and `ready-for-human`; not an `upstream sync:` issue (`routing_refused`); verify requires the live open PR head | add `ready-for-agent`, remove `ready-for-human`, unassign the actor; opens a [ticket generation](#owner-requeues-and-ticket-generations) |
 | `resolve_and_close` | `number`, `reason` (`completed` or `not planned`), `comment?` | issue open | close with that reason |
 | `add_needs_triage` | `number`, `comment?` | issue open, no pipeline label (`needs-triage`, `ready-for-agent`, `ready-for-human`, `needs-info`), not an `upstream sync:` issue | add `needs-triage` |
 | `approve_pr` | PR `number`, `ruling_id?` (string) | PR open, not draft or `factory-held`, targets configured `main`, no changes-requested review; existing exact-head gate, independent review and required manager evidence | add only `factory-approved` through `decisions.apply` → `_approve` → `_approval_policy` |
