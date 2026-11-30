@@ -150,7 +150,7 @@ class MergeListingTest(unittest.TestCase):
                 views = iter([fresh, final])
                 comparisons = iter([int(phase == "behind"), int(phase == "latest_behind")])
 
-                def gh(args):
+                def gh(args, views=views, comparisons=comparisons):
                     if args[:2] == ["pr", "list"]:
                         return self.gh_json(args)
                     if args[:2] == ["pr", "view"]:
