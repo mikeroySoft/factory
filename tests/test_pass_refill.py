@@ -266,6 +266,104 @@ class PassRefillTest(unittest.TestCase):
         self.assertEqual(calls, [1, 2, 3])
         self.finish(2)
 
+    def test_admission_records_count_available_slots_with_external_locks(self):
+        self.hold(9)
+        self.start_pass(self.rows(1, 2, 3, 4, 5), limit=4)
+        for n in (1, 2, 3):
+            self.admitted(n)
+        self.release[2].set()
+        self.admitted(4)
+        self.assertFalse(self.started[5].wait(0.03))
+        rows = [row for row in lifecycle.read_events(dispatch.EVENTS)
+                if row.get("event") == "scheduling" and "capacity" in row]
+        self.assertGreaterEqual(len(rows), 4)
+        for row in rows:
+            self.assertGreater(row["capacity"], 0)
+            self.assertEqual(row["capacity"], 4 - len(set(row["active"])))
+        self.finish(4)
+
+    def test_external_experiment_blocks_refill_until_its_lock_is_released(self):
+        holder = self.hold(9)
+        dispatch.record("claimed", ticket=9, priority=None, experiment=True)
+        rows = self.rows(1, 2, 3)
+        rows[1]["labels"].append({"name": "experiment"})
+        self.start_pass(rows, limit=3)
+        self.admitted(1)
+        self.admitted(3)
+        self.release[3].set()
+        self.assertTrue(self.finished[3].wait(WAIT))
+        self.assertFalse(self.started[2].wait(0.03), "external experiment slot was ignored")
+        holder.close()
+        self.admitted(2)
+        self.assertFalse(self.finished[1].is_set())
+        self.finish(3)
+
+    def test_overfull_capacity_waits_without_querying_the_frontier(self):
+        holders = [self.enterContext(dispatch.ticket_lock(n).open("w")) for n in (8, 9)]
+        queried, polled = threading.Event(), threading.Event()
+        scans = 0
+        active_tickets = dispatch.active_tickets
+
+        def active():
+            nonlocal scans
+            rows = active_tickets()
+            if len(rows) > 2:
+                scans += 1
+                if scans >= 2:
+                    polled.set()
+            return rows
+
+        calls = 0
+
+        def frontier():
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                queried.set()
+            return self.rows(1, 2, 3)
+
+        self.enterContext(patch.object(dispatch, "active_tickets", side_effect=active))
+        self.start_pass(frontier)
+        self.admitted(1)
+        self.admitted(2)
+        for holder in holders:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertTrue(polled.wait(WAIT), "full pipelines were not rechecked")
+        self.assertFalse(queried.is_set(), "overfull capacity queried the ready frontier")
+        for holder in holders:
+            holder.close()
+        self.release[1].set()
+        self.admitted(3)
+        self.assertFalse(self.finished[2].is_set())
+        self.finish(2)
+
+    def test_multiple_freed_slots_refill_before_the_next_poll(self):
+        holder = self.hold(9)
+        self.enterContext(patch.object(dispatch, "WATCH_POLL", WAIT * 2))
+        self.start_pass(self.rows(1, 2, 3, 4, 5, 6), limit=4)
+        for n in (1, 2, 3):
+            self.admitted(n)
+        holder.close()
+        self.release[2].set()
+        self.admitted(4)
+        self.admitted(5)
+        self.assertFalse(self.finished[1].is_set())
+        self.assertFalse(self.finished[3].is_set())
+        self.assertEqual(self.observed[-1][1], {1, 3, 4, 5})
+        self.assertFalse(self.started[6].wait(0.03))
+        self.finish(4)
+
+    def test_dry_run_prints_a_decision_for_each_frontier_ticket(self):
+        rows = self.rows(1, 2)
+        rows[1]["held"] = "blocked by #99"
+        with patch.object(dispatch, "frontier", return_value=rows), \
+                patch.object(dispatch, "process_ticket"):
+            dispatch.ticket_pass(1, True)
+        lines = [call.args[0] for call in dispatch.log.call_args_list]
+        for n in (1, 2):
+            self.assertTrue(any(line.startswith(f"#{n}: ") for line in lines),
+                            f"dry run omitted ticket {n}'s admission explanation")
+
 
 if __name__ == "__main__":
     unittest.main()

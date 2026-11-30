@@ -6042,66 +6042,63 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         finally:
             issue["_factory_admitted"].set()  # a skipped, refused or crashed pick releases the next one too
 
-    pool = ThreadPoolExecutor(max_workers=MAX_ACTIVE)
-    remaining = capacity
-    try:
-        while True:
-            if remaining <= 0:
-                if dry_run or not pending:
-                    break
-                _, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
-                if not pending:
-                    break
-                running = {n for n, future in pipelines if future in pending}
-                active = active_tickets()
-                remaining = MAX_ACTIVE - len(set(active) | running)
-                if remaining <= 0:
-                    continue
-                frontier_rows = frontier()
-                experiments = schedule.active_experiments(lifecycle.read_events(EVENTS), set(active) | running)
-            # Locks cover external pipelines; futures reserve local slots even before/after
-            # their lock is held. Count the union so local pipelines never cost two slots.
+    def admit(refresh: bool = False):
+        nonlocal frontier_rows, streak, experiments
+        with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
             active = active_tickets()
+            # External locks and unfinished local pipelines each reserve one slot.
             running = {n for n, future in pipelines if not future.done()}
-            remaining = min(remaining, MAX_ACTIVE - len(set(active) | running))
+            occupied = set(active) | running
+            remaining = MAX_ACTIVE - len(occupied)
             if remaining <= 0:
-                continue
-            with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
-                rows = [issue for issue in frontier_rows if issue["number"] not in picked
-                        and issue["number"] not in active]
-                if all(issue.get("held") for issue in rows):
-                    if not picked:
-                        log("frontier empty, nothing to do")
-                    remaining = 0
-                    continue
-                decided = schedule.plan(
-                    rows, remaining, repo=REPO, streak=streak, experiments=experiments, parents=parents,
-                )
-                for row in decided["explained"]:
-                    log(f"#{row['ticket']}: {row['decision']} ({row['reason']})")
-                admission = None
-                if not dry_run:
-                    for payload in decided["decisions"][:1]:
-                        record("decision", **payload)
-                        admission = payload["decision_id"]
-                    record("scheduling", capacity=remaining, active=active, explained=decided["explained"],
-                           fairness_session=session)
-            if not decided["selected"]:
-                remaining = 0
-                continue
-            issue = decided["selected"][0]
-            picked.add(issue["number"])
-            streak, experiments = schedule.advance(streak, experiments, decided["explained"][0])
-            # A fresh context copy per ticket: its scope parents to the dispatcher's, which
-            # record("scheduling") has committed, so no thread flushes a shared lazy buffer.
-            # The next pick is ranked only once this one is claimed (or gone).
-            admitted = threading.Event()
-            ticket = {**issue, "_factory_admission_id": admission, "_factory_admitted": admitted}
-            future = pool.submit(contextvars.copy_context().run, work, ticket)
-            pipelines.append((issue["number"], future))
-            pending.add(future)
-            admitted.wait()
-            remaining -= 1
+                return
+            if refresh:
+                frontier_rows = frontier()
+                experiments = schedule.active_experiments(lifecycle.read_events(EVENTS), occupied)
+            rows = [issue for issue in frontier_rows if issue["number"] not in picked
+                    and issue["number"] not in active]
+            if all(issue.get("held") for issue in rows):
+                if not picked:
+                    log("frontier empty, nothing to do")
+                return
+            decided = schedule.plan(
+                rows, remaining, repo=REPO, streak=streak, experiments=experiments, parents=parents,
+            )
+            for row in decided["explained"]:
+                log(f"#{row['ticket']}: {row['decision']} ({row['reason']})")
+            admission = None
+            if not dry_run:
+                for payload in decided["decisions"][:1]:
+                    record("decision", **payload)
+                    admission = payload["decision_id"]
+                record("scheduling", capacity=remaining, active=active, explained=decided["explained"],
+                       fairness_session=session)
+        if not decided["selected"]:
+            return
+        issue = decided["selected"][0]
+        picked.add(issue["number"])
+        streak, experiments = schedule.advance(streak, experiments, decided["explained"][0])
+        # A fresh context copy per ticket: its scope parents to the dispatcher's, which
+        # record("scheduling") has committed, so no thread flushes a shared lazy buffer.
+        # The next pick is ranked only once this one is claimed (or gone).
+        admitted = threading.Event()
+        ticket = {**issue, "_factory_admission_id": admission, "_factory_admitted": admitted}
+        future = pool.submit(contextvars.copy_context().run, work, ticket)
+        pipelines.append((issue["number"], future))
+        pending.add(future)
+        admitted.wait()
+        return future
+
+    pool = ThreadPoolExecutor(max_workers=MAX_ACTIVE)
+    try:
+        for _ in range(capacity):
+            if not admit():
+                break
+        while pending and not dry_run:
+            _, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
+            if pending:
+                while admit(refresh=True):
+                    pass
         pool.shutdown()  # wait for every pipeline here, where a Ctrl-C is handled below
     except BaseException as error:
         # Ctrl-C reaches only this thread: stop the claimed pipelines too (each within WATCH_POLL).
