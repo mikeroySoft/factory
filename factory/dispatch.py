@@ -360,12 +360,15 @@ def _run_reviewer(
     source: Path | None = None,
     rev: str = "HEAD",
     diff: str = "",
+    prompt: str | None = None,
     *,
     env_overrides: dict[str, str] | None = None,
     timeout: float | None = None,
-    prompt: str | None = None,
 ) -> subprocess.CompletedProcess:
-    """Launch outside any checkout, optionally with a read-only revision snapshot."""
+    """Launch outside any checkout, optionally with a read-only revision snapshot.
+
+    Only OMP moves prompt-bearing arguments to private-file stdin.
+    """
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     if env_overrides:
         clean.update({key: value for key, value in env_overrides.items() if not key.startswith("GIT_")})
@@ -1127,7 +1130,7 @@ def review_external_pr(n: int, base: str, head: str, branch: str = "", author: s
                 log(f"PR #{n}: diff too large to review at {head}")
                 return
             command, structured = _review_command(prompt)
-            proc = _run_reviewer(command, **({"prompt": prompt} if Path(command[0]).name == "omp" else {}))
+            proc = _run_reviewer(command, prompt=prompt)
         except (OSError, subprocess.CalledProcessError) as exc:
             execution.outcome = "unknown"
             execution.reason = f"{type(exc).__name__}: {exc}"
@@ -2963,13 +2966,11 @@ def run_reviewer(
                     env=clean,
                 ).stdout
                 kwargs = {}
-                if Path(command[0]).name == "omp":
-                    kwargs["prompt"] = prompt
                 if env is not None:
                     kwargs["env_overrides"] = env
                 if deadline is not None:
                     kwargs["timeout"] = max(0.001, deadline - time.monotonic())
-                proc = _run_reviewer(command, wt, expected_head, diff, **kwargs)
+                proc = _run_reviewer(command, wt, expected_head, diff, prompt, **kwargs)
             except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 launch_error = f"{type(exc).__name__}: {exc}"
                 log(f"{subject}: reviewer launch failed ({exc}); fix PATH or [review] (`factory doctor`)")
