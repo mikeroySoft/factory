@@ -170,6 +170,20 @@ class RunnerDurationTest(unittest.TestCase):
         self.assertIn("baseline: 2200s, per-mutant timeout 6600s", out)
         self.assertEqual((code, record["status"]), (0, "complete"))
 
+    def test_baseline_waves_admit_large_hot_sets_and_slow_single_wave(self) -> None:
+        self.build()
+        for baseline, hot, workers in ((672, 200, 16), (672, 139, 16), (3925, 11, 16),
+                                       (3925, 1, 1), (2200, 3, 2)):
+            with self.subTest(baseline=baseline, hot=hot, workers=workers):
+                code, _, _, seen, record = self.run_runner(
+                    ["--blocking", "--duration", "10800"], baseline_cost=baseline,
+                    sampled=([SPEC] * hot, hot), workers=workers, mutant_cost=1)
+                self.assertEqual((code, record["status"]), (0, "complete"))
+                self.assertEqual(record["counts"]["killed"], hot)
+                self.assertEqual(record["counts"]["timeouts"], 0)
+                self.assertEqual(len(seen["mutant"]), hot)
+                self.assertTrue(all(value >= baseline for value in seen["mutant"]))
+
     def test_window_too_small_stops_before_any_mutant_and_records_total_duration(self) -> None:
         self.build()
         code, _, _, seen, record = self.run_runner(
