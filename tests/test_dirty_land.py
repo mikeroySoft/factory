@@ -35,7 +35,7 @@ class DirtyLandTest(unittest.TestCase):
         original_json = self.dispatch.gh_json.side_effect
 
         def pr():
-            return {**original_pr(), **self.state}
+            return json.loads(json.dumps({**original_pr(), **self.state}))
 
         def run(cmd, *args, **kwargs):
             if cmd[:3] == ["gh", "pr", "checks"]:
@@ -94,7 +94,68 @@ class DirtyLandTest(unittest.TestCase):
         self.github.pr_labels.add(config.LABEL_APPROVED)
         self.land()
         self.assertEqual(len(self.events("conflict-requeue")), 1)
-        self.assertEqual(self.events("escalate"), [])
+        [escalation] = self.events("escalate")
+        self.assertEqual(escalation["code"], "refresh_conflict")
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertNotIn(config.LABEL_AGENT, self.github.issue_labels)
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        self.land()
+        self.assertEqual(len(self.events("escalate")), 1)
+        self.assertEqual(len(self.events("conflict-requeue")), 1)
+
+    def test_unchanged_worker_head_reapproval_escalates_instead_of_releasing_again(self):
+        self.assert_routed()
+        head = self.github.head()
+        self.dispatch.record("attempt", ticket=9, head=head, actual_head=head, gate="PASS")
+        self.assertEqual(self.dispatch.refresh_requeue_context(9), "")
+        self.github.assignees = ["factory"]
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        with mock.patch.object(self.dispatch, "run_gate") as gate:
+            self.land()
+        gate.assert_not_called()
+        self.assertEqual(len(self.events("conflict-requeue")), 1)
+        [escalation] = self.events("escalate")
+        self.assertEqual(escalation["code"], "refresh_conflict")
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertNotIn(config.LABEL_AGENT, self.github.issue_labels)
+        self.assertEqual(self.dispatch.frontier(), [])
+        self.assertEqual(self.events("generation"), [])
+
+    def test_worker_escalation_is_not_released_by_same_pair_reapproval(self):
+        self.assert_routed()
+        self.dispatch.record("attempt", ticket=9, head=self.github.head(), gate="PASS")
+        self.dispatch.escalate(9, "worker did not resolve conflicts", None, code="refresh_conflict")
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        self.land()
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertNotIn(config.LABEL_AGENT, self.github.issue_labels)
+        self.dispatch._ESCALATED.clear()  # A new dispatcher process must see no owner release.
+        self.dispatch.observe_owner_requeue(9, self.github.issue())
+        self.assertEqual(self.events("generation"), [])
+        self.assertEqual(len(self.events("conflict-requeue")), 1)
+        terminal_count = len(self.events("escalate"))
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        self.land()
+        self.assertEqual(len(self.events("escalate")), terminal_count)
+        self.assertEqual(self.dispatch.frontier(), [])
+
+    def test_other_head_and_main_pairs_do_not_suppress_a_new_conflict_round(self):
+        head = self.github.head()
+        main = git(self.origin, "rev-parse", "main")
+        for old_head, old_main in (("0" * 40, main), ("f" * 40, main),
+                                   (head, "0" * 40), (head, "f" * 40)):
+            self.dispatch.record("refresh-conflict", ticket=9, pr=102, head=old_head, main=old_main)
+        self.assert_routed()
+
+    def test_conflict_only_refresh_refuses_a_merge_candidate(self):
+        with mock.patch.object(self.dispatch, "run_gate") as gate:
+            result = self.dispatch.refresh_pr_branch(
+                n=9, pr=102, carries_upstream=False, conflict_only=True,
+            )
+        self.assertFalse(result)
+        gate.assert_not_called()
+        self.assertEqual(len(self.events("conflict-requeue")), 1)
+        self.assertFalse(self.github.merged)
 
     def test_conflicting_mergeable_without_dirty_state_routes(self):
         self.state = {"mergeable": "CONFLICTING", "mergeStateStatus": "UNKNOWN"}
@@ -225,6 +286,11 @@ class DirtyLandTest(unittest.TestCase):
         self.assertEqual(self.events("conflict-requeue"), [])
         self.assertEqual(git(self.dispatch.FACTORY / "wt-9", "rev-parse", "HEAD"), original_head)
         self.assertEqual(self.github.head(), original_head)
+        # Reapproval of the same pair must not redo even a non-conflicting refresh.
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        self.land()
+        self.assertEqual(len(self.events("escalate")), 1)
+        self.assertEqual(self.events("conflict-requeue"), [])
 
     def test_new_pr_head_gets_another_conflict_round(self):
         self.dispatch.cfg.review_rounds = 2
@@ -261,3 +327,21 @@ class DirtyLandTest(unittest.TestCase):
             self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
         self.assertEqual(self.events("conflict-requeue"), [])
         self.assertEqual(self.events("escalate"), [])
+
+    def test_dirty_snapshot_race_does_not_hide_the_next_candidate(self):
+        next_pr = {**self.github.pr(), "number": 103, "headRefName": "agent/8"}
+        original_json = self.dispatch.gh_json.side_effect
+
+        def gh_json(args):
+            if args[:2] == ["pr", "list"]:
+                return [self.github.pr(), next_pr]
+            if args[:3] == ["pr", "view", "102"]:
+                return {**self.github.pr(), "state": "CLOSED"}
+            if args[:3] == ["pr", "view", "103"]:
+                return next_pr
+            return original_json(args)
+
+        with mock.patch.object(self.dispatch, "gh_json", side_effect=gh_json), \
+                mock.patch.object(self.dispatch, "refresh_pr_branch", return_value=False) as refresh:
+            self.land()
+        refresh.assert_called_once_with(8, 103, False, conflict_only=True)
