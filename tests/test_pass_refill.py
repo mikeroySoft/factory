@@ -364,6 +364,110 @@ class PassRefillTest(unittest.TestCase):
             self.assertTrue(any(line.startswith(f"#{n}: ") for line in lines),
                             f"dry run omitted ticket {n}'s admission explanation")
 
+    def test_idle_polls_cache_frontier_until_coarse_refresh_deadline(self):
+        clock = [0.0]
+        reads = []
+        polls = 0
+        real_wait = dispatch.wait
+        self.enterContext(patch.object(dispatch, "WATCH_POLL", 5.0))
+        self.enterContext(patch.object(dispatch.time, "monotonic", side_effect=lambda: clock[0]))
+
+        def frontier():
+            reads.append(clock[0])
+            rows = self.rows(1, 2, 3)
+            if clock[0] < 300:
+                for row in rows[1:]:
+                    row["held"] = "blocked by #99"
+            return rows
+
+        def poll(pending, **kwargs):
+            nonlocal polls
+            polls += 1
+            if polls <= 3:
+                self.assertEqual(reads, [0.0], "idle polls repeated GitHub frontier reads")
+                clock[0] = (5.0, 299.0, 300.0)[polls - 1]
+                self.assertFalse(self.started[2].is_set())
+                return set(), pending
+            self.assertEqual(reads, [0.0, 300.0], "one refresh must serve all free slots")
+            self.admitted(2)
+            self.admitted(3)
+            self.assertFalse(self.finished[1].is_set())
+            if polls == 4:
+                clock[0] = 301.0
+                return set(), pending
+            for release in self.release.values():
+                release.set()
+            return real_wait(pending, timeout=WAIT)
+
+        self.enterContext(patch.object(dispatch, "wait", side_effect=poll))
+        self.start_pass(frontier, limit=4)
+        self.runner.join(WAIT)
+        self.assertEqual(polls, 5)
+        self.finish(4)
+
+    def test_completion_refreshes_once_for_multiple_admissions_before_deadline(self):
+        reads = []
+        polls = 0
+        real_wait = dispatch.wait
+        self.enterContext(patch.object(dispatch.time, "monotonic", return_value=0.0))
+
+        def frontier():
+            reads.append(None)
+            return self.rows(1, 2, 3, 4, 5) if self.finished[1].is_set() else self.rows(1, 2)
+
+        def poll(pending, **kwargs):
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                self.assertEqual(len(reads), 1)
+                self.release[1].set()
+                return real_wait(pending, timeout=WAIT, return_when=dispatch.FIRST_COMPLETED)
+            self.assertEqual(len(reads), 2, "completion refreshed separately for each free slot")
+            for n in (2, 3, 4, 5):
+                self.admitted(n)
+            self.assertFalse(self.finished[2].is_set())
+            for release in self.release.values():
+                release.set()
+            return real_wait(pending, timeout=WAIT)
+
+        self.enterContext(patch.object(dispatch, "wait", side_effect=poll))
+        self.start_pass(frontier, limit=4)
+        self.runner.join(WAIT)
+        self.assertEqual(polls, 2)
+        self.finish(4)
+
+    def test_external_lock_release_refreshes_once_before_deadline(self):
+        holder = self.hold(9)
+        reads = []
+        polls = 0
+        real_wait = dispatch.wait
+        self.enterContext(patch.object(dispatch.time, "monotonic", return_value=0.0))
+
+        def frontier():
+            reads.append(None)
+            return self.rows(1, 2, 3, 4) if holder.closed else self.rows(1)
+
+        def poll(pending, **kwargs):
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                self.assertEqual(len(reads), 1)
+                holder.close()
+                return set(), pending
+            self.assertEqual(len(reads), 2, "released lock refreshed separately for each free slot")
+            for n in (2, 3, 4):
+                self.admitted(n)
+            self.assertFalse(self.finished[1].is_set())
+            for release in self.release.values():
+                release.set()
+            return real_wait(pending, timeout=WAIT)
+
+        self.enterContext(patch.object(dispatch, "wait", side_effect=poll))
+        self.start_pass(frontier, limit=4)
+        self.runner.join(WAIT)
+        self.assertEqual(polls, 2)
+        self.finish(4)
+
 
 if __name__ == "__main__":
     unittest.main()
