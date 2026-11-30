@@ -6070,6 +6070,8 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             decided = schedule.plan(
                 rows, remaining, repo=REPO, streak=streak, experiments=experiments, parents=parents,
             )
+            if picked and not decided["selected"]:
+                return
             for row in decided["explained"]:
                 log(f"#{row['ticket']}: {row['decision']} ({row['reason']})")
             admission = None
