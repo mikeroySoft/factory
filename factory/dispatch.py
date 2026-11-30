@@ -4865,10 +4865,11 @@ def operator_head_evidence(events: list[dict], pr: int, head: str, labels) -> bo
 def merge_operator_pr(pr: dict, dry_run: bool) -> bool:
     """Gate and land an opted-in ticketless PR without touching an issue or branch."""
     n, head, branch = pr["number"], pr.get("headRefOid"), pr["headRefName"]
+    if re.fullmatch(r"agent/\d+", branch) or LESSONS_BRANCH.match(branch):
+        return False
     labels = {label["name"] for label in pr["labels"]}
     if (
-        re.fullmatch(r"agent/\d+", branch) or LESSONS_BRANCH.match(branch)
-        or pr["isDraft"] or pr.get("baseRefName") != cfg.main
+        pr["isDraft"] or pr.get("baseRefName") != cfg.main
         or pr.get("reviewDecision") == "CHANGES_REQUESTED" or "factory-held" in labels
         or not head or LABEL_REVIEW not in labels
     ):
