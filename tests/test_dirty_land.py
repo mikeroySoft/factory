@@ -329,6 +329,7 @@ class DirtyLandTest(unittest.TestCase):
         self.assertEqual(self.events("escalate"), [])
 
     def test_dirty_snapshot_race_does_not_hide_the_next_candidate(self):
+        git(self.origin, "branch", "agent/8", self.fixture.old_head)
         next_pr = {**self.github.pr(), "number": 103, "headRefName": "agent/8"}
         original_json = self.dispatch.gh_json.side_effect
 

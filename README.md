@@ -1446,7 +1446,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Approved `CONFLICTING`/`DIRTY` PRs take the conflict-only refresh path before
    checking CI: GitHub may be unable to build their merge refs. A conflict
    requeues once per PR head/main SHA pair, preserving the ticket's host pin,
-   and the pass continues to later PRs. Exhausted conflict rounds escalate;
+   and the pass continues to later PRs. Reapproval at the same conflicting pair
+   escalates once instead of releasing another worker. Exhausted conflict rounds escalate;
    a reported conflict without local unmerged files escalates rather than
    spending a worker conflict round. Empty combined commit status is not a
    pending check: successful required check-runs remain authoritative.

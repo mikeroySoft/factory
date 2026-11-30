@@ -4551,14 +4551,18 @@ def refresh_pr_branch(
     main_head = run(["git", "rev-parse", f"origin/{cfg.main}"], cwd=wt).stdout.strip()
     if conflict_only:
         previous = next((
-            row for row in _generation_rows(n)
+            row for row in reversed(_generation_rows(n))
             if row.get("event") in {"conflict-requeue", "refresh-conflict"}
             and row.get("head") == remote_head and row.get("main") == main_head
         ), None)
         if previous is not None:
             if previous["event"] == "conflict-requeue":
-                unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-                        assignee_last=True, keep_host=True)
+                withdraw(
+                    f"head {remote_head} still conflicts with main {main_head} "
+                    "after its conflict-resolution round",
+                    "refresh_conflict",
+                )
+                record("refresh-conflict", ticket=n, pr=pr, head=remote_head, main=main_head)
             return False
     verb, cmd = (
         ("merge", ["git", "merge", f"origin/{cfg.main}", "--no-edit", *(["--signoff"] if cfg.signoff else [])])
