@@ -832,3 +832,41 @@ class ControlBandWatchTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DispatcherFingerprintTest(unittest.TestCase):
+    def signals(self, rows):
+        cfg = config.Config(Path("/unused"), REPO)
+        with mock.patch.object(watch, "failed_units", return_value=[]), \
+             mock.patch.object(watch, "runtime_errors", return_value=[]):
+            return watch.signals(cfg, rows)
+
+    def test_dispatcher_subcauses_dedupe_across_issues(self):
+        rows = []
+        for n in (873, 925):
+            reasons = [
+                f"own-host claim expired during an unfinished attempt with an open PR; "
+                f"worktree kept at /tmp/wt-{n}; local HEAD {n:040x}",
+                f"dispatcher error: ConfigError(\"`git worktree add /tmp/wt-{n} agent/{n}` "
+                f"failed: fatal: '/tmp/wt-{n}' already exists\"); worktree kept at /tmp/wt-{n}",
+                f"dispatcher error: ConfigError('`gh api graphql -f query=issue{n}` failed: "
+                f"gh: HTTP 502: Bad Gateway (request id {n}:ABCD)'); worktree kept at /tmp/wt-{n}",
+                f"dispatcher error: ConfigError('`gh api graphql -f query=issue{n}` failed: "
+                f"gh: API rate limit exceeded for user ID {n}.'); worktree kept at /tmp/wt-{n}",
+            ]
+            rows.extend(escalate_row(n + i, "dispatcher_error", reason)
+                        for i, reason in enumerate(reasons))
+        signals = self.signals(rows)
+        self.assertEqual(len(signals), 4)
+        self.assertEqual(len({s["fingerprint"] for s in signals}), 4)
+        for signal in signals:
+            self.assertTrue(signal["fingerprint"].startswith("escalation:dispatcher_error:"))
+            self.assertEqual(len(signal["rows"]), 2)
+
+    def test_other_escalation_fingerprint_and_admission_unchanged(self):
+        rows = [escalate_row(n, "claim_failure", f"claim failed #{n}") for n in (1, 2, 3)]
+        self.assertEqual([s["fingerprint"] for s in self.signals(rows)], ["escalation:claim_failure"])
+        self.assertEqual(self.signals(rows[:2]), [])
+        dispatcher = [escalate_row(n, "dispatcher_error", f"ValueError('issue {n}')")
+                      for n in (1, 2)]
+        self.assertEqual(self.signals(dispatcher), [])
