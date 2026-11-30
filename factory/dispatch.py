@@ -3782,7 +3782,7 @@ def defer_mutation_proof(n: int, head: str, source: str) -> None:
     record("mutation-proof-wait", ticket=n, head=head, source=source)
     unclaim(
         n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-        assignee_last=True, check=True,
+        assignee_last=True, check=True, preserve_host=source == "refresh",
     )
     log(f"#{n}: mutation proof base moved during {source}; retrying next pass")
 
@@ -4391,7 +4391,7 @@ def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
     )
     if deferred:
         unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-                assignee_last=True, check=True)
+                assignee_last=True, check=True, preserve_host=True)
 
 
 def _actionable_review(n: int, head: str, verdict: str | None, findings: str, pr_failed: bool) -> bool:
@@ -4467,8 +4467,8 @@ def refresh_requeue_context(n: int) -> str:
     )
 
 
-def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
-    """Refresh, gate, push, and independently review the resulting immutable head."""
+def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool | None:
+    """Return True on refresh, None on a retryable Git stop, False on withdrawal/requeue."""
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
     if target.get("baseRefName") != cfg.main:
         log(f"PR #{pr}: targets {target.get('baseRefName')!r}, not {cfg.main!r}; not refreshing")
@@ -4508,7 +4508,12 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         )
         return evidence_ref
 
+    approval_removed = False
+
     def remove_approval() -> bool:
+        nonlocal approval_removed
+        if approval_removed:
+            return True
         removed = run(
             ["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED],
             check=False,
@@ -4516,6 +4521,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         if removed.returncode:
             escalate(n, f"PR #{pr}: could not remove stale `{FACTORY_APPROVED}` approval", None, code="gh_failed")
             return False
+        approval_removed = True
         return True
 
     def withdraw(
@@ -4572,7 +4578,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             record("refresh_failed", ticket=n, pr=pr, head=remote_head, verb=verb,
                    stderr=stderr, returncode=refreshed.returncode)
             log(f"#{n}: PR #{pr} {verb} onto {cfg.main} failed without unmerged paths; stderr:\n{stderr}")
-            return False
+            return None
         if not remove_approval():
             return False
         # Routine worker work (#295): the ticket goes back to the frontier on the same worktree and
@@ -5114,7 +5120,11 @@ def merge_pass_locked(dry_run: bool) -> None:
                     f"approval head {head} is stale because the branch is behind {cfg.main}",
                     head, head, checks,
                 )
-                if refresh_pr_branch(n, pr_num, carries_upstream):
+                refreshed = refresh_pr_branch(n, pr_num, carries_upstream)
+                if refreshed is None:
+                    execution.outcome, execution.reason = "not_eligible", "refresh_failed"
+                    continue
+                if refreshed:
                     execution.outcome = "refreshed"
                 return
             events = lifecycle.read_events(EVENTS)
@@ -5210,7 +5220,11 @@ def merge_pass_locked(dry_run: bool) -> None:
                     f"approval head {head} became stale because the branch moved behind {cfg.main}",
                     head, head, latest_checks,
                 )
-                if refresh_pr_branch(n, pr_num, carries_upstream):
+                refreshed = refresh_pr_branch(n, pr_num, carries_upstream)
+                if refreshed is None:
+                    execution.outcome, execution.reason = "not_eligible", "refresh_failed"
+                    continue
+                if refreshed:
                     execution.outcome = "refreshed"
                 return
             final = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])

@@ -1449,12 +1449,19 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    merging. Behind `main` → refresh,
    re-gate on this host, force-push, run a fresh independent review,
    post its findings, and either reapprove the resulting head, return routine
-   refresh work to the ticket worker, or withdraw the label and escalate. A
-   rebase (or sync-merge) conflict is routine work: the
+   refresh work to the ticket worker, or withdraw the label and escalate.
+   Branches already carrying a merge from main refresh by merge rather than
+   replaying their commits. Dispatcher Git commands disable rerere locally;
+   the user's Git configuration is unchanged.
+   A nonzero merge/rebase exit without unmerged paths records `refresh_failed`
+   with bounded, redacted Git stderr and its exit code. Approval evidence and
+   ownership remain intact, no conflict round is spent, and later approved
+   candidates are considered in the same pass.
+   A rebase (or sync-merge) conflict is routine work: the
    label is withdrawn, a `conflict-requeue` row records the PR, head and
    conflicting files, and the ticket is released (unassigned, `ready-for-human`
    removed, `ready-for-agent` added, including after a manager `FIX`) so the
-   next claim runs a worker in the same worktree on
+   next claim on the retained host pin runs a worker in the same worktree on
    the same `agent/<n>` branch with a brief to rebase onto current
    `origin/main`, resolve the conflicts, keep the approved intent, and not widen
    scope. That attempt counts as a worker round; the normal gate, push (lease
@@ -1467,6 +1474,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Conflicts in `add_only_paths` go to the worker; the gate's add-only check
    judges the resolution (`factory-add-only-override` or manager `AUTHORIZE`
    to rewrite existing lines).
+   All refresh requeues retain that host pin, including deferred review rework
+   and mutation-proof waits.
    A gate failure on the clean refreshed head is re-run once before any handoff.
    A passing re-run continues the normal push and review path and journals both
    reports in `gate-rerun`. If the re-run also fails, a `gate-requeue` row records
@@ -2405,6 +2414,7 @@ Evidence kinds retain the common keys above and add these kind-specific keys:
 | `project_escalation` | The existing project escalation path ran; not a broken runtime mechanism. |
 | `approved`, `merged`, `refreshed` | The corresponding operation succeeded; these are distinct outcomes. |
 | `not_admitted`, `not_eligible` | Admission re-read refused the ticket, or merge prerequisites did not allow merging. No skipped downstream scope is invented. |
+| `refresh_failed` (event) | Git refresh stopped without unmerged paths; includes stderr and return code. The merge-eligibility execution is `not_eligible` with reason `refresh_failed`; approval is retained. |
 | `mechanism_failure` | Evidence that the configured mechanism could not run, such as a missing/permission-denied executable or unavailable triage endpoint. |
 | `unknown` | The cause is unsupported or uncertain, including unexplained worker/reviewer nonzero exits, unparsed verdicts, command/API errors, and timeouts. A timeout alone is not proof of runtime failure. |
 | `interrupted` | A previously unterminated execution was reconciled using authoritative liveness and lock evidence. |
