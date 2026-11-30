@@ -110,7 +110,7 @@ class ListingLimitsTest(unittest.TestCase):
                 self.assertEqual(numbers, list(range(count, 0, -1)))
                 warnings = [row for row in lifecycle.read_events(self.events)
                             if row.get("kind") == "warning"
-                            and row.get("reason") == "listing_saturated"]
+                            and row.get("code") == "listing_saturated"]
                 self.assertEqual(len(warnings), int(count == 1000))
                 self.assertEqual("WARN" in output.getvalue(), count == 1000)
                 if warnings:
