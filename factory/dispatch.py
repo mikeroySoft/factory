@@ -709,11 +709,12 @@ def repair_claim_requeue(n: int, claims: list[dict]) -> None:
         return
     body = f"Factory requeue: nonce={elected['nonce']}\n{escalation.get('reason', '')}"
     try:
-        gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
-                 "-f", f"body={body}"])
+        posted = gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
+                          "-f", f"body={body}"])
     except subprocess.CalledProcessError as exc:
         log(f"#{n}: requeue marker pending: {stderr_tail(exc.stderr)}")
         return
+    comment_receipt(n, "escalation", posted.get("html_url", ""), round=escalation.get("round"))
     elected["requeue"] = escalation.get("reason", "")
 
 
@@ -6064,6 +6065,8 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
                 match row:
                     case {"event": "escalate", "ticket": n}:
                         pending.add(n)
+                    case {"event": "comment", "kind": "escalation", "ticket": n}:
+                        pending.discard(n)
             for n in sorted(pending):
                 try:
                     claims = host_claims(n)
