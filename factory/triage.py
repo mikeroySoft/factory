@@ -675,7 +675,7 @@ def list_needs_triage(execution=None) -> list[int]:
         execution=execution,
     )
     issues = json.loads(raw)
-    if len(issues) == 1000:
+    if len(issues) > 999:
         print("WARN triage: needs-triage listing reached --limit 1000; older issues may be omitted",
               file=sys.stderr)
         if execution:
