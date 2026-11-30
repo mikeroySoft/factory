@@ -676,29 +676,33 @@ def interrupted_host_claim(n: int, claims: list[dict]) -> dict | None:
     return elected
 
 
-def dead_claim_escalation(n: int, claim: dict) -> tuple[dict | None, list[dict]]:
-    """Local journal evidence bound to this elected nonce, never a foreign claim."""
+def dead_claim_escalation(n: int, claim: dict) -> tuple[dict | None, bool]:
+    """Local escalation and later owner requeue, bound to the elected nonce."""
     if claim["host"] != cfg.host_name:
-        return None, []
+        return None, False
     rows = [row for row in lifecycle.read_events(EVENTS) if row.get("ticket") == n]
-    attempt = next((row for row in reversed(rows)
-                    if row.get("event") == "claimed"
-                    and row.get("claim_nonce") == claim["nonce"]), {})
+    attempt = {}
+    for row in reversed(rows):
+        match row:
+            case {"event": "claimed", "claim_nonce": nonce} if nonce == claim["nonce"]:
+                attempt = row
+                break
     recovered_nonce = None
-    for index in range(len(rows) - 1, -1, -1):
-        row = rows[index]
-        if row.get("event") == "escalate-claim":
-            recovered_nonce = row.get("claim_nonce")
-            continue
-        if row.get("event") != "escalate":
-            continue
-        if row.get("claim_nonce") == claim["nonce"] or recovered_nonce == claim["nonce"] or (
-            row.get("claim_nonce") is None and attempt.get("execution_id")
-            and row.get("execution_id") == attempt["execution_id"]
-        ):
-            return row, rows[index + 1:]
-        recovered_nonce = None
-    return None, []
+    superseded = False
+    for row in reversed(rows):
+        match row:
+            case {"event": "generation", "cause": "owner_requeue", "source": "requeue_agent"}:
+                superseded = True
+            case {"event": "escalate-claim", "claim_nonce": nonce}:
+                recovered_nonce = nonce
+            case {"event": "escalate"}:
+                if row.get("claim_nonce") == claim["nonce"] or recovered_nonce == claim["nonce"] or (
+                    row.get("claim_nonce") is None and attempt.get("execution_id")
+                    and row.get("execution_id") == attempt["execution_id"]
+                ):
+                    return row, superseded
+                recovered_nonce = None
+    return None, False
 
 
 def repair_claim_requeue(n: int, claims: list[dict]) -> None:
@@ -730,11 +734,7 @@ def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
         if any(row["login"].casefold() != host_claim_login() for row in issue.get("assignees", [])):
             return "assigned"
         elected = elected_host_claim(claims)
-        escalation, later = dead_claim_escalation(n, elected)
-        superseded = escalation is not None and any(
-            row.get("event") == "generation" and row.get("cause") == "owner_requeue"
-            and row.get("source") == "requeue_agent" for row in later
-        )
+        _, superseded = dead_claim_escalation(n, elected)
         if "requeue" not in elected and not superseded and gh_json(
             ["pr", "list", "--repo", REPO, "--state", "open",
              "--head", f"agent/{n}", "--json", "number"]
@@ -6064,8 +6064,11 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
 
     with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True) as execution:
         if cfg.host_name and not dry_run:
-            pending = {row["ticket"] for row in lifecycle.read_events(EVENTS)
-                       if row.get("event") == "escalate" and type(row.get("ticket")) is int}
+            pending = set()
+            for row in lifecycle.read_events(EVENTS):
+                match row:
+                    case {"event": "escalate", "ticket": n}:
+                        pending.add(n)
             for n in sorted(pending):
                 try:
                     claims = host_claims(n)
