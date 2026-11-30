@@ -4874,17 +4874,33 @@ def merge_pass_locked(dry_run: bool) -> None:
     except Exception as exc:  # noqa: BLE001 - a lessons merge failure never blocks ticket merges
         log(f"promotion: failed ({type(exc).__name__}: {exc})")
     candidates = []
+
+    def skipped(n, reason):
+        if not dry_run:
+            with lifecycle.scope(
+                EVENTS, "merge-eligibility", ticket=n,
+                lock=FACTORY / "locks" / "merge.lock",
+            ) as execution:
+                execution.outcome, execution.reason = "not_eligible", reason
+
     for pr in prs:
         m = re.fullmatch(r"agent/(\d+)", pr["headRefName"])
-        if not m or pr["isDraft"]:
+        if not m:
+            continue
+        if pr["isDraft"]:
+            if FACTORY_APPROVED in {label["name"] for label in pr["labels"]}:
+                skipped(int(m.group(1)), "draft")
             continue
         if pr.get("baseRefName") != cfg.main:
             log(f"PR #{pr['number']}: targets {pr.get('baseRefName')!r}, not {cfg.main!r}; not merging")
+            if FACTORY_APPROVED in {label["name"] for label in pr["labels"]}:
+                skipped(int(m.group(1)), "wrong_base")
             continue
         if FACTORY_APPROVED not in {label["name"] for label in pr["labels"]}:
             continue
         if pr["reviewDecision"] == "CHANGES_REQUESTED":
             log(f"PR #{pr['number']}: human requested changes; not merging")
+            skipped(int(m.group(1)), "changes_requested")
             continue
         candidates.append((pr["number"], int(m.group(1)), pr.get("headRefOid")))
     for pr_num, n, listed_head in sorted(candidates):
@@ -4892,6 +4908,7 @@ def merge_pass_locked(dry_run: bool) -> None:
             elected = elected_host_claim(host_claims(n))
             if elected is not None and elected["host"] != cfg.host_name:
                 log(f"PR #{pr_num}: skipped, elected claim belongs to host {elected['host']}")
+                skipped(n, "foreign_host")
                 continue
         with nullcontext() if dry_run else lifecycle.scope(
             EVENTS, "merge-eligibility", ticket=n, lock=FACTORY / "locks" / "merge.lock"
@@ -4968,6 +4985,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                     f"`{FACTORY_APPROVED}` label removed",
                     None, code="ci_failed",
                 )
+                execution.outcome, execution.reason = "project_escalation", "ci_failed"
                 continue
             starved = [c for c in checks if c["bucket"] == "infra"]
             if starved and runner_unavailable(n, pr_num, starved, dry_run):
@@ -4976,6 +4994,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                         n, pr_num, "ci-infra", "CI runner infrastructure is unavailable",
                         listed_head, listed_head, checks,
                     )
+                    execution.outcome, execution.reason = "not_eligible", "ci_infra"
                 continue
             if buckets.get("pending") or starved:
                 log(f"PR #{pr_num}: CI pending {buckets}; waiting")
@@ -5002,9 +5021,13 @@ def merge_pass_locked(dry_run: bool) -> None:
                 or fresh.get("reviewDecision") == "CHANGES_REQUESTED"
             ):
                 log(f"PR #{pr_num}: state changed during eligibility check; not merging")
+                if execution:
+                    execution.outcome, execution.reason = "not_eligible", "state_changed"
                 continue
             if not head or head != listed_head:
                 log(f"PR #{pr_num}: head changed during CI check; retrying next pass")
+                if execution:
+                    execution.outcome, execution.reason = "not_eligible", "head_changed"
                 continue
             behind = gh_json(["api", f"repos/{REPO}/compare/{cfg.main}...{head}"])["behind_by"]
             from factory import eval as eval_suite
@@ -5079,6 +5102,8 @@ def merge_pass_locked(dry_run: bool) -> None:
                 )
                 if refresh_pr_branch(n, pr_num, carries_upstream):
                     execution.outcome = "refreshed"
+                else:
+                    execution.outcome, execution.reason = "not_eligible", "refresh_failed"
                 return
             events = lifecycle.read_events(EVENTS)
             if (
@@ -5152,12 +5177,14 @@ def merge_pass_locked(dry_run: bool) -> None:
                     f"`{FACTORY_APPROVED}` label removed",
                     None, code="ci_failed",
                 )
+                execution.outcome, execution.reason = "project_escalation", "ci_failed"
                 continue
             if latest_starved and runner_unavailable(n, pr_num, latest_starved, False):
                 record_merge_decision(
                     n, pr_num, "ci-infra", "CI runner infrastructure became unavailable",
                     head, head, latest_checks,
                 )
+                execution.outcome, execution.reason = "not_eligible", "ci_infra"
                 continue
             if any(c["bucket"] in ("pending", "infra") for c in latest_checks):
                 execution.outcome, execution.reason = "not_eligible", "ci_pending"
@@ -5175,6 +5202,8 @@ def merge_pass_locked(dry_run: bool) -> None:
                 )
                 if refresh_pr_branch(n, pr_num, carries_upstream):
                     execution.outcome = "refreshed"
+                else:
+                    execution.outcome, execution.reason = "not_eligible", "refresh_failed"
                 return
             final = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
             final_labels = {label["name"] for label in final.get("labels", [])}
@@ -5188,6 +5217,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                 or final.get("reviewDecision") == "CHANGES_REQUESTED"
             ):
                 log(f"PR #{pr_num}: head, label, or human review changed before merge; not merging")
+                execution.outcome, execution.reason = "not_eligible", "state_changed"
                 continue
             method = "--merge" if carries_upstream else "--squash"
             body = f"Closes #{n}\n\n{signoff()}" if cfg.signoff else f"Closes #{n}"

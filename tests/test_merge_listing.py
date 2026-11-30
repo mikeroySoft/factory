@@ -122,3 +122,61 @@ class MergeListingTest(unittest.TestCase):
                     dispatch.merge_pass_locked(True)
                 self.assertFalse(self.events.exists())
                 self.checks.assert_not_called()
+
+    def test_approved_later_skips_have_eligibility_reasons(self):
+        cases = [
+            ("ci_failed", "initial", [{"name": "ci", "bucket": "fail"}], {}),
+            ("ci_infra", "initial", [{"name": "ci", "bucket": "infra"}], {}),
+            ("state_changed", "fresh", None, {"isDraft": True}),
+            ("head_changed", "fresh", None, {"headRefOid": "moved"}),
+            ("refresh_failed", "behind", None, {}),
+            ("ci_failed", "latest", [{"name": "ci", "bucket": "fail"}], {}),
+            ("ci_infra", "latest", [{"name": "ci", "bucket": "infra"}], {}),
+            ("state_changed", "final", None, {"reviewDecision": "CHANGES_REQUESTED"}),
+            ("refresh_failed", "latest_behind", None, {}),
+        ]
+        for reason, phase, checks, fields in cases:
+            with self.subTest(reason=reason, phase=phase):
+                self.events.unlink(missing_ok=True)
+                self.prs = self.open_prs(1)
+                self.prs[0]["labels"] = [{"name": dispatch.FACTORY_APPROVED}]
+                fresh = dict(self.prs[0], state="OPEN", files=[])
+                final = dict(fresh)
+                if phase == "fresh":
+                    fresh.update(fields)
+                if phase == "final":
+                    final.update(fields)
+                passed = [{"name": "ci", "bucket": "pass"}]
+                views = iter([fresh, final])
+                comparisons = iter([int(phase == "behind"), int(phase == "latest_behind")])
+
+                def gh(args):
+                    if args[:2] == ["pr", "list"]:
+                        return self.gh_json(args)
+                    if args[:2] == ["pr", "view"]:
+                        return next(views)
+                    return {"behind_by": next(comparisons)}
+
+                with mock.patch.object(dispatch, "gh_json", side_effect=gh), \
+                        mock.patch.object(dispatch, "pr_checks",
+                                          side_effect=[checks if phase == "initial" else passed,
+                                                       checks if phase == "latest" else passed]), \
+                        mock.patch.object(dispatch, "triage_cancelled",
+                                          side_effect=lambda pr, rows, *args: rows), \
+                        mock.patch.object(dispatch, "runner_unavailable", return_value=True), \
+                        mock.patch.object(dispatch, "latest_head_review_verdict", return_value=None), \
+                        mock.patch.object(dispatch, "_head_evidence_matches", return_value=True), \
+                        mock.patch.object(dispatch, "record_merge_decision"), \
+                        mock.patch.object(dispatch, "escalate"), \
+                        mock.patch.object(dispatch, "run"), \
+                        mock.patch.object(dispatch, "refresh_pr_branch", return_value=False), \
+                        mock.patch.object(dispatch, "ROOT", self.events.parent.parent, create=True), \
+                        mock.patch.object(dispatch, "UPSTREAM", None, create=True):
+                    dispatch.record("approved", ticket=1, pr=1, head="head-1",
+                                    gate_head="head-1", review_head="head-1")
+                    dispatch.merge_pass_locked(False)
+                exits = [row for row in lifecycle.read_events(self.events)
+                         if row.get("stage") == "merge-eligibility" and row.get("kind") == "exit"]
+                self.assertEqual(exits[-1]["reason"], reason)
+                self.assertEqual(exits[-1]["outcome"],
+                                 "project_escalation" if reason == "ci_failed" else "not_eligible")
