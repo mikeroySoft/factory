@@ -30,7 +30,7 @@ from tests.test_mutation_scope import REAL_RUN, build_repo, commit, git
 FACTORY_BASE = {"factory/example.py": "value = 0\n", "docs/guide.md": "guide\n"}
 FACTORY_HEAD = {"factory/example.py": "value = 1\n"}  # line 1 changed: SPEC's line
 SCOPE_GIT = (["git", "rev-parse"], ["git", "merge-base"], ["git", "diff"])
-NOT_STARTED_CLOCK = [0, 0, 0, 0.1, 0.2, 2, 2]  # baseline fits, no mutant starts (see deadline tests)
+NOT_STARTED_CLOCK = [0, 0, 0, 0.1, 0.2, 0.2, 121, 121]  # baseline fits, no mutant starts
 
 
 class TestOutcome(Enum):
@@ -90,7 +90,7 @@ def fake_runner(result, *, clock=None, baseline_returncode: int = 0, sampled=([S
              else contextlib.nullcontext())
     with mock.patch.dict(sys.modules, modules), timer, \
             mock.patch.object(mutation, "WORKERS", 1), \
-            mock.patch.object(mutation, "gate_timeout", return_value=61 if clock else 1200), \
+            mock.patch.object(mutation, "gate_timeout", return_value=180 if clock else 1200), \
             mock.patch.object(mutation, "sample", return_value=sampled), \
             mock.patch.object(mutation.subprocess, "run", process):
         yield observed

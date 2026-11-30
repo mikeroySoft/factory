@@ -70,7 +70,7 @@ class MutationDeadlineTest(unittest.TestCase):
             output = io.StringIO()
             with contextlib.chdir(root), mock.patch.dict(sys.modules, modules), timer, \
                     mock.patch.object(mutation, "WORKERS", 1), \
-                    mock.patch.object(mutation, "gate_timeout", return_value=61), \
+                    mock.patch.object(mutation, "gate_timeout", return_value=180), \
                     mock.patch.object(
                         mutation, "changed_lines", return_value={"factory/example.py": {1}},
                     ), \
@@ -82,7 +82,7 @@ class MutationDeadlineTest(unittest.TestCase):
 
     def test_blocking_ignores_mutants_not_started_before_deadline(self) -> None:
         status, output, mutate, _ = self.run_mutation(
-            SimpleNamespace(), clock=[0, 0, 0, 0.1, 0.2, 2, 2],
+            SimpleNamespace(), clock=[0, 0, 0, 0.1, 0.2, 0.2, 121, 121],
         )
 
         self.assertEqual(status, 0)
@@ -98,7 +98,7 @@ class MutationDeadlineTest(unittest.TestCase):
             output="timeout",
         )
         status, output, mutate, _ = self.run_mutation(
-            cut_result, clock=[0, 0, 0, 0.1, 0.2, 0.3, 2, 2],
+            cut_result, clock=[0, 0, 0, 0.1, 0.2, 0.2, 80, 121, 121],
         )
 
         self.assertEqual(status, 0)
@@ -145,7 +145,7 @@ class MutationDeadlineTest(unittest.TestCase):
 
     def test_blocking_fails_when_baseline_deadline_is_already_exhausted(self) -> None:
         status, output, mutate, baseline = self.run_mutation(
-            SimpleNamespace(), clock=[0, 0, 2, 2, 2, 2, 2],
+            SimpleNamespace(), clock=[0, 0, 121, 121, 121, 121, 121],
         )
 
         self.assertEqual(status, 1)

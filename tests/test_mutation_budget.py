@@ -24,7 +24,7 @@ class MutationBudgetTest(unittest.TestCase):
             diff="", output="timeout",
         )
         status, output, mutate, _ = test_mutation_deadline.MutationDeadlineTest().run_mutation(
-            result, clock=[0, 0, 0, 0.1, 0.2, 0.9, 2, 2],
+            result, clock=[0, 0, 0, 0.1, 0.2, 0.2, 119.9, 121, 121],
         )
         self.assertEqual(status, 0)
         self.assertAlmostEqual(mutate.call_args.args[2], 0.1)
@@ -38,15 +38,15 @@ class MutationBudgetTest(unittest.TestCase):
             diff="", output="timeout",
         )
         status, output, mutate, _ = test_mutation_deadline.MutationDeadlineTest().run_mutation(
-            result, clock=[0, 0, 0, 0.1, 0.2, 0.3, 2, 2],
+            result, clock=[0, 0, 0, 0.1, 0.2, 0.2, 0.3, 121, 121],
         )
         self.assertEqual(status, 0)
-        self.assertAlmostEqual(mutate.call_args.args[2], 0.2)
+        self.assertAlmostEqual(mutate.call_args.args[2], 60.0)
         self.assertIn("ran 0 of 1 mutants", output)
         self.assertIn("0 timeouts", output)
         self.assertIn("incomplete: 0 mutants not started and 1 cut short", output)
 
-    def test_sub_baseline_timeouts_leave_equivalents_incomplete_and_continue(self) -> None:
+    def test_small_window_leaves_equivalents_untested(self) -> None:
         now = [0.0]
         timeouts = []
         completed = []
@@ -57,7 +57,7 @@ class MutationBudgetTest(unittest.TestCase):
 
         def run(command, **kwargs):
             if command[0] != "git":
-                now[0] += 80  # deadline 120, remaining 40: cap 10, below baseline
+                now[0] += 80  # deadline 120, remaining 40: cannot fit full-timeout waves
             return subprocess.CompletedProcess(command, 0, "", "")
 
         def mutate_and_test(local, command, timeout):
@@ -103,17 +103,14 @@ class MutationBudgetTest(unittest.TestCase):
                     contextlib.redirect_stdout(output):
                 status = mutation.main(["--blocking", "--equivalents", "reviewed.json"])
 
-        self.assertEqual(timeouts, [10.0] * 4)
-        self.assertEqual(completed, [1, 2, 3, 4])
-        self.assertEqual(now[0], 102)
+        self.assertEqual(timeouts, [])
+        self.assertEqual(completed, [])
+        self.assertEqual(now[0], 80)
         text = output.getvalue()
-        self.assertEqual(status, 0, text)  # an unfinished equivalent is not disproven
-        self.assertIn("baseline: 80s, per-mutant timeout 10s, 40s left", text)
-        self.assertIn("ran 2 of 4 mutants", text)
-        self.assertIn("2 killed", text)
-        self.assertIn("0 timeouts", text)  # sub-baseline timeouts belong only in cut
-        self.assertIn("0 survived", text)
-        self.assertIn("incomplete: 0 mutants not started and 2 cut short", text)
+        self.assertEqual(status, 1, text)
+        self.assertIn("baseline: 80s, per-mutant timeout 240s, 40s left", text)
+        self.assertIn("window-too-small; need --duration 1100.00", text)
+        self.assertIn("4 mutants not started and 0 cut short", text)
         self.assertNotIn("stale equivalent:", text)
 
     def test_timeout_with_baseline_sized_budget_still_counts_as_killed(self) -> None:
@@ -122,10 +119,10 @@ class MutationBudgetTest(unittest.TestCase):
             diff="", output="timeout",
         )
         status, output, mutate, _ = test_mutation_deadline.MutationDeadlineTest().run_mutation(
-            result, clock=[0, 0, 0, 0.1, 0.2, 0.3, 0.5, 0.5, 0.5],
+            result, clock=[0, 0, 0, 0.1, 0.2, 0.2, 0.3, 0.5, 0.5, 0.5],
         )
         self.assertEqual(status, 0, output)
-        self.assertAlmostEqual(mutate.call_args.args[2], 0.2)  # baseline 0.1s fits
+        self.assertAlmostEqual(mutate.call_args.args[2], 60.0)  # baseline 0.1s fits
         self.assertIn("1 timeouts (included in killed); 1 killed; 0 survived", output)
         self.assertNotIn("incomplete:", output)
 
