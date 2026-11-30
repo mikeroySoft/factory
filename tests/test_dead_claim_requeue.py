@@ -253,3 +253,17 @@ class DeadClaimRequeueTest(TestCase):
             ):
                 module.ticket_pass(1, True)
                 self.assertEqual(self.github.comments, comments)
+
+    def test_legacy_escalation_with_lower_nonce_and_execution_stays_held(self):
+        module = self.dispatcher("tank")
+        raw = self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
+        nonce = raw["body"].split("nonce=", 1)[1].split()[0]
+        self.github.open_prs = [{"number": 954}]
+        module.record("claimed", ticket=7, claim_nonce=nonce, execution_id="z-completed")
+        module.record("approved", ticket=7, execution_id="z-completed")
+        module.record("claimed", ticket=7, claim_nonce="000", execution_id="a-failed")
+        module.record("escalate", ticket=7, execution_id="a-failed",
+                      code="gh_failed", reason="different execution")
+        self.assertEqual(module.frontier()[0].get("held"), "open PR")
+        self.assertFalse(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
+                             for row in self.github.comments))
