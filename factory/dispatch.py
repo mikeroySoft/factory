@@ -32,7 +32,7 @@ import threading
 import time
 import tomllib
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from functools import cache
@@ -6001,12 +6001,12 @@ def fairness_session() -> dict:
 
 
 def ticket_pass(budget_min: int, dry_run: bool) -> None:
-    """Claim up to capacity frontier tickets in accepted-priority order and work them concurrently.
+    """Work frontier tickets concurrently, refilling free slots while siblings run.
 
-    The frontier is fetched once per pass and re-ranked in memory before each pick;
-    each admission decision records the baseline it was ranked against. The picked
-    issue is still re-read before claiming. The fairness streak comes from this timer/engine
-    session's journal, the experiment slot from all claims; both advance by this pass's own picks.
+    Initial picks share one frontier snapshot; refill rounds refresh it. Each admission
+    records its ranking baseline and still re-reads the picked issue before claiming.
+    The fairness streak comes from this timer/engine session's journal; the experiment
+    slot counts active claims. Neither capacity nor ticket admission is bypassed.
     Picks are ranked and claimed one at a time, in order; each pipeline runs in its own thread.
     Once all finish, every pipeline exception is logged and the pass raises its own, else the first pick's.
     An interrupt (Ctrl-C) stops every in-flight pipeline first, as it stopped the one before #579.
@@ -6034,6 +6034,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         frontier_rows = frontier()
     picked = set()  # a skipped or dry-run pick can still be in the frontier
     pipelines = []
+    pending = set()
 
     def work(issue: dict) -> bool | None:
         try:
@@ -6041,15 +6042,38 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         finally:
             issue["_factory_admitted"].set()  # a skipped, refused or crashed pick releases the next one too
 
-    pool = ThreadPoolExecutor(max_workers=capacity)
+    pool = ThreadPoolExecutor(max_workers=MAX_ACTIVE)
+    remaining = capacity
     try:
-        for remaining in range(capacity, 0, -1):
+        while True:
+            if remaining <= 0:
+                if dry_run or not pending:
+                    break
+                _, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
+                if not pending:
+                    break
+                running = {n for n, future in pipelines if future in pending}
+                active = active_tickets()
+                remaining = MAX_ACTIVE - len(set(active) | running)
+                if remaining <= 0:
+                    continue
+                frontier_rows = frontier()
+                experiments = schedule.active_experiments(lifecycle.read_events(EVENTS), set(active) | running)
+            # Locks cover external pipelines; futures reserve local slots even before/after
+            # their lock is held. Count the union so local pipelines never cost two slots.
+            active = active_tickets()
+            running = {n for n, future in pipelines if not future.done()}
+            remaining = min(remaining, MAX_ACTIVE - len(set(active) | running))
+            if remaining <= 0:
+                continue
             with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
-                rows = [issue for issue in frontier_rows if issue["number"] not in picked]
+                rows = [issue for issue in frontier_rows if issue["number"] not in picked
+                        and issue["number"] not in active]
                 if all(issue.get("held") for issue in rows):
                     if not picked:
                         log("frontier empty, nothing to do")
-                    break
+                    remaining = 0
+                    continue
                 decided = schedule.plan(
                     rows, remaining, repo=REPO, streak=streak, experiments=experiments, parents=parents,
                 )
@@ -6063,7 +6087,8 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
                     record("scheduling", capacity=remaining, active=active, explained=decided["explained"],
                            fairness_session=session)
             if not decided["selected"]:
-                break
+                remaining = 0
+                continue
             issue = decided["selected"][0]
             picked.add(issue["number"])
             streak, experiments = schedule.advance(streak, experiments, decided["explained"][0])
@@ -6072,8 +6097,11 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             # The next pick is ranked only once this one is claimed (or gone).
             admitted = threading.Event()
             ticket = {**issue, "_factory_admission_id": admission, "_factory_admitted": admitted}
-            pipelines.append((issue["number"], pool.submit(contextvars.copy_context().run, work, ticket)))
+            future = pool.submit(contextvars.copy_context().run, work, ticket)
+            pipelines.append((issue["number"], future))
+            pending.add(future)
             admitted.wait()
+            remaining -= 1
         pool.shutdown()  # wait for every pipeline here, where a Ctrl-C is handled below
     except BaseException as error:
         # Ctrl-C reaches only this thread: stop the claimed pipelines too (each within WATCH_POLL).

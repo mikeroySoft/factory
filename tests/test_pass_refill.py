@@ -197,6 +197,75 @@ class PassRefillTest(unittest.TestCase):
         self.assertFalse(self.finished[2].is_set())
         self.finish(2)
 
+    def test_external_lock_acquired_during_initial_admission_reduces_capacity(self):
+        holder = self.enterContext(dispatch.ticket_lock(9).open("w"))
+
+        def work(issue, budget_min, dry_run):
+            if issue["number"] == 1:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.work(issue, budget_min, dry_run)
+
+        self.start_pass(self.rows(1, 2, 3, 4), limit=3, work=work)
+        self.admitted(1)
+        self.admitted(2)
+        self.assertFalse(self.started[3].wait(0.03), "initial capacity ignored a new external lock")
+        self.release[1].set()
+        self.admitted(3)
+        self.assertEqual(self.observed[-1][1], {2, 3, 9})
+        self.assertFalse(self.started[4].wait(0.03))
+        self.finish(3)
+
+    def test_refill_preserves_and_then_releases_the_experiment_slot(self):
+        rows = self.rows(1, 2, 3, 4)
+        for row in (rows[0], rows[2]):
+            row["labels"].append({"name": "experiment"})
+        self.start_pass(rows)
+        self.admitted(1)
+        self.admitted(2)
+        self.release[2].set()
+        self.admitted(4)
+        self.assertFalse(self.started[3].wait(0.03), "two experiments admitted at once")
+        self.assertFalse(self.finished[1].is_set())
+        self.release[1].set()
+        self.admitted(3)
+        self.assertFalse(self.finished[4].is_set())
+        self.assertEqual(self.observed[-1][1], {3, 4})
+        self.finish(2)
+
+    def test_failed_pipeline_refills_but_raises_only_after_siblings_finish(self):
+        error = RuntimeError("short pipeline failed")
+
+        def work(issue, budget_min, dry_run):
+            self.work(issue, budget_min, dry_run)
+            if issue["number"] == 1:
+                raise error
+
+        self.start_pass(self.rows(1, 2, 3), work=work)
+        self.admitted(1)
+        self.admitted(2)
+        self.release[1].set()
+        self.admitted(3)
+        self.assertTrue(self.runner.is_alive())
+        self.assertEqual(self.errors, [])
+        self.assertFalse(self.finished[2].is_set())
+        self.stop_pass()
+        self.assertFalse(self.runner.is_alive())
+        self.assertEqual(self.errors, [error])
+
+    def test_skipped_pick_is_not_retried_during_refill(self):
+        calls = []
+
+        def work(issue, budget_min, dry_run):
+            calls.append(issue["number"])
+            if issue["number"] != 1:
+                return self.work(issue, budget_min, dry_run)
+
+        self.start_pass(self.rows(1, 2, 3), work=work)
+        self.admitted(2)
+        self.admitted(3)
+        self.assertEqual(calls, [1, 2, 3])
+        self.finish(2)
+
 
 if __name__ == "__main__":
     unittest.main()
