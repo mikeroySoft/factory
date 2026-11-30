@@ -348,10 +348,7 @@ class FrontierTest(unittest.TestCase):
         with mock.patch.object(manage, "viability_pass") as viability, \
                 mock.patch.object(manage, "escalation_pass"), mock.patch.object(manage.handoff, "handoff_pass"):
             manage.manage_pass()
-        if host != triage:
-            viability.assert_not_called()
-        else:
-            viability.assert_called_once_with(False)
+        viability.assert_called_once_with(False)
 
     def test_non_triage_host_escalates_ci_failure_on_its_own_claimed_pr(self) -> None:
         dispatch.record("claimed", ticket=79)  # this host's journal owns the PR

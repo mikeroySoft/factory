@@ -1,4 +1,4 @@
-"""#723: release_host and triage_host gates for review-intake, manager and learn."""
+"""Release admission, host-local intake/viability and single-writer lessons."""
 from __future__ import annotations
 
 import json
@@ -110,13 +110,13 @@ class HostGatedLoopsTest(unittest.TestCase):
                 self.assertEqual(release_run.call_count, 2)  # start and end of the pass
                 self.assertFalse(any("release: skipped" in msg for msg in self.logs))
 
-    def test_non_triage_host_skips_review_intake_without_github(self) -> None:
+    def test_non_triage_host_reviews_intake(self) -> None:
         self.cfg.host_name = "ultron"
         self.cfg.triage_host = "tank"
-        with mock.patch.object(dispatch, "gh_json", side_effect=self._fail_github) as gh:
+        with mock.patch.object(dispatch, "gh_json", return_value=[]) as gh:
             dispatch.review_intake_pass(False)
-        gh.assert_not_called()
-        self.assertEqual(self.logs, ["review-intake: skipped, triage host is tank"])
+        gh.assert_called()
+        self.assertFalse(any("review-intake: skipped" in msg for msg in self.logs))
 
     def test_triage_host_reviews_intake(self) -> None:
         self.cfg.host_name = "tank"
@@ -126,7 +126,7 @@ class HostGatedLoopsTest(unittest.TestCase):
         gh.assert_called()
         self.assertFalse(any("review-intake: skipped" in msg for msg in self.logs))
 
-    def test_non_triage_host_skips_only_viability_and_still_runs_frontier_escalations_and_handoffs(self) -> None:
+    def test_non_triage_host_runs_viability_frontier_escalations_and_handoffs(self) -> None:
         self.cfg.host_name = "ultron"
         self.cfg.triage_host = "tank"
         with (
@@ -136,11 +136,11 @@ class HostGatedLoopsTest(unittest.TestCase):
             mock.patch.object(manage.handoff, "handoff_pass") as handoff_pass,
         ):
             manage.manage_pass(False)
-        viability.assert_not_called()
+        viability.assert_called_once_with(False)
         frontier.assert_called_once_with(False)
         escalation.assert_called_once_with(False)
         handoff_pass.assert_called_once_with(False)
-        self.assertEqual(self.logs, ["manage: viability skipped, triage host is tank"])
+        self.assertFalse(any("viability skipped" in msg for msg in self.logs))
 
     def _escalation(self, *, journal: bool) -> Path:
         state = self.repo / ".factory"
@@ -176,16 +176,15 @@ class HostGatedLoopsTest(unittest.TestCase):
         apply = self._run_manage_pass(order)
         apply.assert_called_once()
         self.assertEqual(apply.call_args.args[2], "HUMAN")
-        self.assertEqual(order, ["frontier", "round", "handoff"])
+        self.assertEqual(order, ["viability", "frontier", "round", "handoff"])
 
-    def test_non_triage_host_still_skips_viability_but_runs_frontier(self) -> None:
+    def test_both_hosts_run_viability_before_frontier(self) -> None:
         self.cfg.host_name = "ultron"
         self.cfg.triage_host = "tank"
         self._escalation(journal=True)
         order: list[str] = []
         self._run_manage_pass(order)
-        self.assertNotIn("viability", order)
-        self.assertIn("frontier", order)
+        self.assertEqual(order[:2], ["viability", "frontier"])
         self.cfg.host_name = "tank"
         order.clear()
         self._run_manage_pass(order)
@@ -198,7 +197,7 @@ class HostGatedLoopsTest(unittest.TestCase):
         order: list[str] = []
         apply = self._run_manage_pass(order)
         apply.assert_not_called()
-        self.assertEqual(order, ["frontier", "handoff"])
+        self.assertEqual(order, ["viability", "frontier", "handoff"])
 
     def test_triage_host_runs_manager(self) -> None:
         self.cfg.host_name = "tank"
@@ -244,7 +243,7 @@ class HostGatedLoopsTest(unittest.TestCase):
 
     def test_single_host_without_host_name_still_runs_gated_loops(self) -> None:
         self.cfg.host_name = None
-        self.cfg.triage_host = "tank"
+        self.cfg.triage_host = None
         self.cfg.release_host = "tank"
         with mock.patch.object(dispatch, "gh_json", return_value=[]) as gh:
             dispatch.review_intake_pass(False)
@@ -270,27 +269,6 @@ class HostGatedLoopsTest(unittest.TestCase):
         self.assertEqual(built, value)
         self.assertIsNot(built, value)
         return built
-
-    def test_review_intake_gate_kills_value_and_identity_mutants(self) -> None:
-        below, above = self._runtime_name("tank"), self._runtime_name("ultron")
-        self.assertLess(below, above)
-        self.cfg.host_name = below
-        self.cfg.triage_host = above
-        with mock.patch.object(dispatch, "gh_json", side_effect=self._fail_github) as gh:
-            dispatch.review_intake_pass(False)
-        gh.assert_not_called()
-        self.assertEqual(self.logs, ["review-intake: skipped, triage host is ultron"])
-
-        host, triage = self._runtime_name("tank"), self._runtime_name("tank")
-        self.assertEqual(host, triage)
-        self.assertIsNot(host, triage)
-        self.cfg.host_name = host
-        self.cfg.triage_host = triage
-        self.logs.clear()
-        with mock.patch.object(dispatch, "gh_json", return_value=[]) as gh:
-            dispatch.review_intake_pass(False)
-        gh.assert_called()
-        self.assertFalse(any("review-intake: skipped" in msg for msg in self.logs))
 
     def test_release_step_gate_kills_value_and_identity_mutants(self) -> None:
         self.cfg.release_auto = True
@@ -333,43 +311,6 @@ class HostGatedLoopsTest(unittest.TestCase):
             self.assertEqual(dispatch.main([]), 0)
         self.assertEqual(release_run.call_count, 2)
         self.assertFalse(any("release: skipped" in msg for msg in self.logs))
-
-    def test_manage_pass_gate_kills_value_and_identity_mutants(self) -> None:
-        below, above = self._runtime_name("tank"), self._runtime_name("ultron")
-        self.assertLess(below, above)
-        self.cfg.host_name = below
-        self.cfg.triage_host = above
-        with (
-            mock.patch.object(manage, "viability_pass") as viability,
-            mock.patch.object(manage, "frontier_pass") as frontier,
-            mock.patch.object(manage, "escalation_pass") as escalation,
-            mock.patch.object(manage.handoff, "handoff_pass") as handoff_pass,
-        ):
-            manage.manage_pass(False)
-        viability.assert_not_called()
-        frontier.assert_called_once_with(False)
-        escalation.assert_called_once_with(False)
-        handoff_pass.assert_called_once_with(False)
-        self.assertEqual(self.logs, ["manage: viability skipped, triage host is ultron"])
-
-        host, triage = self._runtime_name("tank"), self._runtime_name("tank")
-        self.assertEqual(host, triage)
-        self.assertIsNot(host, triage)
-        self.cfg.host_name = host
-        self.cfg.triage_host = triage
-        self.logs.clear()
-        with (
-            mock.patch.object(manage, "viability_pass") as viability,
-            mock.patch.object(manage, "frontier_pass") as frontier,
-            mock.patch.object(manage, "escalation_pass") as escalation,
-            mock.patch.object(manage.handoff, "handoff_pass") as handoff_pass,
-        ):
-            manage.manage_pass(False)
-        viability.assert_called_once_with(False)
-        frontier.assert_called_once_with(False)
-        escalation.assert_called_once_with(False)
-        handoff_pass.assert_called_once_with(False)
-        self.assertFalse(any("viability skipped" in msg for msg in self.logs))
 
     def test_learn_pass_gate_kills_value_and_identity_mutants(self) -> None:
         below, above = self._runtime_name("tank"), self._runtime_name("ultron")
