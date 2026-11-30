@@ -681,12 +681,7 @@ def dead_claim_escalation(n: int, claim: dict) -> tuple[dict | None, bool]:
     if claim["host"] != cfg.host_name:
         return None, False
     rows = [row for row in lifecycle.read_events(EVENTS) if row.get("ticket") == n]
-    attempt = {}
-    for row in reversed(rows):
-        match row:
-            case {"event": "claimed", "claim_nonce": nonce} if nonce == claim["nonce"]:
-                attempt = row
-                break
+    binding = next((row for row in reversed(rows) if row.get("claim_nonce") == claim["nonce"]), {})
     recovered_nonce = None
     superseded = False
     for row in reversed(rows):
@@ -697,8 +692,8 @@ def dead_claim_escalation(n: int, claim: dict) -> tuple[dict | None, bool]:
                 recovered_nonce = nonce
             case {"event": "escalate"}:
                 if row.get("claim_nonce") == claim["nonce"] or recovered_nonce == claim["nonce"] or (
-                    row.get("claim_nonce") is None and attempt.get("execution_id")
-                    and row.get("execution_id") == attempt["execution_id"]
+                    row.get("claim_nonce") is None and binding.get("execution_id")
+                    and row.get("execution_id") == binding["execution_id"]
                 ):
                     return row, superseded
                 recovered_nonce = None
@@ -2600,8 +2595,8 @@ def escalate(
     _ESCALATED.add(n)
     claims = host_claims(n) if cfg.host_name else []
     elected = elected_host_claim(claims)
-    if elected and elected["host"] == cfg.host_name and local is None:
-        # Bind recovered claims only after the durable escalation, before any cleanup or POST.
+    if elected and local is None:
+        # Journal election evidence; dead_claim_escalation enforces owning-host recovery.
         record("escalate-claim", ticket=n, claim_nonce=elected["nonce"])
     unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
     body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
