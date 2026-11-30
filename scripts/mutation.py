@@ -810,6 +810,8 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
             {"file": str(m.module_path), "line": m.start_pos[0], "operator": m.operator_name}
             for m in sorted(cut, key=lambda m: (str(m.module_path), m.start_pos, m.operator_name))
         ]
+        for mutant in outcome["cut_short_mutants"]:
+            print(f"{mutant['file']}:{mutant['line']}: {mutant['operator']} (cut short)")
     # cosmic-ray swallows its own failures (a mutation it could not write, a test command it
     # could not launch) into INCOMPETENT results. NO_TEST also leaves the sampled
     # mutation untested; neither is evidence of a killed or surviving mutant.
