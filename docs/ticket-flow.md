@@ -232,6 +232,12 @@ model and run a new worker attempt.
 
 | Code | Reason | Edge |
 |------|--------|------|
+| `dispatch.verify_ticket` | ``verify requested {}; live PR or worktree head differs`` | Pinned verify head drift → escalate without a worker |
+| `dispatch.verify_ticket` | ``verify dispatcher gate failed; no worker repair permitted`` | Verify gate failure → owner, without repair |
+| `dispatch.verify_ticket` | ``verify checks or reviews did not approve; no worker rework permitted`` | Verify PR checks or fresh reviews fail → owner, without bounce |
+| `dispatch.verify_ticket` | ``verify exact-head CI is not green`` | Verify CI pending or failed → owner |
+| `dispatch.verify_ticket` | ``verify approval evidence changed`` | Verify approval evidence drift → owner |
+| `dispatch.refresh_pr_branch` | ``verify-only generation cannot refresh the requested head`` | Verify generation cannot rebase or refresh its pinned head |
 | `dispatch.escalate` | ``worker killed by {} (budget_exceeded) before gate; last gate passed; worktree kept at {}`` | Budget-killed worker after the current generation's last passing gate → escalate (`budget`, not `gate_failed`) |
 | `dispatch.process_ticket` | ``worker edited protected paths`` | worker round → escalate |
 | `dispatch.process_ticket` | ``worker removed or changed existing tests`` | worker round → escalate (add-only or protected-tests check; the escalation detail names the check and clearing label) |
