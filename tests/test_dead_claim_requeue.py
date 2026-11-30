@@ -267,3 +267,14 @@ class DeadClaimRequeueTest(TestCase):
         self.assertEqual(module.frontier()[0].get("held"), "open PR")
         self.assertFalse(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
                              for row in self.github.comments))
+
+    def test_foreign_claim_holds_even_with_nonce_bound_local_recovery_evidence(self):
+        module, nonce = self.prepare()
+        module.record("generation", ticket=7, generation=1, intent="resume",
+                      cause="owner_requeue", source="requeue_agent")
+        for host in ("aardvark", "zulu"):
+            with self.subTest(host=host):
+                module.cfg.host_name = host
+                self.assertEqual(module.frontier()[0].get("held"), "open PR")
+                self.assertFalse(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
+                                     for row in self.github.comments))
