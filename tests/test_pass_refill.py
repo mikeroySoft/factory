@@ -468,6 +468,109 @@ class PassRefillTest(unittest.TestCase):
         self.assertEqual(polls, 2)
         self.finish(4)
 
+    def test_empty_refill_does_not_repeat_experiment_or_binding_explanations(self):
+        self.hold(9)
+        dispatch.record("claimed", ticket=9, priority=None, experiment=True)
+        rows = self.rows(1, 2, 3)
+        rows[1]["labels"].append({"name": "experiment"})
+        rows[2]["body"] = "Initiative: #50\n\nno baseline"
+        polls = 0
+        real_wait = dispatch.wait
+
+        def poll(pending, **kwargs):
+            nonlocal polls
+            polls += 1
+            self.admitted(1)
+            events = [row for row in lifecycle.read_events(dispatch.EVENTS)
+                      if row.get("event") == "scheduling" and "capacity" in row]
+            self.assertEqual(len(events), 1, "empty refill repeated the scheduling journal")
+            self.assertEqual([row["decision"] for row in events[0]["explained"]],
+                             ["selected", "deferred", "held"])
+            lines = [call.args[0] for call in dispatch.log.call_args_list
+                     if call.args[0].startswith("#")]
+            self.assertEqual(len(lines), 3, "empty refill repeated frontier explanations")
+            self.assertFalse(self.started[2].is_set())
+            self.assertFalse(self.started[3].is_set())
+            if polls < 3:
+                return set(), pending
+            self.release[1].set()
+            return real_wait(pending, timeout=WAIT)
+
+        self.enterContext(patch.object(dispatch, "wait", side_effect=poll))
+        self.start_pass(rows, limit=3)
+        self.runner.join(WAIT)
+        self.finish(3)
+        self.assertEqual(polls, 3)
+
+    def test_initial_no_selection_still_explains_experiment_and_invalid_binding(self):
+        self.hold(9)
+        dispatch.record("claimed", ticket=9, priority=None, experiment=True)
+        rows = self.rows(1, 2)
+        rows[0]["labels"].append({"name": "experiment"})
+        rows[1]["body"] = "Initiative: #50\n\nno baseline"
+        with patch.object(dispatch, "frontier", return_value=rows), \
+                patch.object(dispatch, "process_ticket") as work:
+            dispatch.ticket_pass(1, False)
+        work.assert_not_called()
+        events = [row for row in lifecycle.read_events(dispatch.EVENTS)
+                  if row.get("event") == "scheduling" and "capacity" in row]
+        self.assertEqual(len(events), 1)
+        self.assertEqual([row["decision"] for row in events[0]["explained"]], ["deferred", "held"])
+        lines = [call.args[0] for call in dispatch.log.call_args_list if call.args[0].startswith("#")]
+        self.assertEqual(len(lines), 2)
+
+    def test_external_locks_overfill_capacity_before_first_pick_without_journaling(self):
+        def frontier():
+            for n in (7, 8, 9):
+                self.hold(n)
+            return self.rows(1, 2)
+
+        with patch.object(dispatch, "MAX_ACTIVE", 2), \
+                patch.object(dispatch, "frontier", side_effect=frontier), \
+                patch.object(dispatch, "process_ticket") as work:
+            dispatch.ticket_pass(1, False)
+        work.assert_not_called()
+        self.assertEqual(set(dispatch.active_tickets()), {7, 8, 9})
+        self.assertFalse(any(row.get("event") == "scheduling" and "capacity" in row
+                             for row in lifecycle.read_events(dispatch.EVENTS)))
+
+    def test_refreshed_deadline_admits_new_frontier_at_boundary_not_before(self):
+        clock = [0.0]
+        reads = []
+        polls = 0
+        real_wait = dispatch.wait
+        self.enterContext(patch.object(dispatch, "WATCH_POLL", 5.0))
+        self.enterContext(patch.object(dispatch.time, "monotonic", side_effect=lambda: clock[0]))
+
+        def frontier():
+            reads.append(clock[0])
+            rows = self.rows(1, 2)
+            if clock[0] < 600:
+                rows[1]["held"] = "blocked by #99"
+            return rows
+
+        def poll(pending, **kwargs):
+            nonlocal polls
+            polls += 1
+            expected = {1: [0.0], 2: [0.0], 3: [0.0, 300.0],
+                        4: [0.0, 300.0], 5: [0.0, 300.0, 600.0]}
+            self.assertEqual(reads, expected[polls], "frontier refresh missed its deadline")
+            if polls < 5:
+                self.assertFalse(self.started[2].is_set())
+                clock[0] = (299.999, 300.0, 599.999, 600.0)[polls - 1]
+                return set(), pending
+            self.admitted(2)
+            self.assertFalse(self.finished[1].is_set())
+            for release in self.release.values():
+                release.set()
+            return real_wait(pending, timeout=WAIT)
+
+        self.enterContext(patch.object(dispatch, "wait", side_effect=poll))
+        self.start_pass(frontier)
+        self.runner.join(WAIT)
+        self.finish(2)
+        self.assertEqual(polls, 5)
+
 
 if __name__ == "__main__":
     unittest.main()
