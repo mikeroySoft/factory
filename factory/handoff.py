@@ -102,7 +102,9 @@ def observe(cfg, n: int, escalation: dict, *, missing_pr: bool = False) -> dict 
         paths = [f["path"] for f in (pr or {}).get("files") or [] if isinstance(f, dict) and f.get("path")][:plan.PATHS]
         absent = pr is None
     except CalledProcessError as exc:
-        absent = "no pull requests found for branch" in (exc.stderr or "")
+        absent = "no pull requests found for branch" in (exc.stderr or "").lower()
+        if not absent:
+            raise
         pr = None
     except (ValueError, AttributeError):
         pr = None
@@ -175,8 +177,16 @@ def compose(n: int, request: str, token: str, escalation: dict, why: str, observ
 def handoff_pass(dry_run: bool = False) -> None:
     """Publish or reconcile the routed request for every terminal `ready-for-human` escalation."""
     cfg = dispatch.cfg
-    issues = dispatch.gh_json(["issue", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_HUMAN,
-                               "--json", "number,title,labels", "--limit", "1000"])
+    try:
+        issues = dispatch.gh_json(["issue", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_HUMAN,
+                                  "--json", "number,title,labels", "--limit", "1000"])
+    except (CalledProcessError, OSError, ValueError) as exc:
+        if not dry_run:
+            with lifecycle.scope(dispatch.EVENTS, "manage") as execution:
+                execution.outcome, execution.reason = "mechanism_failure", "github_command_failed"
+                execution.error = dispatch.stderr_tail(getattr(exc, "stderr", None) or str(exc))
+        dispatch.log(f"handoff list failed: {exc}; deferring to the next pass")
+        return
     for issue in issues:
         n = issue["number"]
         lock_path = cfg.factory / "locks" / f"{n}.lock"
@@ -221,7 +231,10 @@ def handoff_pass(dry_run: bool = False) -> None:
                     # Uncertain publication: only GitHub can say whether the comment exists.
                     try:
                         items = timeline(n)
-                    except (CalledProcessError, ValueError):
+                    except (CalledProcessError, OSError, ValueError) as exc:
+                        if not dry_run:
+                            execution.outcome, execution.reason = "mechanism_failure", "github_command_failed"
+                            execution.error = dispatch.stderr_tail(getattr(exc, "stderr", None) or str(exc))
                         dispatch.log(f"#{n}: handoff publication uncertain and GitHub could not be read; nothing posted")
                         continue
                     for intent in pending:
@@ -275,6 +288,7 @@ def handoff_pass(dry_run: bool = False) -> None:
             except (CalledProcessError, OSError, ValueError) as exc:
                 if not dry_run:
                     execution.outcome, execution.reason = "mechanism_failure", "github_command_failed"
+                    execution.error = dispatch.stderr_tail(getattr(exc, "stderr", None) or str(exc))
                 dispatch.log(f"#{n}: handoff failed: {exc}; leaving for human")
             finally:
                 if not dry_run:

@@ -814,7 +814,7 @@ def observe_pr(pr: dict, n: int, events: list[dict]) -> dict:
     repo = dispatch.gh_json(["api", f"repos/{cfg.repo}", "--jq", "{id: .node_id}"])
     issue = dispatch.gh_json(["issue", "view", str(n), "--repo", cfg.repo, "--json", "id,number,url"])
     return feedback.collect(
-        dashboard.github,
+        lambda **kwargs: dispatch.retry_github_read(lambda: dashboard.github(**kwargs), errors=(RuntimeError,)),
         repository={"id": repo.get("id"), "slug": cfg.repo, "host": urlparse(pr["url"]).hostname or "github.com"},
         pr={"id": pr.get("id"), "number": pr["number"], "url": pr["url"], "state": pr.get("state"), "draft": pr.get("isDraft")},
         issue={"id": issue.get("id"), "number": n, "url": issue["url"]}, events=events,
@@ -935,6 +935,7 @@ def released_at(n: int) -> str:
                 if i.get("event") == "labeled" and i.get("label", {}).get("name") == LABEL_AGENT), default="")
 
 
+@dispatch.retry_github_reads()
 def frontier_pass(dry_run: bool = False) -> None:
     """Shepherd factory-owned `agent/<n>` PRs: CI pending waits; red CI, late feedback and
     staleness escalate once through the ordinary ticket packet; with `manager.review = "all"`
@@ -944,7 +945,17 @@ def frontier_pass(dry_run: bool = False) -> None:
     from datetime import datetime
 
     cfg = dispatch.cfg
-    prs = dispatch.gh_json(["pr", "list", "--repo", cfg.repo, "--state", "open", "--limit", "1000", "--json", PR_FIELDS])
+    try:
+        prs = dispatch.gh_json(["pr", "list", "--repo", cfg.repo, "--state", "open", "--limit", "1000", "--json", PR_FIELDS])
+    except CalledProcessError as exc:
+        if not dispatch._TRANSIENT_GITHUB.search(exc.stderr or ""):
+            raise
+        if not dry_run:
+            with lifecycle.scope(dispatch.EVENTS, "manage") as execution:
+                execution.outcome, execution.reason = "mechanism_failure", "pr_frontier_failed"
+                execution.error = dispatch.stderr_tail(exc.stderr)
+        dispatch.log(f"PR frontier list failed after retries: {exc}; deferring to the next pass")
+        return
     for pr in prs:
         match = re.fullmatch(r"agent/(\d+)", pr["headRefName"])
         if not match or pr["baseRefName"] != cfg.main or pr["isCrossRepository"] or pr["isDraft"]:
@@ -955,11 +966,6 @@ def frontier_pass(dry_run: bool = False) -> None:
         lock_path = cfg.factory / "locks" / f"{n}.lock"
         if dispatch.lock_held(lock_path):
             continue
-        if cfg.host_name is not None:
-            elected = dispatch.elected_host_claim(dispatch.host_claims(n))
-            if elected is not None and elected["host"] != cfg.host_name:
-                dispatch.log(f"PR #{number}: skipped, elected claim belongs to host {elected['host']}")
-                continue
         with (
             (nullcontext() if dry_run else lifecycle.scope(
                 dispatch.EVENTS, "manage", ticket=n, lazy=True
@@ -975,6 +981,11 @@ def frontier_pass(dry_run: bool = False) -> None:
                     continue
                 execution.resource("acquired", lock_path, scope="repository")
             try:
+                if cfg.host_name is not None:
+                    elected = dispatch.elected_host_claim(dispatch.host_claims(n))
+                    if elected is not None and elected["host"] != cfg.host_name:
+                        dispatch.log(f"PR #{number}: skipped, elected claim belongs to host {elected['host']}")
+                        continue
                 issue = dispatch.gh_json(["issue", "view", str(n), "--repo", cfg.repo, "--json", "number,title,body,labels,state"])
                 labels = {label["name"] for label in issue.get("labels", [])}
                 if issue.get("state") != "OPEN" or LABEL_HUMAN in labels:
@@ -1112,6 +1123,7 @@ def frontier_pass(dry_run: bool = False) -> None:
             except (CalledProcessError, OSError, ValueError) as exc:
                 if not dry_run:
                     execution.outcome, execution.reason = "mechanism_failure", "pr_frontier_failed"
+                    execution.error = dispatch.stderr_tail(getattr(exc, "stderr", None) or str(exc))
                 dispatch.log(f"PR #{number}: frontier failed: {exc}; leaving for human")
             finally:
                 if not dry_run:
