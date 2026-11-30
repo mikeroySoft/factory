@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Release passes discover odd experimental PRs independently, gate and review their exact heads, restrict changed files to release files, and require dashboard approval while refusing drafts, holds and stale approval. Public bumps select the next even patch above the highest tag reachable from main; every odd highest tag pauses public opening and merging (#971).
 - Host-only `[defaults.dispatch] max_active_cap` and per-repository host overrides bound each host's ticket concurrency without raising the repository's `dispatch.max_active`; doctor reports the effective limit (#796).
 - Dispatcher passes fetch the ready frontier once and re-rank remaining tickets in memory for each capacity slot, retaining the fresh picked-ticket read before claiming. Four slots with 20 ready issues now perform one list and 20 claim/blocker reads each instead of four lists and 80 reads each (#743).
 - Host-only `bot_owners` maps `Factory PM` and other decision-owner roles to a vetted bot account. Unknown bare role names, including login-shaped names, log a warning and retain handoff delivery through a required bot fallback; handoff claim/reassign instructions specify `@login` or `@org/team` for explicit destinations. Inline declarations are opt-in and malformed inline values cannot block existing routing. Role mappings cannot target personal logins. Ticket bodies and labels are unchanged (#961).

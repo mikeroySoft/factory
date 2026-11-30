@@ -653,6 +653,25 @@ with `published` (or `publish_failed` per failed attempt). A quality-bar hold
 journals one `release` row with outcome `held`; later passes suppress another
 row until the bar value changes.
 
+Odd patch releases are experimental. An open same-repository
+`release/v<next odd>` PR is discovered independently of public release creation
+(for example, `.13` → `.15`). Mark it ready for review rather than draft.
+Factory gates its immutable head with the release gate, runs the independent
+PR reviewer, then waits for dashboard approval at that exact head (System →
+External PR review queue → Approve experimental release). Drafts,
+`factory-held`, failed CI, missing approval and approval for an older head cannot
+merge. Its diff may touch only the configured version file, `CHANGELOG.md`,
+`README.md` and `docs/index.html` release pins. Refresh a behind/conflicting
+experimental branch before retrying; the new head needs new gate, review and
+dashboard approval. Merging retains next-pass tagging and publishing.
+
+Public candidates use the next even patch above the highest semver tag reachable
+from `origin/main`, but only when that highest tag is even: `.12` → `.14`,
+and `.16` → `.18`. Every odd highest tag (including `.13` and `.15`) journals
+a skip instead of opening or merging a public PR, including PRs left by older
+engines. This is release policy, not numeric ordering. Experimental discovery
+continues while the public line waits.
+
 Routing distinguishes absent optional information from invalid declarations. A missing
 ticket `Decision owner` section permits fallback; an empty or malformed section stops
 with `invalid`. Host-configured bot roles are resolved before login validation; unknown
