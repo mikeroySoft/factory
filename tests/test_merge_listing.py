@@ -86,3 +86,39 @@ class MergeListingTest(unittest.TestCase):
                             and "1000" in call.args[0]
                             and "truncat" in call.args[0].lower()
                             for call in self.log.call_args_list))
+
+    def test_approved_precheck_skips_have_eligibility_reasons(self):
+        cases = [
+            ({"isDraft": True}, None, "draft"),
+            ({"baseRefName": "release"}, None, "wrong_base"),
+            ({"reviewDecision": "CHANGES_REQUESTED"}, None, "changes_requested"),
+            ({}, {"host": "other"}, "foreign_host"),
+        ]
+        for fields, claim, reason in cases:
+            with self.subTest(reason=reason):
+                self.prs = self.open_prs(64)
+                self.prs[-1].update(fields, labels=[{"name": dispatch.FACTORY_APPROVED}])
+                with mock.patch.object(dispatch.cfg, "host_name", "local"), \
+                        mock.patch.object(dispatch, "host_claims", return_value=[]), \
+                        mock.patch.object(dispatch, "elected_host_claim", return_value=claim):
+                    dispatch.merge_pass_locked(False)
+                exits = [row for row in lifecycle.read_events(self.events)
+                         if row.get("stage") == "merge-eligibility"
+                         and row.get("kind") == "exit" and row.get("ticket") == 1]
+                self.assertEqual(exits[-1]["outcome"], "not_eligible")
+                self.assertEqual(exits[-1]["reason"], reason)
+                self.checks.assert_not_called()
+
+    def test_approved_precheck_skips_dry_run_do_not_journal(self):
+        for fields in ({"isDraft": True}, {"baseRefName": "release"},
+                       {"reviewDecision": "CHANGES_REQUESTED"}, {}):
+            with self.subTest(fields=fields):
+                self.prs = self.open_prs(64)
+                self.prs[-1].update(fields, labels=[{"name": dispatch.FACTORY_APPROVED}])
+                with mock.patch.object(dispatch.cfg, "host_name", "local"), \
+                        mock.patch.object(dispatch, "host_claims", return_value=[]), \
+                        mock.patch.object(dispatch, "elected_host_claim",
+                                          return_value={"host": "other"}):
+                    dispatch.merge_pass_locked(True)
+                self.assertFalse(self.events.exists())
+                self.checks.assert_not_called()
