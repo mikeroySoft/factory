@@ -195,7 +195,7 @@ class DispatcherPassTest(unittest.TestCase):
         decided = schedule.plan(rows, 1, repo=REPO, streak=0, experiments=0)
         self.assertEqual([row["number"] for row in decided["selected"]], [3])
 
-    def test_pass_reranks_after_bind_change_mid_pass(self):
+    def test_pass_defers_bind_changes_and_new_tickets_until_next_snapshot(self):
         def bound(plan: str) -> str:
             parent = issue(50, initiative_body(plan), labels=("initiative",), title="Roadmap")
             return binding.render(binding.from_issue(config.Config(Path("/nonexistent"), REPO), 50, parent))
@@ -205,16 +205,23 @@ class DispatcherPassTest(unittest.TestCase):
         # The Plan baseline changed while #21 was worked: #22 is re-bound, #23 is new and NOW, #21 is claimed.
         fresh = [ticket(22, "2026-01-02T00:00:00Z", body=after), ticket(23, "2026-01-03T00:00:00Z", body=after)]
         with patch.object(dispatch, "MAX_ACTIVE", 2), patch.object(dispatch, "process_ticket") as process, \
-                patch.object(dispatch, "frontier", side_effect=lambda: fresh if process.called else stale):
+                patch.object(dispatch, "frontier", side_effect=lambda: fresh if process.called else stale) as frontier:
             dispatch.ticket_pass(1, False)
-        self.assertEqual([call.args[0]["number"] for call in process.call_args_list], [21, 23])
+        frontier.assert_called_once_with()
+        self.assertEqual([call.args[0]["number"] for call in process.call_args_list], [21, 22])
         admissions = [e for e in lifecycle.read_events(self.events)
                       if e.get("event") == "decision" and e.get("stage") == "admission"]
         baselines = {e["ticket"]: next(i["summary"] for i in e["inputs"] if i["kind"] == "plan_baseline")
                      for e in admissions}
         shas = binding.baseline(before, REPO)["sha256"], binding.baseline(after, REPO)["sha256"]
         self.assertNotEqual(*shas)
-        self.assertEqual(baselines, {21: shas[0], 23: shas[1]})
+        self.assertEqual(baselines, {21: shas[0], 22: shas[0]})
+        with patch.object(dispatch, "MAX_ACTIVE", 2), patch.object(dispatch, "process_ticket") as process, \
+                patch.object(dispatch, "frontier", return_value=fresh) as frontier:
+            dispatch.ticket_pass(1, False)
+        frontier.assert_called_once_with()
+        self.assertEqual([call.args[0]["number"] for call in process.call_args_list], [23, 22])
+        self.assertEqual([call.args[0]["body"] for call in process.call_args_list], [after, after])
 
     def test_pass_runs_selected_tickets_concurrently_up_to_max_active(self):
         # #579: a pass works its picks at once, up to max_active counting tickets already in flight.
