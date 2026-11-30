@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, learn, manage
-from tests.test_learn import PromoteRegressionTest as _PromotionFixture
+from tests import test_learn
 
 
 class TriageHostSplitTest(unittest.TestCase):
@@ -16,8 +16,8 @@ class TriageHostSplitTest(unittest.TestCase):
             cfg = config.Config(Path(directory), "acme/widgets", manager=["true"],
                                 host_name="ultron", triage_host="tank")
             with (
-                mock.patch.object(dispatch, "cfg", cfg),
-                mock.patch.object(dispatch, "REPO", cfg.repo),
+                mock.patch.object(dispatch, "cfg", cfg, create=True),
+                mock.patch.object(dispatch, "REPO", cfg.repo, create=True),
                 mock.patch.object(dispatch, "gh_json", return_value=[]) as github,
                 mock.patch.object(dispatch, "log") as log,
                 mock.patch.object(manage, "viability_pass") as viability,
@@ -33,13 +33,13 @@ class TriageHostSplitTest(unittest.TestCase):
 
 
 class LessonsWriterTest(unittest.TestCase):
-    BRANCH = _PromotionFixture.BRANCH
-    HEAD = _PromotionFixture.HEAD
-    setUp = _PromotionFixture.setUp
-    journal = _PromotionFixture.journal
-    review = _PromotionFixture.review
-    gate = _PromotionFixture.gate
-    rows = _PromotionFixture.rows
+    BRANCH = test_learn.PromoteRegressionTest.BRANCH
+    HEAD = test_learn.PromoteRegressionTest.HEAD
+    setUp = test_learn.PromoteRegressionTest.setUp
+    journal = test_learn.PromoteRegressionTest.journal
+    review = test_learn.PromoteRegressionTest.review
+    gate = test_learn.PromoteRegressionTest.gate
+    rows = test_learn.PromoteRegressionTest.rows
 
     def test_foreign_or_unnamed_host_cannot_promote_even_with_review_and_claim(self) -> None:
         self.cfg.triage_host = "tank"

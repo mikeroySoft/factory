@@ -1070,10 +1070,20 @@ def gate_head(wt: Path, branch: str, protected_override: bool) -> str:
     return head
 
 
+def _writer_allowed(cfg: config.Config, stage: str) -> bool:
+    """A configured lessons writer is independent of ticket claims and their expiry."""
+    if cfg.triage_host is not None and cfg.host_name != cfg.triage_host:
+        dispatch.log(f"{stage}: skipped, triage host is {cfg.triage_host}")
+        return False
+    return True
+
+
 def refresh(cfg: config.Config, n: int, branch: str, head: str) -> None:
     """Merge main into a behind chore PR, gate and push the new head, then review it.
 
     Refuse a changed remote head; normal pushes also reject non-fast-forward races."""
+    if not _writer_allowed(cfg, "promote"):
+        return
     wt = cfg.factory / f"wt-{branch.removeprefix('agent/')}"
     dispatch.run(["git", "fetch", "origin", cfg.main, branch], cwd=cfg.root)
     dispatch.run(["git", "worktree", "add", "--force", "-B", branch, str(wt), head], cwd=cfg.root)
@@ -1247,6 +1257,8 @@ def run(
 
     Returns the recorded event's fields, or None when nothing was recorded (no finished tickets,
     or a dry run). Raises on a model, `git` or `gh` failure."""
+    if not _writer_allowed(cfg, "learn"):
+        return None
     triage.configure(cfg)
     stats.configure(cfg)
     tickets, evidence_md = evidence(last)
@@ -1429,8 +1441,7 @@ def learn_pass(dry_run: bool = False) -> None:
     Learn needs a manager (without one, learn only writes an uncommitted file) and no open lessons,
     curate or revert PR (lessons rewrite the whole file). A failure is journaled, never raised."""
     cfg = dispatch.cfg
-    if cfg.host_name is not None and cfg.triage_host is not None and cfg.host_name != cfg.triage_host:
-        dispatch.log(f"learn: skipped, triage host is {cfg.triage_host}")
+    if not _writer_allowed(cfg, "learn"):
         return
     try:
         if not dry_run:
@@ -1593,6 +1604,8 @@ def _reconcile_human_merges(
 def promote_pass(prs: list[dict], dry_run: bool = False) -> None:
     """Merge eligible lessons PRs and reconcile externally merged promotions."""
     cfg = dispatch.cfg
+    if not _writer_allowed(cfg, "promote"):
+        return
     events = lifecycle.read_events(dispatch.EVENTS)
     _reconcile_human_merges(cfg, {pr["number"] for pr in prs}, events, dry_run)
     for pr in sorted(prs, key=lambda p: p["number"]):
@@ -1643,6 +1656,8 @@ def _restored_score(cfg: config.Config, pr: dict, events: list[dict]) -> dict | 
 
 
 def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> None:
+    if not _writer_allowed(cfg, "promote"):
+        return
     n, branch, head = pr["number"], pr["headRefName"], pr["headRefOid"]
     if any(
         row.get("event") == "merged" and row.get("pr") == n and row.get("head") == head
@@ -1805,6 +1820,8 @@ def decide_promotions(cfg: config.Config, dry_run: bool = False) -> list[str]:
     merge commit when efficiency or the first-pass rate fell beyond the baseline window's noise.
     Returns the revert branches opened; a failing promotion is logged and retried next pass while later
     promotions are still decided."""
+    if not _writer_allowed(cfg, "learn"):
+        return []
     rows = lifecycle.read_events(dispatch.EVENTS)
     decided = {r.get("pr") for r in rows if r.get("event") in ("promotion-keep", "promotion-revert")}
     reverts = []
