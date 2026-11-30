@@ -6003,8 +6003,9 @@ def fairness_session() -> dict:
 def ticket_pass(budget_min: int, dry_run: bool) -> None:
     """Work frontier tickets concurrently, refilling free slots while siblings run.
 
-    Initial picks share one frontier snapshot; refill rounds refresh it. Each admission
-    records its ranking baseline and still re-reads the picked issue before claiming.
+    Initial picks share one frontier snapshot; refill refreshes it on completion, lock
+    release or a coarse deadline. Each admission records its ranking baseline and
+    still re-reads the picked issue before claiming.
     The fairness streak comes from this timer/engine session's journal; the experiment
     slot counts active claims. Neither capacity nor ticket admission is bypassed.
     Picks are ranked and claimed one at a time, in order; each pipeline runs in its own thread.
@@ -6032,6 +6033,8 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
         frontier_rows = frontier()
+    previous_active = set(active)
+    refresh_after = time.monotonic() + 60 * WATCH_POLL  # five minutes at the normal worker poll
     picked = set()  # a skipped or dry-run pick can still be in the frontier
     pipelines = []
     pending = set()
@@ -6043,17 +6046,20 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             issue["_factory_admitted"].set()  # a skipped, refused or crashed pick releases the next one too
 
     def admit(refresh: bool = False):
-        nonlocal frontier_rows, streak, experiments
+        nonlocal frontier_rows, streak, experiments, previous_active, refresh_after
         with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
             active = active_tickets()
+            released = previous_active.difference(active)
+            previous_active = set(active)
             # External locks and unfinished local pipelines each reserve one slot.
             running = {n for n, future in pipelines if not future.done()}
             occupied = set(active) | running
             remaining = MAX_ACTIVE - len(occupied)
             if remaining <= 0:
                 return
-            if refresh:
+            if refresh or released or time.monotonic() >= refresh_after:
                 frontier_rows = frontier()
+                refresh_after = time.monotonic() + 60 * WATCH_POLL
                 experiments = schedule.active_experiments(lifecycle.read_events(EVENTS), occupied)
             rows = [issue for issue in frontier_rows if issue["number"] not in picked
                     and issue["number"] not in active]
@@ -6095,10 +6101,11 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             if not admit():
                 break
         while pending and not dry_run:
-            _, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
+            completed, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
             if pending:
-                while admit(refresh=True):
-                    pass
+                refresh = bool(completed)
+                while admit(refresh=refresh):
+                    refresh = False
         pool.shutdown()  # wait for every pipeline here, where a Ctrl-C is handled below
     except BaseException as error:
         # Ctrl-C reaches only this thread: stop the claimed pipelines too (each within WATCH_POLL).

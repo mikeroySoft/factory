@@ -1104,8 +1104,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    records its `fairness_session`. Triage briefs, manager recommendations and
    experiment results never set priority. Initial picks share one frontier
    snapshot, re-ranked in memory before each pick. While any pipeline remains
-   running, freed capacity is refilled from a fresh frontier, including tickets
-   that became eligible mid-pass. A ticket is picked at most once per pass;
+   running, freed capacity is refilled from cached rows. The frontier refreshes
+   on pipeline completion, ticket-lock release, or every five minutes with spare
+   capacity, including tickets that became eligible mid-pass. Multiple picks
+   share each refreshed snapshot. A ticket is picked at most once per pass;
    every picked issue is still read fresh before claiming. Each pick with spare
    capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
    each with its reason) and journals them as a `scheduling` row whose
