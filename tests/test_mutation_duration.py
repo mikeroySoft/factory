@@ -16,8 +16,8 @@ Contract under test (absent duration = legacy, unchanged):
   computation), becomes anchor + (SECONDS - 60) exactly: no clamp, no minimum work window,
   `[gate].timeout` not consulted. 60.25 gives 0.25s, 60.5 gives 0.5s, 61 gives 1s, 1800
   gives 1740s. The 60s cleanup reserve, preparation accounting (enumeration and clones count
-  against the window), sampling/order/cap/seed, the per-mutant timeout rule and timeout
-  scoring are unchanged;
+  against the window), sampling/order/cap/seed and timeout scoring are unchanged;
+  the hot set now requires full baseline-scaled timeout waves before any mutant starts;
 - SECONDS must be finite and strictly greater than the existing 60s reserve: 0, negatives,
   59.99, 60, 60.0, NaN, infinities and non-numbers are refused before any process starts,
   with a nonzero exit (argparse's 2 or a returned error code) and never a complete or skip
@@ -88,7 +88,8 @@ class RunnerDurationTest(unittest.TestCase):
 
     def run_runner(self, argv: list[str], *, result=KILLED, sampled=([SPEC], 1),
                    scope_cost: float = 0.0, sample_cost: float = 0.0, clone_cost: float = 0.0,
-                   baseline_cost: float = 0.0, mutant_cost: float = 0.0, workers: int = 1):
+                   baseline_cost: float = 0.0, mutant_cost: float = 0.0, workers: int = 1,
+                   post_baseline_cost: float = 0.0):
         """`(code, stdout, stderr, seen, record)`; code is `("exit", n)` on SystemExit."""
         self.proof.unlink(missing_ok=True)
         os.environ[mutation.PROOF_ENV] = str(self.proof)
@@ -104,6 +105,8 @@ class RunnerDurationTest(unittest.TestCase):
                 merge_bases.append(cmd)
                 if len(merge_bases) == 1:
                     clock.advance(scope_cost)
+                else:
+                    clock.advance(post_baseline_cost)
                 return REAL_RUN(cmd, **kwargs)
             if cmd[:2] == ["git", "clone"]:  # preparation
                 seen["clone"].append(kwargs.get("timeout"))
@@ -171,11 +174,12 @@ class RunnerDurationTest(unittest.TestCase):
         self.build()
         code, _, _, seen, record = self.run_runner(
             ["--blocking", "--duration", "10800"], baseline_cost=2200,
-            sampled=([SPEC, SPEC2, SPEC], 3), workers=2, sample_cost=5, clone_cost=7)
+            sampled=([SPEC, SPEC2, SPEC], 3), workers=2, sample_cost=5, clone_cost=7,
+            post_baseline_cost=3)
         self.assertEqual((code, record["status"], record["reason"]),
                          (1, "incomplete", "window-too-small"))
         self.assertEqual(seen["mutant"], [])
-        self.assertEqual(record["required_duration"], 15479.0)
+        self.assertEqual(record["required_duration"], 15482.0)
         self.assertEqual((record["counts"]["planned"], record["counts"]["not_started"],
                           record["counts"]["ran"]), (3, 3, 0))
 
@@ -237,9 +241,9 @@ class RunnerDurationTest(unittest.TestCase):
     def test_control_absent_duration_keeps_the_legacy_one_second_clamp(self) -> None:
         self.build(TOML_30)  # max(1, 30 - 60) == 1: legacy only, never applied to explicit totals
         code, _, _, seen, record = self.run_runner(["--blocking"])
-        self.assertEqual(code, 0)
-        self.assert_budgets(seen, [1.0], [1.0], [0.25])
-        self.assertEqual(record["status"], "complete")
+        self.assertEqual(code, 1)
+        self.assert_budgets(seen, [1.0], [1.0], [])
+        self.assertEqual(record["reason"], "window-too-small")
 
     def test_control_startup_is_not_counted_and_enumeration_is(self) -> None:
         self.build()
@@ -266,18 +270,16 @@ class RunnerDurationTest(unittest.TestCase):
         for total, window in ((60.25, 0.25), (60.5, 0.5)):
             with self.subTest(total=total):
                 code, _, _, seen, record = self.explicit(["--blocking", "--duration", str(total)])
-                self.assertEqual(code, 0)
-                # Per-mutant timeout: the unchanged min(max(60, 3 * baseline), remaining / 4).
-                self.assert_budgets(seen, [window], [window], [window / 4])
-                self.assertEqual((record["mode"], record["status"], record["exit"]),
-                                 ("blocking", "complete", 0))
+                self.assert_budgets(seen, [window], [window], [])
+                self.assertEqual((code, record["status"], record["reason"]),
+                                 (1, "incomplete", "window-too-small"))
 
     def test_explicit_61_is_an_ordinary_one_second_window_not_a_minimum(self) -> None:
         self.build()
         code, _, _, seen, record = self.explicit(["--blocking", "--duration", "61"])
-        self.assertEqual(code, 0)
-        self.assert_budgets(seen, [1.0], [1.0], [0.25])
-        self.assertEqual((record["mode"], record["status"]), ("blocking", "complete"))
+        self.assertEqual(code, 1)
+        self.assert_budgets(seen, [1.0], [1.0], [])
+        self.assertEqual((record["status"], record["reason"]), ("incomplete", "window-too-small"))
 
     def test_startup_before_the_existing_anchor_is_unchanged(self) -> None:
         # The deadline stays anchored where it is today (after scope computation).
@@ -287,7 +289,7 @@ class RunnerDurationTest(unittest.TestCase):
         _, _, _, tiny, record = self.explicit(["--blocking", "--duration", "60.5"], scope_cost=5000)
         self.assertEqual(legacy["clone"], [1140.0])
         self.assertEqual(seen["clone"], [1740.0])
-        self.assertEqual((tiny["clone"], record["status"]), ([0.5], "complete"))
+        self.assertEqual((tiny["clone"], record["reason"]), ([0.5], "window-too-small"))
 
     def test_enumeration_exhausting_a_fractional_window_never_starts_a_clone(self) -> None:
         self.build()
@@ -328,8 +330,8 @@ class RunnerDurationTest(unittest.TestCase):
     def test_expiry_during_mutants_under_explicit_duration_is_incomplete(self) -> None:
         self.build()
         code, _, _, seen, record = self.explicit(
-            ["--blocking", "--duration", "100"], sampled=([SPEC, SPEC2], 2), mutant_cost=41)
-        self.assertEqual(seen["mutant"], [10.0])  # min(max(60, baseline), 40 / 4): unchanged rule
+            ["--blocking", "--duration", "240"], sampled=([SPEC, SPEC2], 2), mutant_cost=181)
+        self.assertEqual(seen["mutant"], [60.0])
         self.assertEqual((record["status"], record["reason"], record["exit"]), ("incomplete", "deadline", code))
         self.assertEqual((record["counts"]["ran"], record["counts"]["not_started"]), (1, 1))
 

@@ -325,11 +325,18 @@ class DurationCallerCases(_DurationHarness):
         self.assert_runner_argv(self.children[0], 60.25)
         self.assertEqual(self.children[0].timeouts, [60.25])
         # Exactly total - 60: never clamped up to the legacy 1s, never a new minimum.
-        self.assertEqual((self.seen["clone"], self.seen["baseline"], self.seen["mutant"]),
-                         ([0.25], [0.25], [0.0625]))
-        self.assertEqual(self.summary(result), {
-            "approve": True, "head_accepted": True, "gate_exit": 0, "risk": [("PASS", "PASS")]})
+        self.assertEqual((self.seen["clone"], self.seen["baseline"], self.seen.get("mutant")),
+                         ([0.25], [0.25], None))
+        self.assertEqual(self.summary(result), witness.BLOCKED)
         self.assertEqual(gate.CHECK_TIMEOUT, 1200)
+
+    def test_window_too_small_blocks_before_any_mutant_through_dispatch(self) -> None:
+        self.configure()
+        result = self.invoke_with([clocked_runner(self.seen, baseline_cost=2200)],
+                                  mutation_duration=8000)
+        self.assertEqual(self.seen.get("mutant"), None)
+        self.assertEqual(self.summary(result), witness.BLOCKED)
+        self.assertIn("window-too-small", self.review_reports[0])
 
     def test_explicit_duration_never_reaches_other_pr_checks(self) -> None:
         self.configure_checks([LINT, config.Check("mutation", REPO, when="pr",

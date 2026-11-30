@@ -64,7 +64,7 @@ class MutationEquivalentsTest(unittest.TestCase):
                     mock.patch.object(mutation, "WORKERS", 1), \
                     mock.patch.object(mutation.shutil, "copytree"), \
                     mock.patch.object(mutation.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "")), \
-                    mock.patch.object(mutation, "gate_timeout", return_value=61), timer, \
+                    mock.patch.object(mutation, "gate_timeout", return_value=180), timer, \
                     contextlib.redirect_stdout(report):
                 status = mutation.main([
                     *(["--blocking"] if blocking else []), "--equivalents", "reviewed.json",
@@ -87,8 +87,8 @@ class MutationEquivalentsTest(unittest.TestCase):
 
     def test_untested_entries_are_not_stale(self):
         for changes in ({"changed": False}, {"sampled": False},
-                        {"clock": [0, 0, 0, 0.1, 0.2, 2, 2]},
-                        {"clock": [0, 0, 0, 0.1, 0.2, 0.3, 2, 2], "output": "timeout"}):
+                        {"clock": [0, 0, 0, 0.1, 0.2, 0.2, 121, 121]},
+                        {"clock": [0, 0, 0, 0.1, 0.2, 0.2, 80, 121, 121], "output": "timeout"}):
             with self.subTest(changes=changes):
                 status, report = self.run_gate([self.entry], **changes)
                 self.assertEqual(status, 0, report)
@@ -170,7 +170,7 @@ class MutationEquivalentsTest(unittest.TestCase):
             shutil.copyfile(repository / "scripts/mutation.py", root / "scripts/mutation.py")
             (root / "factory/example.py").touch()
             (root / "AGENTS.md").write_text("`factory/example.py` `tests/test_example.py`\n")
-            (root / ".factory.toml").write_text("[gate]\ntimeout = 120\n")
+            (root / ".factory.toml").write_text("[gate]\ntimeout = 180\n")
 
             def git(*args):
                 subprocess.run(
@@ -279,8 +279,8 @@ class MutationEquivalentsTest(unittest.TestCase):
         entry = {**self.entry, "operator": "ObsoleteReplacer"}
         for changes in ({"changed": False}, {"sampled": False},
                         {"hot": 2},
-                        {"clock": [0, 0, 0, 0.1, 0.2, 2, 2]},
-                        {"clock": [0, 0, 0, 0.1, 0.2, 0.3, 2, 2], "output": "timeout"}):
+                        {"clock": [0, 0, 0, 0.1, 0.2, 0.2, 121, 121]},
+                        {"clock": [0, 0, 0, 0.1, 0.2, 0.2, 80, 121, 121], "output": "timeout"}):
             with self.subTest(changes=changes):
                 status, report = self.run_gate([entry], outcome=TestOutcome.KILLED, **changes)
                 self.assertEqual(status, 0, report)
