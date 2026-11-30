@@ -64,7 +64,7 @@ class PassRefillTest(unittest.TestCase):
         def run():
             try:
                 dispatch.ticket_pass(1, False)
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - surface thread failures in assertions
                 self.errors.append(error)
 
         self.runner = threading.Thread(target=run, daemon=True)
