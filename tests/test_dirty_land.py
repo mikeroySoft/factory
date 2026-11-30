@@ -11,7 +11,6 @@ from unittest import mock
 from factory import config
 from tests import test_land_host as land_fixture
 
-
 git = land_fixture.git
 
 
@@ -106,6 +105,7 @@ class DirtyLandTest(unittest.TestCase):
         self.assert_routed()
 
     def test_new_main_sha_gets_another_conflict_round(self):
+        self.dispatch.cfg.review_rounds = 2
         self.assert_routed()
         (self.origin / "new-main.txt").write_text("main moved again\n")
         git(self.origin, "add", "new-main.txt")
@@ -158,7 +158,24 @@ class DirtyLandTest(unittest.TestCase):
         git(self.origin, "commit", "-qm", "move main cleanly")
         self.state = {"mergeable": "MERGEABLE", "mergeStateStatus": "BEHIND"}
         self.rows = [{"name": "gate", "bucket": "pass", "link": ""}]
-        with mock.patch.object(self.dispatch, "refresh_pr_branch", return_value=False) as refresh:
+        original_run = self.dispatch.run.side_effect
+
+        def green_required(cmd, *args, **kwargs):
+            if cmd[:2] == ["gh", "api"] and "/rules/branches/" in cmd[2]:
+                value = [[{"type": "required_status_checks", "parameters": {
+                    "required_status_checks": [{"context": "gate", "integration_id": 15368}],
+                }}]]
+            elif cmd[:2] == ["gh", "api"] and "/check-runs" in cmd[2]:
+                value = [{"check_runs": [{
+                    "name": "gate", "head_sha": self.github.head(), "app": {"id": 15368},
+                    "status": "completed", "conclusion": "success",
+                }]}]
+            else:
+                return original_run(cmd, *args, **kwargs)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(value), "")
+
+        with mock.patch.object(self.dispatch, "run", side_effect=green_required), \
+                mock.patch.object(self.dispatch, "refresh_pr_branch", return_value=False) as refresh:
             output = self.land()
         refresh.assert_called_once_with(9, 102, False)
         self.assertNotIn("CI pending", output)
@@ -178,3 +195,33 @@ class DirtyLandTest(unittest.TestCase):
         self.assertNotIn("CI pending", output)
         self.assertEqual(self.events("conflict-requeue"), [])
         self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+
+    def test_non_conflict_rebase_failure_does_not_spend_a_conflict_round(self):
+        original_run = self.dispatch.run.side_effect
+
+        def fail_rebase(cmd, *args, **kwargs):
+            if cmd[:2] == ["git", "rebase"] and "--abort" not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "cannot rebase")
+            return original_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(self.dispatch, "run", side_effect=fail_rebase):
+            output = self.land()
+        [row] = self.events("escalate")
+        self.assertIn("failed without unmerged files", row["reason"])
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertNotIn("CI pending", output)
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        self.land()
+        self.assertEqual(len(self.events("escalate")), 1)
+
+    def test_reported_conflict_without_local_conflicts_escalates_and_keeps_pr_head(self):
+        git(self.origin, "merge", "agent/9", "--no-edit", "-s", "ours")
+        original_head = self.github.head()
+        with mock.patch.object(self.dispatch, "run_gate") as gate:
+            self.land()
+        gate.assert_not_called()
+        [row] = self.events("escalate")
+        self.assertIn("found no conflicts", row["reason"])
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(git(self.dispatch.FACTORY / "wt-9", "rev-parse", "HEAD"), original_head)
+        self.assertEqual(self.github.head(), original_head)

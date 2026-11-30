@@ -696,8 +696,8 @@ def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
     return None
 
 
-def delete_host_claim(n: int, claim: dict) -> None:
-    remove_label = not any(row["host"] == claim["host"] and row["id"] != claim["id"]
+def delete_host_claim(n: int, claim: dict, *, keep_host: bool = False) -> None:
+    remove_label = not keep_host and not any(row["host"] == claim["host"] and row["id"] != claim["id"]
                            for row in host_claims(n))
     if remove_label:
         # Keep the comment as durable TTL recovery evidence until label cleanup succeeds.
@@ -838,7 +838,10 @@ def owned_host_claim(n: int, claims: list[dict] | None = None) -> dict | None:
     return None
 
 
-def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool = False) -> None:
+def unclaim(
+    n: int, *label_args: str, check: bool = False, assignee_last: bool = False,
+    keep_host: bool = False,
+) -> None:
     """Apply lifecycle transitions; release host resources only when this host owns them."""
     claims = host_claims(n) if cfg.host_name else []
     owned = owned_host_claim(n, claims)
@@ -859,7 +862,7 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
     if args and run(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
         return
     if owned is not None:
-        delete_host_claim(n, owned)
+        delete_host_claim(n, owned, keep_host=keep_host)
 
 
 def frontier() -> list[dict]:
@@ -4457,7 +4460,23 @@ def refresh_requeue_context(n: int) -> str:
     )
 
 
-def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
+def _pr_carries_upstream(n: int) -> bool:
+    run(["git", "fetch", "origin", cfg.main, f"agent/{n}"], cwd=ROOT)
+    if UPSTREAM is None:
+        return False
+    run(["git", "fetch", UPSTREAM, cfg.main], cwd=ROOT)
+    mb = run(
+        ["git", "merge-base", f"origin/agent/{n}", f"{UPSTREAM}/{cfg.main}"], cwd=ROOT,
+    ).stdout.strip()
+    return run(
+        ["git", "merge-base", "--is-ancestor", mb, f"origin/{cfg.main}"],
+        cwd=ROOT, check=False,
+    ).returncode != 0
+
+
+def refresh_pr_branch(
+    n: int, pr: int, carries_upstream: bool, *, conflict_only: bool = False,
+) -> bool:
     """Refresh, gate, push, and independently review the resulting immutable head."""
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
     if target.get("baseRefName") != cfg.main:
@@ -4529,6 +4548,18 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
     if local_head != remote_head:
         withdraw(f"kept worktree head {local_head} differs from remote head {remote_head}", "refresh_head")
         return False
+    main_head = run(["git", "rev-parse", f"origin/{cfg.main}"], cwd=wt).stdout.strip()
+    if conflict_only:
+        previous = next((
+            row for row in _generation_rows(n)
+            if row.get("event") in {"conflict-requeue", "refresh-conflict"}
+            and row.get("head") == remote_head and row.get("main") == main_head
+        ), None)
+        if previous is not None:
+            if previous["event"] == "conflict-requeue":
+                unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+                        assignee_last=True, keep_host=True)
+            return False
     verb, cmd = (
         ("merge", ["git", "merge", f"origin/{cfg.main}", "--no-edit", *(["--signoff"] if cfg.signoff else [])])
         if carries_upstream
@@ -4538,6 +4569,13 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         unmerged = run(["git", "diff", "--name-only", "-z", "--diff-filter=U"], cwd=wt, check=False).stdout
         conflicts = [path for path in unmerged.split("\0") if path]
         run(["git", verb, "--abort"], cwd=wt, check=False)
+        if conflict_only and not conflicts:
+            withdraw(
+                f"GitHub reported a conflict, but {verb} failed without unmerged files; worktree {wt}",
+                "refresh_conflict",
+            )
+            record("refresh-conflict", ticket=n, pr=pr, head=remote_head, main=main_head)
+            return False
         # Routine worker work (#295): the ticket goes back to the frontier on the same worktree and
         # branch, bounded by `review_rounds` conflict rounds. A human gets it only for a protected
         # path without authority, rounds used up, or a ticket that is no longer open.
@@ -4558,17 +4596,28 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         if why:
             files = "## Conflicting files\n\n" + ("\n".join(f"- `{path}`" for path in conflicts) or "(none listed)")
             withdraw(f"{verb} onto moved main conflicts ({why}); worktree {wt}", "refresh_conflict", extra=files)
+            if conflict_only:
+                record("refresh-conflict", ticket=n, pr=pr, head=remote_head, main=main_head)
             return False
         record_merge_decision(
             n, pr, "conflict-requeue",
             f"{verb} onto moved {cfg.main} conflicted; requeued to a worker",
             remote_head, remote_head, [],
         )
-        record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb, files=conflicts, round=rounds + 1)
-        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+        record("conflict-requeue", ticket=n, pr=pr, head=remote_head, main=main_head,
+               verb=verb, files=conflicts, round=rounds + 1)
+        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+                assignee_last=True, keep_host=True)
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+    if conflict_only:
+        withdraw(
+            f"GitHub reported a conflict, but {verb} found no conflicts",
+            "refresh_conflict", refreshed_head=head,
+        )
+        record("refresh-conflict", ticket=n, pr=pr, head=remote_head, main=main_head)
+        return False
     empty = run(
         ["git", "merge-base", "--is-ancestor", "HEAD", f"origin/{cfg.main}"], cwd=wt, check=False
     ).returncode == 0
@@ -4928,6 +4977,34 @@ def merge_pass_locked(dry_run: bool) -> None:
                 if execution:
                     execution.outcome, execution.reason = "project_escalation", "review_revise"
                 continue
+            fields = (
+                "number,state,headRefName,headRefOid,baseRefName,isDraft,labels,"
+                "reviewDecision,title,files,mergeable,mergeStateStatus"
+            )
+            fresh = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
+            labels = {label["name"] for label in fresh.get("labels", [])}
+            head = fresh.get("headRefOid")
+            if (
+                fresh.get("state") != "OPEN"
+                or fresh.get("headRefName") != f"agent/{n}"
+                or fresh.get("baseRefName") != cfg.main
+                or fresh.get("isDraft")
+                or FACTORY_APPROVED not in labels
+                or fresh.get("reviewDecision") == "CHANGES_REQUESTED"
+            ):
+                log(f"PR #{pr_num}: state changed during eligibility check; not merging")
+                continue
+            if not head or head != listed_head:
+                log(f"PR #{pr_num}: head changed during eligibility check; retrying next pass")
+                continue
+            if fresh.get("mergeable") == "CONFLICTING" or fresh.get("mergeStateStatus") == "DIRTY":
+                if dry_run:
+                    log(f"PR #{pr_num}: would refresh (merge conflict, before CI)")
+                else:
+                    refresh_pr_branch(
+                        n, pr_num, _pr_carries_upstream(n), conflict_only=True,
+                    )
+                continue
             checks = triage_cancelled(pr_num, pr_checks(pr_num, listed_head), dry_run, n, listed_head)
             buckets: dict[str, int] = {}
             for c in checks:
@@ -4982,22 +5059,8 @@ def merge_pass_locked(dry_run: bool) -> None:
                     execution.outcome, execution.reason = "not_eligible", "no_passing_ci"
                     execution.wait("no_passing_ci", mode="eligibility", pr=pr_num)
                 continue
-            fields = "number,state,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision,title,files"
-            fresh = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
-            labels = {label["name"] for label in fresh.get("labels", [])}
-            head = fresh.get("headRefOid")
-            if (
-                fresh.get("state") != "OPEN"
-                or fresh.get("headRefName") != f"agent/{n}"
-                or fresh.get("baseRefName") != cfg.main
-                or fresh.get("isDraft")
-                or FACTORY_APPROVED not in labels
-                or fresh.get("reviewDecision") == "CHANGES_REQUESTED"
-            ):
-                log(f"PR #{pr_num}: state changed during eligibility check; not merging")
-                continue
-            if not head or head != listed_head:
-                log(f"PR #{pr_num}: head changed during CI check; retrying next pass")
+            if gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields]) != fresh:
+                log(f"PR #{pr_num}: state changed during CI check; retrying next pass")
                 continue
             behind = gh_json(["api", f"repos/{REPO}/compare/{cfg.main}...{head}"])["behind_by"]
             from factory import eval as eval_suite
@@ -5047,23 +5110,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                         f"{'merge' if approved else 'refuse (missing SHA-bound approval evidence)'}"
                     )
                 return
-            run(["git", "fetch", "origin", cfg.main, f"agent/{n}"], cwd=ROOT)
-            if UPSTREAM is None:
-                carries_upstream = False
-            else:
-                run(["git", "fetch", UPSTREAM, cfg.main], cwd=ROOT)
-                mb = run(
-                    ["git", "merge-base", f"origin/agent/{n}", f"{UPSTREAM}/{cfg.main}"],
-                    cwd=ROOT,
-                ).stdout.strip()
-                carries_upstream = (
-                    run(
-                        ["git", "merge-base", "--is-ancestor", mb, f"origin/{cfg.main}"],
-                        cwd=ROOT,
-                        check=False,
-                    ).returncode
-                    != 0
-                )
+            carries_upstream = _pr_carries_upstream(n)
             if behind:
                 record_merge_decision(
                     n, pr_num, "refresh branch",
