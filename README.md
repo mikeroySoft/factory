@@ -1737,10 +1737,15 @@ host and only the matching `host_name` runs the release step; other hosts log
 `release: skipped, release host is <name>` before any git or `gh` call. Unset
 `release_host` keeps releasing enabled everywhere.
 
-`triage_host` also gates every loop whose ownership is a GitHub-wide scan or
-singleton rather than a local claim: triage, review intake, manager viability
-and `learn`. Passes whose ownership comes from this host's own journal run on
-every host that has a manager, whatever `triage_host` says: the PR frontier
+`triage_host` pins issue triage and the lessons writer: scoring, auto-learn,
+opening lessons/revert PRs, and lessons promotion (including refresh and merge).
+Set the same value on every host in a multi-host installation. A configured
+writer requires a matching `host_name`, even for direct learn/promotion calls;
+missing identity, foreign or expired ticket claims and local review evidence
+cannot grant writer authority. Unset retains the single-host legacy behavior.
+Review intake and manager viability run on every host, regardless of
+`triage_host`. Passes whose ownership comes from this host's own journal also
+run on every host that has a manager: the PR frontier
 (CI-failed, late-feedback and stale escalation, and the `manager.review = "all"`
 approval) and escalation rounds. Terminal handoffs run on every host, with or
 without a manager, and act only on this host's own `escalate` rows. A PR claimed

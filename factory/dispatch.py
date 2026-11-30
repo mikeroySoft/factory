@@ -931,9 +931,6 @@ def latest_head_review_verdict(events: list[dict], n: int, pr: int, head: str) -
 
 def review_intake_pass(dry_run: bool) -> None:
     """Review opted-in PR revisions, and `factory learn` PRs, without running the issue/merge pipeline."""
-    if cfg.host_name is not None and cfg.triage_host is not None and cfg.host_name != cfg.triage_host:
-        log(f"review-intake: skipped, triage host is {cfg.triage_host}")
-        return
     prs = gh_json([
         "pr", "list", "--repo", REPO, "--state", "open", "--limit", "1000",
         "--json", "number,state,isDraft,isCrossRepository,headRefName,headRefOid,baseRefOid,labels,reviewRequests,author",

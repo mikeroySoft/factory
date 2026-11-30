@@ -558,6 +558,9 @@ def doctor(argv: list[str]) -> int:
         report(True, "host_name", cfg.host_name, info=True)
     if cfg.triage_host is not None:
         report(True, "triage_host", cfg.triage_host, info=True)
+        report(True, "triage_host scope",
+               "issue triage and lessons writer (learn/promote); review intake and viability run on every host",
+               info=True)
     if cfg.land_host is not None:
         report(True, "land_host", cfg.land_host, info=True)
     if cfg.release_host is not None:
