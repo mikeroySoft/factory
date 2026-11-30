@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch
-from test_refresh_conflict import FakeGitHub, build_fork, git
+from tests.test_refresh_conflict import FakeGitHub, build_fork, git
 
 
 class RefreshFailureTest(unittest.TestCase):
@@ -69,7 +69,7 @@ class RefreshFailureTest(unittest.TestCase):
         for key in ("rerere.enabled", "rerere.autoupdate"):
             git(self.wt, "config", key, "true")
         main = "origin/main"
-        first = subprocess.run(["git", "rebase", main], cwd=self.wt, capture_output=True, text=True)
+        first = subprocess.run(["git", "rebase", main], cwd=self.wt, capture_output=True, text=True, check=False)
         self.assertNotEqual(first.returncode, 0)
         (self.wt / "shared.txt").write_text("resolved\n")
         git(self.wt, "rerere")
@@ -79,7 +79,7 @@ class RefreshFailureTest(unittest.TestCase):
         def replay(cmd, *args, **kwargs):
             if cmd[:2] == ["git", "rebase"] and "--abort" not in cmd:
                 # Simulate a stopped operation from a rerere-enabled external Git invocation.
-                stopped = subprocess.run(cmd, cwd=self.wt, capture_output=True, text=True)
+                stopped = subprocess.run(cmd, cwd=self.wt, capture_output=True, text=True, check=False)
                 self.assertNotEqual(stopped.returncode, 0)
                 self.assertEqual(git(self.wt, "diff", "--name-only", "--diff-filter=U"), "")
                 self.assertIn("Staged 'shared.txt'", stopped.stderr)
@@ -91,7 +91,7 @@ class RefreshFailureTest(unittest.TestCase):
     def test_existing_main_merge_refreshes_by_merge(self):
         git(self.origin, "checkout", "-q", "agent/9")
         failed = subprocess.run(["git", "merge", "main", "--no-edit"], cwd=self.origin,
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, check=False)
         self.assertNotEqual(failed.returncode, 0)
         self.commit("shared.txt", "resolved\n")
         git(self.origin, "checkout", "-q", "main")
