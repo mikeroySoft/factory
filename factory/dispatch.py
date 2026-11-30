@@ -232,6 +232,13 @@ def run(
 
     A failed checked command logs its redacted stderr tail, then raises as before.
     """
+    if cmd and cmd[0] == "git":
+        env = dict(os.environ if env is None else env)
+        count = int(env.get("GIT_CONFIG_COUNT", "0"))
+        for offset, key in enumerate(("rerere.enabled", "rerere.autoupdate")):
+            env[f"GIT_CONFIG_KEY_{count + offset}"] = key
+            env[f"GIT_CONFIG_VALUE_{count + offset}"] = "false"
+        env["GIT_CONFIG_COUNT"] = str(count + 2)
     try:
         return _run(cmd, cwd, check, stdout, stderr, env, timeout)
     except subprocess.CalledProcessError as exc:
@@ -838,7 +845,10 @@ def owned_host_claim(n: int, claims: list[dict] | None = None) -> dict | None:
     return None
 
 
-def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool = False) -> None:
+def unclaim(
+    n: int, *label_args: str, check: bool = False, assignee_last: bool = False,
+    preserve_host: bool = False,
+) -> None:
     """Apply lifecycle transitions; release host resources only when this host owns them."""
     claims = host_claims(n) if cfg.host_name else []
     owned = owned_host_claim(n, claims)
@@ -858,7 +868,7 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
     args = [*label_args, *assignee] if assignee_last else [*assignee, *label_args]
     if args and run(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
         return
-    if owned is not None:
+    if owned is not None and not preserve_host:
         delete_host_claim(n, owned)
 
 
@@ -3772,7 +3782,7 @@ def defer_mutation_proof(n: int, head: str, source: str) -> None:
     record("mutation-proof-wait", ticket=n, head=head, source=source)
     unclaim(
         n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-        assignee_last=True, check=True,
+        assignee_last=True, check=True, preserve_host=source == "refresh",
     )
     log(f"#{n}: mutation proof base moved during {source}; retrying next pass")
 
@@ -4374,14 +4384,16 @@ def observe_owner_requeue(n: int, issue: dict) -> None:
         "round budgets restart")
 
 
-def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
+def _record_rework(
+    n: int, head: str, findings: str, deferred: bool, *, source: str = "worker",
+) -> None:
     record(
         "review-rework", ticket=n, head=head, round=_review_rounds_used(n) + 1,
         findings=findings, deferred=deferred,
     )
     if deferred:
         unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-                assignee_last=True, check=True)
+                assignee_last=True, check=True, preserve_host=source == "refresh")
 
 
 def _actionable_review(n: int, head: str, verdict: str | None, findings: str, pr_failed: bool) -> bool:
@@ -4457,8 +4469,8 @@ def refresh_requeue_context(n: int) -> str:
     )
 
 
-def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
-    """Refresh, gate, push, and independently review the resulting immutable head."""
+def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool | None:
+    """Return True on refresh, None on a retryable Git stop, False on withdrawal/requeue."""
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
     if target.get("baseRefName") != cfg.main:
         log(f"PR #{pr}: targets {target.get('baseRefName')!r}, not {cfg.main!r}; not refreshing")
@@ -4498,6 +4510,22 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         )
         return evidence_ref
 
+    approval_removed = False
+
+    def remove_approval() -> bool:
+        nonlocal approval_removed
+        if approval_removed:
+            return True
+        removed = run(
+            ["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED],
+            check=False,
+        )
+        if removed.returncode:
+            escalate(n, f"PR #{pr}: could not remove stale `{FACTORY_APPROVED}` approval", None, code="gh_failed")
+            return False
+        approval_removed = True
+        return True
+
     def withdraw(
         reason: str,
         code: str,
@@ -4505,6 +4533,8 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         *,
         refreshed_head: str | None = None,
     ) -> None:
+        if not remove_approval():
+            return
         evidence_ref = restore_pr_head(refreshed_head) if refreshed_head is not None else None
         escalate(
             n,
@@ -4516,28 +4546,43 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             evidence_ref=evidence_ref,
         )
 
-    removed = run(
-        ["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED],
-        check=False,
-    )
-    if removed.returncode:
-        escalate(n, f"PR #{pr}: could not remove stale `{FACTORY_APPROVED}` approval", None, code="gh_failed")
-        return False
     run(["git", "fetch", "origin"], cwd=wt)
     local_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     remote_head = run(["git", "rev-parse", f"origin/agent/{n}"], cwd=wt).stdout.strip()
     if local_head != remote_head:
         withdraw(f"kept worktree head {local_head} differs from remote head {remote_head}", "refresh_head")
         return False
+    if not carries_upstream:
+        parents = run(
+            ["git", "log", "--merges", "--format=%P", f"origin/{cfg.main}..HEAD"], cwd=wt,
+        ).stdout.splitlines()
+        carries_upstream = any(
+            run(["git", "merge-base", "--is-ancestor", parent, f"origin/{cfg.main}"],
+                cwd=wt, check=False).returncode == 0
+            for row in parents for parent in row.split()[1:]
+        )
     verb, cmd = (
         ("merge", ["git", "merge", f"origin/{cfg.main}", "--no-edit", *(["--signoff"] if cfg.signoff else [])])
         if carries_upstream
         else ("rebase", ["git", "rebase", f"origin/{cfg.main}"])
     )
-    if run(cmd, cwd=wt, check=False).returncode != 0:
+    refreshed = run(cmd, cwd=wt, check=False)
+    if refreshed.returncode != 0:
         unmerged = run(["git", "diff", "--name-only", "-z", "--diff-filter=U"], cwd=wt, check=False).stdout
         conflicts = [path for path in unmerged.split("\0") if path]
         run(["git", verb, "--abort"], cwd=wt, check=False)
+        if not conflicts:
+            stderr = stderr_tail(refreshed.stderr)
+            record_merge_decision(
+                n, pr, "refresh_failed", f"{verb} stopped without unmerged paths: {stderr}",
+                remote_head, remote_head, [],
+            )
+            record("refresh_failed", ticket=n, pr=pr, head=remote_head, verb=verb,
+                   stderr=stderr, returncode=refreshed.returncode)
+            log(f"#{n}: PR #{pr} {verb} onto {cfg.main} failed without unmerged paths; stderr:\n{stderr}")
+            return None
+        if not remove_approval():
+            return False
         # Routine worker work (#295): the ticket goes back to the frontier on the same worktree and
         # branch, bounded by `review_rounds` conflict rounds. A human gets it only for a protected
         # path without authority, rounds used up, or a ticket that is no longer open.
@@ -4565,8 +4610,13 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             remote_head, remote_head, [],
         )
         record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb, files=conflicts, round=rounds + 1)
-        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+                assignee_last=True, preserve_host=True)
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
+        return False
+    if not remove_approval():
+        head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        restore_pr_head(head)
         return False
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     empty = run(
@@ -4693,7 +4743,8 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
                 reports=reports, changed_files=changed_files, unrelated=unrelated, round=rounds + 1,
                 refreshed_head=head, evidence_ref=evidence_ref,
             )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+                    assignee_last=True, preserve_host=True)
             log(f"#{n}: PR #{pr} gate failed twice after {verb} onto {cfg.main}; requeued to a worker")
             return False
     if not ok:
@@ -4752,7 +4803,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             return False
         if _actionable_review(n, head, verdict, findings, pr_failed):
             if _review_rounds_used(n) < cfg.review_rounds and issue_is_open(n):
-                _record_rework(n, head, findings, deferred=True)
+                _record_rework(n, head, findings, deferred=True, source="refresh")
             else:
                 withdraw("review round budget exhausted after refresh", "review_revise", extra=findings)
             return False
@@ -4763,7 +4814,8 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
                 "risk-requeue", ticket=n, pr=pr, head=head,
                 packet=state["packet"], round=rounds + 1,
             )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+                    assignee_last=True, preserve_host=True)
             log(f"#{n}: PR #{pr} High-risk checks disagreed after refresh; requeued to a worker")
             return False
         withdraw(
@@ -5070,7 +5122,11 @@ def merge_pass_locked(dry_run: bool) -> None:
                     f"approval head {head} is stale because the branch is behind {cfg.main}",
                     head, head, checks,
                 )
-                if refresh_pr_branch(n, pr_num, carries_upstream):
+                refreshed = refresh_pr_branch(n, pr_num, carries_upstream)
+                if refreshed is None:
+                    execution.outcome, execution.reason = "not_eligible", "refresh_failed"
+                    continue
+                if refreshed:
                     execution.outcome = "refreshed"
                 return
             events = lifecycle.read_events(EVENTS)
@@ -5166,7 +5222,11 @@ def merge_pass_locked(dry_run: bool) -> None:
                     f"approval head {head} became stale because the branch moved behind {cfg.main}",
                     head, head, latest_checks,
                 )
-                if refresh_pr_branch(n, pr_num, carries_upstream):
+                refreshed = refresh_pr_branch(n, pr_num, carries_upstream)
+                if refreshed is None:
+                    execution.outcome, execution.reason = "not_eligible", "refresh_failed"
+                    continue
+                if refreshed:
                     execution.outcome = "refreshed"
                 return
             final = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
