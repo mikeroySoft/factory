@@ -216,6 +216,42 @@ def repeated_escalations(events: list[dict]) -> dict[str, list[dict]]:
     return {code: rows for code, rows in by_code.items()
             if len({r.get("ticket") for r in rows}) >= REPEAT_MIN}
 
+
+def _dispatcher_cause(row: dict) -> str:
+    reason = str(row.get("reason") or "")
+    if "claim expired" in reason:
+        return "claim-expired:" + reason.split(";", 1)[0].split("claim expired", 1)[1].strip()
+    exception = re.search(r"\b([A-Za-z_]\w*)\(", reason)
+    exception_class = exception[1] if exception else "unknown"
+    command = re.search(r"`([^`]+)`", reason)
+    verb = ""
+    if command:
+        # Commands recorded by config._run put positional arguments after the verb.
+        words = command[1].split()
+        if words:
+            executable = Path(words[0]).name
+            depth = 3 if executable in {"gh", "git"} else 1
+            verb = " ".join([executable, *words[1:depth]])
+    lowered = reason.lower()
+    if "rate limit" in lowered or "rate-limit" in lowered:
+        detail = "rate-limit"
+    elif re.search(
+        r"\b(?:HTTP[ /:]*(?:Error[ :]+)?5\d\d|5\d\d[ :]+(?:Server Error|Bad Gateway|Service Unavailable))",
+        reason, re.IGNORECASE,
+    ):
+        detail = "http-5xx"
+    elif "already exists" in lowered or "already checked out" in lowered:
+        detail = "occupied-worktree"
+    elif verb:
+        detail = ""
+    else:
+        # No structured command: retain the message while removing incident identity.
+        detail = reason.removeprefix("dispatcher error: ").split("; worktree kept at", 1)[0]
+        detail = re.sub(r"(?:/[\w./-]+)|\b[0-9a-fA-F]{7,}\b", "<id>", detail)
+        detail = re.sub(r"(?i)(request[ -]?id[ :=]+)[\w:.-]+", r"\1<id>", detail)
+        detail = re.sub(r"\b\d[\w:.+-]*\b", "<id>", detail)
+    return ":".join(part for part in (exception_class, verb, detail) if part)
+
 def _day(row: dict) -> date | None:
     try:
         return datetime.fromisoformat(str(row["at"])).date()
@@ -640,13 +676,20 @@ def signals(
                       "excerpt": excerpt, "log": None, "latest": None,
                       "command": "factory dashboard --runtime-json | jq '.errors, .failures'"}
     for code, rows in repeated_escalations(events).items():
-        key = f"escalation:{code}"
-        found[key] = {"fingerprint": key, "kind": "escalation", "stage": "repeated", "key": code,
-                      "rows": rows, "log": None,
-                      "latest": max(str(r.get("at") or "") for r in rows),
-                      "excerpt": "\n".join(f"- #{r.get('ticket')}: {r.get('reason')} ({r.get('packet')})" for r in rows),
-                      "command": "zcat -f .factory/events.jsonl* | grep -F "
-                      f"{shlex.quote(json.dumps({'code': code}, separators=(',', ':'))[1:-1])}"}
+        groups: dict[str, list[dict]] = {}
+        for row in rows:
+            key = f"escalation:{code}"
+            if code == "dispatcher_error":
+                key += f":{fingerprint('dispatcher-cause', _dispatcher_cause(row))}"
+            groups.setdefault(key, []).append(row)
+        for key, cause_rows in groups.items():
+            found[key] = {"fingerprint": key, "kind": "escalation", "stage": "repeated", "key": code,
+                          "rows": cause_rows, "log": None,
+                          "latest": max(str(r.get("at") or "") for r in cause_rows),
+                          "excerpt": "\n".join(f"- #{r.get('ticket')}: {r.get('reason')} ({r.get('packet')})"
+                                               for r in cause_rows),
+                          "command": "zcat -f .factory/events.jsonl* | grep -F "
+                          f"{shlex.quote(json.dumps({'code': code}, separators=(',', ':'))[1:-1])}"}
     for alarm in band_signals(cfg, events, now):
         found[alarm["fingerprint"]] = alarm
     for signal in found.values():

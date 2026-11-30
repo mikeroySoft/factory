@@ -845,14 +845,14 @@ class DispatcherFingerprintTest(unittest.TestCase):
         rows = []
         for n in (873, 925):
             reasons = [
-                f"own-host claim expired during an unfinished attempt with an open PR; "
-                f"worktree kept at /tmp/wt-{n}; local HEAD {n:040x}",
-                f"dispatcher error: ConfigError(\"`git worktree add /tmp/wt-{n} agent/{n}` "
-                f"failed: fatal: '/tmp/wt-{n}' already exists\"); worktree kept at /tmp/wt-{n}",
-                f"dispatcher error: ConfigError('`gh api graphql -f query=issue{n}` failed: "
-                f"gh: HTTP 502: Bad Gateway (request id {n}:ABCD)'); worktree kept at /tmp/wt-{n}",
-                f"dispatcher error: ConfigError('`gh api graphql -f query=issue{n}` failed: "
-                f"gh: API rate limit exceeded for user ID {n}.'); worktree kept at /tmp/wt-{n}",
+                (f"own-host claim expired during an unfinished attempt with an open PR; "
+                 f"worktree kept at /tmp/wt-{n}; local HEAD {n:040x}"),
+                (f"dispatcher error: ConfigError(\"`git worktree add /tmp/wt-{n} agent/{n}` "
+                 f"failed: fatal: '/tmp/wt-{n}' already exists\"); worktree kept at /tmp/wt-{n}"),
+                (f"dispatcher error: ConfigError('`gh api graphql -f query=issue{n}` failed: "
+                 f"gh: HTTP 502: Bad Gateway (request id {n}:ABCD)'); worktree kept at /tmp/wt-{n}"),
+                (f"dispatcher error: ConfigError('`gh api graphql -f query=issue{n}` failed: "
+                 f"gh: API rate limit exceeded for user ID {n}.'); worktree kept at /tmp/wt-{n}"),
             ]
             rows.extend(escalate_row(n + i, "dispatcher_error", reason)
                         for i, reason in enumerate(reasons))
