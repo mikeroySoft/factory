@@ -222,6 +222,27 @@ class RunnerDurationTest(unittest.TestCase):
             {"file": "factory/example.py", "line": 2, "operator": "BooleanReplacer"},
         ])
 
+    def test_gate_output_preserves_cut_short_mutant_names(self) -> None:
+        self.build()
+        proof_paths = []
+
+        def timed(cmd, *, proof_path, proof_base):
+            self.assertEqual(proof_base, self.base)
+            code, out, err, _, _ = self.run_runner(
+                ["--blocking", "--duration", "240"], baseline_cost=10, mutant_cost=200,
+                result=outcome(TestOutcome.KILLED, "timeout"))
+            proof_path.write_bytes(self.proof.read_bytes())
+            proof_paths.append(proof_path)
+            return subprocess.CompletedProcess(cmd, code, out, err)
+
+        with mock.patch.object(gate, "timed", timed), \
+                mock.patch.object(gate, "_trusted_mutation_command", lambda cmd, *_: cmd), \
+                mock.patch.object(gate.lifecycle, "current", return_value=None):
+            passed, output, status, _ = gate.run_mutation_proof(["mutation"], self.base)
+        self.assertEqual((passed, status), (False, "FAIL"))
+        self.assertFalse(proof_paths[0].exists())
+        self.assertIn("factory/example.py:1: NumberReplacer (cut short)", output)
+
     # -- controls: absent duration is the legacy budget, exactly ----------------------
     def test_control_absent_duration_keeps_default_1200_and_deadline_1140(self) -> None:
         self.build()
