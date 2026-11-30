@@ -141,3 +141,51 @@ class DeadClaimRequeueTest(TestCase):
         self.assertNotIn("held", module.frontier()[0])
         self.assertTrue(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
                             for row in self.github.comments))
+
+    def test_owner_requeue_during_recovered_claim_read_supersedes_escalation(self):
+        module = self.dispatcher("tank")
+        self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
+        original = module.host_claims
+
+        def read(n):
+            module.record("generation", ticket=n, generation=1, intent="resume",
+                          cause="owner_requeue", source="requeue_agent")
+            return original(n)
+
+        with mock.patch.object(module, "host_claims", side_effect=read), mock.patch.object(
+            module, "unclaim"
+        ), mock.patch.object(module, "run", return_value=subprocess.CompletedProcess(
+            [], 1, "", "rate limit"
+        )):
+            module.escalate(7, "review failed", None, code="gh_failed")
+        claims = original(7)
+        with mock.patch.object(module, "gh_json", side_effect=AssertionError("no PR read needed")):
+            self.assertIsNone(module.host_claim_hold(7, self.github.issue, claims))
+
+    def test_recovered_nonce_cannot_release_newer_completed_claim(self):
+        module, _ = self.prepare()
+        raw = self.github.add_claim("tank", datetime.now(UTC))
+        nonce = raw["body"].split("nonce=", 1)[1].split()[0]
+        module.record("claimed", ticket=7, claim_nonce=nonce, execution_id="new")
+        module.record("approved", ticket=7, execution_id="new")
+        with mock.patch.object(module, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(UTC) + timedelta(hours=3)
+            self.assertEqual(module.frontier()[0].get("held"), "open PR")
+        self.assertFalse(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
+                             for row in self.github.comments))
+
+    def test_claim_read_failure_retains_legacy_execution_binding(self):
+        module = self.dispatcher("tank")
+        self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
+        nonce = module.host_claims(7)[0]["nonce"]
+        self.github.open_prs = [{"number": 954}]
+        with module.lifecycle.scope(module.EVENTS, "ticket", ticket=7):
+            module.record("claimed", ticket=7, claim_nonce=nonce)
+            with mock.patch.object(module, "host_claims", side_effect=subprocess.CalledProcessError(
+                1, ["gh"], stderr="rate limit"
+            )), self.assertRaises(subprocess.CalledProcessError):
+                module.escalate(7, "review failed", None, code="gh_failed")
+        module._ESCALATED.clear()
+        self.assertNotIn("held", module.frontier()[0])
+        self.assertTrue(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
+                            for row in self.github.comments))

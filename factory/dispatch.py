@@ -684,15 +684,20 @@ def dead_claim_escalation(n: int, claim: dict) -> tuple[dict | None, list[dict]]
     attempt = next((row for row in reversed(rows)
                     if row.get("event") == "claimed"
                     and row.get("claim_nonce") == claim["nonce"]), {})
+    recovered_nonce = None
     for index in range(len(rows) - 1, -1, -1):
         row = rows[index]
+        if row.get("event") == "escalate-claim":
+            recovered_nonce = row.get("claim_nonce")
+            continue
         if row.get("event") != "escalate":
             continue
-        if row.get("claim_nonce") == claim["nonce"] or (
+        if row.get("claim_nonce") == claim["nonce"] or recovered_nonce == claim["nonce"] or (
             row.get("claim_nonce") is None and attempt.get("execution_id")
             and row.get("execution_id") == attempt["execution_id"]
         ):
             return row, rows[index + 1:]
+        recovered_nonce = None
     return None, []
 
 
@@ -2585,15 +2590,19 @@ def escalate(
         if refreshed_head is not None
         else {}
     )
-    claims = host_claims(n) if cfg.host_name else []
-    elected = elected_host_claim(claims)
+    local = _HOST_CLAIMS.get(n)
     record(
         "escalate", ticket=n, code=code, reason=reason,
         log=str(log_path) if log_path else None, packet=str(packet), round=round_number,
-        claim_nonce=elected["nonce"] if elected and elected["host"] == cfg.host_name else None,
+        claim_nonce=local.comment["nonce"] if local else None,
         **evidence,
     )
     _ESCALATED.add(n)
+    claims = host_claims(n) if cfg.host_name else []
+    elected = elected_host_claim(claims)
+    if elected and elected["host"] == cfg.host_name and local is None:
+        # Bind recovered claims only after the durable escalation, before any cleanup or POST.
+        record("escalate-claim", ticket=n, claim_nonce=elected["nonce"])
     unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
     body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
     if elected:
@@ -6058,7 +6067,12 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             pending = {row["ticket"] for row in lifecycle.read_events(EVENTS)
                        if row.get("event") == "escalate" and type(row.get("ticket")) is int}
             for n in sorted(pending):
-                repair_claim_requeue(n, host_claims(n))
+                try:
+                    claims = host_claims(n)
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    log(f"#{n}: requeue marker pending: claim read failed ({exc})")
+                    continue
+                repair_claim_requeue(n, claims)
         active = active_tickets()
         capacity = MAX_ACTIVE - len(active)
         log(f"active tickets: {len(active)}, capacity: {max(capacity, 0)}")
