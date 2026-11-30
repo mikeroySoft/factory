@@ -92,6 +92,7 @@ def observe(cfg, n: int, escalation: dict, *, missing_pr: bool = False) -> dict 
     code = escalation.get("code") or ("ci_failed" if "CI failed" in (escalation.get("reason") or "") else "")
     reason = "ci" if code == "ci_failed" else "implementation"
     pr, paths = None, []
+    absent = False
     try:
         if missing_pr:
             prs = dispatch.gh_json(["pr", "list", "--repo", cfg.repo, "--head", f"agent/{n}",
@@ -99,14 +100,18 @@ def observe(cfg, n: int, escalation: dict, *, missing_pr: bool = False) -> dict 
         if not missing_pr or prs:
             pr = dispatch.gh_json(["pr", "view", f"agent/{n}", "--repo", cfg.repo, "--json", "url,files"])
         paths = [f["path"] for f in (pr or {}).get("files") or [] if isinstance(f, dict) and f.get("path")][:plan.PATHS]
-    except (CalledProcessError, ValueError, AttributeError):
+        absent = pr is None
+    except CalledProcessError as exc:
+        absent = "no pull requests found for branch" in (exc.stderr or "")
+        pr = None
+    except (ValueError, AttributeError):
         pr = None
     result = {"ok": True, "sources": [], "errors": []}
     try:
         plan.Reader(cfg, result).route(n, reason, paths)
     except EvidenceError:
         return None
-    return {"route": result["route"], "pr_url": (pr or {}).get("url")}
+    return {"route": result["route"], "pr_url": (pr or {}).get("url"), "missing_pr": absent}
 
 
 def mentions(route: dict) -> list[str]:
@@ -236,7 +241,7 @@ def handoff_pass(dry_run: bool = False) -> None:
                 if observed is None:
                     dispatch.log(f"#{n}: handoff request {request} deferred; the ticket could not be read for routing")
                     continue
-                if observed["pr_url"] is None and not missing_pr and not dry_run:
+                if observed.get("missing_pr") and not missing_pr and not dry_run:
                     dispatch.record("handoff-pr-missing", ticket=n, request=request)
                 route = observed["route"]
                 current = target(route)
