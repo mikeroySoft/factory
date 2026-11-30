@@ -187,32 +187,36 @@ class RunnerDurationTest(unittest.TestCase):
     def test_window_too_small_stops_before_any_mutant_and_records_total_duration(self) -> None:
         self.build()
         code, _, _, seen, record = self.run_runner(
-            ["--blocking", "--duration", "10800"], baseline_cost=2200,
+            ["--blocking", "--duration", "6600"], baseline_cost=2200,
             sampled=([SPEC, SPEC2, SPEC], 3), workers=2, sample_cost=5, clone_cost=7,
             post_baseline_cost=3)
         self.assertEqual((code, record["status"], record["reason"]),
                          (1, "incomplete", "window-too-small"))
         self.assertEqual(seen["mutant"], [])
-        self.assertEqual(record["required_duration"], 15482.0)
+        self.assertEqual(record["required_duration"], 6682.0)
         self.assertEqual((record["counts"]["planned"], record["counts"]["not_started"],
                           record["counts"]["ran"]), (3, 3, 0))
 
     def test_hot_set_worker_waves_admit_exact_fit_and_reject_short_window(self) -> None:
         self.build()
-        for workers in (1, 2, 3):
-            required = 10 + ((3 + workers - 1) // workers) * 60 + mutation.RESERVE
-            for short in (0, 0.25):
-                with self.subTest(workers=workers, short=short):
-                    code, _, _, seen, record = self.run_runner(
-                        ["--blocking", "--duration", str(required - short)],
-                        baseline_cost=10, sampled=([SPEC, SPEC2, SPEC], 3), workers=workers)
-                    if short:
-                        self.assertEqual((code, record["reason"]), (1, "window-too-small"))
-                        self.assertEqual(record["required_duration"], required)
-                        self.assertEqual(seen["mutant"], [])
-                    else:
-                        self.assertEqual((code, record["status"]), (0, "complete"))
-                        self.assertEqual(seen["mutant"], [60.0] * 3)
+        for baseline in (10, 100):
+            for workers in (1, 2, 3):
+                remaining = ((3 + workers - 1) // workers) * max(60, baseline)
+                required = baseline + remaining + mutation.RESERVE
+                for short in (0, 0.25):
+                    with self.subTest(baseline=baseline, workers=workers, short=short):
+                        code, _, _, seen, record = self.run_runner(
+                            ["--blocking", "--duration", str(required - short)],
+                            baseline_cost=baseline, sampled=([SPEC, SPEC2, SPEC], 3),
+                            workers=workers)
+                        if short:
+                            self.assertEqual((code, record["reason"]), (1, "window-too-small"))
+                            self.assertEqual(record["required_duration"], required)
+                            self.assertEqual(seen["mutant"], [])
+                        else:
+                            self.assertEqual((code, record["status"]), (0, "complete"))
+                            self.assertEqual(seen["mutant"],
+                                             [min(max(60, 3 * baseline), remaining)] * 3)
 
     def test_report_only_admission_requires_hot_set_not_cold_sample(self) -> None:
         self.build()

@@ -57,7 +57,7 @@ class MutationBudgetTest(unittest.TestCase):
 
         def run(command, **kwargs):
             if command[0] != "git":
-                now[0] += 80  # deadline 120, remaining 40: cannot fit full-timeout waves
+                now[0] += 80  # deadline 120, remaining 40: cannot fit baseline-length waves
             return subprocess.CompletedProcess(command, 0, "", "")
 
         def mutate_and_test(local, command, timeout):
@@ -109,7 +109,7 @@ class MutationBudgetTest(unittest.TestCase):
         text = output.getvalue()
         self.assertEqual(status, 1, text)
         self.assertIn("baseline: 80s, per-mutant timeout 240s, 40s left", text)
-        self.assertIn("window-too-small; need --duration 1100.00", text)
+        self.assertIn("window-too-small; need --duration 460.00", text)
         self.assertIn("4 mutants not started and 0 cut short", text)
         self.assertNotIn("stale equivalent:", text)
 
