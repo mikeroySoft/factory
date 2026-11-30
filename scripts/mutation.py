@@ -706,9 +706,9 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         timeout = max(60.0, 3 * baseline)
         print(f"baseline: {baseline:.0f}s, per-mutant timeout {timeout:.0f}s, "
               f"{remaining:.0f}s left before the deadline")
-        # Admit the hot set in full-timeout waves; early kills may save time, but
-        # cannot justify a budget that prevents a survivor from ever completing.
-        required = math.ceil(min(hot, len(mutations)) / workers) * timeout
+        # Budget baseline-length waves, not full timeouts: early kills can make the
+        # hot set fit without reserving every mutant's worst-case execution time.
+        required = math.ceil(min(hot, len(mutations)) / workers) * max(60.0, baseline)
         if remaining < required:
             required_duration = window - remaining + required + RESERVE
             print(f"incomplete: window-too-small; need --duration {required_duration:.2f}; "

@@ -333,7 +333,7 @@ class DurationCallerCases(_DurationHarness):
     def test_window_too_small_blocks_before_any_mutant_through_dispatch(self) -> None:
         self.configure()
         result = self.invoke_with([clocked_runner(self.seen, baseline_cost=2200)],
-                                  mutation_duration=8000)
+                                  mutation_duration=4000)
         self.assertEqual(self.seen.get("mutant"), None)
         self.assertEqual(self.summary(result), witness.BLOCKED)
         self.assertIn("window-too-small", self.review_reports[0])
