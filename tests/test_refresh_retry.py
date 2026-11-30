@@ -23,7 +23,7 @@ class RefreshRetryTest(unittest.TestCase):
         with mock.patch.object(dispatch, "unclaim") as unclaim, \
                 mock.patch.object(dispatch, "record"), \
                 mock.patch.object(dispatch, "_review_rounds_used", return_value=0):
-            dispatch._record_rework(9, "head", "fix required", deferred=True)
+            dispatch._record_rework(9, "head", "fix required", deferred=True, source="refresh")
         self.assertTrue(unclaim.call_args.kwargs.get("preserve_host", False))
 
     def test_stopped_refresh_allows_later_candidate_to_refresh(self):

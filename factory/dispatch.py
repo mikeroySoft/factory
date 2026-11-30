@@ -4384,14 +4384,16 @@ def observe_owner_requeue(n: int, issue: dict) -> None:
         "round budgets restart")
 
 
-def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
+def _record_rework(
+    n: int, head: str, findings: str, deferred: bool, *, source: str = "worker",
+) -> None:
     record(
         "review-rework", ticket=n, head=head, round=_review_rounds_used(n) + 1,
         findings=findings, deferred=deferred,
     )
     if deferred:
         unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-                assignee_last=True, check=True, preserve_host=True)
+                assignee_last=True, check=True, preserve_host=source == "refresh")
 
 
 def _actionable_review(n: int, head: str, verdict: str | None, findings: str, pr_failed: bool) -> bool:
@@ -4801,7 +4803,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool | None:
             return False
         if _actionable_review(n, head, verdict, findings, pr_failed):
             if _review_rounds_used(n) < cfg.review_rounds and issue_is_open(n):
-                _record_rework(n, head, findings, deferred=True)
+                _record_rework(n, head, findings, deferred=True, source="refresh")
             else:
                 withdraw("review round budget exhausted after refresh", "review_revise", extra=findings)
             return False
