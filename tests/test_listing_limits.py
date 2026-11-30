@@ -122,10 +122,10 @@ class ListingLimitsTest(unittest.TestCase):
         with mock.patch.object(triage, "gh", return_value=json.dumps(issues)), \
                 contextlib.redirect_stderr(io.StringIO()), \
                 mock.patch.object(runtime_events._Observation, "process_state", return_value="alive"):
-            with lifecycle.scope(self.events, "worker") as worker:
-                with lifecycle.scope(self.events, "triage", lazy=True) as execution:
-                    triage.list_needs_triage(execution=execution)
-                    active = runtime_events.project(self.events)
+            with lifecycle.scope(self.events, "worker") as worker, \
+                    lifecycle.scope(self.events, "triage", lazy=True) as execution:
+                triage.list_needs_triage(execution=execution)
+                active = runtime_events.project(self.events)
             completed = runtime_events.project(self.events)
 
         self.assertTrue(active["history"]["complete"], active["history"])
