@@ -89,7 +89,7 @@ exit_grace = 3600
 # gate run (about 29 min) and the dispatcher gate (about 29 min), so 3 x (8 + 29 + 29 + 1) = 202 min;
 # 90 min escalated #517 and #609 as "budget" while their gates were still running (#801). Tank's
 # suite is about 10 min, so this only loosens the bound there.
-budget_min = 210
+budget_min = 300
 # Minutes of worker quiet before "stuck"; the quiet clock killed #567 attempts 2 and 3 at 1849 s during gates (#801, #567).
 idle_timeout = 90
 
