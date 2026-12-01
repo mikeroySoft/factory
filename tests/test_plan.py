@@ -307,5 +307,46 @@ class RouteCliTest(CliCase):
             self.assertEqual(data["error"]["code"], "invalid_request")
             self.assertEqual(data["coverage"]["notices"], plan.NOTICES)
 
+
+class InlineDecisionOwnerTest(CliCase):
+    def route_body(self, body, bots=False):
+        host = Path(self.env["XDG_CONFIG_HOME"]) / "factory" / "config.toml"
+        if bots:
+            host.parent.mkdir(parents=True, exist_ok=True)
+            host.write_text('[defaults.bot_owners]\nfallback = "mikeroysoft-grok"\n'
+                            '[defaults.bot_owners.roles]\n"Factory PM" = "mikeroysoft-grok"\n')
+        else:
+            host.unlink(missing_ok=True)
+        self.ordinary["body"] = body
+        return self.run_plan("route", "7", "--reason", "unknown", "--json")["route"]
+
+    def test_both_forms_resolve_roles_logins_and_teams(self):
+        for value, expected, bots in (("Factory PM", "mikeroysoft-grok", True),
+                                      ("@lead", "lead", False),
+                                      ("@acme/pm", "@acme/pm", False)):
+            for separator in ("\n", ": "):
+                with self.subTest(value=value, separator=separator):
+                    route = self.route_body(f"**Decision owner**{separator}{value}", bots)
+                    self.assertEqual((route["status"], route["owner"], route["source"]),
+                                     ("selected", expected, "decision_owner"))
+
+    def test_invalid_inline_values_match_section_validation(self):
+        for value in ("", "@first @second", "@acme/", "not a login!"):
+            with self.subTest(value=value):
+                section = self.route_body(f"**Decision owner**\n{value}")
+                inline = self.route_body(f"**Decision owner**: {value}")
+                self.assertEqual(inline["status"], "invalid")
+                self.assertEqual(inline["owner"], None)
+                self.assertEqual(inline["provenance"], section["provenance"])
+
+    def test_section_wins_in_either_order_even_when_invalid(self):
+        for value, status, owner in (("@section", "selected", "section"), ("", "invalid", None)):
+            section = f"**Decision owner**\n{value}"
+            inline = "**Decision owner**: @inline"
+            for body in (section + "\n\n" + inline, inline + "\n\n" + section):
+                with self.subTest(body=body):
+                    route = self.route_body(body)
+                    self.assertEqual((route["status"], route["owner"]), (status, owner))
+
 if __name__ == "__main__":
     unittest.main()
