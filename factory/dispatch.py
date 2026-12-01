@@ -709,12 +709,16 @@ def repair_claim_requeue(n: int, claims: list[dict]) -> None:
         return
     body = f"Factory requeue: nonce={elected['nonce']}\n{escalation.get('reason', '')}"
     try:
+        if initiative_kind(n):
+            log(f"#{n}: refused requeue repair (initiative record)")
+            return
         posted = gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                           "-f", f"body={body}"])
     except subprocess.CalledProcessError as exc:
         log(f"#{n}: requeue marker pending: {stderr_tail(exc.stderr)}")
         return
-    comment_receipt(n, "escalation", posted.get("html_url", ""), round=escalation.get("round"))
+    comment_receipt(n, "escalation", posted.get("html_url", ""),
+                    round=escalation.get("round"), requeue_repair=True)
     elected["requeue"] = escalation.get("reason", "")
 
 
@@ -730,6 +734,8 @@ def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
         if any(row["login"].casefold() != host_claim_login() for row in issue.get("assignees", [])):
             return "assigned"
         elected = elected_host_claim(claims)
+        if elected["host"] == cfg.host_name:
+            observe_owner_requeue(n, issue)
         _, superseded = dead_claim_escalation(n, elected)
         if "requeue" not in elected and not superseded and gh_json(
             ["pr", "list", "--repo", REPO, "--state", "open",
@@ -925,12 +931,14 @@ def frontier(*, repair_markers: bool = True) -> list[dict]:
     )
     for issue in issues:
         n = issue["number"]
+        if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
+            issue["held"] = "initiative record"
+            log(f"#{n}: skipped ({issue['held']})")
+            continue
         claims = host_claims(n) if cfg.host_name else []
         if cfg.host_name and repair_markers:
             repair_claim_requeue(n, claims)
-        if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
-            issue["held"] = "initiative record"
-        elif cfg.host_name and (held := host_claim_hold(n, issue, claims)):
+        if cfg.host_name and (held := host_claim_hold(n, issue, claims)):
             issue["held"] = held
         elif issue["assignees"] and not (cfg.host_name and claims):
             issue["held"] = "assigned"
@@ -6063,7 +6071,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             pending = set()
             for row in lifecycle.read_events(EVENTS):
                 match row:
-                    case {"event": "escalate", "ticket": n}:
+                    case {"event": "escalate", "ticket": n} if row.get("reason") != "manager_failed":
                         pending.add(n)
                     case {"event": "comment", "kind": "escalation", "ticket": n}:
                         pending.discard(n)
