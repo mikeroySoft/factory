@@ -116,6 +116,84 @@ class FrontierGithubFailures(unittest.TestCase):
                 self.sleep.assert_not_called()
                 self.assertEqual(len(self.failures_recorded()), before + 1)
 
+    def test_graphql_non_200_status_retries_before_frontier_failure(self):
+        for status in (500, 504, 599, 429):
+            with self.subTest(status=status):
+                self.error = f"non-200 OK status code: {status} Gateway Timeout body: upstream unavailable"
+                self.counts.clear()
+                self.sleep.reset_mock()
+                self.provider.heads = [self.pr["headRefOid"]] * 2
+                manage.frontier_pass()
+                self.assertEqual(self.failures_recorded(), [])
+                self.assertEqual(self.counts[("pr", "checks")], 1)
+                self.assertEqual(self.sleep.call_args_list, [mock.call(1)])
+        self.counts.clear()
+        self.sleep.reset_mock()
+        self.failures = 100
+        manage.frontier_pass()
+        self.assertEqual(self.counts[self.fail_at], 3)
+        self.assertEqual(len(self.failures_recorded()), 1)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(1), mock.call(2)])
+
+    def test_feedback_retries_share_the_collection_deadline(self):
+        for durations, timeouts, sleeps, complete in (
+            ((29,), [30], [], False),
+            ((30,), [30], [], False),
+            ((31,), [30], [], False),
+            ((27.5,), [30, 1.5], [1], True),
+            ((26, 2), [30, 3], [1], False),
+        ):
+            with self.subTest(durations=durations):
+                self.failures = 0
+                self.provider.heads = [self.pr["headRefOid"]] * 2
+                now = [100.0]
+                attempts = []
+                self.sleep.reset_mock()
+                self.sleep.side_effect = lambda seconds: now.__setitem__(0, now[0] + seconds)
+
+                def read(**kwargs):
+                    attempts.append(kwargs["timeout"])
+                    if len(attempts) <= len(durations):
+                        now[0] += durations[len(attempts) - 1]
+                        raise RuntimeError("non-200 OK status code: 504 Gateway Timeout")
+                    return self.provider(**kwargs)
+
+                with mock.patch.object(manage.time, "monotonic", side_effect=lambda: now[0]), \
+                     mock.patch.object(dashboard, "github", side_effect=read):
+                    result = manage.observe_pr(self.pr, 79, lifecycle.read_events(dispatch.EVENTS))
+                self.assertEqual(attempts[:len(timeouts)], timeouts)
+                self.assertEqual(self.sleep.call_args_list, [mock.call(s) for s in sleeps])
+                if complete:
+                    self.assertTrue(all(c["status"] == "complete" for c in result["coverage"].values()))
+                    self.assertLessEqual(now[0], 130)
+                else:
+                    self.assertIn("timeout", {e["code"] for e in result["errors"]})
+
+    def test_feedback_backoff_does_not_reset_budget_for_later_sources(self):
+        from factory import feedback
+
+        self.failures = 0
+        now = [100.0]
+        attempts = []
+        self.sleep.side_effect = lambda seconds: now.__setitem__(0, now[0] + seconds)
+
+        def read(**kwargs):
+            attempts.append((kwargs.get("query"), kwargs["timeout"]))
+            if kwargs.get("query") == feedback.HEAD_QUERY and len(attempts) == 1:
+                now[0] += 28
+            if kwargs.get("query") == feedback.REVIEW_QUERY:
+                now[0] += 1
+                raise RuntimeError("HTTP 504")
+            return self.provider(**kwargs)
+
+        with mock.patch.object(manage.time, "monotonic", side_effect=lambda: now[0]), \
+             mock.patch.object(dashboard, "github", side_effect=read):
+            result = manage.observe_pr(self.pr, 79, lifecycle.read_events(dispatch.EVENTS))
+        self.assertEqual([timeout for query, timeout in attempts if query == feedback.REVIEW_QUERY], [2])
+        self.sleep.assert_not_called()
+        self.assertIn("timeout", result["coverage"]["reviews"]["reason"])
+        self.assertLessEqual(now[0], 130)
+
     def test_unchecked_checks_read_retries_before_becoming_empty_evidence(self):
         self.fail_at = ("pr", "checks")
         manage.frontier_pass()
