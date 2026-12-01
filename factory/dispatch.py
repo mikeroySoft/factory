@@ -295,6 +295,31 @@ def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
     return json.loads(out)
 
 
+_ISSUE_DISCOVERY = contextvars.ContextVar("issue_discovery", default=None)
+
+
+@contextmanager
+def issue_discovery_pass():
+    """Share only issue discovery within a pass, never live issue or PR reads."""
+    token = _ISSUE_DISCOVERY.set({})
+    try:
+        yield
+    finally:
+        _ISSUE_DISCOVERY.reset(token)
+
+
+def listed_issues(label: str) -> list[dict]:
+    snapshot = _ISSUE_DISCOVERY.get()
+    args = ["issue", "list", "--repo", REPO, "--state", "open", "--limit", "1000",
+            "--json", "number,title,labels,assignees,createdAt"]
+    if snapshot is None:
+        return gh_json([*args, "--label", label])
+    if "issues" not in snapshot:
+        snapshot["issues"] = gh_json(args)
+    return [dict(issue) for issue in snapshot["issues"]
+            if any(item["name"] == label for item in issue["labels"])]
+
+
 # Held around every ticket pipeline's `git fetch` and `git push`: concurrent tickets share the
 # repo's remote-tracking refs (refs/remotes/origin/*), both commands update them, and git fails
 # on a held ref lock instead of waiting (#579).
@@ -864,22 +889,7 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
 
 def frontier() -> list[dict]:
     """Open `ready-for-agent` issues; an ineligible one carries `held` naming why, never ranked."""
-    issues = gh_json(
-        [
-            "issue",
-            "list",
-            "--repo",
-            REPO,
-            "--state",
-            "open",
-            "--label",
-            LABEL_AGENT,
-            "--limit",
-            "1000",
-            "--json",
-            "number,title,body,labels,assignees,createdAt",
-        ]
-    )
+    issues = listed_issues(LABEL_AGENT)
     for issue in issues:
         n = issue["number"]
         if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
@@ -888,10 +898,13 @@ def frontier() -> list[dict]:
             issue["held"] = held
         elif issue["assignees"] and not (cfg.host_name and claims):
             issue["held"] = "assigned"
-        elif blockers := open_blockers(n, issue.get("body", "")):
-            issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
         else:
-            continue
+            if "body" not in issue:
+                issue.update(gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "body"]))
+            if blockers := open_blockers(n, issue.get("body", "")):
+                issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
+            else:
+                continue
         log(f"#{n}: skipped ({issue['held']})")
     return issues
 
@@ -6177,7 +6190,7 @@ def main(argv: list[str]) -> int:
     with nullcontext() if args.dry_run else lifecycle.scope(
         EVENTS, "dispatcher", dispatcher=True, lazy=True,
         engine_version=__version__, engine_commit=installed,
-    ):
+    ), issue_discovery_pass():
         if (preflight := github_preflight(args.dry_run)) is not None:
             return preflight
         if stale:

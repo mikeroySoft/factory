@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Dispatcher issue discovery shares one body-free open-issue list per pass across manager, handoff and scheduling stages. Eligible scheduling candidates and selected manager actions load bodies individually; live merge eligibility reads remain unchanged (#1038).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - Host-only `[defaults.dispatch] max_active_cap` and per-repository host overrides bound each host's ticket concurrency without raising the repository's `dispatch.max_active`; doctor reports the effective limit (#796).
