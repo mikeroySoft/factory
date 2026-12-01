@@ -622,7 +622,7 @@ def check_changelog_fragments(base: str, root: Path | None = None) -> tuple[bool
         if old != new and not migration:
             return False, "do not edit CHANGELOG.md Unreleased lines; add changelog.d/<ticket>.md"
         return True, ""
-    except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         return False, str(error)
 
 
@@ -1448,7 +1448,7 @@ def execute(args: argparse.Namespace, execution) -> int:
         try:
             with changelog.assembled_feature_maps(worktree):
                 return run_configured(check)
-        except (OSError, UnicodeError, ValueError) as error:
+        except (OSError, ValueError) as error:
             return False, f"feature-map assembly failed: {error}"
 
     configured = [(check.name, lambda c=check: run_with_feature_maps(c)) for check in listed]
