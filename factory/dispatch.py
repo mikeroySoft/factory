@@ -4175,7 +4175,7 @@ def _required_ci(pr: int, expected: str | None = None, *, allow_behind: bool = F
                    if snapshot.get("mergeable_state") not in states]
         unknown = False
         if blocked and all(snapshot.get("mergeable_state") in (None, "unknown")
-                           for snapshot in blocked) and all(row["bucket"] == "pass" for row in rows):
+                           for snapshot in blocked) and all(row["bucket"] in ("pass",) for row in rows):
             # GitHub computes mergeability lazily; retry only an otherwise green head.
             retry = api(f"pulls/{pr}")
             if retry["head"]["sha"] != head or retry["base"]["ref"] != base:
@@ -4982,7 +4982,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                         listed_head, listed_head, checks,
                     )
                 continue
-            if any(c.get("reason") == "merge_policy_unknown" for c in checks):
+            if "merge_policy_unknown" in (c.get("reason") for c in checks):
                 log(f"PR #{pr_num}: merge policy still unknown after one re-read; skipping candidate")
                 if execution:
                     execution.outcome, execution.reason = "not_eligible", "merge_policy_unknown"
@@ -5169,7 +5169,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                     head, head, latest_checks,
                 )
                 continue
-            if any(c.get("reason") == "merge_policy_unknown" for c in latest_checks):
+            if "merge_policy_unknown" in (c.get("reason") for c in latest_checks):
                 log(f"PR #{pr_num}: merge policy still unknown after one re-read; skipping candidate")
                 execution.outcome, execution.reason = "not_eligible", "merge_policy_unknown"
                 continue
