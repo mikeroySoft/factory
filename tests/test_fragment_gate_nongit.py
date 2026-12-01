@@ -10,6 +10,8 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, gate
+from tests.test_changelog_fragments import git
+from tests.test_fragment_gate_revision import run_gate
 
 
 class NonGitFragmentGateTest(unittest.TestCase):
@@ -32,3 +34,15 @@ class NonGitFragmentGateTest(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertEqual(marker.read_text(), "passed")
             self.assertIn("- local-check: PASS", (root / "report.md").read_text())
+
+    def test_unborn_repository_does_not_register_fragment_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git(root, "init", "-q", "-b", "main")
+            (root / ".factory.toml").write_text('[repo]\nslug = "acme/widgets"\n')
+
+            code, report = run_gate(root, "--skip", "conflict-markers,leak-scan")
+
+            self.assertEqual(code, 0, report)
+            self.assertIn("Head SHA: unavailable", report)
+            self.assertNotIn("changelog-fragments", report)
