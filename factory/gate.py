@@ -561,7 +561,7 @@ def check_mutation_equivalents(checks: list[config.Check]) -> tuple[bool, str]:
 def check_changelog_fragments(base: str) -> tuple[bool, str]:
     """Opted-in repositories keep Unreleased empty and use numbered fragments."""
     directory = cfg.root / "changelog.d"
-    if not directory.exists():
+    if not directory.exists() and not directory.is_symlink():
         if not (cfg.root / ".git").exists():
             return True, ""
         tracked = timed(["git", "ls-tree", "--name-only", base, "--", "changelog.d"], cwd=cfg.root)
@@ -1436,9 +1436,19 @@ def execute(args: argparse.Namespace, execution) -> int:
         check for check in cfg.checks
         if "scripts/mutation.py" in check.run and "--equivalents" in check.run
     ]
+    fragments_enabled = False
+    if args.tier == "attempt":
+        directory = cfg.root / "changelog.d"
+        fragments_enabled = directory.exists() or directory.is_symlink()
+        if not fragments_enabled and (cfg.root / ".git").exists():
+            tracked = timed(
+                ["git", "ls-tree", "--name-only", args.base, "--", "changelog.d"], cwd=cfg.root,
+            )
+            fragments_enabled = tracked.returncode == 0 and bool(tracked.stdout.strip())
     checks = [
         ("conflict-markers", check_conflict_markers),
-        ("changelog-fragments", lambda: check_changelog_fragments(args.base)),
+        *([("changelog-fragments", lambda: check_changelog_fragments(args.base))]
+          if fragments_enabled else []),
         *([("mutation-equivalents", lambda: check_mutation_equivalents(registries))]
           if registries else []),
         *configured,

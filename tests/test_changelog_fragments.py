@@ -420,6 +420,22 @@ class GateFragmentTest(unittest.TestCase):
                 self.assertEqual(process.returncode, expected_code, process.stdout + process.stderr + report)
                 self.assertIn(f"- changelog-fragments: {status}", report)
 
+    def test_removing_fragment_directory_cannot_disable_the_check(self) -> None:
+        _, root = self.checked_repo()
+        (root / "changelog.d" / ".gitkeep").unlink()
+        (root / "changelog.d").rmdir()
+        commit(root, "remove fragment directory")
+        environment = {**os.environ, "PYTHONPATH": str(ROOT), "XDG_CONFIG_HOME": str(root / "xdg")}
+        environment.pop("FACTORY_LIFECYCLE_CONTEXT", None)
+        process = subprocess.run(
+            [sys.executable, "-m", "factory", "gate", "--base", "origin/main"],
+            cwd=root, env=environment, capture_output=True, text=True, check=False,
+        )
+        report = (root / ".factory" / "gate-report.md").read_text()
+        self.assertEqual(process.returncode, 1, process.stdout + process.stderr + report)
+        self.assertIn("- changelog-fragments: FAIL", report)
+        self.assertIn("changelog.d must retain its .gitkeep", report)
+
 
 if __name__ == "__main__":
     unittest.main()
