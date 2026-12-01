@@ -1299,11 +1299,8 @@ def execute(args: argparse.Namespace, execution) -> int:
     audit = []  # the reviewed protected transition this run actually verified and exempted
     # Configuration belongs to the main checkout; checked files belong to this worktree.
     worktree = cfg.root
-    common = timed(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"])
-    if common.returncode == 0 and Path(common.stdout.strip()).parent == cfg.root:
-        top = timed(["git", "rev-parse", "--show-toplevel"])
-        top.check_returncode()
-        worktree = Path(top.stdout.strip())
+    if Path.cwd() != cfg.root and config.repo_root() == cfg.root:
+        worktree = Path(config.git(None, "rev-parse", "--show-toplevel"))
 
     if args.tier == "attempt":
         head = timed(["git", "rev-parse", "--verify", "-q", "HEAD"]).stdout.strip() or "unavailable"
