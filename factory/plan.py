@@ -181,6 +181,10 @@ class Reader:
         # 1. explicit per-ticket override
         bots = cfg.bot_owners
         declared = next((text for name, text in _sections(body) if name == "Decision owner"), None)
+        if declared is None:
+            inline = re.search(r"^\*\*Decision owner\*\*:[ \t]*(.*)$", body, re.MULTILINE)
+            if inline:
+                declared = inline[1].strip()
         if declared is None and bots:
             inline = re.search(r"^Decision owner:[ \t]*(.*)$", body, re.MULTILINE)
             if inline:
