@@ -318,6 +318,7 @@ class InlineDecisionOwnerTest(CliCase):
         else:
             host.unlink(missing_ok=True)
         self.ordinary["body"] = body
+        self.responses[PREFIX.rstrip("/")] = {"json": {"owner": {"type": "Organization"}}}
         return self.run_plan("route", "7", "--reason", "unknown", "--json")["route"]
 
     def test_both_forms_resolve_roles_logins_and_teams(self):
