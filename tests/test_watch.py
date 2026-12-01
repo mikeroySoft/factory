@@ -870,3 +870,42 @@ class DispatcherFingerprintTest(unittest.TestCase):
         dispatcher = [escalate_row(n, "dispatcher_error", f"ValueError('issue {n}')")
                       for n in (1, 2)]
         self.assertEqual(self.signals(dispatcher), [])
+
+
+class ProductionDispatcherFingerprintTest(DispatcherFingerprintTest):
+    def test_real_command_rows_dedupe_without_argv_or_output_identity(self):
+        rows = []
+        causes = []
+        for n in (873, 925):
+            commands = [
+                (["git", "worktree", "add", f"/tmp/wt-{n}", f"agent/{n}"],
+                 f"fatal: '/tmp/wt-{n}' already exists"),
+                (["gh", "api", "graphql", "-f", f"query=issue{n}"],
+                 f"gh: HTTP 502: Bad Gateway (request id {n}:ABCD)"),
+                (["gh", "api", "graphql", "-f", f"query=issue{n}"],
+                 f"gh: API rate limit exceeded for user ID {n}."),
+            ]
+            reasons = ["own-host claim expired during an unfinished attempt with an open PR"]
+            reasons += [f"dispatcher error: {subprocess.CalledProcessError(1, argv, '', stderr)!r}"
+                        for argv, stderr in commands]
+            for i, reason in enumerate(reasons):
+                row = escalate_row(n + i, "dispatcher_error",
+                                   f"{reason}; worktree kept at /tmp/wt-{n}")
+                rows.append(row)
+                causes.append(watch._dispatcher_cause(row))
+        self.assertEqual(causes[:4], causes[4:])
+        self.assertIn("git worktree add", causes[1])
+        self.assertIn("gh api graphql", causes[2])
+        self.assertEqual(len({s["fingerprint"] for s in self.signals(rows)}), 4)
+
+    def test_command_verbs_separate_and_free_text_arguments_dedupe(self):
+        causes = []
+        for n in (873, 925):
+            for verb in ("comment", "merge"):
+                argv = ["gh", "pr", verb, str(n), "--body",
+                        f"ticket {n} aaaabbbb-cccc-dddd-eeee-{n:012d}"]
+                exc = subprocess.CalledProcessError(1, argv, f"output {n}", f"failure {n}")
+                causes.append(watch._dispatcher_cause({"reason": f"dispatcher error: {exc!r}"}))
+        self.assertEqual(causes[:2], causes[2:])
+        self.assertNotEqual(causes[0], causes[1])
+        self.assertIn("gh pr comment", causes[0])
