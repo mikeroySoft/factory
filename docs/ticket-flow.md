@@ -239,6 +239,7 @@ model and run a new worker attempt.
 | `dispatch.verify_ticket` | ``verify approval evidence changed`` | Verify approval evidence drift → owner |
 | `dispatch.refresh_pr_branch` | ``verify-only generation cannot refresh the requested head`` | Verify generation cannot rebase or refresh its pinned head |
 | `dispatch.escalate` | ``worker killed by {} (budget_exceeded) before gate; last gate passed; worktree kept at {}`` | Budget-killed worker after the current generation's last passing gate → escalate (`budget`, not `gate_failed`) |
+| `dispatch.process_ticket` | ``verify requeue has no generation; refusing worker fallback`` | Applied verify request has no verification generation → escalate (`dispatcher_error`) before any worker or gate |
 | `dispatch.process_ticket` | ``worker edited protected paths`` | worker round → escalate |
 | `dispatch.process_ticket` | ``worker removed or changed existing tests`` | worker round → escalate (add-only or protected-tests check; the escalation detail names the check and clearing label) |
 | `dispatch.process_ticket` | ``wall-clock budget ({} min) exceeded`` | worker round → escalate |
