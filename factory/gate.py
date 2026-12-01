@@ -1314,7 +1314,7 @@ def execute(args: argparse.Namespace, execution) -> int:
     audit = []  # the reviewed protected transition this run actually verified and exempted
     # Configuration belongs to the main checkout; checked files belong to this worktree.
     worktree = cfg.root
-    if config.repo_root().samefile(cfg.root):
+    if (cfg.root / ".git").exists() and config.repo_root().samefile(cfg.root):
         worktree = Path(config.git(None, "rev-parse", "--show-toplevel"))
 
     if args.tier == "attempt":
