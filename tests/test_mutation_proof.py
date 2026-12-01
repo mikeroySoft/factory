@@ -264,7 +264,7 @@ class DeadlineReasonTest(RunnerHarness):
             with self.subTest(broken=broken):
                 calls = 0
 
-                def result(_self):
+                def result(_self, broken=broken):
                     nonlocal calls
                     calls += 1
                     return "" if calls <= broken else "timeout"
