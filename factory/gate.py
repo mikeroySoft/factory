@@ -1459,13 +1459,12 @@ def execute(args: argparse.Namespace, execution) -> int:
     if not rank:
         directory = worktree / "changelog.d"
         fragments_enabled = directory.exists() or directory.is_symlink()
-        if not fragments_enabled:
-            if (worktree / ".git").exists():
-                tracked = timed(
-                    ["git", "ls-tree", "--name-only", args.base, "--", "changelog.d"],
-                    cwd=worktree,
-                )
-                fragments_enabled = True if tracked.returncode else bool(tracked.stdout.strip())
+        if not fragments_enabled and (worktree / ".git").exists():
+            tracked = timed(
+                ["git", "ls-tree", "--name-only", args.base, "--", "changelog.d"],
+                cwd=worktree,
+            )
+            fragments_enabled = True if tracked.returncode else bool(tracked.stdout.strip())
     checks = [
         ("conflict-markers", check_conflict_markers),
         *([("changelog-fragments", lambda: check_changelog_fragments(args.base, worktree))]

@@ -171,9 +171,9 @@ class FragmentGateRevisionTest(unittest.TestCase):
         with contextlib.chdir(elsewhere), mock.patch.object(config, "load", return_value=fixture), \
                 mock.patch.object(config, "repo_root", return_value=root), \
                 mock.patch.object(config, "git", side_effect=config.ConfigError("worktree unavailable")), \
-                mock.patch.object(gate, "toolchain", return_value=tools):
-            with self.assertRaisesRegex(config.ConfigError, "worktree unavailable"):
-                gate.main(["--protected-override"])
+                mock.patch.object(gate, "toolchain", return_value=tools), \
+                self.assertRaisesRegex(config.ConfigError, "worktree unavailable"):
+            gate.main(["--protected-override"])
 
 
 if __name__ == "__main__":
