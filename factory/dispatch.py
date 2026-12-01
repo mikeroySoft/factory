@@ -5997,10 +5997,10 @@ def fairness_session() -> dict:
 def ticket_pass(budget_min: int, dry_run: bool) -> None:
     """Claim up to capacity frontier tickets in accepted-priority order and work them concurrently.
 
-    The frontier is re-read and re-ranked before each pick, so a Plan baseline re-bound while
-    an earlier pick was claimed ranks the next one; each admission decision records the
-    baseline it was ranked against. The fairness streak comes from this timer/engine session's
-    journal, the experiment slot from all claims; both advance by this pass's own picks.
+    The frontier is fetched once per pass and re-ranked in memory before each pick;
+    each admission decision records the baseline it was ranked against. The picked
+    issue is still re-read before claiming. The fairness streak comes from this timer/engine
+    session's journal, the experiment slot from all claims; both advance by this pass's own picks.
     Picks are ranked and claimed one at a time, in order; each pipeline runs in its own thread.
     Once all finish, every pipeline exception is logged and the pass raises its own, else the first pick's.
     An interrupt (Ctrl-C) stops every in-flight pipeline first, as it stopped the one before #579.
@@ -6025,6 +6025,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         session = fairness_session()
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
+        frontier_rows = frontier()
     picked = set()  # a skipped or dry-run pick can still be in the frontier
     pipelines = []
 
@@ -6038,7 +6039,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     try:
         for remaining in range(capacity, 0, -1):
             with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
-                rows = [issue for issue in frontier() if issue["number"] not in picked]
+                rows = [issue for issue in frontier_rows if issue["number"] not in picked]
                 if all(issue.get("held") for issue in rows):
                     if not picked:
                         log("frontier empty, nothing to do")
