@@ -129,7 +129,7 @@ class RunnerDurationTest(unittest.TestCase):
         def mutate_and_test(_mutations, _command, timeout):
             seen["mutant"].append(timeout)
             clock.advance(mutant_cost)
-            return result
+            return result() if callable(result) else result
 
         attrs = types.ModuleType("attrs")
         attrs.evolve = lambda value, **changes: SimpleNamespace(**{**vars(value), **changes})
@@ -260,6 +260,37 @@ class RunnerDurationTest(unittest.TestCase):
         self.assertEqual((passed, status), (False, "FAIL"))
         self.assertFalse(proof_paths[0].exists())
         self.assertIn("factory/example.py:1: NumberReplacer (cut short)", output)
+
+    def test_mixed_broken_and_cut_short_results_keep_gate_deadline_diagnostics(self) -> None:
+        self.build()
+        for broken in (TestOutcome.INCOMPETENT, None):
+            with self.subTest(broken=broken):
+                results = iter((outcome(broken), outcome(TestOutcome.KILLED, "timeout")))
+                proof_paths = []
+
+                def timed(cmd, *, proof_path, proof_base):
+                    self.assertEqual(proof_base, self.base)
+                    code, _, _, _, record = self.run_runner(
+                        ["--blocking", "--duration", "300"], baseline_cost=10, mutant_cost=120,
+                        sampled=([SPEC, SPEC2, SPEC], 3), result=lambda: next(results))
+                    self.assertEqual(code, 1)
+                    self.assertEqual(record["counts"], {
+                        "planned": 3, "ran": 1, "killed": 0, "survived": 0, "timeouts": 0,
+                        "blocking_survivors": 0, "not_started": 1, "cut_short": 1, "broken": 1,
+                    })
+                    proof_path.write_bytes(self.proof.read_bytes())
+                    proof_paths.append(proof_path)
+                    return subprocess.CompletedProcess(cmd, code, "", "")
+
+                with mock.patch.object(gate, "timed", timed), \
+                        mock.patch.object(gate, "_trusted_mutation_command", lambda cmd, *_: cmd), \
+                        mock.patch.object(gate.lifecycle, "current", return_value=None):
+                    passed, output, status, binding = gate.run_mutation_proof(["mutation"], self.base)
+                self.assertEqual((passed, status, binding), (False, "FAIL", ""))
+                self.assertFalse(proof_paths[0].exists())
+                self.assertIn(
+                    ("mutation proof: FAIL (incomplete (deadline)\n"
+                     "factory/example.py:1: NumberReplacer (cut short))"), output)
 
     # -- controls: absent duration is the legacy budget, exactly ----------------------
     def test_control_absent_duration_keeps_default_1200_and_deadline_1140(self) -> None:
