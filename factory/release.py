@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from factory import config, lifecycle
+from factory import config, lifecycle, pass_profile
 
 SEMVER = re.compile(r"v(\d+)\.(\d+)\.(\d+)\Z")
 JSON_BAR = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
@@ -195,7 +195,8 @@ def _reset_legacy_bar(
 
 
 def _gh(cfg: config.Config, endpoint: str, *args: str) -> Any:
-    proc = subprocess.run(["gh", "api", *args, endpoint], text=True, capture_output=True, check=False)
+    with pass_profile.gh_call():
+        proc = subprocess.run(["gh", "api", *args, endpoint], text=True, capture_output=True, check=False)
     if proc.returncode:
         raise RuntimeError(proc.stderr.strip() or f"gh api {endpoint} failed")
     return json.loads(proc.stdout) if proc.stdout.strip() else None
@@ -300,8 +301,9 @@ def _finish(cfg: config.Config, dry_run: bool, reason: str, metrics: dict[str, f
 
 
 def _gh_release(cfg: config.Config, *args: str, notes: str | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["gh", "release", *args, "--repo", cfg.repo], input=notes,
-                          text=True, capture_output=True, check=False)
+    with pass_profile.gh_call():
+        return subprocess.run(["gh", "release", *args, "--repo", cfg.repo], input=notes,
+                              text=True, capture_output=True, check=False)
 
 
 def _notes(cfg: config.Config, tag: str) -> str:

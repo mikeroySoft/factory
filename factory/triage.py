@@ -21,7 +21,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from factory import config, lifecycle, onboard
+from factory import config, lifecycle, onboard, pass_profile
 from factory.config import (
     LABEL_AGENT,
     LABEL_APPROVED,
@@ -280,23 +280,24 @@ def deterministic_needs_info(body: str, comments: str) -> str | None:
 
 def gh(*args: str, execution=None) -> str:
     command = ["gh", *args, "--repo", cfg.repo]
-    if execution:
-        with subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=execution.env()
-        ) as proc:
-            try:
-                execution.child(proc.pid)
-                out, err = proc.communicate()
-            except BaseException:
-                proc.kill()
-                proc.wait()
-                raise
-            finally:
-                if proc.poll() is not None:
-                    execution.child_done(proc.pid)
-    else:
-        proc = subprocess.run(command, capture_output=True, text=True, check=False)
-        out, err = proc.stdout, proc.stderr
+    with pass_profile.gh_call():
+        if execution:
+            with subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=execution.env()
+            ) as proc:
+                try:
+                    execution.child(proc.pid)
+                    out, err = proc.communicate()
+                except BaseException:
+                    proc.kill()
+                    proc.wait()
+                    raise
+                finally:
+                    if proc.poll() is not None:
+                        execution.child_done(proc.pid)
+        else:
+            proc = subprocess.run(command, capture_output=True, text=True, check=False)
+            out, err = proc.stdout, proc.stderr
     if execution:
         execution.emit("result", command="gh", returncode=proc.returncode)
     if proc.returncode != 0:
@@ -677,6 +678,9 @@ def list_needs_triage(execution=None) -> list[int]:
 
 def timeouts_last(numbers: list[int]) -> list[int]:
     """Tickets whose last triage attempt timed out go after the rest, so one slow ticket cannot starve older ones."""
+    if not numbers:
+        print("triage timeout ordering: skipped (no needs-triage issues)")
+        return []
     last = {}
     for row in lifecycle.read_events(cfg.factory / "events.jsonl"):
         if row.get("stage") == "triage-ticket" and row.get("kind") == "exit":

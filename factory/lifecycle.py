@@ -11,16 +11,18 @@ import fcntl
 import gzip
 import json
 import os
+import pickle
 import re
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from factory import darwin_observer, platform_identity
+from factory import darwin_observer, pass_profile, platform_identity
 
 CONTEXT_ENV = "FACTORY_LIFECYCLE_CONTEXT"
 _CURRENT = contextvars.ContextVar("factory_execution", default=None)
+_EVENT_CACHE = contextvars.ContextVar("factory_event_cache", default=None)
 _UNKNOWN_HOST = str(uuid.uuid4())
 _IDENTITY_FIELDS = (
     "dispatcher_run_id", "root_execution_id", "execution_id", "parent_execution_id",
@@ -109,6 +111,11 @@ def _rows(handle) -> list[dict]:
 
 
 def _write(handle, row: dict) -> None:
+    cache = _EVENT_CACHE.get()
+    path = Path(handle.name)
+    cache_path = path.absolute()
+    cached = cache.get(cache_path) if cache is not None else None
+    before = _locked_journal_key(path, handle) if cached is not None else None
     payload = _dump([row])
     handle.seek(0, os.SEEK_END)
     if handle.tell():
@@ -119,8 +126,21 @@ def _write(handle, row: dict) -> None:
     handle.write(payload)
     handle.flush()
     os.fsync(handle.fileno())
-    if handle.tell() > MAX_BYTES:
-        _rotate(Path(handle.name), handle)
+    rotated = handle.tell() > MAX_BYTES
+    if rotated:
+        _rotate(path, handle)
+    if cached is not None:
+        if not rotated and cached[0] == before:
+            after = _locked_journal_key(path, handle)
+            if isinstance(after, tuple) and after[1] == before[1]:
+                cache[cache_path] = (
+                    after,
+                    (*cached[1], pickle.dumps([json.loads(payload)], protocol=pickle.HIGHEST_PROTOCOL)),
+                )
+            else:
+                cache.pop(cache_path, None)
+        else:
+            cache.pop(cache_path, None)
 
 
 def _dump(rows: list[dict]) -> bytes:
@@ -200,14 +220,80 @@ def append(path: Path, row: dict) -> None:
         _write(handle, row)
 
 
+def _stat_key(stat) -> tuple[int, int, int, int, int]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _locked_journal_key(path: Path, handle):
+    """Identity of the locked live journal and every archive used by a read."""
+    try:
+        archives = tuple(
+            (n, *_stat_key(_segment(path, n).stat()))
+            for n in _segments(path)
+        )
+    except FileNotFoundError:
+        return object()  # A non-cooperating archive change can never be a cache hit.
+    return _stat_key(os.fstat(handle.fileno())), archives
+
+
+def _journal_key(path: Path):
+    try:
+        with path.open("rb") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            return _locked_journal_key(path, handle)
+    except FileNotFoundError:
+        return None
+
+
+def _read_events(path: Path) -> list[dict]:
+    """Physically parse committed journal rows, bypassing the pass-local cache."""
+    with pass_profile.journal_read():
+        try:
+            with Path(path).open("rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_SH)
+                return _segment_rows(Path(path)) + _rows(handle)
+        except FileNotFoundError:
+            return []
+
+
+@contextmanager
+def event_cache():
+    """Reuse physical journal reads within one stage while preserving mutable results."""
+    if _EVENT_CACHE.get() is not None:
+        yield
+        return
+    token = _EVENT_CACHE.set({})
+    try:
+        yield
+    finally:
+        _EVENT_CACHE.reset(token)
+
+
 def read_events(path: Path) -> list[dict]:
     """Read committed JSON objects from gzip segments and the live journal, oldest first."""
-    try:
-        with Path(path).open("rb") as handle:
-            fcntl.flock(handle, fcntl.LOCK_SH)
-            return _segment_rows(Path(path)) + _rows(handle)
-    except FileNotFoundError:
-        return []
+    cache = _EVENT_CACHE.get()
+    if cache is None:
+        return _read_events(path)
+    path = Path(path)
+    cache_path = path.absolute()
+    before = _journal_key(path)
+    cached = cache.get(cache_path)
+    if cached is not None and cached[0] == before:
+        # Payloads are created only from JSON-parsed rows in this process, never disk bytes.
+        rows = []
+        for payload in cached[1]:
+            rows.extend(pickle.loads(payload))
+        return rows
+    rows = _read_events(path)
+    after = _journal_key(path)
+    if before == after:
+        cache[cache_path] = (
+            after,
+            (pickle.dumps(rows, protocol=pickle.HIGHEST_PROTOCOL),),
+        )
+    else:
+        cache.pop(cache_path, None)
+    return rows
 
 @contextmanager
 def journal_snapshot(

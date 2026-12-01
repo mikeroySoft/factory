@@ -16,7 +16,7 @@ from pathlib import Path
 from statistics import pstdev
 from typing import Any
 
-from factory import config, feedback, lifecycle, onboard, risk
+from factory import config, feedback, lifecycle, onboard, pass_profile, risk
 from factory.config import LABEL_AGENT, LABEL_HUMAN, USAGE_FIELDS, Config
 
 cfg: Config
@@ -43,12 +43,13 @@ def configure(c: Config) -> None:
 
 def gh(*args: str) -> Any:
     """Run gh and decode its JSON output."""
-    completed = subprocess.run(
-        ["gh", *args, *([] if args[0] == "api" else ["--repo", REPOSITORY])],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    with pass_profile.gh_call():
+        completed = subprocess.run(
+            ["gh", *args, *([] if args[0] == "api" else ["--repo", REPOSITORY])],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
     if completed.returncode:
         print(completed.stderr.strip() or "gh command failed", file=sys.stderr)
         raise SystemExit(completed.returncode)

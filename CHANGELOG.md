@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Idle `triage`, `dispatch` and `watch` commands report stage wall and CPU costs, including waited-for children, plus journal and GitHub call costs. A repeatable offline idle-pass fixture profiles the same stage entry points on the host. Pass-local journal reuse invalidates on live/archive changes; empty triage ordering and scheduling without eligible frontier tickets skip unnecessary journal work (#976).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - Host-only `[defaults.dispatch] max_active_cap` and per-repository host overrides bound each host's ticket concurrency without raising the repository's `dispatch.max_active`; doctor reports the effective limit (#796).

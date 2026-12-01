@@ -561,6 +561,37 @@ projection. `factory doctor` reports the timestamps (`never` until a stage has
 succeeded); an unreadable or malformed projection is a warning, not a silently
 missing metric.
 
+Each CLI `triage`, `dispatch` and `watch` invocation also prints a `[pass-profile]`
+JSON summary to stderr: stage wall time, self CPU, waited-for child CPU, and total
+CPU (seconds). `FACTORY_PASS_PROFILE=1` adds `gh` call and physical full-journal
+read counts and their wall/CPU costs. Child CPU covers subprocess work, including
+the passive runtime reader used by watch; detailed operation counters describe
+the instrumented GitHub and lifecycle journal calls in the stage process.
+Concurrent operation CPU intervals can overlap; use stage totals for pass cost.
+
+For a repeatable offline idle workload on the current host:
+
+```sh
+python scripts/profile_idle_pass.py --rows 20000 --prs 50
+python scripts/profile_idle_pass.py --rows 20000 --prs 50 --uncached
+```
+
+The harness runs the real dry-run stage entry points in a disposable Git checkout,
+with local GitHub/systemd adapters and real child processes. Its JSON reports
+triage, dispatch and watch separately. `--uncached` (alias `--baseline`) disables
+journal reuse; it does not undo other optimizations. Fixture timings are not the
+live production pass median. Normal scheduled commands provide live measurements
+without changing systemd's separate stage/failure boundaries.
+
+Journal reuse lasts only for one CLI stage process. Every lookup checks live-file
+and gzip-archive identity, size, nanosecond mtime and ctime; changes invalidate the
+cached view. Local committed appends update it under the journal lock, while
+rotation or external changes force a fresh parse. Callers still receive independent
+mutable results. Empty triage timeout ordering and scheduling with no eligible
+tickets skip journal work only after fresh authoritative candidate reads, logging
+the no-work reason; unchanged local files never stand in for CI, human activity,
+claim expiry or runtime observations.
+
 `factory init` writes `factory-bands.toml`, the committed schema-1 control-band
 configuration used by `factory watch`. Each `[[band]]` selects one daily metric,
 its trailing `window_days`, and explicit rules. A `sigma` rule supplies

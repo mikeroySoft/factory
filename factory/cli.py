@@ -54,7 +54,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"factory: unknown command `{argv[0]}`\n\n{usage()}", file=sys.stderr)
         return 2
     module, func, _ = entry
-    return import_module(f"factory.{module}").__dict__[func](argv[1:])
+    if argv[0] not in {"triage", "dispatch", "watch"}:
+        return import_module(f"factory.{module}").__dict__[func](argv[1:])
+    from factory import lifecycle, pass_profile
+
+    with pass_profile.stage(argv[0]), lifecycle.event_cache():
+        return import_module(f"factory.{module}").__dict__[func](argv[1:])
 
 
 if __name__ == "__main__":
