@@ -142,5 +142,32 @@ class VerifyGenerationTest(unittest.TestCase):
                 self.assertNotIn("worker_ran", opened)
 
 
+class VerifyHeadSchemaTest(unittest.TestCase):
+    def test_mcp_head_pattern_accepts_full_hashes_in_javascript(self) -> None:
+        import shutil
+
+        from factory import mcp
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("JavaScript runtime unavailable")
+        tool = next(tool for tool in mcp.TOOLS if tool["name"] == "factory_prepare_action")
+        action = next(alt for alt in tool["inputSchema"]["oneOf"]
+                      if alt["properties"]["action"]["const"] == "requeue_agent")
+        pattern = action["properties"]["args"]["properties"]["head"]["pattern"]
+        script = """
+const pattern = new RegExp(process.argv[1]);
+for (const value of ["a".repeat(40), "F".repeat(40), "b".repeat(64)]) {
+    if (!pattern.test(value)) throw new Error("valid head refused: " + value);
+}
+for (const value of ["", "a".repeat(39), "a".repeat(41), "b".repeat(65),
+                     "g".repeat(40), "x" + "a".repeat(40), "a".repeat(40) + "Z"]) {
+    if (pattern.test(value)) throw new Error("invalid head accepted: " + value);
+}
+"""
+        result = subprocess.run([node, "-e", script, pattern], capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

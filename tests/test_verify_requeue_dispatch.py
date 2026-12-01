@@ -121,3 +121,87 @@ class VerifyDispatchTest(unittest.TestCase):
             self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
         self.assertEqual(self.github.head(), self.approved_head)
         self.assertEqual(self.events("escalate")[-1]["code"], "verify_head_mismatch")
+
+    def test_manager_fix_refuses_a_failed_verify_generation(self):
+        from factory import manage
+
+        self.requeue()
+        with self.patched(), mock.patch.object(dispatch, "run_gate", return_value=(False, "failed")):
+            self.process()
+        packet = self.cfg.factory / "manager-packet.md"
+        packet.write_text("Repair the gate")
+        with self.patched(), \
+                mock.patch.object(dispatch, "worker_round", side_effect=AssertionError("worker forbidden")) as worker, \
+                mock.patch.object(dispatch, "push_agent") as push:
+            with self.assertRaisesRegex(ValueError, "verify"):
+                manage.apply(9, self.github.issue(), "FIX", "", {
+                    "worker": "default", "guidance": "Repair the gate",
+                }, packet)
+        worker.assert_not_called()
+        push.assert_not_called()
+        self.assertEqual(self.events("attempt"), [])
+        self.assertEqual(self.github.head(), self.approved_head)
+
+    def test_manager_fix_refuses_verify_before_a_generation_is_opened(self):
+        from factory import manage
+
+        self.requeue()
+        with self.patched(), mock.patch.object(dispatch, "worker_round") as worker:
+            with self.assertRaisesRegex(ValueError, "verify"):
+                manage.apply(9, self.github.issue(), "FIX", "", {
+                    "worker": "default", "guidance": "Repair the gate",
+                }, self.cfg.factory / "unused-packet.md")
+        worker.assert_not_called()
+        self.assertEqual(self.events("generation"), [])
+
+    def test_verify_without_escalation_history_cannot_fall_back_to_a_worker(self):
+        self.requeue()
+        [decision] = self.events("human-decision")
+        dispatch.EVENTS.unlink()
+        lifecycle.append(dispatch.EVENTS, decision)
+        with self.patched(), \
+                mock.patch.object(dispatch, "worker_round", side_effect=AssertionError("worker forbidden")) as worker, \
+                mock.patch.object(dispatch, "run_gate") as gate:
+            self.process()
+        worker.assert_not_called()
+        gate.assert_not_called()
+        self.assertEqual(self.events("escalate")[-1]["code"], "dispatcher_error")
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+
+    def test_owner_requeue_none_cannot_downgrade_verify_to_resume(self):
+        from factory import generation
+
+        self.requeue()
+        with self.patched(), mock.patch.object(generation, "owner_requeue", return_value=None), \
+                mock.patch.object(dispatch, "worker_round", side_effect=AssertionError("worker forbidden")) as worker, \
+                mock.patch.object(dispatch, "run_gate") as gate:
+            self.process()
+        worker.assert_not_called()
+        gate.assert_not_called()
+        self.assertEqual(self.events("escalate")[-1]["code"], "dispatcher_error")
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+
+    def test_skipped_checks_do_not_block_passing_exact_head_ci(self):
+        head = self.requeue()
+        self.cfg.second_reviewer = self.cfg.reviewer
+        with self.patched(), mock.patch.object(dispatch, "run_gate", return_value=(True, "gate ok")), \
+                mock.patch.object(dispatch, "worker_round") as worker, \
+                mock.patch.object(dispatch, "pr_checks", return_value=[
+                    {"name": "ci", "bucket": "pass"}, {"name": "optional", "bucket": "skipping"},
+                ]) as ci:
+            self.process()
+        worker.assert_not_called()
+        ci.assert_called_once_with(102, head)
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertTrue(self.events("verify-ci")[-1]["passed"])
+
+    def test_only_skipped_checks_are_not_green_ci(self):
+        self.requeue()
+        self.cfg.second_reviewer = self.cfg.reviewer
+        with self.patched(), mock.patch.object(dispatch, "run_gate", return_value=(True, "gate ok")), \
+                mock.patch.object(dispatch, "worker_round") as worker, \
+                mock.patch.object(dispatch, "pr_checks", return_value=[{"bucket": "skipping"}]):
+            self.process()
+        worker.assert_not_called()
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("escalate")[-1]["code"], "ci_failed")
