@@ -178,8 +178,7 @@ def read_mutation_proof(
     except ValueError:
         return "FAIL", "malformed completion record"
     if (not isinstance(record, dict)
-            or not MUTATION_PROOF_KEYS <= record.keys() <= MUTATION_PROOF_KEYS | {
-                "required_duration", "cut_short_mutants"}):
+            or record.keys() - {"required_duration", "cut_short_mutants"} != MUTATION_PROOF_KEYS):
         return "FAIL", "malformed completion record"
     counts, files = _proof_counts(record["counts"]), record["files"]
     if (
@@ -194,21 +193,22 @@ def read_mutation_proof(
     diagnostics = ""
     if "required_duration" in record:
         duration = record["required_duration"]
-        if (record["status"] != "incomplete" or record["reason"] != "window-too-small"
-                or type(duration) not in (int, float)
-                or not MUTATION_RESERVE < duration < math.inf):
+        if ((record["status"], record["reason"]) != ("incomplete", "window-too-small")
+                or type(duration) not in (int, float) or duration <= MUTATION_RESERVE
+                or (isinstance(duration, float) and not math.isfinite(duration))):
             return "FAIL", "malformed or unsupported completion record"
         diagnostics = f"; required duration: {duration}s"
     if "cut_short_mutants" in record:
         mutants = record["cut_short_mutants"]
-        if (record["status"] != "incomplete" or record["reason"] != "deadline"
+        if ((record["status"], record["reason"]) != ("incomplete", "deadline")
                 or not isinstance(mutants, list) or not mutants
                 or len(mutants) != counts["cut_short"]
                 or any(
                     not isinstance(mutant, dict) or mutant.keys() != {"file", "line", "operator"}
                     or not all(isinstance(mutant[key], str) and mutant[key]
                                for key in ("file", "operator"))
-                    or type(mutant["line"]) is not int or mutant["line"] <= 0
+                    or not isinstance(mutant["line"], int) or isinstance(mutant["line"], bool)
+                    or mutant["line"] <= 0
                     for mutant in mutants
                 )):
             return "FAIL", "malformed or unsupported completion record"
