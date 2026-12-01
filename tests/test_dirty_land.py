@@ -346,3 +346,105 @@ class DirtyLandTest(unittest.TestCase):
                 mock.patch.object(self.dispatch, "refresh_pr_branch", return_value=False) as refresh:
             self.land()
         refresh.assert_called_once_with(8, 103, False, conflict_only=True)
+
+    def test_deleting_newer_claim_keeps_older_same_host_pin(self):
+        self.fixture.claim("tank")
+        claims = self.dispatch.host_claims(9)
+        older, newer = sorted(claims, key=lambda claim: claim["id"])
+        self.dispatch.delete_host_claim(n=9, claim=newer)
+        self.assertEqual([claim["id"] for claim in self.dispatch.host_claims(9)], [older["id"]])
+        self.assertIn("host:tank", self.github.issue_labels)
+        self.assertEqual(self.events("claim-label-removed"), [])
+
+    def test_interrupted_upstream_ancestry_probe_uses_merge_conflict_round(self):
+        git(self.dispatch.ROOT, "remote", "add", "upstream", str(self.origin))
+        self.dispatch.UPSTREAM = "upstream"
+        original_run = self.dispatch.run.side_effect
+
+        def interrupted_ancestry(cmd, *args, **kwargs):
+            if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
+                return subprocess.CompletedProcess(cmd, -15, "", "terminated")
+            return original_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(self.dispatch, "run", side_effect=interrupted_ancestry):
+            self.dispatch.merge_pass_locked(False)
+        [row] = self.events("conflict-requeue")
+        self.assertEqual(row["verb"], "merge")
+        self.assertEqual(row["files"], ["feature.txt"])
+        self.assertIn("host:tank", self.github.issue_labels)
+        self.assertFalse(self.github.merged)
+
+    def test_repeated_conflict_pair_never_returns_a_merge_candidate(self):
+        head = self.github.head()
+        self.assertFalse(self.dispatch.refresh_pr_branch(9, 102, False, conflict_only=True))
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        self.assertFalse(self.dispatch.refresh_pr_branch(9, 102, False, conflict_only=True))
+        self.dispatch._ESCALATED.clear()
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        self.assertFalse(self.dispatch.refresh_pr_branch(9, 102, False, conflict_only=True))
+        self.assertEqual(len(self.events("conflict-requeue")), 1)
+        self.assertEqual(len(self.events("escalate")), 1)
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertEqual(self.github.head(), head)
+        self.assertFalse(self.github.merged)
+
+    def test_failed_conflict_probe_never_returns_a_merge_candidate(self):
+        original_run = self.dispatch.run.side_effect
+        head = self.github.head()
+
+        def fail_rebase(cmd, *args, **kwargs):
+            if cmd[:2] == ["git", "rebase"] and "--abort" not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "cannot rebase")
+            return original_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(self.dispatch, "run", side_effect=fail_rebase):
+            self.assertFalse(self.dispatch.refresh_pr_branch(9, 102, False, conflict_only=True))
+        [row] = self.events("escalate")
+        self.assertIn("failed without unmerged files", row["reason"])
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.github.head(), head)
+        self.assertFalse(self.github.merged)
+
+    def test_clean_conflict_probe_never_returns_a_merge_candidate(self):
+        git(self.origin, "merge", "agent/9", "--no-edit", "-s", "ours")
+        head = self.github.head()
+        self.assertFalse(self.dispatch.refresh_pr_branch(9, 102, False, conflict_only=True))
+        [row] = self.events("escalate")
+        self.assertIn("found no conflicts", row["reason"])
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(git(self.dispatch.FACTORY / "wt-9", "rev-parse", "HEAD"), head)
+        self.assertEqual(self.github.head(), head)
+        self.assertFalse(self.github.merged)
+
+    def test_exhausted_conflict_pair_stays_terminal_in_a_new_dispatcher(self):
+        self.dispatch.cfg.review_rounds = 0
+        self.land()
+        self.dispatch._ESCALATED.clear()
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        self.land()
+        self.assertEqual(len(self.events("escalate")), 1)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertNotIn(config.LABEL_AGENT, self.github.issue_labels)
+        self.assertFalse(self.github.merged)
+
+    def test_merged_or_no_longer_dirty_snapshot_keeps_approval_and_worker_held(self):
+        original_json = self.dispatch.gh_json.side_effect
+        changes = [{"state": "MERGED"}] + [
+            {"mergeable": "UNKNOWN", "mergeStateStatus": state}
+            for state in ("UNKNOWN", "UNSTABLE", "HAS_HOOKS")
+        ]
+        for changed in changes:
+            def gh_json(args, changed=changed):
+                value = original_json(args)
+                return {**value, **changed} if args[:2] == ["pr", "view"] else value
+
+            with self.subTest(changed=changed), \
+                    mock.patch.object(self.dispatch, "gh_json", side_effect=gh_json):
+                output = self.land()
+            self.assertIn("state changed during conflict check", output)
+            self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+            self.assertEqual(self.github.assignees, ["factory"])
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.events("escalate"), [])
+        self.assertFalse(self.github.merged)
