@@ -66,7 +66,25 @@ class DeadClaimReleaseTest(unittest.TestCase):
 
     def test_process_probe_failure_refuses_release(self):
         module = self.setup_claim()
-        with mock.patch.object(module, "claim_processes_alive", side_effect=subprocess.CalledProcessError(1, "lsof")):
-            with self.assertRaises(subprocess.CalledProcessError):
-                module.release_dead_claim(7, reason="dead owner")
+        with (
+            mock.patch.object(module, "claim_processes_alive", side_effect=subprocess.CalledProcessError(1, "lsof")),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            module.release_dead_claim(7, reason="dead owner")
         self.assertEqual(len(module.host_claims(7)), 1)
+
+    def test_process_probe_detects_command_and_cwd(self):
+        from factory import dispatch
+
+        with mock.patch.object(dispatch, "FACTORY", self.root, create=True):
+            wt = str((self.root / "wt-7").resolve())
+            for command, cwd, expected in (
+                (f"worker {wt}/.factory-prompt.md", "", True),
+                ("worker", f"p123\nn{wt}/child\n", True),
+                ("worker", "p123\nn/elsewhere\n", False),
+            ):
+                with self.subTest(command=command, cwd=cwd):
+                    replies = [subprocess.CompletedProcess([], 0, command, ""),
+                               subprocess.CompletedProcess([], 0, cwd, "")]
+                    with mock.patch.object(dispatch, "run", side_effect=replies):
+                        self.assertEqual(dispatch.claim_processes_alive(7), expected)

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `factory release-claim --ticket N --reason R` releases expired, dead assigned claims on their claiming host, with lock/process checks and a reason receipt; an existing PR resumes through refresh, gate and review without a new worker (#1043).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - Host-only `[defaults.dispatch] max_active_cap` and per-repository host overrides bound each host's ticket concurrency without raising the repository's `dispatch.max_active`; doctor reports the effective limit (#796).

@@ -750,6 +750,69 @@ def release_stale_claims(n: int, issue: dict, claims: list[dict], *, replacement
                     "state,labels,assignees,title,body,comments"])
 
 
+def claim_processes_alive(n: int) -> bool:
+    """Fail closed unless both command lines and working directories are readable."""
+    wt = str((FACTORY / f"wt-{n}").resolve())
+    probe = run(["ps", "-ax", "-o", "command="], timeout=10)
+    if probe.stderr:
+        raise RuntimeError("process command-line probe incomplete")
+    commands = probe.stdout
+    if any(wt in line for line in commands.splitlines()):
+        return True
+    probe = run(["lsof", "-a", "-d", "cwd", "-Fn"], timeout=10)
+    if probe.stderr:
+        raise RuntimeError("process working-directory probe incomplete")
+    directories = probe.stdout
+    return any(line.startswith("n") and (
+        line[1:] == wt or line[1:].startswith(wt + "/")
+    ) for line in directories.splitlines())
+
+
+def release_dead_claim(n: int, *, reason: str) -> bool:
+    """Explicit claiming-host recovery; never infer remote process death from TTL."""
+    if not cfg.host_name or not reason.strip():
+        raise ValueError("a configured claiming host and nonempty reason are required")
+    with ticket_lock(n).open("a") as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        claims = host_claims(n)
+        owner = elected_host_claim(claims)
+        if (not owner or owner["host"] != cfg.host_name or live_host_claims(claims)
+                or any(row["host"] != cfg.host_name for row in claims)):
+            return False
+        issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"])
+        if any(row["login"].casefold() != host_claim_login() for row in issue["assignees"]):
+            return False
+        if claim_processes_alive(n):
+            return False
+        # A late heartbeat invalidates the proof, even if it is already expired.
+        if host_claims(n) != claims:
+            return False
+        prs = gh_json(["pr", "list", "--repo", REPO, "--state", "open",
+                       "--head", f"agent/{n}", "--json", "number"])
+        context = f"Factory dead-claim resume: pr={prs[0]['number']}" if prs else ""
+        gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
+                 "-f", f"body=Factory requeue: nonce={owner['nonce']}\n{context}\nRelease reason: {reason}"])
+        # Keep the recovery receipt shared, not just in this host's journal.
+        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-assignee", "@me"])
+        for claim in claims:
+            delete_host_claim(n, claim)
+            record("claim-released", ticket=n, host=claim["host"], claim_nonce=claim["nonce"],
+                   last_heartbeat=claim["at"], reason=reason, interrupted=True)
+        return True
+
+
+def release_claim_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Release a dead claim on its claiming host")
+    parser.add_argument("--ticket", type=int, required=True)
+    parser.add_argument("--reason", required=True)
+    args = parser.parse_args(argv)
+    configure(config.load())
+    return 0 if release_dead_claim(args.ticket, reason=args.reason) else 1
+
+
 class HostClaim:
     """One elected comment, refreshed only while its ticket pipeline holds the local lock."""
 
@@ -5624,6 +5687,17 @@ def process_ticket(
                 execution.outcome = "not_admitted"
                 execution.reason = "state_changed"
                 return
+            if (match := re.match(r"Factory dead-claim resume: pr=(\d+)", shared_context)):
+                prs = gh_json(["pr", "list", "--repo", REPO, "--state", "open",
+                               "--head", f"agent/{n}", "--json", "number"])
+                if any(row["number"] == int(match[1]) for row in prs):
+                    host_claim = acquire_host_claim(n, fresh, host_claims(n), forced=False)
+                    if host_claim is None:
+                        return
+                    try:
+                        return refresh_pr_branch(n, int(match[1]), True)
+                    finally:
+                        host_claim.release()
             if cfg.host_name and (interrupted := interrupted_host_claim(n, claims)):
                 # Admission reads can race a heartbeat or another host's replacement.
                 current = host_claims(n)
