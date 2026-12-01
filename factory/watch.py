@@ -13,6 +13,7 @@ next pass can skip, comment, close or refile.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -223,15 +224,32 @@ def _dispatcher_cause(row: dict) -> str:
         return "claim-expired:" + reason.split(";", 1)[0].split("claim expired", 1)[1].strip()
     exception = re.search(r"\b([A-Za-z_]\w*)\(", reason)
     exception_class = exception[1] if exception else "unknown"
-    command = re.search(r"`([^`]+)`", reason)
+    words = []
+    if exception_class == "CalledProcessError":
+        # Read literals from the exception repr, never evaluate the call or retain argv payloads.
+        try:
+            payload = reason.removeprefix("dispatcher error: ").rsplit("; worktree kept at ", 1)[0]
+            call = ast.parse(payload, mode="eval").body
+            if isinstance(call, ast.Call) and len(call.args) >= 2:
+                argv = ast.literal_eval(call.args[1])
+                if isinstance(argv, (list, tuple)) and all(isinstance(word, str) for word in argv):
+                    words = list(argv)
+        except (SyntaxError, ValueError, TypeError, AttributeError):
+            pass
+    if not words and (command := re.search(r"`([^`]+)`", reason)):
+        try:
+            words = shlex.split(command[1])
+        except ValueError:
+            pass
     verb = ""
-    if command:
-        # Commands recorded by config._run put positional arguments after the verb.
-        words = command[1].split()
-        if words:
-            executable = Path(words[0]).name
-            depth = 3 if executable in {"gh", "git"} else 1
-            verb = " ".join([executable, *words[1:depth]])
+    if words:
+        executable = Path(words[0]).name
+        args = words[1:]
+        if executable == "git":
+            while args and args[0] in {"-C", "-c", "--git-dir", "--work-tree"}:
+                args = args[2:]
+        depth = 2 if executable in {"gh", "git"} else 0
+        verb = " ".join([executable, *args[:depth]])
     lowered = reason.lower()
     if "rate limit" in lowered or "rate-limit" in lowered:
         detail = "rate-limit"
@@ -242,14 +260,9 @@ def _dispatcher_cause(row: dict) -> str:
         detail = "http-5xx"
     elif "already exists" in lowered or "already checked out" in lowered:
         detail = "occupied-worktree"
-    elif verb:
-        detail = ""
     else:
-        # No structured command: retain the message while removing incident identity.
-        detail = reason.removeprefix("dispatcher error: ").split("; worktree kept at", 1)[0]
-        detail = re.sub(r"(?:/[\w./-]+)|\b[0-9a-fA-F]{7,}\b", "<id>", detail)
-        detail = re.sub(r"(?i)(request[ -]?id[ :=]+)[\w:.-]+", r"\1<id>", detail)
-        detail = re.sub(r"\b\d[\w:.+-]*\b", "<id>", detail)
+        # Unstructured exception payloads can contain arbitrary ticket-specific text.
+        detail = ""
     return ":".join(part for part in (exception_class, verb, detail) if part)
 
 def _day(row: dict) -> date | None:
