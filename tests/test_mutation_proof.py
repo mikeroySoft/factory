@@ -354,10 +354,10 @@ class ReaderTest(unittest.TestCase):
             ("required_duration", "window-too-small",
              (None, True, "6682", 0, 60, -1, float("nan"), float("inf"), -float("inf"))),
             ("cut_short_mutants", "deadline",
-             (None, {}, [], [None], [cut, cut], [{**cut, "extra": 1}],
+             (None, True, 1, 1.5, {}, [], [None], [cut, cut], [{**cut, "extra": 1}],
               [{key: value for key, value in cut.items() if key != "operator"}],
               [{**cut, "file": ""}], [{**cut, "file": 1}], [{**cut, "line": True}],
-              [{**cut, "line": 0}], [{**cut, "line": 1.5}],
+              [{**cut, "line": -1}], [{**cut, "line": 0}], [{**cut, "line": 1.5}],
               [{**cut, "operator": ""}], [{**cut, "operator": 1}]))):
             for value in values:
                 with self.subTest(field=field, value=value):
@@ -372,6 +372,29 @@ class ReaderTest(unittest.TestCase):
                 with self.subTest(field=field, status=status, reason=other_reason):
                     bad = record(status=status, reason=other_reason, counts={"cut_short": 1},
                                  **{field: valid})
+                    self.assertEqual(gate.read_mutation_proof(json.dumps(bad).encode(), 0, SCOPE),
+                                     ("FAIL", "malformed or unsupported completion record"))
+
+    def test_diagnostic_records_require_the_exact_status_reason_and_cut_count(self) -> None:
+        cut = {"file": "factory/example.py", "line": 1, "operator": "NumberReplacer"}
+        for field, reason, value, counts, diagnostic in (
+            ("required_duration", "window-too-small", 6682, {},
+             "; required duration: 6682s"),
+            ("cut_short_mutants", "deadline", [cut] * 257, {"cut_short": 257},
+             "\nfactory/example.py:1: NumberReplacer (cut short)" * 257),
+        ):
+            valid = record(status="incomplete", reason=reason, counts=counts, **{field: value})
+            with self.subTest(field=field, valid=True):
+                self.assertEqual(gate.read_mutation_proof(json.dumps(valid).encode(), 0, SCOPE),
+                                 ("FAIL", f"incomplete ({reason}){diagnostic}"))
+            for changes in (
+                {"status": "error"}, {"status": "skip"}, {"status": "complete"},
+                {"reason": "a"}, {"reason": "z"},
+                {"counts": {**valid["counts"], "cut_short": 258}} if counts else
+                {"required_duration": float("inf")},
+            ):
+                with self.subTest(field=field, changes=changes):
+                    bad = {**valid, **changes}
                     self.assertEqual(gate.read_mutation_proof(json.dumps(bad).encode(), 0, SCOPE),
                                      ("FAIL", "malformed or unsupported completion record"))
 
