@@ -423,5 +423,32 @@ class ProofCallerCases(ProofCallerTest):
                 self.assertIn("--mutation-proof", self.gate_cmds[gate_index])
                 self.assertIn(f"head={self.head}", self.review_reports[-1])
 
+    def test_verify_second_reviewer_rejection_blocks_at_every_risk_tier(self) -> None:
+        for tier in ("Low", "Medium", "High"):
+            for primary, second in (("APPROVE", "REVISE"), ("REVISE", "APPROVE")):
+                with self.subTest(tier=tier, primary=primary, second=second):
+                    self.configure(tier=tier)
+                    self.scripts.append([COMPLETE])
+                    roles = []
+
+                    def review(wt, n, report, head, *, role="primary", reviewer=None,
+                               roles=roles, primary=primary, second=second):
+                        roles.append(role)
+                        self._review(wt, n, report, head, role=role, reviewer=reviewer)
+                        verdict = primary if role == "primary" else second
+                        target = (dispatch._PENDING_REVIEWS if role == "primary"
+                                  else dispatch._PENDING_SECOND_REVIEWS)
+                        target[n]["verdict"] = verdict
+                        return verdict, "required fix"
+
+                    with mock.patch.object(dispatch, "review", side_effect=review):
+                        verdict, _, failed = dispatch.pr_gate_and_review(
+                            self.root, witness.N, "attempt report", self.head, {},
+                            verify=True, fixups=False,
+                        )
+                    self.assertEqual((verdict, failed), ("REVISE", False))
+                    self.assertEqual(roles, ["primary", "second"])
+                    self.assertIn("--blocking", self.children[-1].args)
+
 
 del ProofCallerTest  # harness base only; its inherited witness cases are disabled above

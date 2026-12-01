@@ -67,6 +67,27 @@ class VerifyRequeueActionTest(unittest.TestCase):
         self.assertEqual(self.journal()[-1]["action"]["args"]["head"], HEAD)
         self.assertTrue(self.pr_reads)
 
+    def test_runtime_json_verify_strings_normalize_uppercase_heads_on_both_transports(self) -> None:
+        wire = json.dumps({"number": 7, "intent": "verify", "head": HEAD.upper()})
+        for prepare in (self.via_dashboard, self.via_mcp):
+            with self.subTest(transport=prepare.__name__):
+                preview = prepare("requeue_agent", json.loads(wire))
+                self.assertEqual(preview["action"]["args"]["head"], HEAD)
+
+    def test_non_requeue_actions_never_trigger_verify_head_reads(self) -> None:
+        self.issue["labels"] = []
+        cases = (
+            ("add_needs_triage", {"number": 7}),
+            ("resolve_and_close", {"number": 7, "reason": "not planned"}),
+        )
+        for action, args in cases:
+            with self.subTest(action=action):
+                dashboard = self.via_dashboard(action, args)
+                mcp = self.via_mcp(action, args)
+                self.assertEqual(mcp["requests"], dashboard["requests"])
+        self.assertEqual(self.pr_reads, [])
+
+
     def test_prepare_refuses_changed_missing_or_wrong_branch_pr(self) -> None:
         for prs in (
             [],
@@ -105,6 +126,17 @@ class VerifyRequeueActionTest(unittest.TestCase):
         self.assertEqual(self.refusals("requeue_agent", {
             "number": 7, "intent": "verify", "head": HEAD,
         })[0], "provider_unavailable")
+        self.assertEqual(self.journal(), [])
+        self.assertEqual(self.mutations, [])
+
+    def test_malformed_pr_fields_are_provider_failures_on_both_transports(self) -> None:
+        valid = self.prs[0]
+        for field in ("headRefName", "headRefOid"):
+            with self.subTest(field=field):
+                self.prs = [{**valid, field: None}]
+                self.assertEqual(self.refusals("requeue_agent", {
+                    "number": 7, "intent": "verify", "head": HEAD,
+                })[0], "provider_unavailable")
         self.assertEqual(self.journal(), [])
         self.assertEqual(self.mutations, [])
 
