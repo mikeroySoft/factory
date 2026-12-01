@@ -4556,7 +4556,7 @@ def refresh_pr_branch(
             and row.get("head") == remote_head and row.get("main") == main_head
         ), None)
         if previous is not None:
-            if previous["event"] == "conflict-requeue":
+            if previous["event"] in {"conflict-requeue"}:
                 withdraw(
                     f"head {remote_head} still conflicts with main {main_head} "
                     "after its conflict-resolution round",
@@ -4610,8 +4610,7 @@ def refresh_pr_branch(
         )
         record("conflict-requeue", ticket=n, pr=pr, head=remote_head, main=main_head,
                verb=verb, files=conflicts, round=rounds + 1)
-        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-                assignee_last=True, keep_host=True)
+        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, keep_host=True)
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
@@ -4988,11 +4987,11 @@ def merge_pass_locked(dry_run: bool) -> None:
             if listed.get("mergeable") == "CONFLICTING" or listed.get("mergeStateStatus") == "DIRTY":
                 fresh = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
                 if (
-                    not listed_head or fresh.get("state") != "OPEN"
+                    not listed_head or fresh.get("state") not in {"OPEN"}
                     or any(fresh.get(key) != listed.get(key) for key in (
                         "headRefName", "headRefOid", "baseRefName", "isDraft", "labels", "reviewDecision",
                     ))
-                    or not (fresh.get("mergeable") == "CONFLICTING"
+                    or not (fresh.get("mergeable") in {"CONFLICTING"}
                             or fresh.get("mergeStateStatus") == "DIRTY")
                 ):
                     log(f"PR #{pr_num}: state changed during conflict check; retrying next pass")

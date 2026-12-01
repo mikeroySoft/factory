@@ -448,3 +448,24 @@ class DirtyLandTest(unittest.TestCase):
         self.assertEqual(self.events("conflict-requeue"), [])
         self.assertEqual(self.events("escalate"), [])
         self.assertFalse(self.github.merged)
+
+    def test_failed_probe_receipt_stays_terminal_after_dispatcher_restart(self):
+        original_run = self.dispatch.run.side_effect
+
+        def fail_rebase(cmd, *args, **kwargs):
+            if cmd[:2] == ["git", "rebase"] and "--abort" not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "cannot rebase")
+            return original_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(self.dispatch, "run", side_effect=fail_rebase):
+            self.land()
+        self.dispatch._ESCALATED.clear()
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        output = self.land()
+        self.assertEqual(len(self.events("escalate")), 1)
+        self.assertEqual(len(self.events("refresh-conflict")), 1)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertNotIn(config.LABEL_AGENT, self.github.issue_labels)
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertNotIn("CI pending", output)
