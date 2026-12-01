@@ -480,6 +480,21 @@ hunk ranges (old-side ranges for deleted files, adjacent anchor for pure deletio
 This counts all validated findings before the nit cap, without filtering findings
 or changing verdicts; unavailable/unparsed evidence records `null`.
 
+### GitHub rate-limit waits
+
+Dispatch, manager, handoff and list commands retry a rate-limited `gh` command in
+place after its `Retry-After` or reset hint. Each wait is capped at one hour;
+missing or expired hints wait one minute. Repeated throttles repeat this bounded
+wait, without replaying earlier worker or manager steps, opening a generation,
+charging an attempt/round, or escalating. Waiting time is excluded from the
+ticket's wall-clock budget. Other nonzero `gh` exits keep their existing behavior.
+
+Each failure writes one `github-rate-limit` journal row: bounded redacted stderr
+(`error`), `resource` (`graphql`, `core`, `search` or null), `remaining`, `reset`,
+`retry_after` (seconds), and `wait_until` (Unix seconds). Missing values are null.
+One `gh api rate_limit` read may fill missing resource budgets; blank, failed or
+unreadable diagnostics stay unknown. HTTP/auth headers are not journaled.
+
 ### Decision records and explanations
 
 Routing from triage through merge or wontfix writes `event: "decision"` rows

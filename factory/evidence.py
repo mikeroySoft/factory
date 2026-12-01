@@ -25,7 +25,16 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
-from factory import brief, briefing, config, dashboard, lifecycle, runtime_events, runtime_local
+from factory import (
+    brief,
+    briefing,
+    config,
+    dashboard,
+    dispatch,
+    lifecycle,
+    runtime_events,
+    runtime_local,
+)
 
 REQUEST_CAP = 4096
 READ_SECONDS = 90
@@ -346,6 +355,23 @@ def github_read(endpoint: str, deadline: float, *, text: bool = False) -> tuple[
 
 
 def _github_read(command: list[str], endpoint: str, deadline: float, *, text: bool = False) -> tuple[object, bool]:
+    """Pipeline throttles retry after cleanup; interactive reads retain their error mapping."""
+    while True:
+        before = dispatch._GITHUB_WAIT_SECONDS.get()
+        try:
+            return _github_read_attempt(command, endpoint, deadline, text=text)
+        except subprocess.CalledProcessError as exc:
+            if lifecycle.current() is not None and dispatch._github_rate_wait(
+                command, exc.stderr, exc.stdout, None, None,
+            ):
+                deadline += dispatch._GITHUB_WAIT_SECONDS.get() - before
+                continue
+            match = re.search(rb"HTTP[ /](\d{3})", exc.stderr)
+            code = {b"401": "github_authentication", b"403": "github_forbidden", b"404": "github_not_found", b"429": "github_rate_limited"}.get(match[1] if match else b"", "github_unavailable")
+            raise EvidenceError(code, "GitHub source is unavailable; access failures do not establish absence. Raw diagnostics withheld.", endpoint) from None
+
+
+def _github_read_attempt(command: list[str], endpoint: str, deadline: float, *, text: bool = False) -> tuple[object, bool]:
     """Bound both pipes and kill the gh session on clipping or timeout."""
     stop = min(deadline, time.monotonic() + COMMAND_SECONDS)
     if stop <= time.monotonic():
@@ -393,9 +419,7 @@ def _github_read(command: list[str], endpoint: str, deadline: float, *, text: bo
         if not truncated:
             status = proc.wait(timeout=max(0.001, stop - time.monotonic()))
             if status:
-                match = re.search(rb"HTTP[ /](\d{3})", diagnostic)
-                code = {b"401": "github_authentication", b"403": "github_forbidden", b"404": "github_not_found", b"429": "github_rate_limited"}.get(match[1] if match else b"", "github_unavailable")
-                raise EvidenceError(code, "GitHub source is unavailable; access failures do not establish absence. Raw diagnostics withheld.", endpoint)
+                raise subprocess.CalledProcessError(status, command, bytes(data), bytes(diagnostic))
     except subprocess.TimeoutExpired:
         raise EvidenceError("collection_timeout", "A GitHub read exceeded its deadline.", endpoint) from None
     except OSError:
@@ -485,9 +509,11 @@ class GitHub:
     def __init__(self, req: dict, result: dict, deadline: float):
         self.prefix = f"repos/{req['repository']}"
         self.result, self.deadline = result, deadline
+        self._github_wait_start = dispatch._GITHUB_WAIT_SECONDS.get()
 
     def fetch(self, path: str, *, text: bool = False):
-        return github_read(f"{self.prefix}/{path}", self.deadline, text=text)[0]
+        deadline = self.deadline + dispatch._GITHUB_WAIT_SECONDS.get() - self._github_wait_start
+        return github_read(f"{self.prefix}/{path}", deadline, text=text)[0]
 
     def cite(self, label: str, path: str, value: object, truncated: bool = False):
         item = source(label, value, url=f"https://api.github.com/{self.prefix}/{path}", truncated=truncated)
@@ -534,7 +560,8 @@ class GitHub:
             command = ["gh", "api", "--hostname", "github.com", "--method", "POST", "graphql",
                        "-f", f"query={_PULL_CANDIDATES}", "-f", f"owner={owner}",
                        "-f", f"name={name}", "-F", f"limit={limit}"]
-            value, _ = _github_read(command, endpoint, self.deadline)
+            deadline = self.deadline + dispatch._GITHUB_WAIT_SECONDS.get() - self._github_wait_start
+            value, _ = _github_read(command, endpoint, deadline)
             if not isinstance(value, dict) or value.get("errors"):
                 raise EvidenceError("github_unavailable", "The fixed PR query returned incomplete evidence.", endpoint)
             connection = value["data"]["repository"]["pullRequests"]

@@ -27,6 +27,7 @@ map or a path in it does not exist; update the map in the same change.
 | Test venv interpreter isolation | `tests/venv_helpers.py` | `tests/test_venv.py`, `tests/test_factory.py`, `tests/test_checkout_alias.py`, `tests/test_dispatch_lifecycle.py` | `test` |
 | Host-claims capability probe | `factory/claims.py` | `tests/test_claims.py` | `test` |
 | Dispatch host/login and GitHub budget preflight | `factory/claims.py`, `factory/dispatch.py`, `factory/onboard.py` | `tests/test_host_setup.py`, `tests/test_dispatch_preflight.py` | `test` |
+| GitHub throttle waits and diagnostics | `factory/dispatch.py`, `factory/manage.py`, `factory/handoff.py`, `factory/dashboard.py`, `factory/evidence.py`, `factory/plan.py` | `tests/test_github_rate_limits.py`, `tests/test_claim_failure.py`, `tests/test_dispatch_preflight.py` | `test` |
 | Configuration | `factory/config.py`, `factory/templates/factory.toml` | `tests/test_factory.py`, `tests/test_settings.py`, `tests/test_dashboard_port.py`, `tests/test_add_only_override.py`, `tests/test_llm_usage_local.py`, `tests/test_host_config.py`, `tests/test_host_mutation_duration.py`, `tests/test_engine_yield.py`, `tests/test_triage_requests.py` | `test` |
 | Host mutation admission | `factory/config.py`, `factory/gate.py` | `tests/test_host_mutation_slots.py`, `tests/test_mutation_slot_ownership.py` | `test` |
 | Darwin ABI health diagnostics | `factory/darwin_observer.py`, `factory/onboard.py`, `factory/watch.py` | `tests/test_darwin_abi_health.py` | `test` |

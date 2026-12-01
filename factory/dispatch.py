@@ -35,6 +35,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from functools import cache
 from pathlib import Path
 from urllib.parse import quote
@@ -217,6 +218,114 @@ def stderr_tail(err: str | bytes | None) -> str:
     return _TOKEN.sub("[REDACTED]", err or "")[-STDERR_TAIL:]
 
 
+_GITHUB_RATE_LIMIT = re.compile(
+    r"api rate limit (?:already )?exceeded|secondary rate limit|abuse detection|retry-after",
+    re.IGNORECASE,
+)
+_GITHUB_WAIT_SECONDS = contextvars.ContextVar("github_wait_seconds", default=0.0)
+
+
+def _budget_time() -> float:
+    """Ticket work time; GitHub throttle waits never spend its wall-clock allowance."""
+    return time.monotonic() - _GITHUB_WAIT_SECONDS.get()
+
+
+def _github_rate_wait(cmd, err, out, cwd, env) -> bool:
+    """Journal only throttle diagnostics, then retry the rejected command in place."""
+    if Path(cmd[0]).name != "gh":
+        return False
+    err = err.decode(errors="replace") if isinstance(err, bytes) else err or ""
+    out = out.decode(errors="replace") if isinstance(out, bytes) else out or ""
+    if not _GITHUB_RATE_LIMIT.search(err + "\n" + out):
+        return False
+    started = time.monotonic()
+    now = time.time()
+    text = err + "\n" + out
+
+    def field(name):
+        match = re.search(rf"(?im)\b{name}[ \t]*[:=][ \t]*([^\r\n]+)", text)
+        return match[1].strip() if match else None
+
+    def number(value):
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**63:
+            return value
+        if isinstance(value, str) and re.fullmatch(r"\d{1,18}", value):
+            return int(value)
+        return None
+
+    resource = field("x-ratelimit-resource")
+    if resource not in {"graphql", "core", "search"}:
+        resource = "graphql" if re.search(r"\bgraphql\b", text, re.IGNORECASE) else None
+        if resource is None and len(cmd) > 2 and cmd[1] == "api":
+            resource = "graphql" if "graphql" in cmd[2:] else (
+                "search" if any(arg.lstrip("/").startswith("search/") for arg in cmd[2:]) else "core"
+            )
+    remaining = number(field("x-ratelimit-remaining"))
+    reset = number(field("x-ratelimit-reset"))
+    retry_after = number(field("retry-after"))
+    if retry_after is None and (hint := field("retry-after")):
+        try:
+            retry_after = max(0, int(parsedate_to_datetime(hint).timestamp() - now))
+        except (ValueError, TypeError, OverflowError):
+            pass
+    diagnostic = out
+    if cmd[1:] != ["api", "rate_limit"] and (remaining is None or reset is None):
+        # Bypass run: a blank, failed or throttled probe cannot recurse or replace
+        # the original throttle. Its raw output is never journaled.
+        try:
+            probe = _run(["gh", "api", "rate_limit"], cwd, False,
+                         subprocess.PIPE, subprocess.PIPE, env, None)
+            if probe.returncode == 0 and probe.stdout and probe.stdout.strip():
+                diagnostic = probe.stdout
+        except OSError:
+            pass
+    try:
+        resources = json.loads(diagnostic)["resources"]
+        if resource is None:
+            exhausted = [key for key in ("graphql", "core", "search")
+                         if isinstance(resources.get(key), dict)
+                         and resources[key].get("remaining") == 0]
+            if len(exhausted) == 1:
+                resource = exhausted[0]
+        budget = resources.get(resource, {})
+        if remaining is None:
+            remaining = number(budget.get("remaining"))
+        if reset is None:
+            reset = number(budget.get("reset"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    # A hint cannot park the pipeline forever; missing/stale hints get a minute.
+    delay = retry_after if retry_after is not None else (reset - now if reset is not None else 60)
+    delay = min(3600, delay if delay > 0 else 60)
+    until = now + delay
+    # Keep stderr text, not HTTP/auth/debug headers. Redact before bounding, so
+    # truncating a long token cannot leave a credential suffix in the journal.
+    lines, header = [], False
+    for line in err.splitlines():
+        if re.match(r"^[<>* \t]*(?!gh:|GraphQL:)[\w-]+\s*:", line, re.IGNORECASE):
+            header = True
+        elif not (header and line[:1].isspace()):
+            header = False
+            lines.append(line)
+    error = "\n".join(lines)
+    error = stderr_tail(error)
+    execution = lifecycle.current()
+    record("github-rate-limit", ticket=execution.ticket if execution else None,
+           error=error, resource=resource, remaining=remaining, reset=reset,
+           retry_after=retry_after, wait_until=until)
+    log(f"rate-limited; waiting until {datetime.fromtimestamp(until, UTC).isoformat()}")
+    if execution:
+        execution.wait("github_rate_limit", until=until)
+    try:
+        _CANCEL.wait(delay)
+        raise_if_interrupted()
+    finally:
+        _GITHUB_WAIT_SECONDS.set(_GITHUB_WAIT_SECONDS.get() + time.monotonic() - started)
+        if execution:
+            execution.wait_end()
+    return True
+
+
 
 
 def run(
@@ -230,15 +339,21 @@ def run(
 ) -> subprocess.CompletedProcess:
     """`env` replaces the inherited environment (lifecycle context is still added).
 
-    A failed checked command logs its redacted stderr tail, then raises as before.
+    GitHub throttles wait and retry the same command; other failures retain their contract.
     """
-    try:
-        return _run(cmd, cwd, check, stdout, stderr, env, timeout)
-    except subprocess.CalledProcessError as exc:
-        tail = stderr_tail(exc.stderr)
-        if tail:
-            log(f"command failed (exit {exc.returncode}); stderr tail:\n{tail}")
-        raise
+    while True:
+        try:
+            result = _run(cmd, cwd, check, stdout, stderr, env, timeout)
+        except subprocess.CalledProcessError as exc:
+            if _github_rate_wait(cmd, exc.stderr, exc.stdout, cwd, env):
+                continue
+            tail = stderr_tail(exc.stderr)
+            if tail:
+                log(f"command failed (exit {exc.returncode}); stderr tail:\n{tail}")
+            raise
+        if result.returncode and _github_rate_wait(cmd, result.stderr, result.stdout, cwd, env):
+            continue
+        return result
 
 
 # Set by `ticket_pass` when the dispatcher is interrupted (Ctrl-C reaches only the main thread),
@@ -5257,6 +5372,8 @@ def worker_round(
     fixups: bool = True,
 ) -> tuple[bool, str, Path, str]:
     """One worker + gate cycle, bound to one immutable head."""
+    # The public deadline remains an absolute monotonic timestamp for all callers.
+    deadline -= _GITHUB_WAIT_SECONDS.get()
     from factory import results
 
     if lifecycle.current() is not None:
@@ -5266,7 +5383,7 @@ def worker_round(
     promptfile = wt / ".factory-prompt.md"
     promptfile.write_text(build_prompt(n, wt, extra, attempt=attempt, labels=labels))
     logfile = LOGS / f"{n}-attempt-{attempt}.log"
-    started = time.monotonic()
+    started = _budget_time()
     wall = time.time()
     if selected_worker is None:
         profile = cfg.worker_key(labels)
@@ -5294,7 +5411,10 @@ def worker_round(
         launch_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
         offset = logfile.stat().st_size if logfile.exists() else 0
         try:
-            code, fired = run_worker(argv, wt, logfile, handoff_path, deadline, **run_options)
+            code, fired = run_worker(
+                argv, wt, logfile, handoff_path,
+                deadline + _GITHUB_WAIT_SECONDS.get(), **run_options,
+            )
         except FileNotFoundError as exc:
             # The executable vanished after the pre-pass check (#260): a host defect, so the same
             # attempt falls back when it can; with no fallback the claim goes back as before.
@@ -5366,7 +5486,7 @@ def worker_round(
             f"worker stuck: idle_timeout fired ({cfg.idle_timeout:g} min without worker "
             "log output or worktree change); worker killed before the gate"
         ), logfile, head
-    if time.monotonic() > deadline and not finished:
+    if _budget_time() > deadline and not finished:
         record(
             "attempt", ticket=n, attempt=attempt, worker_exit=code, gate=None,
             log=str(logfile), transcript=transcript, head=head, handoff=handoff,
@@ -5400,7 +5520,7 @@ def worker_round(
         )
     record(
         "attempt", ticket=n, attempt=attempt, worker_exit=code, gate="PASS" if ok else "FAIL",
-        seconds=int(time.monotonic() - started), cost=usage["cost"], log=str(logfile),
+        seconds=int(_budget_time() - started), cost=usage["cost"], log=str(logfile),
         transcript=transcript, brief=brief_path(wt, n).exists(), head=head,
         actual_head=actual_head, clean=not before_status and not after_status,
         finished=finished,
@@ -5564,7 +5684,7 @@ def process_ticket(
             execution.outcome, execution.reason = "mechanism_failure", failure["reason"]
             log(f"#{n}: skipped ({failure}); runner infrastructure, retry next pass")
             return False
-        deadline = time.monotonic() + budget_min * 60
+        deadline = _budget_time() + budget_min * 60
         lock_fd = ticket_lock(n).open("w")  # held for the life of this pipeline
         request = execution.resource("requested", lock_path, scope="repository")
         try:
@@ -5747,7 +5867,8 @@ def process_ticket(
                 report, gate_head = staged
             for attempt in range(1, MAX_ATTEMPTS + 1 if staged is None else 1):
                 ok, report, logfile, gate_head = worker_round(
-                    n, wt, labels, title, extra, attempt, deadline, body=fresh.get("body") or "",
+                    n, wt, labels, title, extra, attempt,
+                    deadline + _GITHUB_WAIT_SECONDS.get(), body=fresh.get("body") or "",
                     comments=fresh.get("comments"),
                     fixups=attempt == MAX_ATTEMPTS,
                 )
@@ -5765,7 +5886,7 @@ def process_ticket(
                         code="protected_paths",
                     )
                     return
-                if time.monotonic() > deadline:
+                if _budget_time() > deadline:
                     escalate(n, f"wall-clock budget ({budget_min} min) exceeded", logfile, code="budget")
                     return
                 extra = f"{resolve}## Previous gate report (attempt {attempt} failed)\n\n{report}"
@@ -5845,7 +5966,7 @@ def process_ticket(
                     rounds_used >= cfg.review_rounds and (actionable or risk_disagreement_head is None)
                 ):
                     break
-                if time.monotonic() > deadline:
+                if _budget_time() > deadline:
                     finished = _worker_finished_for_head(n, gate_head)
                     if actionable and finished:
                         _record_rework(n, gate_head, findings, deferred=True)
@@ -5872,7 +5993,8 @@ def process_ticket(
                     record_worker_selection(n, labels, cause=retry_decision, relation="retries")
                     record_claim_decision(n, True, retry_decision, relation="retries")
                 ok, report, logfile, gate_head = worker_round(
-                    n, wt, labels, title, extra, MAX_ATTEMPTS + bounce, deadline,
+                    n, wt, labels, title, extra, MAX_ATTEMPTS + bounce,
+                    deadline + _GITHUB_WAIT_SECONDS.get(),
                     body=fresh.get("body") or "",
                     comments=fresh.get("comments"),
                 )

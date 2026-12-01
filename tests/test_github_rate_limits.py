@@ -24,10 +24,11 @@ s = json.loads(p.read_text())
 a = sys.argv[1:]
 s.setdefault("calls", []).append(a)
 key = " ".join(a[:2])
-if key == s.get("fail") and not s.get("failed"):
-    s["failed"] = True
+if key == s.get("fail") and s.get("failed", 0) < s.get("failures", 1):
+    s["failed"] = s.get("failed", 0) + 1
     p.write_text(json.dumps(s))
     print(s["error"], file=sys.stderr)
+    print(s.get("error_out", ""))
     sys.exit(1)
 if a == ["api", "rate_limit"]:
     p.write_text(json.dumps(s))
@@ -40,7 +41,7 @@ if a[:2] == ["issue", "view"]:
 elif a[:2] in (["issue", "list"], ["pr", "list"]):
     print("[]")
 else:
-    print("{}")
+    print(json.dumps(s.get("result", {})))
 '''
 
 
@@ -73,6 +74,7 @@ class GitHubRateLimits(unittest.TestCase):
         self.enterContext(mock.patch.object(dispatch.time, "time", return_value=1000.0))
         self.enterContext(mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: self.now))
         self.enterContext(mock.patch.object(dispatch.time, "sleep", side_effect=self.sleep))
+        self.enterContext(mock.patch.object(dispatch._CANCEL, "wait", side_effect=self.sleep))
         # Restore the context-local accounting so unrelated callers retain a real monotonic origin.
         if hasattr(dispatch, "_GITHUB_WAIT_SECONDS"):
             token = dispatch._GITHUB_WAIT_SECONDS.set(0.0)
@@ -146,7 +148,7 @@ class GitHubRateLimits(unittest.TestCase):
         escalate.assert_not_called()
         approve.assert_called_once_with(7, "head")
         self.assertEqual(worker.call_count, 2)  # one real review bounce; throttle adds none
-        self.assertGreater(worker.call_args.args[7], self.now)
+        self.assertGreater(worker.call_args.args[6], self.now)
         self.assertEqual(self.sleeps, [900])
         row = self.receipt()
         self.assertEqual((row["ticket"], row["resource"], row["remaining"], row["reset"], row["retry_after"]),
@@ -158,6 +160,23 @@ class GitHubRateLimits(unittest.TestCase):
         claims = [r for r in self.rows() if r.get("event") == "claimed"]
         self.assertEqual(len(claims), 1)
         self.assertEqual(claims[0]["generation"], 0)
+
+    def test_secondary_and_retry_after_hints_use_available_fields(self):
+        for error, seconds in (
+            ("gh: retry-after=17", 17),
+            ("gh: abuse detection mechanism\nRetry-After: Thu, 01 Jan 1970 00:18:20 GMT", 100),
+            ("gh: secondary rate limit\nRetry-After: invalid", 60),
+        ):
+            with self.subTest(error=error):
+                self.events.unlink(missing_ok=True)
+                self.sleeps.clear()
+                self.fail("api repos/local/rate", error, probe="not json")
+                dispatch.run(["gh", "api", "repos/local/rate"])
+                row = self.receipt()
+                self.assertEqual(row["resource"], "core")
+                self.assertIsNone(row["remaining"])
+                self.assertIsNone(row["reset"])
+                self.assertEqual(self.sleeps, [seconds])
 
     def test_secondary_checked_and_unchecked_commands_retry_in_place(self):
         for check, hint, seconds in ((True, "\nretry-after: 12", 12), (False, "", 60)):
@@ -193,7 +212,7 @@ class GitHubRateLimits(unittest.TestCase):
         self.fail("api search/issues", "gh: API rate limit exceeded\n"
                   "X-RateLimit-Resource: search\nX-RateLimit-Remaining: 0\n"
                   "X-RateLimit-Reset: 999999999999\nRetry-After: 999999999\n"
-                  f"Cookie: {TOKEN}\nX-Request-Id: private-id", probe_exit=1)
+                  f"Cookie: {TOKEN}\nX-Request-Id: private-id\n  folded-private", probe_exit=1)
         dispatch.run(["gh", "api", "search/issues"])
         row = self.receipt()
         self.assertEqual((row["resource"], row["remaining"], row["reset"], row["retry_after"]),
@@ -201,6 +220,7 @@ class GitHubRateLimits(unittest.TestCase):
         self.assertEqual(self.sleeps, [3600])
         self.assertEqual(row["wait_until"], 4600)
         self.assertNotIn("private-id", json.dumps(row))
+        self.assertNotIn("folded-private", json.dumps(row))
 
     def test_blank_probe_stale_reset_and_error_bound(self):
         self.fail("api graphql", "GraphQL: API rate limit exceeded " + TOKEN + "x" * 5000
@@ -219,6 +239,28 @@ class GitHubRateLimits(unittest.TestCase):
         calls = json.loads(self.state.read_text())["calls"]
         self.assertEqual(calls, [["api", "rate_limit"], ["api", "rate_limit"]])
         self.assertIsNone(self.receipt()["remaining"])
+
+    def test_failed_command_output_can_supply_budget_without_recursive_probe(self):
+        self.fail("api rate_limit", "GraphQL: API rate limit exceeded",
+                  error_out=json.dumps({"resources": {"graphql": {"remaining": 0, "reset": 1100}}}))
+        dispatch.run(["gh", "api", "rate_limit"])
+        row = self.receipt()
+        self.assertEqual((row["remaining"], row["reset"], row["resource"]), (0, 1100, "graphql"))
+        self.assertEqual(self.sleeps, [100])
+        self.assertEqual(len(json.loads(self.state.read_text())["calls"]), 2)
+
+    def test_repeated_throttles_retry_only_the_rejected_command(self):
+        self.fail("issue comment", "You have exceeded a secondary rate limit", failures=2)
+        with lifecycle.scope(self.events, "manage", ticket=7):
+            dispatch.run(["gh", "issue", "comment", "7"], check=False)
+        self.assertEqual(self.sleeps, [60, 60])
+        calls = json.loads(self.state.read_text())["calls"]
+        self.assertEqual(calls.count(["issue", "comment", "7"]), 3)
+        self.assertEqual(calls.count(["api", "rate_limit"]), 2)
+        rows = self.rows()
+        self.assertEqual(len([r for r in rows if r.get("event") == "github-rate-limit"]), 2)
+        self.assertFalse(any(r.get("event") in {"attempt", "manage", "handoff", "escalate", "generation"}
+                             for r in rows))
 
     def test_generic_failure_keeps_checked_and_unchecked_contract(self):
         self.fail("pr create", "gh: permission denied")
@@ -243,6 +285,90 @@ class GitHubRateLimits(unittest.TestCase):
             dispatch.process_ticket(issue, 1, False)
         self.assertEqual(escalate.call_args.kwargs["code"], "dispatcher_error")
         self.assertFalse(self.sleeps)
+
+    def test_indirect_manager_and_handoff_reads_wait_and_preserve_read_budget(self):
+        from factory import dashboard, evidence, plan
+
+        cases = (
+            ("api graphql", lambda: dashboard.github(query="query { viewer { login } }"),
+             {"data": {"ready": True}}, {"ready": True}),
+            ("api --hostname", lambda: plan.Reader(dispatch.cfg, {"sources": []}),
+             {}, {}),
+            ("api --hostname", lambda: evidence.GitHub({"repository": "local/rate"},
+                                                      {"sources": []}, self.now + 90),
+             {}, {}),
+        )
+        for key, create, response, expected in cases:
+            with self.subTest(key=key, create=create):
+                self.events.unlink(missing_ok=True)
+                self.sleeps.clear()
+                self.fail(key, "API rate limit exceeded",
+                          json.dumps({"resources": {"core": {"remaining": 0, "reset": 1900}}}),
+                          result=response)
+                with lifecycle.scope(self.events, "manage", ticket=7):
+                    value = create()
+                    if isinstance(value, plan.Reader):
+                        self.assertEqual(value.fetch("first", "issues/7"), expected)
+                        self.assertEqual(value.fetch("next", "issues/8"), expected)
+                    elif isinstance(value, evidence.GitHub):
+                        self.assertEqual(value.fetch("issues/7"), expected)
+                        self.assertEqual(value.fetch("issues/8"), expected)
+                    else:
+                        self.assertEqual(value, expected)
+                self.receipt()
+
+    def test_interactive_evidence_throttle_keeps_existing_failure_without_waiting(self):
+        from factory import dashboard, evidence
+
+        self.fail("api graphql", "GraphQL: API rate limit exceeded")
+        with self.assertRaises(RuntimeError):
+            dashboard.github(query="query { viewer { login } }")
+        self.fail("api --hostname", "API rate limit exceeded (HTTP 403)")
+        with self.assertRaises(evidence.EvidenceError) as caught:
+            evidence.github_read("repos/local/rate", self.now + 90)
+        self.assertEqual(caught.exception.code, "github_forbidden")
+        self.assertFalse(self.sleeps)
+
+    def test_worker_round_excludes_waits_before_launch_and_before_gate(self):
+        from factory import results
+
+        wt = self.root / ".factory/wt-7"
+        wt.mkdir(parents=True)
+        dispatch.LOGS.mkdir()
+        real_run = dispatch.run
+
+        def commands(cmd, **kwargs):
+            if cmd[0] == "gh":
+                return real_run(cmd, **kwargs)
+            return subprocess.CompletedProcess(cmd, 0, "" if "status" in cmd else "head", "")
+
+        def throttle(*args, **kwargs):
+            self.fail("api graphql", "GraphQL: API rate limit exceeded\nRetry-After: 900")
+            dispatch.run(["gh", "api", "graphql"])
+            return "prompt"
+
+        def worker(argv, cwd, logfile, handoff_path, deadline, **kwargs):
+            self.assertEqual(deadline - self.now, 60)
+            logfile.write_text("")
+            self.now += 2
+            return 0, None
+
+        with mock.patch.multiple(
+            dispatch, run=mock.Mock(side_effect=commands), build_prompt=mock.Mock(side_effect=throttle),
+            fallback_worker=mock.Mock(return_value="default"),
+            run_worker=mock.Mock(side_effect=worker), journal_attempt_plan=mock.Mock(),
+            set_worker_health=mock.Mock(), sync_event=mock.Mock(return_value=None),
+            restore_unplanned_lockfiles=mock.Mock(), commit_leftovers=mock.Mock(side_effect=throttle),
+            gate_flags=mock.Mock(return_value={}), run_gate=mock.Mock(return_value=(True, "PASS")),
+            worker_usage=mock.Mock(return_value={"cost": None}),
+        ), mock.patch.object(results, "source_metadata", return_value=None), \
+                lifecycle.scope(self.events, "ticket", ticket=7):
+            ok, report, _, _ = dispatch.worker_round(7, wt, set(), "ticket", "", 1, self.now + 60)
+        self.assertTrue(ok, report)
+        attempts = [r for r in self.rows() if r.get("event") == "attempt"]
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual((attempts[0]["attempt"], attempts[0]["seconds"], attempts[0]["gate"]),
+                         (1, 2, "PASS"))
 
 
 if __name__ == "__main__":
