@@ -3258,13 +3258,13 @@ def pr_gate_and_review(
     """Apply the per-head Low, Medium, or High gate and review policy.
 
     `mutation_duration` (manual API; no production caller passes it) is an explicit total
-    for the opted High proof check only, forwarded as `gate --mutation-duration`; elsewhere
-    it is ignored. On the opted path it always starts a new gate run, never a cached one."""
+    for an opted High or verify proof check, forwarded as `gate --mutation-duration`;
+    elsewhere it is ignored. An explicit duration always starts a new gate run."""
     _PENDING_RISK.pop(n, None)
     tier, rules = risk_for_head(n, head)
     policy_tier = "Medium" if tier == "Low" and (n in _LOW_FALLBACK or verify) else tier
     ok, pr_report = True, ""
-    proof = policy_tier == "High" and _mutation_proof_opted()
+    proof = (policy_tier == "High" or verify) and _mutation_proof_opted()
     caller_base = f"origin/{cfg.main}"  # what run_gate passes as --base
     base_commit = _resolved_commit(wt, caller_base) if proof else None
     duration = mutation_duration if proof else None
@@ -3796,7 +3796,9 @@ def verify_ticket(n: int, wt: Path, labels: set[str], issue: dict, head: str) ->
                  extra=findings, code="pr_checks_failed" if failed else "review_revise")
         return
     checks = pr_checks(pr["number"], head)
-    ci_ok = bool(checks) and all(row.get("bucket") == "pass" for row in checks)
+    ci_ok = any(row.get("bucket") == "pass" for row in checks) and all(
+        row.get("bucket") in ("pass", "skipping") for row in checks
+    )
     record("verify-ci", ticket=n, head=head, passed=ci_ok, worker_ran=False)
     if not ci_ok:
         escalate(n, "verify exact-head CI is not green", None, code="ci_failed")
@@ -5741,7 +5743,12 @@ def process_ticket(
                     return
             labels = {label["name"] for label in fresh["labels"]}
             observe_owner_requeue(n, fresh)
-            verify_only = generation.current(lifecycle.read_events(EVENTS), n).intent == "verify"
+            ticket_generation = generation.current(lifecycle.read_events(EVENTS), n)
+            verify_only = ticket_generation.verify_requested
+            if verify_only and ticket_generation.intent != "verify":
+                escalate(n, "verify requeue has no generation; refusing worker fallback", None,
+                         code="dispatcher_error")
+                return
             profile = cfg.worker_key(labels)
             launch = None if verify_only else fallback_worker(profile)
             if not verify_only and not forced and launch is None:

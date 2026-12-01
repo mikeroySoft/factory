@@ -132,11 +132,11 @@ class VerifyDispatchTest(unittest.TestCase):
         packet.write_text("Repair the gate")
         with self.patched(), \
                 mock.patch.object(dispatch, "worker_round", side_effect=AssertionError("worker forbidden")) as worker, \
-                mock.patch.object(dispatch, "push_agent") as push:
-            with self.assertRaisesRegex(ValueError, "verify"):
-                manage.apply(9, self.github.issue(), "FIX", "", {
-                    "worker": "default", "guidance": "Repair the gate",
-                }, packet)
+                mock.patch.object(dispatch, "push_agent") as push, \
+                self.assertRaisesRegex(ValueError, "verify"):
+            manage.apply(9, self.github.issue(), "FIX", "", {
+                "worker": "default", "guidance": "Repair the gate",
+            }, packet)
         worker.assert_not_called()
         push.assert_not_called()
         self.assertEqual(self.events("attempt"), [])
@@ -146,11 +146,11 @@ class VerifyDispatchTest(unittest.TestCase):
         from factory import manage
 
         self.requeue()
-        with self.patched(), mock.patch.object(dispatch, "worker_round") as worker:
-            with self.assertRaisesRegex(ValueError, "verify"):
-                manage.apply(9, self.github.issue(), "FIX", "", {
-                    "worker": "default", "guidance": "Repair the gate",
-                }, self.cfg.factory / "unused-packet.md")
+        with self.patched(), mock.patch.object(dispatch, "worker_round") as worker, \
+                self.assertRaisesRegex(ValueError, "verify"):
+            manage.apply(9, self.github.issue(), "FIX", "", {
+                "worker": "default", "guidance": "Repair the gate",
+            }, self.cfg.factory / "unused-packet.md")
         worker.assert_not_called()
         self.assertEqual(self.events("generation"), [])
 

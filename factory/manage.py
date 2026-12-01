@@ -403,6 +403,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         else:
             data = _split_bodies(n, issue.get("body") or "", data)
     if decision == "FIX":
+        if generation.current(lifecycle.read_events(dispatch.EVENTS), n).verify_requested:
+            raise ValueError("FIX refuses a verify-only requeue; implementation requires a new owner requeue")
         cfg = dispatch.cfg
         wt = cfg.factory / f"wt-{n}"
         already_human = any(

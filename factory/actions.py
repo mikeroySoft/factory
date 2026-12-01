@@ -95,7 +95,7 @@ ACTIONS = {
         ),
         "schema": _schema(optional={
             "intent": {"type": "string", "enum": list(generation.INTENTS)},
-            "head": {"type": "string", "pattern": decisions._SHA.pattern},
+            "head": {"type": "string", "pattern": "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"},
         }),
         "check": _requeue_check,
         "compile": lambda args: _request(args, add=[LABEL_AGENT], remove=[LABEL_HUMAN], unassign=True),

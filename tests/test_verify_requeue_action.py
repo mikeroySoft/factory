@@ -165,7 +165,7 @@ for (const value of ["", "a".repeat(39), "a".repeat(41), "b".repeat(65),
     if (pattern.test(value)) throw new Error("invalid head accepted: " + value);
 }
 """
-        result = subprocess.run([node, "-e", script, pattern], capture_output=True, text=True, timeout=5)
+        result = subprocess.run([node, "-e", script, pattern], capture_output=True, text=True, timeout=5, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

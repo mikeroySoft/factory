@@ -424,5 +424,4 @@ class ProofCallerCases(ProofCallerTest):
                 self.assertIn(f"head={self.head}", self.review_reports[-1])
 
 
-
 del ProofCallerTest  # harness base only; its inherited witness cases are disabled above

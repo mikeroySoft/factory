@@ -45,6 +45,17 @@ class Generation:
         """An owner requeue with no worker attempt yet: everything observed so far predates it."""
         return self.number > 0 and not any(row.get("event") == "attempt" for row in self.rows)
 
+    @property
+    def verify_requested(self) -> bool:
+        """A verify generation or an applied verify request not yet consumed by one."""
+        if self.intent == "verify":
+            return True
+        intent = next((
+            row["action"]["args"].get("intent", "resume")
+            for row in reversed(self.rows) if _owner_decision(row)
+        ), None)
+        return intent == "verify"
+
 
 def current(events: list[dict], n: int) -> Generation:
     rows = [row for row in events if row.get("ticket") == n]
