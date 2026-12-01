@@ -813,8 +813,17 @@ def observe_pr(pr: dict, n: int, events: list[dict]) -> dict:
     cfg = dispatch.cfg
     repo = dispatch.gh_json(["api", f"repos/{cfg.repo}", "--jq", "{id: .node_id}"])
     issue = dispatch.gh_json(["issue", "view", str(n), "--repo", cfg.repo, "--json", "id,number,url"])
+    deadline = time.monotonic() + feedback.DETAIL_TIMEOUT
+
+    def read(**kwargs):
+        def attempt():
+            kwargs["timeout"] = deadline - time.monotonic()
+            return dashboard.github(**kwargs)
+
+        return dispatch.retry_github_read(attempt, errors=(RuntimeError,), deadline=deadline)
+
     return feedback.collect(
-        lambda **kwargs: dispatch.retry_github_read(lambda: dashboard.github(**kwargs), errors=(RuntimeError,)),
+        read,
         repository={"id": repo.get("id"), "slug": cfg.repo, "host": urlparse(pr["url"]).hostname or "github.com"},
         pr={"id": pr.get("id"), "number": pr["number"], "url": pr["url"], "state": pr.get("state"), "draft": pr.get("isDraft")},
         issue={"id": issue.get("id"), "number": n, "url": issue["url"]}, events=events,

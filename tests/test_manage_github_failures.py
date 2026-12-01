@@ -149,16 +149,16 @@ class FrontierGithubFailures(unittest.TestCase):
                 now = [100.0]
                 attempts = []
                 self.sleep.reset_mock()
-                self.sleep.side_effect = lambda seconds: now.__setitem__(0, now[0] + seconds)
+                self.sleep.side_effect = lambda seconds, now=now: now.__setitem__(0, now[0] + seconds)
 
-                def read(**kwargs):
+                def read(*, now=now, attempts=attempts, durations=durations, **kwargs):
                     attempts.append(kwargs["timeout"])
                     if len(attempts) <= len(durations):
                         now[0] += durations[len(attempts) - 1]
                         raise RuntimeError("non-200 OK status code: 504 Gateway Timeout")
                     return self.provider(**kwargs)
 
-                with mock.patch.object(manage.time, "monotonic", side_effect=lambda: now[0]), \
+                with mock.patch.object(manage.time, "monotonic", side_effect=lambda now=now: now[0]), \
                      mock.patch.object(dashboard, "github", side_effect=read):
                     result = manage.observe_pr(self.pr, 79, lifecycle.read_events(dispatch.EVENTS))
                 self.assertEqual(attempts[:len(timeouts)], timeouts)

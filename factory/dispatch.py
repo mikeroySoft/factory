@@ -218,7 +218,10 @@ def stderr_tail(err: str | bytes | None) -> str:
 
 
 _FRONTIER_READS = contextvars.ContextVar("frontier_github_reads", default=False)
-_TRANSIENT_GITHUB = re.compile(r"\bHTTP(?:/\d(?:\.\d)?)?\s+(?:5\d\d|429)\b|\brate[ -]limit", re.IGNORECASE)
+_TRANSIENT_GITHUB = re.compile(
+    r"\b(?:HTTP(?:/\d(?:\.\d)?)?\s+|non-200 OK status code:\s*)(?:5\d\d|429)\b|\brate[ -]limit",
+    re.IGNORECASE,
+)
 
 
 @contextmanager
@@ -231,17 +234,24 @@ def retry_github_reads():
         _FRONTIER_READS.reset(token)
 
 
-def retry_github_read(read, *, errors=(subprocess.CalledProcessError,)):
-    """Three attempts for a transient gh read; other errors retain their original behavior."""
-    for attempt in range(3):
+def retry_github_read(read, *, errors=(subprocess.CalledProcessError,), deadline=None):
+    """Three attempts for a transient gh read, within an optional monotonic deadline."""
+    delays = iter((1, 2))
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError
         try:
             return read()
         except errors as exc:
             error = exc.stderr if isinstance(exc, subprocess.CalledProcessError) else str(exc)
-            if attempt == 2 or not _TRANSIENT_GITHUB.search(error or ""):
+            if not _TRANSIENT_GITHUB.search(error or ""):
                 raise
-            delay = 2 ** attempt
-            log(f"transient GitHub read failure; retrying in {delay}s (attempt {attempt + 2}/3)")
+            delay = next(delays, None)
+            if delay is None:
+                raise
+            if deadline is not None and time.monotonic() + delay >= deadline:
+                raise TimeoutError from exc
+            log(f"transient GitHub read failure; retrying in {delay}s")
             time.sleep(delay)
 
 
