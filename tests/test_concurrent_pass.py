@@ -151,27 +151,28 @@ class ConcurrentPassTest(unittest.TestCase):
         self.assertNotEqual(serial, schedule.explicit_streak([claim[1], claim[3]]))
         self.assertEqual(schedule.explicit_streak(rows), serial)
 
-    def worker_pass(self, child: str, second_frontier):
+    def worker_pass(self, child: str, second_rank):
         """One pass whose single pick runs the real `run_worker` on `child` inside a real ticket
-        lock; the main thread's second `frontier()` call (ranking pick 2) runs `second_frontier`
+        lock; the main thread's second `schedule.plan()` call (ranking pick 2) runs `second_rank`
         once the child has written its pid. Returns (the pass's exception, seconds it took to
         return after that call, the child's pid, `run_worker`'s result)."""
-        x = ticket(3, "2026-01-03T00:00:00Z")
+        x, y = ticket(3, "2026-01-03T00:00:00Z"), ticket(1, "2026-01-01T00:00:00Z", body="unbound")
         pidfile, wt = self.cfg.root / "child.pid", self.cfg.root / "wt"
         wt.mkdir()
         self.enterContext(patch.object(dispatch, "WATCH_POLL", 0.05))
         calls, result, since = [], {}, {}
+        plan = schedule.plan
 
-        def frontier():
+        def rank(*args, **kwargs):
             calls.append(len(calls))
             if len(calls) == 1:
-                return [x]
+                return plan(*args, **kwargs)
             for _ in range(int(WAIT / 0.01)):
                 if pidfile.exists() and pidfile.read_text():
                     break
                 time.sleep(0.01)
             since["at"] = time.monotonic()
-            return second_frontier()
+            return second_rank()
 
         def work(issue, budget_min, dry_run, *args, **kwargs):
             n = issue["number"]
@@ -193,13 +194,15 @@ class ConcurrentPassTest(unittest.TestCase):
 
         self.addCleanup(kill_child)
         error = None
-        with patch.object(dispatch, "frontier", frontier), patch.object(dispatch, "process_ticket", work), \
+        with patch.object(dispatch, "frontier", return_value=[x, y]) as frontier, \
+                patch.object(schedule, "plan", side_effect=rank), patch.object(dispatch, "process_ticket", work), \
                 lifecycle.scope(self.events, "dispatcher", dispatcher=True, lazy=True):
             try:
                 dispatch.ticket_pass(1, False)
             except (KeyboardInterrupt, RuntimeError) as raised:
                 error = raised
         took = time.monotonic() - since["at"]
+        frontier.assert_called_once_with()
         self.assertEqual(len(calls), 2, "the pass never ranked a second pick")
         return error, took, int(pidfile.read_text()), result
 
@@ -224,13 +227,13 @@ class ConcurrentPassTest(unittest.TestCase):
         child = ("import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(0.5); "
                  "sys.exit(3)")
 
-        def gh_down():
-            raise RuntimeError("gh: frontier unavailable")
+        def ranking_failed():
+            raise RuntimeError("ranking unavailable")
 
         logged = []
         with patch.object(dispatch, "log", logged.append):
-            error, _, _, result = self.worker_pass(child, gh_down)
-        self.assertEqual(repr(error), "RuntimeError('gh: frontier unavailable')",
+            error, _, _, result = self.worker_pass(child, ranking_failed)
+        self.assertEqual(repr(error), "RuntimeError('ranking unavailable')",
                          "the pass must raise its own ranking failure")
         self.assertEqual(result, {"worker": (3, None), "after": 0}, "a ranking failure cut short pick 1")
         self.assertIn("#3: pipeline raised TicketFailed('#3 worker exited 3')", logged,

@@ -79,6 +79,21 @@ its own `[repo."owner/name".dashboard] port` in the host config. The preflight c
 reserve the port until systemd starts the service: a later bind failure exits 1
 with a one-line diagnostic, and the existing systemd restart policy still applies.
 
+**Per-host concurrency cap.** In `~/.config/factory/config.toml` (or
+`$XDG_CONFIG_HOME/factory/config.toml`), set a positive integer:
+
+```toml
+[repo."owner/name".dispatch]
+max_active_cap = 2
+```
+
+`[defaults.dispatch] max_active_cap` supplies a host-wide default; the matching
+per-repository host value overrides it. Effective `dispatch.max_active` is the
+minimum of the repository limit (built-in default: 2) and the host cap. An absent
+or higher cap leaves the repository limit unchanged. The cap is host-only;
+`factory doctor` reports the effective `dispatch.max_active`. Already-running
+tickets are not stopped when the cap is lowered.
+
 **District drain (host-wide scheduled-pass admission).** `factory install` puts
 `ExecCondition=<python> -P -m factory drain-check` first in each pass service,
 before triage. Exit 0 admits the whole pass; exit 1 skips it without failing the
@@ -640,8 +655,10 @@ row until the bar value changes.
 
 Routing distinguishes absent optional information from invalid declarations. A missing
 ticket `Decision owner` section permits fallback; an empty or malformed section stops
-with `invalid`. A missing initiative `Owner` section permits configured requirements
-ownership and fallback, but an explicitly empty or malformed Owner stops routing.
+with `invalid`. Host-configured bot roles are resolved before login validation; unknown
+role names use the host bot fallback (see [Routed human handoffs](#routed-human-handoffs)).
+A missing initiative `Owner` section permits configured requirements ownership and
+fallback, but an explicitly empty or malformed Owner stops routing.
 On user-owned repositories, mixed team/login destinations remain invalid with no
 selection; provenance retains the original destinations and rejected teams for
 diagnosis. Unavailable verification remains unknown, never authorization.
@@ -885,6 +902,35 @@ Explanatory text escapes mention syntax, including rejected destinations, routin
 provenance and previous owners; only the current validated owner or candidates receive
 native mentions.
 
+Named bot owners are configured only in `$XDG_CONFIG_HOME/factory/config.toml`:
+
+```toml
+[defaults.bot_owners]
+fallback = "mikeroysoft-grok"
+[defaults.bot_owners.roles]
+"Factory PM" = "mikeroysoft-grok"
+```
+
+Per-repository host overrides use `[repo."owner/name".bot_owners]` and its
+`roles` subtable. Tickets keep `**Decision owner**` followed by `Factory PM`;
+`Decision owner: Factory PM` on its own line is also accepted when bot settings
+are configured; malformed inline values are ignored. Role names are case-sensitive.
+The mapping is checked before login syntax. With bot settings, unknown bare role
+names (letters, digits, spaces and hyphens, starting with a letter) log a warning
+and route to the required bot `fallback`, even if the name could be a login.
+Use `@login` or `@org/team` for explicit destinations on these hosts. Unknown names
+are recorded in public routing provenance. Empty, multiline or malformed bold
+sections remain invalid. Without host bot settings, inline declarations are ignored
+and existing bold-section explicit-login/team routing is unchanged.
+
+Role targets and the fallback accept only the vetted non-human account
+`mikeroysoft-grok`; adding another account requires extending
+`factory.config.BOT_OWNER_LOGINS` after verifying bot ownership. Arbitrary human
+logins, teams and repository-supplied bot mappings are refused. This bot-only
+constraint applies to role mappings and their fallback; existing explicit
+login/team overrides and collaboration owners retain their contracts. Mapping
+does not edit ticket bodies, labels or assignees.
+
 Human-takeover detection uses only the factory's own recorded comment ids: the
 escalation comment, manager comments and handoff requests are journaled as `comment`
 receipts and ignored; any other comment, label, assignee, body edit, or an edit to a
@@ -1044,9 +1090,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    engine version/commit; a transition to or from an observable timer also resets it.
    Journals predating session tracking are not reused. Each `scheduling` row
    records its `fairness_session`. Triage briefs, manager recommendations and
-   experiment results never set priority. A pass re-reads
-   and re-ranks the frontier before each pick, so a Plan baseline re-bound while
-   an earlier pick was claimed is honored. Each pick with eligible work and spare
+   experiment results never set priority. A pass fetches the frontier once and
+   re-ranks the remaining snapshot in memory before each pick. Mid-pass changes
+   to unpicked tickets affect ranking next pass; the picked issue is still read
+   fresh before claiming. Each pick with eligible work and spare
    capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
@@ -1353,17 +1400,18 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    identity has not changed. Matching survivors remain in the report as
    **accepted equivalent**, with the argument and reviewer, but do not block.
    Invalid entries fail in both blocking and report-only modes. Before selecting
-   mutants, committed registries resolve every entry using its complete `original`
-   text plus the three source lines before and after it, from the registry's last
-   committed revision. That protected registry revision is the review snapshot
-   for all entries; updating it reanchors their contexts. At file boundaries,
-   missing neighbours must remain BOF/EOF. Exactly one identical window must exist
-   in the current file: zero or multiple matches, changed context, rewritten or
-   deleted source, unreadable files, and shallow history fail closed. Pure line
-   drift uses the resolved line in every identity comparison without editing the
-   registry; each relocation reports old/new lines, operator, source and context
-   revision. Ad-hoc uncommitted registries remain strictly line-pinned and cannot
-   relocate without a committed review snapshot.
+   mutants, committed registries resolve each entry from the registry's last
+   committed revision, the protected review snapshot. Within a function or class,
+   matching uses the complete `original` text and qualified lexical owner
+   (including enclosing classes and outer functions). Inserting code above a
+   mutant or changing neighbouring lines does not invalidate that identity.
+   Exactly one source match must remain in the same owner; renamed owners,
+   rewritten/deleted source and ambiguous matches fail closed. Module-level
+   entries retain exact three-line before/after context and BOF/EOF boundaries.
+   Unreadable or invalid Python files and shallow history also fail closed.
+   Resolved lines govern every exact operator/original/mutated identity comparison
+   without editing the registry. Each relocation reports old/new lines, operator,
+   source and context revision. Ad-hoc uncommitted registries remain line-pinned.
    The attempt gate runs `mutation-equivalents` validation for configured
    `scripts/mutation.py --equivalents FILE` commands, even when mutation itself
    belongs to the PR tier. Relocations are journaled as `equivalent-relocation`
