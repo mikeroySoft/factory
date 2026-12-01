@@ -177,7 +177,9 @@ def read_mutation_proof(
         record = json.loads(data)
     except ValueError:
         return "FAIL", "malformed completion record"
-    if not isinstance(record, dict) or record.keys() != MUTATION_PROOF_KEYS:
+    if (not isinstance(record, dict)
+            or not MUTATION_PROOF_KEYS <= record.keys() <= MUTATION_PROOF_KEYS | {
+                "required_duration", "cut_short_mutants"}):
         return "FAIL", "malformed completion record"
     counts, files = _proof_counts(record["counts"]), record["files"]
     if (
@@ -189,13 +191,38 @@ def read_mutation_proof(
         or not isinstance(files, list) or not all(isinstance(path, str) and path for path in files)
     ):
         return "FAIL", "malformed or unsupported completion record"
+    diagnostics = ""
+    if "required_duration" in record:
+        duration = record["required_duration"]
+        if (record["status"] != "incomplete" or record["reason"] != "window-too-small"
+                or type(duration) not in (int, float)
+                or not MUTATION_RESERVE < duration < math.inf):
+            return "FAIL", "malformed or unsupported completion record"
+        diagnostics = f"; required duration: {duration}s"
+    if "cut_short_mutants" in record:
+        mutants = record["cut_short_mutants"]
+        if (record["status"] != "incomplete" or record["reason"] != "deadline"
+                or not isinstance(mutants, list) or not mutants
+                or len(mutants) != counts["cut_short"]
+                or any(
+                    not isinstance(mutant, dict) or mutant.keys() != {"file", "line", "operator"}
+                    or not all(isinstance(mutant[key], str) and mutant[key]
+                               for key in ("file", "operator"))
+                    or type(mutant["line"]) is not int or mutant["line"] <= 0
+                    for mutant in mutants
+                )):
+            return "FAIL", "malformed or unsupported completion record"
+        diagnostics = "".join(
+            f"\n{mutant['file']}:{mutant['line']}: {mutant['operator']} (cut short)"
+            for mutant in mutants
+        )
     if record["exit"] != returncode:
         return "FAIL", f"record exit {record['exit']} contradicts observed exit {returncode}"
     if record["mode"] != "blocking":
         return "FAIL", f"{record['mode']} run is not blocking mutation proof"
     status, reason = record["status"], record["reason"]
     if status not in {"skip", "complete"}:
-        return "FAIL", f"{status} ({reason})"
+        return "FAIL", f"{status} ({reason}){diagnostics}"
     if record["scope"] != expected.receipt():
         return "FAIL", f"stale or mismatched scope: record {record['scope']!r}, gate {expected.receipt()!r}"
     applicable = expected.line_count
@@ -415,7 +442,7 @@ def _proof_run(
             cmd, proof_path=path, proof_base=expected.base, **limit,
         )
         data = _read_proof_file(path)
-    status, why = read_mutation_proof(data, proc.returncode, expected)
+        status, why = read_mutation_proof(data, proc.returncode, expected)
     try:
         after = mutation_scope.compute(expected.base)
         changed = mutation_scope.tracked_mismatches(expected.head, Path.cwd())

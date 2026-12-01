@@ -502,8 +502,8 @@ class GateBoundaryTest(unittest.TestCase):
                   {"file": "factory/example.py", "line": 1, "operator": "NumberReplacer"},
                   {"file": "factory/example.py", "line": 2, "operator": "BooleanReplacer"},
               ]},
-             "incomplete (deadline)\nfactory/example.py:1: NumberReplacer (cut short)\n"
-             "factory/example.py:2: BooleanReplacer (cut short)"),
+             ("incomplete (deadline)\nfactory/example.py:1: NumberReplacer (cut short)\n"
+              "factory/example.py:2: BooleanReplacer (cut short)")),
             ({"reason": "deadline", "extra": 1}, "malformed completion record"),
         ):
             with self.subTest(reason=changes["reason"], malformed="extra" in changes):

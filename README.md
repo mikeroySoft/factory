@@ -1361,11 +1361,14 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    failure; a surviving mutant still has to pass every discovered test. The
    deterministic 200-mutant sample uses the gate timeout minus 60 seconds for
    preparation, baseline, and mutants together. After baseline completes, each
-   mutant gets `min(max(60, 3 * baseline), remaining / 4)` seconds, with `remaining`
-   fixed at baseline completion. Per-mutant timeouts count as killed, with their
-   timeout count shown separately in summaries and gate reports, unless the cap
-   is below baseline duration: those runs stay incomplete and cannot disprove
-   reviewed equivalents. Workers continue with remaining mutants after such cuts.
+   mutant gets a `max(60, 3 * baseline)` second timeout, clipped only by the
+   absolute deadline. Before any mutant starts, the remaining window must fit
+   baseline-length worker waves for the hot set (at least 60 seconds per wave).
+   Otherwise the proof is `incomplete (window-too-small)` and the gate reports
+   the required total duration. Per-mutant timeouts still count as killed, with
+   their timeout count shown separately in summaries and gate reports.
+   Cut-short mutants are named by file:line and operator in the proof record
+   and gate output; incomplete runs cannot disprove reviewed equivalents.
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
    after the absolute deadline are also incomplete, not survivors or blocking failures;
    a baseline that never passes within the deadline and tool failures still fail.
