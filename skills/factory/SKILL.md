@@ -117,6 +117,9 @@ only when the user says to skip triage.
 
 Done when the issue carries `needs-triage` (or `ready-for-agent`) and every section is filled.
 
+For Factory ticket implementation, follow README.md's **Ticket documentation**:
+add changelog and feature-map fragments instead of shared document lines.
+
 ## Diagnose
 
 Open the workspace Atlas (`/?view=atlas`) for pipeline diagrams and commit-pinned source evidence; its native implementation is `factory/workspace-tools.js`.

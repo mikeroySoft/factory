@@ -1,0 +1,1 @@
+| Worker spec, health and infra outcomes | `factory/config.py`, `factory/dispatch.py`, `factory/manage.py`, `factory/settings.py`, `factory/learn.py` | `tests/test_worker_health.py`, `tests/test_settings.py`, `tests/test_factory.py`, `tests/test_wait_decisions.py` | `test` |

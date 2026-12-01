@@ -1,0 +1,1 @@
+| Mechanical gate repair and agent merge signing | `factory/config.py`, `factory/dispatch.py`, `factory/manage.py`, `factory/learn.py`, `factory/templates/factory.toml` | `tests/test_gate_fixups.py`, `tests/test_agent_merge_signoff.py` | `test` |

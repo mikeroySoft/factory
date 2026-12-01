@@ -1,0 +1,1 @@
+| Stdio MCP server (`mcp`) | `factory/mcp.py` | `tests/test_mcp.py`, `tests/test_actions.py`, `tests/test_mcp_approve_pr.py`, `tests/test_mcp_approve_pr_race.py`, `tests/test_mcp_approve_pr_failures.py` | `test` |

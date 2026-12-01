@@ -1,0 +1,1 @@
+| Metrics (`stats`) | `factory/stats.py` | `tests/test_factory.py`, `tests/test_human_corrections.py`, `tests/test_escapes.py`, `tests/test_stats.py`, `tests/test_stats_week.py`, `tests/test_stats_week_touches.py`, `tests/test_skill_stats.py` | `test` |

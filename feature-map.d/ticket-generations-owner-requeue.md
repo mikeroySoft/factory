@@ -1,0 +1,1 @@
+| Ticket generations (owner requeue) | `factory/generation.py`, `factory/dispatch.py`, `factory/manage.py`, `factory/handoff.py`, `factory/actions.py` | `tests/test_generation.py`, `tests/test_frontier.py`, `tests/test_refresh_conflict.py`, `tests/test_handoff.py`, `tests/test_actions.py`, `tests/test_requeue_host_pin.py` | `test` |
