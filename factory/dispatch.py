@@ -4171,9 +4171,21 @@ def _required_ci(pr: int, expected: str | None = None, *, allow_behind: bool = F
         fresh = api(f"pulls/{pr}")
         if fresh["head"]["sha"] != head or fresh["base"]["ref"] != base:
             return pending
-        if any(snapshot.get("mergeable_state") not in states for snapshot in (current, fresh)):
+        blocked = [snapshot for snapshot in (current, fresh)
+                   if snapshot.get("mergeable_state") not in states]
+        unknown = False
+        if blocked and all(snapshot.get("mergeable_state") in (None, "unknown")
+                           for snapshot in blocked) and all(row["bucket"] == "pass" for row in rows):
+            # GitHub computes mergeability lazily; retry only an otherwise green head.
+            retry = api(f"pulls/{pr}")
+            if retry["head"]["sha"] != head or retry["base"]["ref"] != base:
+                return pending
+            blocked = [retry] if retry.get("mergeable_state") not in states else []
+            unknown = retry.get("mergeable_state") in (None, "unknown")
+        if blocked:
             rows.append({"name": "GitHub merge policy", "bucket": "pending", "link": "",
-                         "head": head})
+                         "head": head,
+                         "reason": "merge_policy_unknown" if unknown else "merge_policy_veto"})
         return rows
     except (OSError, ValueError, TypeError, KeyError):
         return pending
@@ -4970,6 +4982,11 @@ def merge_pass_locked(dry_run: bool) -> None:
                         listed_head, listed_head, checks,
                     )
                 continue
+            if any(c.get("reason") == "merge_policy_unknown" for c in checks):
+                log(f"PR #{pr_num}: merge policy still unknown after one re-read; skipping candidate")
+                if execution:
+                    execution.outcome, execution.reason = "not_eligible", "merge_policy_unknown"
+                continue
             if buckets.get("pending") or starved:
                 log(f"PR #{pr_num}: CI pending {buckets}; waiting")
                 if execution:
@@ -5151,6 +5168,10 @@ def merge_pass_locked(dry_run: bool) -> None:
                     n, pr_num, "ci-infra", "CI runner infrastructure became unavailable",
                     head, head, latest_checks,
                 )
+                continue
+            if any(c.get("reason") == "merge_policy_unknown" for c in latest_checks):
+                log(f"PR #{pr_num}: merge policy still unknown after one re-read; skipping candidate")
+                execution.outcome, execution.reason = "not_eligible", "merge_policy_unknown"
                 continue
             if any(c["bucket"] in ("pending", "infra") for c in latest_checks):
                 execution.outcome, execution.reason = "not_eligible", "ci_pending"
