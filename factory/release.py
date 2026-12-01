@@ -361,7 +361,7 @@ def _update_release_files(cfg: config.Config, worktree: Path, old: str, new: str
         already_new = len(
             re.findall(rf"(?<![0-9.]){re.escape(new)}(?![0-9.])", original_version)
         ) == 1
-        if already_new and changelog_text == original_changelog and not consumed:
+        if already_new and changelog_text == original_changelog:
             return
         raise ValueError(f"{cfg.release_version_file} does not contain version {old}")
 
@@ -429,12 +429,11 @@ def _update_release_files(cfg: config.Config, worktree: Path, old: str, new: str
     page_text = page_text.replace(history, f"{history}{entry}", 1)
 
     version.write_text(version_text)
-    readme.write_text(readme_text)
+    map_documents[readme] = readme_text
+    for path, text in map_documents.items():
+        path.write_text(text)
     page.write_text(page_text)
     changelog_path.write_text(changelog_text)
-    for path, text in map_documents.items():
-        if path != readme:
-            path.write_text(text)
     for path in consumed:
         path.unlink()
 
@@ -610,7 +609,7 @@ def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
                 "README.md",
                 "docs/index.html",
             ]
-            if (worktree / "feature-map.d").is_dir() and (worktree / "AGENTS.md").exists():
+            if (worktree / "feature-map.d").is_dir():
                 stage_paths.append("AGENTS.md")
             _git(worktree, "add", "--", *stage_paths)
             if _git(worktree, "ls-files", "--", "changelog.d").stdout.splitlines():

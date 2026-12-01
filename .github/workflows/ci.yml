@@ -20,5 +20,7 @@ jobs:
       - name: Warm uv cache for the mutation group
         run: |
           UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/uv-warm-env" uv sync --frozen --no-managed-python --python "$(python -c 'import sys; print(sys.executable)')" --group mutation
+      - name: Assemble ticket feature maps
+        run: python -m factory.changelog --feature-map
       - run: python -m unittest discover -s tests
       - run: python -m unittest discover -s tests/pr_tier

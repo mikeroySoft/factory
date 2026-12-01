@@ -53,6 +53,7 @@ import tempfile
 import time
 import tomllib
 import unittest
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
@@ -326,26 +327,31 @@ def run_tests(module: str) -> int:
     The feature map only changes ordering, never which tests run. Keeping cases
     from each module/class together preserves unittest's shared fixture lifetime.
     """
-    related = set()
-    for line in Path("AGENTS.md").read_text().splitlines():
-        if f"`{module}`" in line:
-            related.update(re.findall(r"`tests/(\w+)\.py`", line))
+    with ExitStack() as stack:
+        if os.path.lexists("feature-map.d"):
+            from factory.changelog import assembled_feature_maps
 
-    def cases(suite):
-        for test in suite:
-            if isinstance(test, unittest.TestSuite):
-                yield from cases(test)
-            else:
-                yield test
+            stack.enter_context(assembled_feature_maps(Path.cwd()))
+        related = set()
+        for line in Path("AGENTS.md").read_text().splitlines():
+            if f"`{module}`" in line:
+                related.update(re.findall(r"`tests/(\w+)\.py`", line))
 
-    def priority(test):
-        name = type(test).__module__.rsplit(".", 1)[-1]
-        return (0 if name.startswith("test_risk_") else 1 if name in related else 2, name)
+        def cases(suite):
+            for test in suite:
+                if isinstance(test, unittest.TestSuite):
+                    yield from cases(test)
+                else:
+                    yield test
 
-    suite = unittest.TestSuite(sorted(
-        cases(unittest.defaultTestLoader.discover("tests")), key=priority,
-    ))
-    return 0 if unittest.TextTestRunner(failfast=True, verbosity=0).run(suite).wasSuccessful() else 1
+        def priority(test):
+            name = type(test).__module__.rsplit(".", 1)[-1]
+            return (0 if name.startswith("test_risk_") else 1 if name in related else 2, name)
+
+        suite = unittest.TestSuite(sorted(
+            cases(unittest.defaultTestLoader.discover("tests")), key=priority,
+        ))
+        return 0 if unittest.TextTestRunner(failfast=True, verbosity=0).run(suite).wasSuccessful() else 1
 
 
 def describe(diff: str) -> str:

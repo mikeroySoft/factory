@@ -32,7 +32,7 @@ def _directory(root: Path, name: str) -> Path | None:
 
 
 def _regular(path: Path) -> None:
-    if path.is_symlink() or not stat.S_ISREG(path.stat().st_mode):
+    if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError(f"{path} must be a regular file")
 
 
@@ -72,26 +72,22 @@ def render_changelog(root: Path, version: str, released: date) -> tuple[str, lis
     """Render a release without changing the worktree."""
     path = root / "CHANGELOG.md"
     text = _read(path)
-    headings = list(re.finditer(r"(?m)^## Unreleased[ \t]*\n", text))
-    if len(headings) != 1:
-        raise ValueError(
-            f"CHANGELOG.md must contain one ## Unreleased heading (found {len(headings)})"
-        )
-    heading = headings[0]
+    try:
+        heading, = re.finditer(r"(?m)^## Unreleased[ \t]*\n", text)
+    except ValueError as error:
+        raise ValueError("CHANGELOG.md must contain one ## Unreleased heading") from error
     following = re.search(r"(?m)^## ", text[heading.end():])
     body_end = heading.end() + following.start() if following else len(text)
     inline = text[heading.end():body_end].removeprefix("\n")
 
     fragments = read_fragments(root)
-    version_headings = list(
-        re.finditer(
-            rf"(?m)^## {re.escape(version)}(?: — \d{{4}}-\d{{2}}-\d{{2}})?[ \t]*$",
-            text,
-        )
-    )
-    if version_headings:
-        if len(version_headings) != 1:
-            raise ValueError(f"CHANGELOG.md contains duplicate {version} sections")
+    version_count = len(re.findall(
+        rf"(?m)^## {re.escape(version)}(?: — \d{{4}}-\d{{2}}-\d{{2}})?[ \t]*$",
+        text,
+    ))
+    if version_count > 1:
+        raise ValueError(f"CHANGELOG.md contains duplicate {version} sections")
+    if version_count:
         if fragments or inline.strip():
             raise ValueError(f"CHANGELOG.md already contains {version} with pending release notes")
         return text, []
@@ -131,7 +127,7 @@ def _feature_rows(root: Path) -> list[str] | None:
             r"\|[^|\r\n]+\|[^|\r\n]+\|[^|\r\n]+\|[^|\r\n]+\|", row
         ):
             raise ValueError(f"{path.name} must contain exactly one four-column table row")
-        cells = [cell.strip() for cell in row[1:-1].split("|")]
+        cells = [cell.strip() for cell in row.strip("|").split("|")]
         if (
             not all(cells)
             or cells == ["Feature", "Entry files", "Tests", "Gate checks"]
@@ -152,13 +148,15 @@ def feature_documents(root: Path) -> dict[Path, str]:
     for name in ("AGENTS.md", "README.md"):
         path = root / name
         text = _read(path)
-        starts = list(re.finditer(rf"(?m)^{re.escape(_START)}$", text))
-        ends = list(re.finditer(rf"(?m)^{re.escape(_END)}$", text))
-        if len(starts) != 1 or len(ends) != 1 or starts[0].start() >= ends[0].start():
-            raise ValueError(
-                f"{name} must contain one ordered feature-map marker pair"
+        try:
+            prefix, opening, _, closing, suffix = re.split(
+                r"(?m)^(<!-- feature-map:(?:start|end) -->)$", text,
             )
-        documents[path] = text[:starts[0].start()] + region + text[ends[0].end():]
+            if (opening, closing) != (_START, _END):
+                raise ValueError("reversed markers")
+        except ValueError as error:
+            raise ValueError(f"{name} must contain one ordered feature-map marker pair") from error
+        documents[path] = prefix + region + suffix
     return documents
 
 
@@ -179,11 +177,9 @@ def assembled_feature_maps(root: Path) -> Iterator[None]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--feature-map", action="store_true", help="assemble feature-map tables"
+        "--feature-map", action="store_true", required=True, help="assemble feature-map tables"
     )
-    args = parser.parse_args(argv)
-    if not args.feature_map:
-        parser.error("--feature-map is required")
+    parser.parse_args(argv)
     for path, text in feature_documents(Path.cwd()).items():
         path.write_text(text)
     return 0
