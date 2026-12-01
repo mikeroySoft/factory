@@ -265,6 +265,11 @@ class FeatureDocumentTest(unittest.TestCase):
             )
             commit(root, "feature map base")
             git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+            main_documents = {root / name: (root / name).read_bytes()
+                              for name in ("AGENTS.md", "README.md")}
+            linked = root / "linked"
+            git(root, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+            root = linked
             (root / "factory" / "new.py").write_text("")
             (root / "feature-map.d" / "973.md").write_text(
                 "| New | `factory/new.py` | `tests/test_agents_map.py` | `test` |\n"
@@ -292,7 +297,9 @@ class FeatureDocumentTest(unittest.TestCase):
             report = (root / ".factory" / "gate-report.md").read_text()
             self.assertEqual(process.returncode, 0, process.stdout + process.stderr + report)
             self.assertIn("- test: PASS", report)
+            self.assertIn("- changelog-fragments: PASS", report)
             self.assertEqual({path: path.read_bytes() for path in documents}, original)
+            self.assertEqual({path: path.read_bytes() for path in main_documents}, main_documents)
 
 
 class MigrationTest(unittest.TestCase):
@@ -435,6 +442,23 @@ class GateFragmentTest(unittest.TestCase):
         self.assertEqual(process.returncode, 1, process.stdout + process.stderr + report)
         self.assertIn("- changelog-fragments: FAIL", report)
         self.assertIn("changelog.d must retain its .gitkeep", report)
+
+    def test_linked_worktree_checks_branch_local_fragments_not_main_checkout(self) -> None:
+        _, main = self.checked_repo()
+        linked = main / "linked"
+        git(main, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+        (linked / "changelog.d" / "973.md").write_text("malformed branch-local fragment\n")
+        environment = {**os.environ, "PYTHONPATH": str(ROOT), "XDG_CONFIG_HOME": str(main / "xdg")}
+        environment.pop("FACTORY_LIFECYCLE_CONTEXT", None)
+        process = subprocess.run(
+            [sys.executable, "-m", "factory", "gate", "--base", "origin/main"],
+            cwd=linked, env=environment, capture_output=True, text=True, check=False,
+        )
+        report = (linked / ".factory" / "gate-report.md").read_text()
+        self.assertEqual(process.returncode, 1, process.stdout + process.stderr + report)
+        self.assertIn("- changelog-fragments: FAIL", report)
+        self.assertIn("973.md must be one bullet", report)
+        self.assertFalse((main / "changelog.d" / "973.md").exists())
 
 
 if __name__ == "__main__":

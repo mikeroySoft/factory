@@ -558,39 +558,40 @@ def check_mutation_equivalents(checks: list[config.Check]) -> tuple[bool, str]:
     return True, "\n".join(outputs)
 
 
-def check_changelog_fragments(base: str) -> tuple[bool, str]:
+def check_changelog_fragments(base: str, root: Path | None = None) -> tuple[bool, str]:
     """Opted-in repositories keep Unreleased empty and use numbered fragments."""
-    directory = cfg.root / "changelog.d"
+    root = cfg.root if root is None else root
+    directory = root / "changelog.d"
     if not directory.exists() and not directory.is_symlink():
-        if not (cfg.root / ".git").exists():
+        if not (root / ".git").exists():
             return True, ""
-        tracked = timed(["git", "ls-tree", "--name-only", base, "--", "changelog.d"], cwd=cfg.root)
+        tracked = timed(["git", "ls-tree", "--name-only", base, "--", "changelog.d"], cwd=root)
         if tracked.returncode:
             return False, tracked.stdout + tracked.stderr
         return (False, "changelog.d must retain its .gitkeep") if tracked.stdout.strip() else (True, "")
     try:
-        changelog.read_fragments(cfg.root)
-        changelog.feature_documents(cfg.root)
-        common = timed(["git", "merge-base", base, "HEAD"], cwd=cfg.root)
+        changelog.read_fragments(root)
+        changelog.feature_documents(root)
+        common = timed(["git", "merge-base", base, "HEAD"], cwd=root)
         if common.returncode:
             return False, common.stdout + common.stderr
         ref = common.stdout.strip()
-        before = timed(["git", "show", f"{ref}:CHANGELOG.md"], cwd=cfg.root)
+        before = timed(["git", "show", f"{ref}:CHANGELOG.md"], cwd=root)
         if before.returncode:
             return False, before.stdout + before.stderr
-        current = (cfg.root / "CHANGELOG.md").read_text()
+        current = (root / "CHANGELOG.md").read_text()
         pattern = r"(?ms)^## Unreleased[ \t]*\n(?:\n)?(.*?)(?=^## |\Z)"
         old, new = re.search(pattern, before.stdout), re.search(pattern, current)
         if old is None or new is None:
             return False, "CHANGELOG.md must retain its ## Unreleased heading"
-        legacy = cfg.root / "changelog.d" / "migrated.md"
+        legacy = root / "changelog.d" / "migrated.md"
         previous = timed(
-            ["git", "ls-tree", "--name-only", ref, "--", "changelog.d/migrated.md"], cwd=cfg.root,
+            ["git", "ls-tree", "--name-only", ref, "--", "changelog.d/migrated.md"], cwd=root,
         )
         if previous.returncode:
             return False, previous.stdout + previous.stderr
         if previous.stdout.strip():
-            blob = timed(["git", "show", f"{ref}:changelog.d/migrated.md"], cwd=cfg.root)
+            blob = timed(["git", "show", f"{ref}:changelog.d/migrated.md"], cwd=root)
             if blob.returncode:
                 return False, blob.stdout + blob.stderr
             if legacy.exists():
@@ -1296,6 +1297,13 @@ def execute(args: argparse.Namespace, execution) -> int:
     if LEAK_RE is None:
         skip.add("leak-scan")
     audit = []  # the reviewed protected transition this run actually verified and exempted
+    # Configuration belongs to the main checkout; checked files belong to this worktree.
+    worktree = cfg.root
+    common = timed(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if common.returncode == 0 and Path(common.stdout.strip()).parent == cfg.root:
+        top = timed(["git", "rev-parse", "--show-toplevel"])
+        top.check_returncode()
+        worktree = Path(top.stdout.strip())
 
     if args.tier == "attempt":
         head = timed(["git", "rev-parse", "--verify", "-q", "HEAD"]).stdout.strip() or "unavailable"
@@ -1426,7 +1434,7 @@ def execute(args: argparse.Namespace, execution) -> int:
         if "unittest" not in check.run:
             return run_configured(check)
         try:
-            with changelog.assembled_feature_maps(cfg.root):
+            with changelog.assembled_feature_maps(worktree):
                 return run_configured(check)
         except (OSError, UnicodeError, ValueError) as error:
             return False, f"feature-map assembly failed: {error}"
@@ -1438,16 +1446,16 @@ def execute(args: argparse.Namespace, execution) -> int:
     ]
     fragments_enabled = False
     if args.tier == "attempt":
-        directory = cfg.root / "changelog.d"
+        directory = worktree / "changelog.d"
         fragments_enabled = directory.exists() or directory.is_symlink()
-        if not fragments_enabled and (cfg.root / ".git").exists():
+        if not fragments_enabled and (worktree / ".git").exists():
             tracked = timed(
-                ["git", "ls-tree", "--name-only", args.base, "--", "changelog.d"], cwd=cfg.root,
+                ["git", "ls-tree", "--name-only", args.base, "--", "changelog.d"], cwd=worktree,
             )
             fragments_enabled = tracked.returncode == 0 and bool(tracked.stdout.strip())
     checks = [
         ("conflict-markers", check_conflict_markers),
-        *([("changelog-fragments", lambda: check_changelog_fragments(args.base))]
+        *([("changelog-fragments", lambda: check_changelog_fragments(args.base, worktree))]
           if fragments_enabled else []),
         *([("mutation-equivalents", lambda: check_mutation_equivalents(registries))]
           if registries else []),
