@@ -6091,7 +6091,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         session = fairness_session()
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
-        frontier_rows = frontier(repair_markers=False) if dry_run else frontier()
+        frontier_rows = frontier(repair_markers=False) if dry_run and cfg.host_name else frontier()
     picked = set()  # a skipped or dry-run pick can still be in the frontier
     pipelines = []
 
