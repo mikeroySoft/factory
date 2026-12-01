@@ -355,3 +355,111 @@ class DeadClaimRequeueTest(TestCase):
             module.ticket_pass(1, False)
             module.ticket_pass(1, False)
         reads.assert_not_called()
+
+    def test_repair_receipt_never_supplies_the_human_takeover_boundary(self):
+        from factory import manage
+
+        module, _ = self.prepare()
+        original = module.gh_json
+
+        def post(args):
+            result = original(args)
+            if "POST" in args:
+                result["html_url"] = (
+                    f"https://github.com/local/claims/issues/7#issuecomment-{result['id']}"
+                )
+            return result
+
+        with mock.patch.object(module, "gh_json", side_effect=post):
+            module.frontier()
+        rows = module.lifecycle.read_events(module.EVENTS)
+        escalation = next(row for row in rows if row.get("event") == "escalate")
+        receipt = next(row for row in rows if row.get("event") == "comment")
+        at = datetime.fromisoformat(escalation["at"])
+        repair = {"event": "commented", "id": receipt["comment"],
+                  "created_at": (at + timedelta(seconds=2)).isoformat()}
+        interventions = [
+            {"event": "unassigned"},
+            {"event": "unlabeled", "label": {"name": module.LABEL_AGENT}},
+            {"event": "labeled", "label": {"name": module.LABEL_HUMAN}},
+        ]
+        for intervention in interventions:
+            timeline = [{**intervention, "created_at": (at + timedelta(seconds=1)).isoformat()},
+                        repair]
+            with self.subTest(intervention=intervention), mock.patch.object(
+                manage, "dispatch", module
+            ), mock.patch.object(manage.handoff, "timeline", return_value=timeline):
+                self.assertTrue(manage.human_activity(7, escalation, rows))
+
+    def test_guarded_owner_release_is_observed_before_the_frontier_hold_without_manager(self):
+        module, _ = self.prepare()
+        module.cfg.manager = None
+        original = module.gh_json
+
+        def unavailable(args):
+            if "POST" in args:
+                raise subprocess.CalledProcessError(1, args, stderr="rate limit")
+            return original(args)
+
+        decision = {"ticket": 7, "actor": "owner", "proposal_id": "release-7",
+                    "action": {"name": "requeue_agent", "args": {"number": 7, "intent": "resume"}}}
+        module.record("human-decision", status="failure", **decision)
+        with mock.patch.object(module, "gh_json", side_effect=unavailable):
+            self.assertEqual(module.frontier()[0].get("held"), "open PR")
+            module.record("human-decision", status="success", **decision)
+            self.assertNotIn("held", module.frontier()[0])
+            self.assertNotIn("held", module.frontier()[0])
+            generations = [row for row in module.lifecycle.read_events(module.EVENTS)
+                           if row.get("event") == "generation" and row.get("source") == "requeue_agent"]
+            self.assertEqual(len(generations), 1)
+            self.assertEqual(generations[0]["decision"], "release-7")
+            self.github.add_claim("ultron", datetime.now(UTC))
+            self.assertEqual(module.frontier()[0].get("held"), "host claim (ultron)")
+
+    def test_manager_failure_diagnostics_do_not_reopen_or_create_sweep_candidates(self):
+        module, _ = self.prepare()
+        module.comment_receipt(7, "escalation", "https://github.com/local/claims/issues/7#issuecomment-2")
+        module.record("escalate", ticket=7, code="manager_failed", reason="manager_failed")
+        module.record("escalate", ticket=8, code="manager_failed", reason="manager_failed")
+        module.record("escalate", ticket=9, code="gh_failed", reason="pending escalation")
+        module.record("escalate", ticket=9, code="manager_failed", reason="manager_failed")
+        with mock.patch.object(module, "host_claims", return_value=[]) as reads, mock.patch.object(
+            module, "active_tickets", return_value=list(range(module.MAX_ACTIVE))
+        ):
+            module.ticket_pass(1, False)
+            module.ticket_pass(1, False)
+        self.assertEqual(reads.call_args_list, [mock.call(9), mock.call(9)])
+
+    def test_frontier_initiative_never_repairs_or_reads_claims(self):
+        module, _ = self.prepare()
+        self.github.issue["labels"].append({"name": module.config.LABEL_INITIATIVE})
+        before = list(self.github.comments)
+        with mock.patch.object(module, "host_claims", wraps=module.host_claims) as reads:
+            self.assertEqual(module.frontier()[0].get("held"), "initiative record")
+        self.assertEqual(self.github.comments, before)
+        reads.assert_not_called()
+
+    def test_capacity_sweep_never_repairs_a_fresh_initiative(self):
+        module, _ = self.prepare()
+        self.github.issue["labels"].append({"name": module.config.LABEL_INITIATIVE})
+        before = list(self.github.comments)
+        with mock.patch.object(
+            module, "active_tickets", return_value=list(range(module.MAX_ACTIVE))
+        ):
+            module.ticket_pass(1, False)
+        self.assertEqual(self.github.comments, before)
+
+    def test_stale_frontier_cannot_bypass_fresh_initiative_repair_guard(self):
+        module, _ = self.prepare()
+        original = module.gh_json
+        before = list(self.github.comments)
+
+        def fresh_kind(args):
+            result = original(args)
+            if args[:2] == ["issue", "view"]:
+                result["labels"].append({"name": module.config.LABEL_INITIATIVE})
+            return result
+
+        with mock.patch.object(module, "gh_json", side_effect=fresh_kind):
+            module.frontier()
+        self.assertEqual(self.github.comments, before)
