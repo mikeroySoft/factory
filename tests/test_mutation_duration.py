@@ -268,7 +268,7 @@ class RunnerDurationTest(unittest.TestCase):
                 results = iter((outcome(broken), outcome(TestOutcome.KILLED, "timeout")))
                 proof_paths = []
 
-                def timed(cmd, *, proof_path, proof_base):
+                def timed(cmd, *, proof_path, proof_base, results=results, proof_paths=proof_paths):
                     self.assertEqual(proof_base, self.base)
                     code, _, _, _, record = self.run_runner(
                         ["--blocking", "--duration", "300"], baseline_cost=10, mutant_cost=120,
