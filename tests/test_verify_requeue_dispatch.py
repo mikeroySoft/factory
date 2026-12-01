@@ -416,3 +416,85 @@ class VerifyEvidenceTest(unittest.TestCase):
         gate.assert_called_once()
         self.assertEqual(gate.call_args.kwargs["no_repro_test"], "hardware unavailable")
         self.assertEqual(self.events("verify-gate")[0]["head"], head)
+
+    def test_dynamic_valid_pr_identity_reaches_verify_gate(self):
+        head = self.github.head()
+        original = self.github.gh_json
+
+        def dynamic_pr(args):
+            result = original(args)
+            if args[:2] == ["pr", "view"]:
+                result = {
+                    **result,
+                    "state": json.loads('"OPEN"'),
+                    "headRefName": json.loads('"agent/9"'),
+                    "baseRefName": json.loads('"main"'),
+                }
+            return result
+
+        def run(cmd, *args, **kwargs):
+            if cmd[:3] == ["git", "rev-parse", "HEAD"] and kwargs.get("cwd") == self.root:
+                return fixture.subprocess.CompletedProcess(cmd, 0, head + "\n", "")
+            return self.github.run(cmd, *args, **kwargs)
+
+        with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=dynamic_pr), \
+                mock.patch.object(dispatch, "run", side_effect=run), \
+                mock.patch.object(dispatch, "run_gate", return_value=(False, "stop")) as gate:
+            dispatch.verify_ticket(9, self.root, set(), self.github.issue(), head)
+        gate.assert_called_once()
+
+    def test_lexically_ordered_wrong_branch_and_base_never_reach_gate(self):
+        head = self.github.head()
+        original = self.github.gh_json
+        for field, value in (("headRefName", "agent/z"), ("baseRefName", "aaa")):
+            with self.subTest(field=field):
+                def altered(args, field=field, value=value):
+                    result = original(args)
+                    return {**result, field: value} if args[:2] == ["pr", "view"] else result
+
+                def run(cmd, *args, **kwargs):
+                    if cmd[:3] == ["git", "rev-parse", "HEAD"] and kwargs.get("cwd") == self.root:
+                        return fixture.subprocess.CompletedProcess(cmd, 0, head + "\n", "")
+                    return self.github.run(cmd, *args, **kwargs)
+
+                with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=altered), \
+                        mock.patch.object(dispatch, "run", side_effect=run), \
+                        mock.patch.object(dispatch, "run_gate") as gate:
+                    dispatch.verify_ticket(9, self.root, set(), self.github.issue(), head)
+                gate.assert_not_called()
+
+    def test_gate_row_fails_when_local_head_moves_lexically_either_way(self):
+        head = self.github.head()
+        for moved in ("0" * 40, "f" * 40):
+            with self.subTest(moved=moved):
+                reads = 0
+
+                def run(cmd, *args, moved=moved, **kwargs):
+                    nonlocal reads
+                    if cmd[:3] == ["git", "rev-parse", "HEAD"] and kwargs.get("cwd") == self.root:
+                        reads += 1
+                        value = head if reads == 1 else moved
+                        return fixture.subprocess.CompletedProcess(cmd, 0, value + "\n", "")
+                    return self.github.run(cmd, *args, **kwargs)
+
+                dispatch.EVENTS.unlink(missing_ok=True)
+                with self.patched(), mock.patch.object(dispatch, "run", side_effect=run), \
+                        mock.patch.object(dispatch, "run_gate", return_value=(True, "ok")):
+                    dispatch.verify_ticket(9, self.root, set(), self.github.issue(), head)
+                [gate] = self.events("verify-gate")
+                self.assertEqual(
+                    (gate["gate"], gate["actual_head"], gate["worker_ran"]),
+                    ("FAIL", moved, False),
+                )
+
+    def test_dynamic_pass_ci_bucket_is_green(self):
+        self.requeue()
+        self.cfg.second_reviewer = self.cfg.reviewer
+        with self.patched(), mock.patch.object(dispatch, "run_gate", return_value=(True, "ok")), \
+                mock.patch.object(dispatch, "pr_checks", return_value=[
+                    {"bucket": json.loads('"pass"')},
+                ]):
+            self.process()
+        [ci] = self.events("verify-ci")
+        self.assertIs(ci["passed"], True)
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)

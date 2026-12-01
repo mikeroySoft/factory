@@ -425,7 +425,7 @@ class ProofCallerCases(ProofCallerTest):
 
     def test_verify_second_reviewer_rejection_blocks_at_every_risk_tier(self) -> None:
         for tier in ("Low", "Medium", "High"):
-            for primary, second in (("APPROVE", "REVISE"), ("REVISE", "APPROVE")):
+            for primary, second in (("APPROVE", "REVISE"), ("REVISE", "APPROVE"), ("REVISE", "REVISE")):
                 with self.subTest(tier=tier, primary=primary, second=second):
                     self.configure(tier=tier)
                     self.scripts.append([COMPLETE])
