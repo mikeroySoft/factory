@@ -562,6 +562,8 @@ def check_changelog_fragments(base: str) -> tuple[bool, str]:
     """Opted-in repositories keep Unreleased empty and use numbered fragments."""
     directory = cfg.root / "changelog.d"
     if not directory.exists():
+        if not (cfg.root / ".git").exists():
+            return True, ""
         tracked = timed(["git", "ls-tree", "--name-only", base, "--", "changelog.d"], cwd=cfg.root)
         if tracked.returncode:
             return False, tracked.stdout + tracked.stderr
