@@ -1,0 +1,1 @@
+| Configuration | `factory/config.py`, `factory/templates/factory.toml` | `tests/test_factory.py`, `tests/test_settings.py`, `tests/test_dashboard_port.py`, `tests/test_add_only_override.py`, `tests/test_llm_usage_local.py`, `tests/test_host_config.py`, `tests/test_host_mutation_duration.py`, `tests/test_engine_yield.py`, `tests/test_triage_requests.py` | `test` |

@@ -1,0 +1,1 @@
+| Triage | `factory/triage.py` | `tests/test_factory.py`, `tests/test_llm_usage.py`, `tests/test_idle_lifecycle.py`, `tests/test_triage.py`, `tests/test_triage_stalled.py`, `tests/test_watch_lifecycle.py`, `tests/test_llm_usage_local.py`, `tests/test_host_claims.py`, `tests/test_host_claim_boundaries.py`, `tests/test_triage_requests.py` | `test` |

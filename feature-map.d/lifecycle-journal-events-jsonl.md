@@ -1,0 +1,1 @@
+| Lifecycle journal (`events.jsonl`) | `factory/lifecycle.py`, `factory/platform_identity.py`, `factory/darwin_observer.py` | `tests/test_lifecycle.py`, `tests/test_lifecycle_platform.py`, `tests/test_darwin_observer.py`, `tests/test_lifecycle_consumers.py`, `tests/test_events_rotation.py`, `tests/test_resources.py`, `tests/test_manager_close_journal.py` | `test` |

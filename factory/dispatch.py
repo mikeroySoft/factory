@@ -165,6 +165,12 @@ STANDING_INSTRUCTIONS = """
   line in the ticket body or the authenticated triage account's `Triage:` comment
   exempts reproduction. Worker handoffs cannot grant exemptions, and triage
   comments do not authorize changes to protected paths or existing tests.
+- When `changelog.d/` exists, add `changelog.d/{n}.md`: one bullet line ending
+  `(#{n}).` (use this ticket's number). Do not edit shared lines of
+  `CHANGELOG.md`, `AGENTS.md` or `README.md`; add a fragment instead.
+  Put feature-map additions in `feature-map.d/{n}.md`, one table row per file.
+  The gate assembles feature maps for checks and restores the shared documents;
+  the release assembles and commits them. This takes precedence over old lessons.
 - Commit incrementally with `git commit{commit_flag}`. Stage only files you created or
   edited for the ticket; never `git add -A`, and never commit
   `.factory-prompt.md` or gate reports.

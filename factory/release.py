@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from factory import changelog as changelog_tools
 from factory import config, lifecycle
 
 SEMVER = re.compile(r"v(\d+)\.(\d+)\.(\d+)\Z")
@@ -345,28 +346,29 @@ def _replace_once(text: str, pattern: str, replacement: str, spot: str) -> str:
 
 
 def _update_release_files(cfg: config.Config, worktree: Path, old: str, new: str) -> None:
-    version = worktree / cfg.release_version_file
-    version_text, count = re.subn(
-        rf"(?<![0-9.]){re.escape(old)}(?![0-9.])", new, version.read_text(), count=1
-    )
-    if count != 1:
-        raise ValueError(f"{cfg.release_version_file} does not contain version {old}")
-
     released = datetime.now(UTC).date()
-    changelog = worktree / "CHANGELOG.md"
-    changelog_text, count = re.subn(
-        r"(?m)^## Unreleased[ \t]*\n(?:\n)?",
-        f"## Unreleased\n\n## {new} — {released.isoformat()}\n\n",
-        changelog.read_text(),
-        count=1,
+    map_documents = changelog_tools.feature_documents(worktree)
+    changelog_path = worktree / "CHANGELOG.md"
+    original_changelog = changelog_path.read_bytes().decode()
+    changelog_text, consumed = changelog_tools.render_changelog(worktree, new, released)
+
+    version = worktree / cfg.release_version_file
+    original_version = version.read_text()
+    version_text, count = re.subn(
+        rf"(?<![0-9.]){re.escape(old)}(?![0-9.])", new, original_version, count=1
     )
     if count != 1:
-        raise ValueError("CHANGELOG.md has no ## Unreleased heading")
+        already_new = len(
+            re.findall(rf"(?<![0-9.]){re.escape(new)}(?![0-9.])", original_version)
+        ) == 1
+        if already_new and changelog_text == original_changelog and not consumed:
+            return
+        raise ValueError(f"{cfg.release_version_file} does not contain version {old}")
 
     readme = worktree / "README.md"
     page = worktree / "docs" / "index.html"
     readme_text = _replace_once(
-        readme.read_text() if readme.exists() else "",
+        map_documents[readme] if readme in map_documents else readme.read_text() if readme.exists() else "",
         r"(?m)^(uv tool install git\+https://github\.com/mikeroySoft/factory@)"
         r"v\d+\.\d+\.\d+([ \t]+# a specific release)$",
         rf"\g<1>v{new}\g<2>",
@@ -391,6 +393,8 @@ def _update_release_files(cfg: config.Config, worktree: Path, old: str, new: str
         rf"(?ms)^## {re.escape(new)} — \d{{4}}-\d{{2}}-\d{{2}}\n\n(.*?)(?=^## |\Z)",
         changelog_text,
     )
+    if section is None:
+        raise ValueError(f"CHANGELOG.md has no rendered {new} section")
     notes = "\n".join(
         f"                <li>{html.escape(line.removeprefix('- '))}</li>"
         for line in section.group(1).splitlines()
@@ -425,9 +429,14 @@ def _update_release_files(cfg: config.Config, worktree: Path, old: str, new: str
     page_text = page_text.replace(history, f"{history}{entry}", 1)
 
     version.write_text(version_text)
-    changelog.write_text(changelog_text)
     readme.write_text(readme_text)
     page.write_text(page_text)
+    changelog_path.write_text(changelog_text)
+    for path, text in map_documents.items():
+        if path != readme:
+            path.write_text(text)
+    for path in consumed:
+        path.unlink()
 
 
 def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
@@ -595,14 +604,17 @@ def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
             if not gate_passes(worktree):
                 return _finish(cfg, False, _reason("factory gate --tier release failed", metrics, bar),
                                metrics, bar, latest_tag)
-            _git(
-                worktree,
-                "add",
+            stage_paths = [
                 cfg.release_version_file,
                 "CHANGELOG.md",
                 "README.md",
                 "docs/index.html",
-            )
+            ]
+            if (worktree / "feature-map.d").is_dir() and (worktree / "AGENTS.md").exists():
+                stage_paths.append("AGENTS.md")
+            _git(worktree, "add", "--", *stage_paths)
+            if _git(worktree, "ls-files", "--", "changelog.d").stdout.splitlines():
+                _git(worktree, "add", "-u", "--", "changelog.d")
             _git(worktree, "commit", "-m", f"Release {next_version}")
             pushed = _git(worktree, "push", "--force", "origin",
                           f"HEAD:refs/heads/{branch}", check=False)

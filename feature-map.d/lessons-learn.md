@@ -1,0 +1,1 @@
+| Lessons (`learn`) | `factory/learn.py` | `tests/test_factory.py`, `tests/test_lifecycle_consumers.py`, `tests/test_escapes.py`, `tests/test_auto_learn.py`, `tests/test_learn.py`, `tests/test_learn_evaluation.py`, `tests/test_learn_candidate_review.py`, `tests/test_skill_learn.py`, `tests/test_learning_progress.py` | `test` |
