@@ -259,6 +259,7 @@ model and run a new worker attempt.
 | `dispatch.refresh_pr_branch` | ``PR #{}: could not remove stale `{}` approval`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``PR #{}: {}; `{}` label removed`` | refresh → escalate (wraps the reasons below) |
 | `dispatch.refresh_pr_branch` | ``kept worktree head {} differs from remote head {}`` | refresh → escalate |
+| `dispatch.refresh_pr_branch` | ``head {} still conflicts with main {} after its conflict-resolution round`` | Reapproved unchanged head/main pair → escalate once (`refresh_conflict`), never replay the completed worker release |
 | `dispatch.refresh_pr_branch` | ``GitHub reported a conflict, but {} failed without unmerged files; worktree {}`` | Reported dirty PR could not refresh for a non-conflict reason → escalate without a conflict round |
 | `dispatch.refresh_pr_branch` | ``GitHub reported a conflict, but {} found no conflicts`` | Reported dirty PR refreshed without conflicts → restore PR head and escalate without a conflict round |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (protected paths without `{}`); worktree {}`` | refresh → escalate immediately, conflict file list in the packet |
