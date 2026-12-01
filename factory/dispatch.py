@@ -236,7 +236,7 @@ def _github_rate_wait(cmd, err, out, cwd, env) -> bool:
         return False
     err = err.decode(errors="replace") if isinstance(err, bytes) else err or ""
     out = out.decode(errors="replace") if isinstance(out, bytes) else out or ""
-    if not _GITHUB_RATE_LIMIT.search(err + "\n" + out):
+    if not _GITHUB_RATE_LIMIT.search(err):
         return False
     started = time.monotonic()
     now = time.time()
@@ -256,7 +256,7 @@ def _github_rate_wait(cmd, err, out, cwd, env) -> bool:
     resource = field("x-ratelimit-resource")
     if resource not in {"graphql", "core", "search"}:
         resource = "graphql" if re.search(r"\bgraphql\b", text, re.IGNORECASE) else None
-        if resource is None and len(cmd) > 2 and cmd[1] == "api":
+        if resource is None and cmd[1:2] == ["api"]:
             resource = "graphql" if "graphql" in cmd[2:] else (
                 "search" if any(arg.lstrip("/").startswith("search/") for arg in cmd[2:]) else "core"
             )
@@ -274,10 +274,10 @@ def _github_rate_wait(cmd, err, out, cwd, env) -> bool:
         # the original throttle. Its raw output is never journaled.
         try:
             probe = _run(["gh", "api", "rate_limit"], cwd, False,
-                         subprocess.PIPE, subprocess.PIPE, env, None)
+                         subprocess.PIPE, subprocess.PIPE, env, 5)
             if probe.returncode == 0 and probe.stdout and probe.stdout.strip():
                 diagnostic = probe.stdout
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
     try:
         resources = json.loads(diagnostic)["resources"]
@@ -286,7 +286,7 @@ def _github_rate_wait(cmd, err, out, cwd, env) -> bool:
                          if isinstance(resources.get(key), dict)
                          and resources[key].get("remaining") == 0]
             if len(exhausted) == 1:
-                resource = exhausted[0]
+                resource = exhausted.pop()
         budget = resources.get(resource, {})
         if remaining is None:
             remaining = number(budget.get("remaining"))

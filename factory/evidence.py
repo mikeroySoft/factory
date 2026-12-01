@@ -371,7 +371,7 @@ def _github_read(command: list[str], endpoint: str, deadline: float, *, text: bo
             raise EvidenceError(code, "GitHub source is unavailable; access failures do not establish absence. Raw diagnostics withheld.", endpoint) from None
 
 
-def _github_read_attempt(command: list[str], endpoint: str, deadline: float, *, text: bool = False) -> tuple[object, bool]:
+def _github_read_attempt(command: list[str], endpoint: str, deadline: float, text: bool = False) -> tuple[object, bool]:
     """Bound both pipes and kill the gh session on clipping or timeout."""
     stop = min(deadline, time.monotonic() + COMMAND_SECONDS)
     if stop <= time.monotonic():

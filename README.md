@@ -487,13 +487,16 @@ place after its `Retry-After` or reset hint. Each wait is capped at one hour;
 missing or expired hints wait one minute. Repeated throttles repeat this bounded
 wait, without replaying earlier worker or manager steps, opening a generation,
 charging an attempt/round, or escalating. Waiting time is excluded from the
-ticket's wall-clock budget. Other nonzero `gh` exits keep their existing behavior.
+ticket's wall-clock budget. Only stderr identifies throttles; partial response
+bodies on stdout do not change how other nonzero `gh` exits are handled.
 
 Each failure writes one `github-rate-limit` journal row: bounded redacted stderr
 (`error`), `resource` (`graphql`, `core`, `search` or null), `remaining`, `reset`,
 `retry_after` (seconds), and `wait_until` (Unix seconds). Missing values are null.
 One `gh api rate_limit` read may fill missing resource budgets; blank, failed or
-unreadable diagnostics stay unknown. HTTP/auth headers are not journaled.
+unreadable diagnostics stay unknown. The diagnostic read is capped at five seconds;
+if it times out, the row is still journaled and the normal wait proceeds.
+HTTP/auth headers are not journaled.
 
 ### Decision records and explanations
 

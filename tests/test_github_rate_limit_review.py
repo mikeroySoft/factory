@@ -42,6 +42,7 @@ class GitHubRateLimitReview(unittest.TestCase):
             'if a == ["api", "rate_limit"]:',
             'if a == ["api", "rate_limit"]:\n'
             '    import time\n'
+            '    p.write_text(json.dumps(s))\n'
             '    time.sleep(6)\n'
             '    (p.parent / "probe-finished").touch()',
         ))
@@ -62,6 +63,51 @@ class GitHubRateLimitReview(unittest.TestCase):
         self.assertEqual(self.sleeps, [60])
         self.assertEqual(json.loads(self.state.read_text())["calls"],
                          [["api", "graphql"], ["api", "rate_limit"], ["api", "graphql"]])
+
+    def test_review_bounce_keeps_attempt_identity_after_throttle(self):
+        self.fail("pr create", "GraphQL: API rate limit already exceeded\nRetry-After: 12")
+        wt = self.root / ".factory/wt-7"
+        wt.mkdir(parents=True)
+        real_run = dispatch.run
+
+        def commands(cmd, **kwargs):
+            if cmd[0] == "gh":
+                return real_run(cmd, **kwargs)
+            return subprocess.CompletedProcess(cmd, 0, "head\n", "")
+
+        def publish(*args, **kwargs):
+            dispatch.run(["gh", "pr", "create"])
+            return True
+
+        worker = mock.Mock(return_value=(True, "PASS", None, "head"))
+        with mock.patch.object(dispatch.runner, "preflight", return_value=None), \
+                mock.patch.multiple(
+                    dispatch, MAX_ATTEMPTS=3, run=mock.Mock(side_effect=commands),
+                    observe_owner_requeue=mock.Mock(),
+                    record_worker_selection=mock.Mock(return_value="default"),
+                    record_claim_decision=mock.Mock(), admit_plan=mock.Mock(return_value=None),
+                    ensure_worktree=mock.Mock(return_value=wt), agent_lease=mock.Mock(return_value=None),
+                    sync_staged=mock.Mock(return_value=None),
+                    refresh_requeue_context=mock.Mock(return_value=""),
+                    pending_risk_requeue_head=mock.Mock(return_value=None),
+                    worker_round=worker, push_and_pr=mock.Mock(side_effect=publish),
+                    push_agent=mock.Mock(), record_risk=mock.Mock(),
+                    pr_gate_and_review=mock.Mock(side_effect=[
+                        ("REVISE", "fix", False), ("APPROVE", "ok", False),
+                    ]),
+                    _actionable_review=mock.Mock(return_value=True), _record_rework=mock.Mock(),
+                    pr_comment=mock.Mock(),
+                ), mock.patch.object(dispatch, "approve_pr", return_value=True) as approve, \
+                mock.patch.object(dispatch, "escalate") as escalate:
+            dispatch.process_ticket(
+                {"number": 7, "title": "ticket", "labels": [{"name": "ready-for-agent"}]}, 1, False,
+            )
+        self.assertEqual([call.args[5] for call in worker.call_args_list], [1, 4])
+        self.assertEqual(self.sleeps, [12])
+        approve.assert_called_once_with(7, "head")
+        escalate.assert_not_called()
+        self.assertEqual(self.receipt()["ticket"], 7)
+
 
 
 if __name__ == "__main__":
