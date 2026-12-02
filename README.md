@@ -1296,9 +1296,12 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    failure leaves an already-`ready-for-human` ticket on its existing escalation
    instead of posting another escalation comment or consuming another manager
    round.
-   `APPROVE` skips PRs carrying `factory-held`, draft or not, without adding
-   `factory-approved` or recording approval. After a hold is removed, approval
-   still requires the exact remote commit that passed the gate and review.
+   `APPROVE` skips PRs when either the PR or its issue carries `factory-held`,
+   draft or not, without adding `factory-approved` or recording approval.
+   Merge also refuses held heads, including a hold observed immediately before
+   landing, and withdraws stale approval. Release the hold through the supported
+   hold-lift action; approval still requires the exact remote commit that passed
+   the gate and review.
    A hold observed in the post-label check withdraws the label without recording
    approval. Successful label operations and gate/review commits are recorded
    in `.factory/events.jsonl`.
@@ -1340,8 +1343,13 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    This is not an additional approval gate for runs with recorded identity.
 
    A High PR merges without human approval when the full current-head gate
-   (including all PR-tier checks) passes, both reviewers approve, and mutation
-   is `PASS` or `SKIP (no changed factory code)`. Both reviewers
+   (including all configured PR-tier checks) passes and both reviewers approve
+   that exact head. Approval and merge share this predicate; refusal decisions
+   name missing or skipped required checks and the review count found/required.
+   Mutation must be `PASS` or a gate-validated, head/base/scope-bound zero-line proof,
+   journaled as `mutation=VACUOUS`, `mutation_n=0`. Plain `SKIP` or a missing result
+   never qualifies, even for configuration-only changes. Medium remains a passing
+   attempt gate plus one primary approval. Both High reviewers
    revising uses the normal Medium loop. Concrete required REVISE findings
    from either reviewer, and completed surviving mutants after approval,
    use the normal `[dispatch].review_rounds` budget, not the second-head

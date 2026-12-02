@@ -3350,6 +3350,13 @@ def pr_gate_and_review(
             ok = ok and proof_status != "FAIL"
             if proof_scope:
                 proof_fields.update(mutation_base=base_commit, mutation_scope=proof_scope)
+                if proof_status == "SKIP":
+                    # Only the gate-validated, bound zero-line scope is vacuous.
+                    proof_status = "VACUOUS"
+                    proof_fields["mutation_n"] = 0
+        proof_fields["pr_checks"] = dict(re.findall(
+            r"(?m)^- ([\w-]+): (PASS|FAIL|SKIP)", pr_report.split("```", 1)[0],
+        ))
         report = f"{report}\n{pr_report}"
         if not ok:
             statuses = dict(re.findall(
@@ -3422,17 +3429,10 @@ def pr_gate_and_review(
     changed = run(
         ["git", "diff", "--name-status", f"origin/{cfg.main}...{head}"], cwd=wt,
     ).stdout.strip()
-    changed_factory_code = any(
-        path.startswith("factory/") and path.endswith(".py")
-        for line in changed.splitlines()
-        for path in line.split("\t")[1:]
-    )
     mutation = _mutation_status(pr_report)
     if proof:
         # The gate's validated, head- and base-bound verdict; no filename heuristic here.
         mutation = proof_status
-    elif mutation == "MISSING" and not changed_factory_code:
-        mutation = "SKIP"
     record(
         "risk-check", ticket=n, head=head, mutation=mutation,
         primary=primary, second=second, models=list(models), pr_gate="PASS" if ok else "FAIL",
@@ -3445,7 +3445,7 @@ def pr_gate_and_review(
     )
     disagreement = (
         primary != second
-        or (primary == second == "APPROVE" and mutation not in {"PASS", "SKIP"})
+        or (primary == second == "APPROVE" and mutation not in {"PASS", "VACUOUS"})
     )
     actionable = (
         all(verdict in {"APPROVE", "REVISE"} for verdict in (primary, second))
@@ -3453,7 +3453,7 @@ def pr_gate_and_review(
             verdict in {"APPROVE"} or bool(_required_fixes(text, "review"))
             for verdict, text in ((primary, primary_findings), (second, second_findings))
         )
-        and (mutation in {"PASS", "SKIP"} or _actionable_mutation(pr_report))
+        and (mutation in {"PASS", "VACUOUS"} or _actionable_mutation(pr_report))
     )
     _PENDING_RISK[n] = {
         "head": head, "tier": tier, "disagreement": disagreement, "packet": packet,
@@ -3942,22 +3942,22 @@ def sync_pass(dry_run: bool) -> None:
 FACTORY_APPROVED = LABEL_APPROVED
 
 
-def _head_evidence_matches(
+def _head_evidence_failure(
     events: list[dict], n: int, head: str, *, changed_paths: list[str] | None = None,
-) -> bool:
-    """True when every tier-specific premise passed for this exact head."""
+    held: bool = False,
+) -> str | None:
+    """One exact-head admission policy for approval and every merge recheck."""
+    failures = ["factory-held: per-SHA review and hold release required"] if held else []
     tier, rules = risk_for_head(n, head, events)
     if (
         rules == ["medium:unclassified legacy head"]
         and changed_paths is not None
         and any(risk.high_rule(path) for path in changed_paths)
     ):
-        return False
+        failures.append("risk tier is missing for High-risk changed paths")
     gate = None
     reviews: dict[str, dict] = {}
-    mutation = None
-    pr_gate = None
-    mutation_proof = None
+    risk_check = {}
     for event in events:
         if event.get("ticket") != n:
             continue
@@ -3970,36 +3970,60 @@ def _head_evidence_matches(
         elif event.get("event") == "review" and event.get("head") == head:
             reviews[event.get("role") or "primary"] = event
         elif event.get("event") == "risk-check" and event.get("head") == head:
-            mutation = event.get("mutation")
-            pr_gate = event.get("pr_gate")
-            scope = event.get("mutation_scope")
-            bound = isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope)
-            mutation_proof = event.get("mutation_proof") if bound else None
-    worker_model = _worker_model_for_head(n, head, events)
-    primary = reviews.get("primary") or {}
-    primary_ok = (
-        primary.get("accepted") is True
-        and primary.get("verdict") == "APPROVE"
-        and primary.get("actual_head") == head
+            risk_check = event
+    if gate is not True:
+        failures.append("attempt gate is missing or failed")
+    roles = ("primary", "second") if tier == "High" else ("primary",)
+    count = sum(
+        row.get("accepted") is True and row.get("verdict") == "APPROVE"
+        and row.get("actual_head") == head
+        for role in roles for row in [reviews.get(role) or {}]
     )
-    if tier != "High":
-        return gate is True and primary_ok
-    second = reviews.get("second") or {}
-    models = (primary.get("model"), second.get("model"), worker_model)
-    return (
-        gate is True
-        and primary_ok
-        and second.get("accepted") is True
-        and second.get("verdict") == "APPROVE"
-        and second.get("actual_head") == head
-        and mutation in {"PASS", "SKIP"}
-        and pr_gate == "PASS"
-        # Opted-in repositories accept only a risk-check decided by the completion record
-        # and bound to a gate-validated scope (rows without one, e.g. legacy, never qualify).
-        and (mutation_proof == config.MUTATION_PROOF or not _mutation_proof_opted())
-        and all(isinstance(model, str) and model for model in models)
-        and len(set(models)) == 3
-    )
+    if count != len(roles):
+        failures.append(f"reviews: {count} of {len(roles)} required at exact head {head}")
+    if tier == "High":
+        checks = risk_check.get("pr_checks") or {}
+        for check in getattr(globals().get("cfg"), "checks", []):
+            if check.when == "pr" and check.name != "mutation" and checks.get(check.name) != "PASS":
+                failures.append(f"{check.name}: {checks.get(check.name) or 'MISSING'}")
+        if risk_check.get("pr_gate") != "PASS":
+            failures.append(f"PR tier: {risk_check.get('pr_gate') or 'MISSING'}")
+        scope, base = risk_check.get("mutation_scope"), risk_check.get("mutation_base")
+        bound = (
+            risk_check.get("mutation_proof") == config.MUTATION_PROOF
+            and isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope) is not None
+            and isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base) is not None
+        )
+        mutation = risk_check.get("mutation")
+        vacuous = (
+            mutation == "VACUOUS" and bound
+            and type(risk_check.get("mutation_n")) is int and risk_check["mutation_n"] == 0
+        )
+        if not (mutation == "PASS" and (bound or not _mutation_proof_opted()) or vacuous):
+            failures.append(f"mutation: {mutation or 'MISSING'} (PASS or bound N=0 proof required)")
+        models = (
+            (reviews.get("primary") or {}).get("model"),
+            (reviews.get("second") or {}).get("model"),
+            _worker_model_for_head(n, head, events),
+        )
+        if not all(isinstance(model, str) and model for model in models) or len(set(models)) != 3:
+            failures.append("High requires distinct primary, second, and worker models")
+    return "; ".join(failures) or None
+
+
+def _head_evidence_matches(
+    events: list[dict], n: int, head: str, *, changed_paths: list[str] | None = None,
+    held: bool = False,
+) -> bool:
+    return _head_evidence_failure(events, n, head, changed_paths=changed_paths, held=held) is None
+
+
+def _approval_held(n: int, pr: dict) -> bool:
+    """Both issue and PR holds apply; read the issue at the action boundary."""
+    if any(label["name"] == "factory-held" for label in pr.get("labels", [])):
+        return True
+    issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels"])
+    return any(label["name"] == "factory-held" for label in issue.get("labels", []))
 
 
 def manager_approval(events: list[dict], n: int, head: str) -> bool:
@@ -4027,7 +4051,7 @@ def approve_pr(n: int, head: str) -> bool:
         return True
     fields = "number,state,headRefOid,baseRefName,reviewDecision,files,labels"
     pr = gh_json(["pr", "view", f"agent/{n}", "--repo", REPO, "--json", fields])
-    if any(label["name"] == "factory-held" for label in pr.get("labels", [])):
+    if _approval_held(n, pr):
         log(f"#{n}: approval skipped (factory-held)")
         return True
     changed_paths = [
@@ -4059,7 +4083,7 @@ def approve_pr(n: int, head: str) -> bool:
     if changed.returncode:
         return False
     fresh = gh_json(["pr", "view", str(pr["number"]), "--repo", REPO, "--json", fields])
-    held = any(label["name"] == "factory-held" for label in fresh.get("labels", []))
+    held = _approval_held(n, fresh)
     if (
         held
         or fresh.get("state") != "OPEN"
@@ -5032,7 +5056,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                 else:
                     events = lifecycle.read_events(EVENTS)
                     approved = _head_evidence_matches(
-                        events, n, head, changed_paths=changed_paths,
+                        events, n, head, changed_paths=changed_paths, held=_approval_held(n, fresh),
                     ) and any(
                         e.get("event") == "approved"
                         and e.get("ticket") == n
@@ -5095,9 +5119,10 @@ def merge_pass_locked(dry_run: bool) -> None:
                     "eval_required", mode="eligibility", pr=pr_num, head=head, command=command,
                 )
                 continue
-            approved = _head_evidence_matches(
-                events, n, head, changed_paths=changed_paths,
-            ) and any(
+            evidence_failure = _head_evidence_failure(
+                events, n, head, changed_paths=changed_paths, held=_approval_held(n, fresh),
+            )
+            approved = evidence_failure is None and any(
                 e.get("event") == "approved"
                 and e.get("ticket") == n
                 and e.get("pr") == pr_num
@@ -5109,7 +5134,7 @@ def merge_pass_locked(dry_run: bool) -> None:
             if not approved:
                 record_merge_decision(
                     n, pr_num, "remove stale factory-approved label",
-                    f"approval evidence is missing or stale for head {head}",
+                    f"approval refused for head {head}: {evidence_failure or 'SHA-bound approval missing'}",
                     head, None, checks,
                 )
                 run(
@@ -5181,6 +5206,23 @@ def merge_pass_locked(dry_run: bool) -> None:
                 or final.get("reviewDecision") == "CHANGES_REQUESTED"
             ):
                 log(f"PR #{pr_num}: head, label, or human review changed before merge; not merging")
+                continue
+            # Re-read both premises and holds immediately before the head-pinned merge.
+            evidence_failure = _head_evidence_failure(
+                lifecycle.read_events(EVENTS), n, head, changed_paths=changed_paths,
+                held=_approval_held(n, final),
+            )
+            if evidence_failure:
+                record_merge_decision(
+                    n, pr_num, "remove stale factory-approved label",
+                    f"approval refused for head {head}: {evidence_failure}",
+                    head, None, latest_checks,
+                )
+                run(
+                    ["gh", "pr", "edit", str(pr_num), "--repo", REPO,
+                     "--remove-label", FACTORY_APPROVED], check=False,
+                )
+                execution.outcome, execution.reason = "not_eligible", "state_changed"
                 continue
             method = "--merge" if carries_upstream else "--squash"
             body = f"Closes #{n}\n\n{signoff()}" if cfg.signoff else f"Closes #{n}"

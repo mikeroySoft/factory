@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Approval and landing share exact-head risk evidence checks: High refuses skipped/missing required PR checks or mutation and fewer than two reviews, with named refusal reasons. Bound zero-line mutation proofs are journaled as `VACUOUS`, N=0 rather than unexecuted `SKIP`; issue/PR `factory-held` blocks approval and merge through the final recheck. Medium's one-primary-review policy is unchanged (#1071).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926).

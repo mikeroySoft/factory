@@ -164,8 +164,24 @@ class MergeHeadRequirementsTest(unittest.TestCase):
         self.assertFalse(any("--add-label" in c.args[0] for c in self.commands.call_args_list))
         self.assert_refused("factory-held")
         self.pr["labels"] = [{"name": config.LABEL_APPROVED}]
-        self.evidence(tier="Medium", second=False)
-        self.assertTrue(dispatch.approve_pr(889, HEAD))
+        self.pr["headRefOid"] = OLD
+        dispatch.record("risk", ticket=889, head=OLD, tier="Medium", matched_rules=["medium:fixture"])
+        dispatch.record("attempt", ticket=889, head=OLD, actual_head=OLD, gate="PASS")
+        self.assertFalse(dispatch.approve_pr(889, OLD))  # Prior-head verdict is not transferable.
+        result = {
+            "verdict": "APPROVE", "accepted": True, "parsed": True, "usage": None,
+            "actual_head": OLD, "counts": {}, "reason": None, "rejection_reason": None,
+            "returncode": 0, "findings": "reviewed exact head",
+        }
+        with mock.patch("factory.binding.accepted", return_value=None), \
+                mock.patch.object(dispatch, "review_prompt", return_value="review packet"), \
+                mock.patch.object(dispatch, "_native_proof", return_value=""), \
+                mock.patch.object(dispatch, "run_reviewer", return_value=result), \
+                mock.patch.object(dispatch, "run_gate", return_value=(True, "- test-pr-tier: PASS\n")), \
+                mock.patch.dict(dispatch._PENDING_REVIEWS, clear=True):
+            verdict, _, _ = dispatch.pr_gate_and_review(Path("."), 889, "refresh", OLD, {})
+        self.assertEqual(verdict, "APPROVE")
+        self.assertTrue(dispatch.approve_pr(889, OLD))
         dispatch.merge_pass_locked(False)
         self.assertTrue(self.merged())
 
@@ -180,3 +196,44 @@ class MergeHeadRequirementsTest(unittest.TestCase):
         self.evidence()
         self.final_hold = True
         self.assert_refused("factory-held")
+
+    def test_missing_mutation_for_config_is_not_synthesized_as_skip(self):
+        self.evidence()
+
+        def review(*_args, role="primary", **_kwargs):
+            pending = dispatch._PENDING_SECOND_REVIEWS if role == "second" else dispatch._PENDING_REVIEWS
+            pending[889] = {"verdict": "APPROVE", "model": f"{role}/model"}
+            return "APPROVE", "ok"
+
+        with mock.patch.object(dispatch, "run_gate", return_value=(True, "- test-pr-tier: PASS\n")), \
+                mock.patch.object(dispatch, "review", side_effect=review), \
+                mock.patch.dict(dispatch._PENDING_REVIEWS, clear=True), \
+                mock.patch.dict(dispatch._PENDING_SECOND_REVIEWS, clear=True), \
+                mock.patch.dict(dispatch._PENDING_RISK, clear=True):
+            verdict, _, _ = dispatch.pr_gate_and_review(Path("."), 889, "refresh", HEAD, {})
+        self.assertEqual(verdict, "REVISE")
+        row = lifecycle.read_events(dispatch.EVENTS)[-1]
+        self.assertEqual(row["mutation"], "MISSING")
+        self.assertFalse(dispatch._head_evidence_matches(lifecycle.read_events(dispatch.EVENTS), 889, HEAD))
+
+
+class VacuousProofJournalTest(unittest.TestCase):
+    def test_real_zero_line_config_proof_is_distinct_from_not_run(self):
+        from tests import test_mutation_caller_witness as witness
+
+        harness = witness.MutationCallerWitness()
+        self.addCleanup(harness.doCleanups)
+        harness.setUp()
+        harness.changed = "M\t.factory.toml\n"
+        harness.configure()
+        result = harness.invoke([witness.NO_CHANGE_EXIT0])
+        row = next(
+            row for row in reversed(lifecycle.read_events(dispatch.EVENTS))
+            if row.get("event") == "risk-check"
+        )
+        self.assertEqual((row["mutation"], row["mutation_n"]), ("VACUOUS", 0))
+        self.assertEqual((row["head"], row["mutation_base"]), (harness.head, harness.base))
+        self.assertRegex(row["mutation_scope"], r"^[0-9a-f]{64}$")
+        self.assertEqual(row["mutation_proof"], config.MUTATION_PROOF)
+        self.assertEqual(row["pr_checks"], {"mutation": "SKIP"})
+        self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
