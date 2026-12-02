@@ -270,23 +270,22 @@ def _read_proof_file(path: Path) -> bytes | dict | None:
         import stat
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return b"unreadable: completion record is not a regular file"
-        data = os.read(fd, MUTATION_PROOF_MAX_BYTES + 1)
-        if not data.startswith(MUTATION_PROOF_STREAM):
-            return data
-        os.lseek(fd, len(MUTATION_PROOF_STREAM), os.SEEK_SET)
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            frames = iter(lambda: stream.readline(MUTATION_PROOF_MAX_BYTES), b"")
-            header = next(frames, b"")
-            if not header.endswith(b"\n"):
-                raise ValueError("unterminated or oversized completion header")
-            record = json.loads(header)
-            if not isinstance(record, dict) or record.get("timeout_mutants") != []:
-                raise ValueError("malformed completion header")
-            for frame in frames:
-                if not frame.endswith(b"\n"):
-                    raise ValueError("unterminated or oversized timeout identity")
-                record["timeout_mutants"].append(json.loads(frame))
-            return record
+        if os.pread(fd, len(MUTATION_PROOF_STREAM), 0) == MUTATION_PROOF_STREAM:
+            os.lseek(fd, len(MUTATION_PROOF_STREAM), os.SEEK_SET)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                frames = iter(lambda: stream.readline(MUTATION_PROOF_MAX_BYTES), b"")
+                header = next(frames, b"")
+                if not header.endswith(b"\n"):
+                    raise ValueError("unterminated or oversized completion header")
+                record = json.loads(header)
+                if not isinstance(record, dict) or record.get("timeout_mutants") != []:
+                    raise ValueError("malformed completion header")
+                for frame in frames:
+                    if not frame.endswith(b"\n"):
+                        raise ValueError("unterminated or oversized timeout identity")
+                    record["timeout_mutants"].append(json.loads(frame))
+                return record
+        return os.read(fd, MUTATION_PROOF_MAX_BYTES + 1)
     except (OSError, ValueError) as exc:
         return f"unreadable: {exc}".encode()
     finally:
