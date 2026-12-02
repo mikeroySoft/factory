@@ -114,6 +114,47 @@ class GitHubRateLimitReaders(unittest.TestCase):
         self.assertEqual(caught.exception.code, "collection_timeout")
 
 
+class ReaderSurvivorCoverage(unittest.TestCase):
+    setUp = rate_limits.GitHubRateLimits.setUp
+    sleep = rate_limits.GitHubRateLimits.sleep
+
+    def test_dashboard_permission_error_retains_text_diagnostic(self):
+        rate_limits.GitHubRateLimits.fail(self, "api graphql", "gh: permission denied")
+        with lifecycle.scope(self.events, "manage", ticket=7), \
+                self.assertRaises(RuntimeError) as caught:
+            dashboard.github(query="query { viewer { login } }")
+        self.assertEqual(caught.exception.args, ("gh: permission denied",))
+        self.assertEqual(self.sleeps, [])
+
+    def test_pull_candidates_preserves_deadline_after_prior_waits(self):
+        def wait_once():
+            rate_limits.GitHubRateLimits.fail(self, "api search/issues", "API rate limit exceeded")
+            dispatch.run(["gh", "api", "search/issues"])
+
+        result = {"sources": [], "errors": [], "ok": True, "coverage": {"notices": []}}
+        with lifecycle.scope(self.events, "manage", ticket=7):
+            wait_once()
+            reader = evidence.GitHub({"repository": "local/rate"}, result, self.now + 1)
+            wait_once()
+            self.state.write_text(json.dumps({"result": PULL_RESPONSE}))
+            self.assertEqual(reader.pull_candidates("Pull requests"), ([], False))
+            self.assertEqual(result["errors"], [])
+            self.now += 2
+            self.assertEqual(reader.pull_candidates("Pull requests"), ([], True))
+        self.assertEqual(result["errors"][-1]["code"], "collection_timeout")
+        self.assertEqual(self.sleeps, [60, 60])
+
+    def test_evidence_consumers_preserve_json_and_text_modes(self):
+        self.state.write_text(json.dumps({"result": {"body": "ticket"}}))
+        endpoint = "repos/local/rate/issues/7"
+        self.assertEqual(evidence.github_read(endpoint, self.now + 1),
+                         ({"body": "ticket"}, False))
+        text, truncated = evidence.github_read(endpoint, self.now + 1, text=True)
+        self.assertIsInstance(text, str)
+        self.assertEqual(json.loads(text), {"body": "ticket"})
+        self.assertFalse(truncated)
+
+
 class RuntimeThrottleReceipt(unittest.TestCase):
     setUp = rate_limits.GitHubRateLimits.setUp
     sleep = rate_limits.GitHubRateLimits.sleep

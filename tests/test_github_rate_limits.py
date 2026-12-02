@@ -400,5 +400,53 @@ class GitHubRateLimits(unittest.TestCase):
                 ])
 
 
+class FirstWorkerThrottleDeadline(unittest.TestCase):
+    setUp = GitHubRateLimits.setUp
+    sleep = GitHubRateLimits.sleep
+
+    def test_admission_wait_preserves_first_worker_allowance(self):
+        GitHubRateLimits.fail(
+            self, "issue edit", "GraphQL: API rate limit exceeded\nRetry-After: 900")
+        wt = self.root / ".factory/wt-7"
+        wt.mkdir(parents=True)
+        real_run = dispatch.run
+        allowances = []
+
+        def commands(cmd, **kwargs):
+            if cmd[0] == "gh":
+                return real_run(cmd, **kwargs)
+            return subprocess.CompletedProcess(cmd, 0, "head\n", "")
+
+        def worker(n, wt, labels, title, extra, attempt, deadline, **kwargs):
+            allowances.append(deadline - self.now)
+            return True, "PASS", None, "head"
+
+        issue = {"number": 7, "title": "ticket", "labels": [{"name": "ready-for-agent"}]}
+        with mock.patch.object(dispatch.runner, "preflight", return_value=None), \
+                mock.patch.multiple(
+                    dispatch, run=mock.Mock(side_effect=commands),
+                    observe_owner_requeue=mock.Mock(),
+                    record_worker_selection=mock.Mock(return_value="default"),
+                    record_claim_decision=mock.Mock(), admit_plan=mock.Mock(return_value=None),
+                    ensure_worktree=mock.Mock(return_value=wt),
+                    agent_lease=mock.Mock(return_value=None),
+                    sync_staged=mock.Mock(return_value=None),
+                    refresh_requeue_context=mock.Mock(return_value=""),
+                    pending_risk_requeue_head=mock.Mock(return_value=None),
+                    worker_round=mock.Mock(side_effect=worker),
+                    push_and_pr=mock.Mock(return_value=True),
+                    record_risk=mock.Mock(),
+                    pr_gate_and_review=mock.Mock(return_value=("APPROVE", "ok", False)),
+                    approve_pr=mock.Mock(return_value=True), escalate=mock.Mock(),
+                ) as patched:
+            dispatch.process_ticket(issue, 1, False)
+        self.assertEqual(allowances, [60])
+        patched["escalate"].assert_not_called()
+        patched["approve_pr"].assert_called_once_with(7, "head")
+        self.assertEqual(self.sleeps, [900])
+        claims = [r for r in lifecycle.read_events(self.events) if r.get("event") == "claimed"]
+        self.assertEqual([r["generation"] for r in claims], [0])
+
+
 if __name__ == "__main__":
     unittest.main()
