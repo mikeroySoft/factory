@@ -3127,6 +3127,12 @@ def _mutation_status(report: str) -> str:
     return match.group(1) if match else "MISSING"
 
 
+def _blocking_mutation(tier: str) -> bool:
+    tiers = ("Low", "Medium", "High")
+    threshold = getattr(globals().get("cfg"), "mutation_blocking_tier", "High")
+    return tiers.index(tier) >= tiers.index(threshold)
+
+
 def _mutation_proof_opted() -> bool:
     """The repository's own `.factory.toml` declared a `proof = "mutation-v1"` pr check."""
     checks = getattr(globals().get("cfg"), "checks", None) or []
@@ -3257,33 +3263,34 @@ def pr_gate_and_review(
     """Apply the per-head Low, Medium, or High gate and review policy.
 
     `mutation_duration` (manual API; no production caller passes it) is an explicit total
-    for the opted High proof check only, forwarded as `gate --mutation-duration`; elsewhere
+    for the opted blocking proof check only, forwarded as `gate --mutation-duration`; elsewhere
     it is ignored. On the opted path it always starts a new gate run, never a cached one."""
     _PENDING_RISK.pop(n, None)
     tier, rules = risk_for_head(n, head)
     policy_tier = "Medium" if tier == "Low" and n in _LOW_FALLBACK else tier
     ok, pr_report = True, ""
-    proof = policy_tier == "High" and _mutation_proof_opted()
+    blocking = _blocking_mutation(policy_tier)
+    proof = blocking and _mutation_proof_opted()
     caller_base = f"origin/{cfg.main}"  # what run_gate passes as --base
     base_commit = _resolved_commit(wt, caller_base) if proof else None
     duration = mutation_duration if proof else None
     proof_fields = {"mutation_proof": config.MUTATION_PROOF} if proof else {}
     proof_status = "FAIL"  # until a gate proof header bound to this head and base says otherwise
-    if policy_tier != "Low" and any(check.when == "pr" for check in cfg.checks):
-        # A cached run without a proof header (Medium, or pre-opt-in), or one bound to
+    if (policy_tier != "Low" or blocking) and any(check.when == "pr" for check in cfg.checks):
+        # A cached run without a proof header (report-only, or pre-opt-in), or one bound to
         # another base or head, never stands in for one; nor for an explicit duration.
         if head not in pr_runs or duration is not None or (
             proof and (_mutation_proof(pr_runs[head][1], head, base_commit) or ("STALE",))[0] == "STALE"
         ):
             pr_runs[head] = run_gate(
-                wt, f"{n}-pr", tier="pr", blocking_mutation=policy_tier == "High",
+                wt, f"{n}-pr", tier="pr", blocking_mutation=blocking,
                 base=caller_base, mutation_proof=proof, mutation_duration=duration if duration is not None else cfg.mutation_duration if proof else None,
             )
             ok, pr_report = pr_runs[head]
             if not ok and fixups and cfg.fixups:
                 ok, pr_report, candidate = retry_gate_fixups(
                     wt, f"{n}-pr", pr_report, head, tier="pr",
-                    blocking_mutation=policy_tier == "High",
+                    blocking_mutation=blocking,
                 )
                 pr_runs[head] = False, pr_report
                 if candidate != head:
@@ -3365,7 +3372,7 @@ def pr_gate_and_review(
                 )
             )
             if not mutation_only:
-                if policy_tier == "High":
+                if blocking:
                     record(
                         "risk-check", ticket=n, head=head,
                         mutation=proof_status if proof else _mutation_status(pr_report),
@@ -3397,7 +3404,28 @@ def pr_gate_and_review(
         return None, primary_findings, False
     if tier == "Low" and primary != "APPROVE":
         _LOW_FALLBACK.add(n)
+    if blocking:
+        changed = run(
+            ["git", "diff", "--name-status", f"origin/{cfg.main}...{head}"], cwd=wt,
+        ).stdout.strip()
+        changed_factory_code = any(
+            path.startswith("factory/") and path.endswith(".py")
+            for line in changed.splitlines()
+            for path in line.split("\t")[1:]
+        )
+        mutation = proof_status if proof else _mutation_status(pr_report)
+        if not proof and mutation == "MISSING" and not changed_factory_code:
+            mutation = "SKIP"
     if policy_tier != "High":
+        if blocking:
+            record(
+                "risk-check", ticket=n, head=head, mutation=mutation,
+                pr_gate="PASS" if ok else "FAIL", **proof_fields,
+            )
+            if mutation == "MISSING":
+                return None, f"mutation check missing\n\n{pr_report}", False
+            if mutation not in {"PASS", "SKIP"}:
+                return "REVISE", pr_report, True
         return primary, primary_findings, False
 
     primary_model = primary_row.get("model")
@@ -3419,20 +3447,6 @@ def pr_gate_and_review(
         return None, second_findings, False
     if len(set(models)) != 3:
         return None, f"{second_findings}\n\nHigh-risk reviewer models were not distinct: {models}.", False
-    changed = run(
-        ["git", "diff", "--name-status", f"origin/{cfg.main}...{head}"], cwd=wt,
-    ).stdout.strip()
-    changed_factory_code = any(
-        path.startswith("factory/") and path.endswith(".py")
-        for line in changed.splitlines()
-        for path in line.split("\t")[1:]
-    )
-    mutation = _mutation_status(pr_report)
-    if proof:
-        # The gate's validated, head- and base-bound verdict; no filename heuristic here.
-        mutation = proof_status
-    elif mutation == "MISSING" and not changed_factory_code:
-        mutation = "SKIP"
     record(
         "risk-check", ticket=n, head=head, mutation=mutation,
         primary=primary, second=second, models=list(models), pr_gate="PASS" if ok else "FAIL",
@@ -3982,6 +3996,12 @@ def _head_evidence_matches(
         and primary.get("verdict") == "APPROVE"
         and primary.get("actual_head") == head
     )
+    policy_tier = "Medium" if tier == "Low" and n in _LOW_FALLBACK else tier
+    if _blocking_mutation(policy_tier) and not (
+        mutation in {"PASS", "SKIP"} and pr_gate == "PASS"
+        and (mutation_proof == config.MUTATION_PROOF or not _mutation_proof_opted())
+    ):
+        return False
     if tier != "High":
         return gate is True and primary_ok
     second = reviews.get("second") or {}
@@ -3992,11 +4012,6 @@ def _head_evidence_matches(
         and second.get("accepted") is True
         and second.get("verdict") == "APPROVE"
         and second.get("actual_head") == head
-        and mutation in {"PASS", "SKIP"}
-        and pr_gate == "PASS"
-        # Opted-in repositories accept only a risk-check decided by the completion record
-        # and bound to a gate-validated scope (rows without one, e.g. legacy, never qualify).
-        and (mutation_proof == config.MUTATION_PROOF or not _mutation_proof_opted())
         and all(isinstance(model, str) and model for model in models)
         and len(set(models)) == 3
     )
