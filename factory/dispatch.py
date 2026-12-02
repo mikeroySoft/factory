@@ -3134,7 +3134,7 @@ def _mutation_proof_opted() -> bool:
 
 
 _PROOF_LINE = re.compile(
-    r"(?m)^Mutation proof: ([\w-]+) (PASS|SKIP|FAIL)"
+    r"(?m)^Mutation proof: ([^\n]+) (PASS|SKIP|FAIL)"
     r"(?: base=([0-9a-f]{40}|[0-9a-f]{64}) head=([0-9a-f]{40}|[0-9a-f]{64}) scope=([0-9a-f]{64}))?$"
 )
 
@@ -3355,13 +3355,11 @@ def pr_gate_and_review(
                     proof_status = "VACUOUS"
                     proof_fields["mutation_n"] = 0
         proof_fields["pr_checks"] = dict(re.findall(
-            r"(?m)^- ([\w-]+): (PASS|FAIL|SKIP)", pr_report.split("```", 1)[0],
+            r"(?m)^- ([^\n]+): (PASS|FAIL|SKIP)", pr_report.split("```", 1)[0],
         ))
         report = f"{report}\n{pr_report}"
         if not ok:
-            statuses = dict(re.findall(
-                r"(?m)^- ([\w-]+): (PASS|FAIL|SKIP)", pr_report.split("```", 1)[0],
-            ))
+            statuses = proof_fields["pr_checks"]
             mutation_only = (
                 policy_tier == "High"
                 and statuses.get("mutation") == "FAIL"
@@ -3984,7 +3982,10 @@ def _head_evidence_failure(
     if tier == "High":
         checks = risk_check.get("pr_checks") or {}
         for check in getattr(globals().get("cfg"), "checks", []):
-            if check.when == "pr" and check.name != "mutation" and checks.get(check.name) != "PASS":
+            if (
+                check.when == "pr" and check.proof != config.MUTATION_PROOF
+                and check.name != "mutation" and checks.get(check.name) != "PASS"
+            ):
                 failures.append(f"{check.name}: {checks.get(check.name) or 'MISSING'}")
         if risk_check.get("pr_gate") != "PASS":
             failures.append(f"PR tier: {risk_check.get('pr_gate') or 'MISSING'}")
