@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-## 0.4.15 — 2026-11-28
+## 0.4.15 — 2026-12-02
 
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
-- `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926).
+- `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926, PR #1001).
 - Escalated tickets with unpublished branches retain their no-PR handoff receipt and probe for later PRs without repeating failing branch lookups. Owner rerouting and requeued generations remain active (#889).
 - Host-only `[defaults.dispatch] max_active_cap` and per-repository host overrides bound each host's ticket concurrency without raising the repository's `dispatch.max_active`; doctor reports the effective limit (#796).
 - Dispatcher passes fetch the ready frontier once and re-rank remaining tickets in memory for each capacity slot, retaining the fresh picked-ticket read before claiming. Four slots with 20 ready issues now perform one list and 20 claim/blocker reads each instead of four lists and 80 reads each (#743).
