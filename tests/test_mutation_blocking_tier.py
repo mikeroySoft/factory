@@ -101,3 +101,25 @@ class BlockingTierCaller(proof_caller.ProofCallerCases.__bases__[0]):
             result = self.invoke([survivor])
         self.assertTrue(retry.call_args.kwargs["blocking_mutation"])
         self.assertEqual(result["verdict"], "REVISE")
+
+    def test_missing_legacy_mutation_skips_non_factory_heads(self):
+        self.changed = "M\tdocs/guide.md\n"
+        self.configure(tier="Medium", proof=None)
+        self.cfg.checks = []
+        for tier in ("Low", "Medium"):
+            with self.subTest(tier=tier):
+                self.record_ticket(tier)
+                self.cfg.mutation_blocking_tier = tier
+                result = self.invoke()
+                self.assertEqual(result["verdict"], "APPROVE")
+                self.assertEqual(result["risk"][-1], ("SKIP", "PASS"))
+                self.assertTrue(result["head_accepted"])
+
+    def test_missing_legacy_mutation_for_factory_code_is_not_worker_rework(self):
+        self.configure(tier="Medium", proof=None)
+        self.cfg.checks = []
+        self.cfg.mutation_blocking_tier = "Medium"
+        result = self.invoke()
+        self.assertIsNone(result["verdict"])
+        self.assertFalse(result["head_accepted"])
+        self.assertIn("mutation", result["findings"])
