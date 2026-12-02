@@ -40,6 +40,10 @@ class GitHub:
 
     def __call__(self, cmd, **kwargs) -> subprocess.CompletedProcess:
         self.calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+        if cmd[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(cmd, 0, "[[]]", "")
         repo = cmd[cmd.index("--repo") + 1]
         value = lambda flag: cmd[cmd.index(flag) + 1]
         out = ""
