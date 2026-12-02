@@ -24,6 +24,49 @@ def failed(cmd, *args, **kwargs):
     )
 
 
+class CommandFailureRetry(unittest.TestCase):
+    def test_non_throttle_command_failures_are_returned_without_retry(self):
+        for command, error in (
+            (["git", "fetch"], "API rate limit exceeded"),
+            (["gh", "issue", "view", "7"], "gh: permission denied"),
+        ):
+            for check in (True, False):
+                with self.subTest(command=command, check=check):
+                    failure = subprocess.CalledProcessError(1, command, "partial", error)
+                    result = subprocess.CompletedProcess(command, 1, "partial", error)
+                    # A second invocation is a visible contract failure, not an endless mock.
+                    with mock.patch.object(dispatch, "_run", side_effect=[
+                        failure if check else result, AssertionError("permanent failure retried"),
+                    ]), mock.patch.object(dispatch._CANCEL, "wait") as wait:
+                        if check:
+                            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                                dispatch.run(command)
+                            self.assertIs(caught.exception, failure)
+                        else:
+                            self.assertIs(dispatch.run(command, check=False), result)
+                    wait.assert_not_called()
+
+    def test_pipeline_evidence_permission_failure_is_reported_without_retry(self):
+        from factory import evidence
+
+        command = ["gh", "api", "--hostname", "github.com", "--method", "GET",
+                   "repos/local/claims/issues/7"]
+        failure = subprocess.CalledProcessError(1, command, b"", b"HTTP 403: permission denied")
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / "events.jsonl"
+            with lifecycle.scope(events, "manage", ticket=7), \
+                    mock.patch.object(evidence, "_github_read_attempt", side_effect=[
+                        failure, AssertionError("permanent evidence failure retried"),
+                    ]), mock.patch.object(dispatch._CANCEL, "wait") as wait, \
+                    self.assertRaises(evidence.EvidenceError) as caught:
+                evidence.github_read("repos/local/claims/issues/7", 1000)
+            self.assertEqual(caught.exception.code, "github_forbidden")
+            self.assertEqual(caught.exception.source, "repos/local/claims/issues/7")
+            self.assertFalse(any(row.get("event") == "github-rate-limit"
+                                 for row in lifecycle.read_events(events)))
+            wait.assert_not_called()
+
+
 class ClaimFailure(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
