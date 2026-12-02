@@ -219,6 +219,93 @@ class TestLandFrontRecovery(unittest.TestCase):
         self.assertEqual([row["pr"] for row in front.rows("refresh-start")], [101, 102])
         self.assertNotEqual(front.head(2), front.original[2])
 
+    def assert_completed_approval_wait(self, *, held=False, move_main=False):
+        front = self.front
+        if held:
+            def review(wt, n, report, head):
+                front.labels[n].add("factory-held")
+                return front.review(wt, n, report, head)
+            front.reviewer.side_effect = review
+        else:
+            dispatch.cfg.manager = ["manager"]
+            dispatch.cfg.manager_review = "all"
+
+        front.land()
+        head = front.head(1)
+        self.assertNotEqual(head, front.original[1])
+        self.assertNotIn(config.LABEL_APPROVED, front.labels[1])
+        self.assertTrue(dispatch._head_evidence_matches(
+            front.rows("refreshed") + front.rows("risk") + front.rows("review"), 1, head,
+        ))
+        self.assertFalse(any(row.get("head") == head for row in front.rows("approved")))
+        if move_main:
+            front.move_main()
+
+        for _ in range(2):
+            front.land()
+        self.assertEqual(front.rows("escalate"), [])
+        self.assertEqual(front.head(1), head)
+        self.assertEqual([row["pr"] for row in front.rows("refresh-start")], [101])
+        self.assertEqual([row["front_pr"] for row in front.rows("land-pass")], [101] * 3)
+        self.assertEqual(front.rows("land-pass")[-1]["deferred_prs"], [102, 103])
+        self.assertEqual(front.closed, set())
+        front.gate.assert_called_once()
+        front.reviewer.assert_called_once()
+        front.assert_untouched(2, 3)
+
+        if not move_main:
+            front.labels[1].discard("factory-held")
+            dispatch.record("manage", ticket=1, head=head, decision="APPROVE")
+            self.assertTrue(dispatch.approve_pr(1, head))
+            front.land()
+            self.assertEqual(front.closed, {1})
+            self.assertEqual(len(front.rows("refresh-start")), 1)
+            front.assert_untouched(2, 3)
+
+    def test_completed_refresh_waits_for_manager_without_interruption_escalation(self):
+        self.assert_completed_approval_wait()
+
+    def test_completed_held_refresh_waits_without_interruption_escalation(self):
+        self.assert_completed_approval_wait(held=True)
+
+    def test_manager_wait_is_not_refreshed_again_after_main_moves(self):
+        self.assert_completed_approval_wait(move_main=True)
+
+    def test_held_wait_is_not_refreshed_again_after_main_moves(self):
+        self.assert_completed_approval_wait(held=True, move_main=True)
+
+    def test_closed_issue_gate_continuation_yields_to_next_front(self):
+        front = self.front
+        front.gate.return_value = (False, "gate failed")
+        front.land()
+        self.assertEqual(len(front.rows("gate-requeue")), 1)
+        self.assertNotIn(config.LABEL_APPROVED, front.labels[1])
+        front.gate.return_value = (True, "gate PASS")
+        calls_before = len(front.calls)
+
+        def query(args):
+            result = front.query(args)
+            if args[:3] == ["issue", "view", "1"]:
+                return {**result, "state": "CLOSED"}
+            return result
+
+        with mock.patch.object(dispatch, "gh_json", side_effect=query):
+            front.land()
+
+        self.assertEqual([row["pr"] for row in front.rows("refresh-start")], [101, 102])
+        self.assertEqual(front.rows("land-pass")[-1]["front_pr"], 102)
+        self.assertEqual(front.rows("land-pass")[-1]["deferred_prs"], [103])
+        self.assertEqual(front.head(1), front.original[1])
+        self.assertNotIn(config.LABEL_APPROVED, front.labels[1])
+        self.assertFalse(any(
+            cmd[1:3] == ["pr", "edit"] and cmd[3] == "101"
+            for cmd in front.calls[calls_before:]
+        ))
+        self.assertEqual(front.rows("escalate"), [])
+        self.assertEqual(front.closed, set())
+        self.assertNotEqual(front.head(2), front.original[2])
+        front.assert_untouched(3)
+
 
 if __name__ == "__main__":
     unittest.main()
