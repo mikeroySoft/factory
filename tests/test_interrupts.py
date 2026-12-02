@@ -326,5 +326,37 @@ class InterruptsTest(unittest.TestCase):
                 self.assertEqual(runner_sigint(), hostile)
 
 
+    def test_six_signal_tests_ignore_launcher_disposition(self) -> None:
+        tests = [
+            "tests.test_host_mutation_slots.HostMutationSlotsTest."
+            "test_interrupted_gate_keeps_slot_until_mutation_finishes",
+            *("tests.test_interrupts.InterruptsTest." + name for name in (
+                "test_blocked_only_runner_keeps_its_handler",
+                "test_deliverable_setup_failure_restores_mask_and_disposition",
+                "test_deliverable_sigint_resets_children_and_restores_runner",
+                "test_detached_launcher_state_reaches_children",
+                "test_spawn_failure_restores_mask_and_disposition",
+            )),
+        ]
+        script = """import signal, sys, unittest
+before = (signal.getsignal(signal.SIGINT), signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:])
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+after = (signal.getsignal(signal.SIGINT), signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+assert after == before, (before, after)
+sys.exit(not result.wasSuccessful())
+"""
+        for disposition in ("default", "ignored"):
+            with self.subTest(disposition=disposition):
+                launcher = (deliverable_sigint() if disposition == "default"
+                            else detached_launcher_sigint("ignored"))
+                with launcher:
+                    proc = subprocess.run(
+                        [sys.executable, "-c", script, *tests],
+                        cwd=Path(__file__).resolve().parents[1],
+                        capture_output=True, text=True, timeout=120, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
