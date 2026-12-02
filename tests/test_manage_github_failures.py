@@ -169,6 +169,47 @@ class FrontierGithubFailures(unittest.TestCase):
                 else:
                     self.assertIn("timeout", {e["code"] for e in result["errors"]})
 
+    def test_expired_read_does_not_contact_provider(self):
+        for now in (130, 131):
+            with self.subTest(now=now):
+                read = mock.Mock()
+                with mock.patch.object(dispatch.time, "monotonic", return_value=now), \
+                     self.assertRaises(TimeoutError):
+                    dispatch.retry_github_read(read, deadline=130)
+                read.assert_not_called()
+        self.sleep.assert_not_called()
+
+    def test_retry_accepts_a_named_read_without_replaying_success(self):
+        read = mock.Mock(side_effect=[
+            subprocess.CalledProcessError(1, ["gh", "pr", "view", "80"], stderr="HTTP 504"),
+            subprocess.CompletedProcess(["gh"], 0, '{"number":80}', ""),
+        ])
+        result = dispatch.retry_github_read(read=read)
+        self.assertEqual((result.returncode, result.stdout), (0, '{"number":80}'))
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(1)])
+
+    def test_feedback_remaining_timeout_with_a_recent_monotonic_origin(self):
+        self.failures = 0
+        now = [1.0]
+        timeouts = []
+        self.sleep.side_effect = lambda seconds: now.__setitem__(0, now[0] + seconds)
+
+        def read(**kwargs):
+            timeouts.append(kwargs["timeout"])
+            if len(timeouts) == 1:
+                now[0] += 3
+                raise RuntimeError("HTTP 504")
+            return self.provider(**kwargs)
+
+        with mock.patch.object(manage.time, "monotonic", side_effect=lambda: now[0]), \
+             mock.patch.object(dashboard, "github", side_effect=read):
+            result = manage.observe_pr(self.pr, 79, lifecycle.read_events(dispatch.EVENTS))
+        self.assertEqual(timeouts[0], 30)
+        self.assertTrue(all(timeout == 26 for timeout in timeouts[1:]))
+        self.assertTrue(all(c["status"] == "complete" for c in result["coverage"].values()))
+        self.assertEqual(self.sleep.call_args_list, [mock.call(1)])
+
     def test_feedback_backoff_does_not_reset_budget_for_later_sources(self):
         from factory import feedback
 

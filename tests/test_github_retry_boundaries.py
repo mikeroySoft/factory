@@ -80,6 +80,70 @@ class GithubRetryBoundaries(unittest.TestCase):
                 self.assertEqual(self.attempts(cmd), 1)
                 self.sleep.assert_not_called()
 
+    def test_unknown_gh_commands_before_api_are_not_reads(self) -> None:
+        self.assertEqual(self.attempts(["gh", "alias", "list"]), 1)
+        self.sleep.assert_not_called()
+
+    def test_graphql_detection_uses_argv_value_and_requires_one_query(self) -> None:
+        graphql = "".join(("graph", "ql"))  # noqa: FLY002 — non-interned argv
+        self.assertEqual(
+            self.attempts(["gh", "api", graphql, "-f", "query={ viewer { login } }"]),
+            3,
+        )
+        self.sleep.reset_mock()
+        self.assertEqual(self.attempts(["gh", "api", graphql, "--paginate"]), 1)
+        self.sleep.assert_not_called()
+
+    def test_joined_field_before_api_endpoint_is_not_a_read(self) -> None:
+        commands = [
+            ["gh", "api", "--field=page=1", "repos/acme/widgets/issues"],
+            ["gh", "api", "--raw-field=path=repos/acme/widgets/7", "repos/acme/widgets"],
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                self.sleep.reset_mock()
+                self.assertEqual(self.attempts(cmd), 1)
+                self.sleep.assert_not_called()
+
+    def test_run_honors_unchecked_results_with_realistic_runner_semantics(self) -> None:
+        cmd = ["gh", "api", "repos/acme/widgets"]
+
+        def launch(result):
+            def run(actual, cwd, checked, stdout, stderr, env, timeout):
+                if checked:
+                    result.check_returncode()
+                return result
+            return run
+
+        forbidden = subprocess.CompletedProcess(cmd, 1, "", "HTTP 403")
+        with mock.patch.object(dispatch, "_run", side_effect=launch(forbidden)) as run:
+            with dispatch.retry_github_reads():
+                self.assertIs(dispatch.run(cmd, check=False), forbidden)
+            run.assert_called_once()
+        self.sleep.assert_not_called()
+
+        with mock.patch.object(dispatch, "_run", side_effect=launch(forbidden)) as run:
+            with dispatch.retry_github_reads(), self.assertRaises(subprocess.CalledProcessError):
+                dispatch.run(cmd)
+            run.assert_called_once()
+
+        self.sleep.reset_mock()
+        transient = subprocess.CompletedProcess(cmd, 1, "", "HTTP 503")
+        success = subprocess.CompletedProcess(cmd, 0, "ok", "")
+        responses = iter((transient, success))
+
+        def sequence(actual, cwd, checked, stdout, stderr, env, timeout):
+            result = next(responses)
+            if checked:
+                result.check_returncode()
+            return result
+
+        with mock.patch.object(dispatch, "_run", side_effect=sequence) as run:
+            with dispatch.retry_github_reads():
+                self.assertIs(dispatch.run(cmd, check=False), success)
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(1)])
+
     def test_unchecked_reads_preserve_success_and_nontransient_results(self) -> None:
         transient = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 503")
         success = subprocess.CompletedProcess(["gh"], 0, "ok", "")
