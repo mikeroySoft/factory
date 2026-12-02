@@ -88,3 +88,54 @@ class DeadClaimReleaseTest(unittest.TestCase):
                                subprocess.CompletedProcess([], 0, cwd, "")]
                     with mock.patch.object(dispatch, "run", side_effect=replies):
                         self.assertEqual(dispatch.claim_processes_alive(7), expected)
+
+    def test_successful_recovery_is_not_repeated_on_second_pass(self):
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        with mock.patch.object(module, "refresh_pr_branch", return_value=True) as resume:
+            self.assertIsNone(module.process_ticket(module.frontier()[0], 1, False))
+            module.process_ticket(module.frontier()[0], 1, False)
+        resume.assert_called_once_with(7, 960, True)
+        self.assertEqual(self.launched, [])
+        # Even after TTL expiry, normal open-PR admission must remain held.
+        with mock.patch.object(module, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(UTC) + timedelta(hours=3)
+            self.assertEqual(module.frontier()[0]["held"], "open PR")
+
+    def test_recovery_signals_admission_before_gate_and_review(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        admitted, reviewing, finish = (threading.Event() for _ in range(3))
+        issue = module.frontier()[0]
+        issue["_factory_admitted"] = admitted
+
+        def refresh(*args):
+            reviewing.set()
+            self.assertTrue(finish.wait(5))
+            return True
+
+        with mock.patch.object(module, "refresh_pr_branch", side_effect=refresh):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(module.process_ticket, issue, 1, False)
+                try:
+                    self.assertTrue(reviewing.wait(5))
+                    self.assertTrue(admitted.is_set(), "next ticket blocked by recovery review")
+                    rows = lifecycle.read_events(module.EVENTS)
+                    claim = [row for row in rows if row["event"] == "claimed"][-1]
+                    self.assertEqual(claim["recovery_pr"], 960)
+                    self.assertEqual(claim["claim_nonce"], module.host_claims(7)[0]["nonce"])
+                finally:
+                    finish.set()
+                self.assertIsNone(future.result(timeout=5))
+
+    def test_failed_recovery_can_retry_without_worker(self):
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        with mock.patch.object(module, "refresh_pr_branch", side_effect=[False, True]) as resume:
+            self.assertIsNone(module.process_ticket(module.frontier()[0], 1, False))
+            self.assertIsNone(module.process_ticket(module.frontier()[0], 1, False))
+        self.assertEqual(resume.call_count, 2)
+        self.assertEqual(self.launched, [])
