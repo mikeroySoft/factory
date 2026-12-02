@@ -117,19 +117,21 @@ class DeadClaimReleaseTest(unittest.TestCase):
             self.assertTrue(finish.wait(5))
             return True
 
-        with mock.patch.object(module, "refresh_pr_branch", side_effect=refresh):
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(module.process_ticket, issue, 1, False)
-                try:
-                    self.assertTrue(reviewing.wait(5))
-                    self.assertTrue(admitted.is_set(), "next ticket blocked by recovery review")
-                    rows = lifecycle.read_events(module.EVENTS)
-                    claim = [row for row in rows if row["event"] == "claimed"][-1]
-                    self.assertEqual(claim["recovery_pr"], 960)
-                    self.assertEqual(claim["claim_nonce"], module.host_claims(7)[0]["nonce"])
-                finally:
-                    finish.set()
-                self.assertIsNone(future.result(timeout=5))
+        with (
+            mock.patch.object(module, "refresh_pr_branch", side_effect=refresh),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            future = pool.submit(module.process_ticket, issue, 1, False)
+            try:
+                self.assertTrue(reviewing.wait(5))
+                self.assertTrue(admitted.is_set(), "next ticket blocked by recovery review")
+                rows = lifecycle.read_events(module.EVENTS)
+                claim = [row for row in rows if row["event"] == "claimed"][-1]
+                self.assertEqual(claim["recovery_pr"], 960)
+                self.assertEqual(claim["claim_nonce"], module.host_claims(7)[0]["nonce"])
+            finally:
+                finish.set()
+            self.assertIsNone(future.result(timeout=5))
 
     def test_failed_recovery_can_retry_without_worker(self):
         module = self.setup_claim(pr=True)

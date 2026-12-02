@@ -1,10 +1,10 @@
 """Dead-claim recovery must prove isolated execution descendants are gone."""
 import os
+import signal
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
-import signal
 import time
+from datetime import UTC, datetime, timedelta
 from unittest import TestCase, mock
 
 from factory import darwin_observer, lifecycle
