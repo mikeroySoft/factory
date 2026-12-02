@@ -437,7 +437,7 @@ class FirstWorkerThrottleDeadline(unittest.TestCase):
                     push_and_pr=mock.Mock(return_value=True),
                     record_risk=mock.Mock(),
                     pr_gate_and_review=mock.Mock(return_value=("APPROVE", "ok", False)),
-                    approve_pr=mock.Mock(return_value=True), escalate=mock.Mock(),
+                    approve_pr=mock.DEFAULT, escalate=mock.DEFAULT,
                 ) as patched:
             dispatch.process_ticket(issue, 1, False)
         self.assertEqual(allowances, [60])
