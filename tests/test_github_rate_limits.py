@@ -73,6 +73,8 @@ class GitHubRateLimits(unittest.TestCase):
         self.sleeps = []
         self.enterContext(mock.patch.object(dispatch.time, "time", return_value=1000.0))
         self.enterContext(mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: self.now))
+        # Keep reader clocks shared, but never replace subprocess's real polling sleep.
+        self.enterContext(mock.patch.object(dispatch, "time", mock.Mock(wraps=dispatch.time)))
         self.enterContext(mock.patch.object(dispatch.time, "sleep", side_effect=self.sleep))
         self.enterContext(mock.patch.object(dispatch._CANCEL, "wait", side_effect=self.sleep))
         # Restore the context-local accounting so unrelated callers retain a real monotonic origin.
