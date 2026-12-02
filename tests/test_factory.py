@@ -589,11 +589,14 @@ class HostConfigTest(unittest.TestCase):
                 "raise RuntimeError('checkout package executed')\n"
             )
             commands = []
+            unit = None
             for line in generated.stdout.splitlines():
+                if line.startswith("# "):
+                    unit = line.removeprefix("# ")
                 if not line.startswith("ExecStart="):
                     continue
                 command = shlex.split(line.removeprefix("ExecStart=").removeprefix("-"))
-                commands.append(command[command.index("factory") + 1])
+                commands.append((unit, command[4:]))
                 self.assertEqual(command[:4], [str(selected), "-P", "-m", "factory"])
                 with self.subTest(command=command):
                     result = subprocess.run(
@@ -602,7 +605,14 @@ class HostConfigTest(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertFalse(marker.exists(), "service imported the checkout package")
-            self.assertEqual(commands, ["triage", "dispatch", "dashboard"])
+            self.assertEqual(commands, [
+                ("factory-widgets.service", ["triage"]),
+                ("factory-widgets.service", ["dispatch"]),
+                ("factory-widgets-land.service", ["dispatch", "--land-only"]),
+                ("factory-widgets-dashboard.service", [
+                    "dashboard", "--host", "127.0.0.1", "--port", "8765", "--no-open",
+                ]),
+            ])
             self.assertRegex(generated.stdout, r"\nExecStopPost=-.* -P -m factory watch\n")
 
             installed = run("install", "--no-dashboard")
@@ -764,9 +774,15 @@ class HostConfigTest(unittest.TestCase):
             self.assertEqual(launchers, [
                 f'ExecStart=-"{escaped}" -P -m factory triage',
                 f'ExecStart="{escaped}" -P -m factory dispatch',
+                f'ExecStart="{escaped}" -P -m factory dispatch --land-only',
                 (f'ExecStart="{escaped}" -P -m factory dashboard'
                  ' --host 127.0.0.1 --port 8765 --no-open'),
             ])
+            landing = rendered.stdout.split("# factory-widgets-land.service\n", 1)[1].split("\n# ", 1)[0]
+            self.assertEqual(
+                [line for line in landing.splitlines() if line.startswith("ExecStart=")],
+                [f'ExecStart="{escaped}" -P -m factory dispatch --land-only'],
+            )
             self.assertIn(f'ExecStopPost=-"{escaped}" -P -m factory watch\n', rendered.stdout)
             accepted = run("install", "--no-dashboard")
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
