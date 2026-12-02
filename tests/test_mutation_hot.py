@@ -54,11 +54,20 @@ class HotEnumerationTest(ProducerFixture):
                         json.dumps(record).encode(), code, mutation_scope.compute(self.base),
                     )
                     self.assertEqual(verdict, "FAIL")
-                    self.assertIn(f"{total + 1} changed-line mutants", why)
                     self.assertIn("hot", why)
 
 
 class HotProofTest(RunnerHarness):
+    def test_gate_reports_exact_unrun_hot_total(self):
+        code, _, _ = self.runner(["--blocking"])
+        record = self.record()
+        record["hot"] = mutation.CAP + 7
+        verdict, why = gate.read_mutation_proof(
+            json.dumps(record).encode(), code, mutation_scope.compute(self.base),
+        )
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn(f"{record['hot']} changed-line mutants", why)
+
     def test_hot_set_larger_than_budget_is_incomplete_never_pass(self):
         total = mutation.CAP + 7
         for result, clock, cut in (
