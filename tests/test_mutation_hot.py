@@ -232,6 +232,11 @@ class HotSavedReportTest(witness.MutationCallerWitness):
     def test_saved_report_accepts_timeout_evidence_exceeding_old_record_limit(self):
         self.assert_saved_timeout_evidence(2000)
 
+    def test_saved_incomplete_verdict_precedes_multiline_timeout_evidence(self):
+        self.assert_saved_timeout_evidence(81, incomplete=True)
+        self.assertIn("mutation proof: FAIL (incomplete (deadline))\n",
+                      self.review_reports[-1])
+
 
 for _name in dir(witness.MutationCallerWitness):
     if _name.startswith("test_"):
