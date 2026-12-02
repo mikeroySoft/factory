@@ -351,7 +351,7 @@ class HandoffGithubFailures(unittest.TestCase):
                     dispatch.record("escalate", ticket=n, reason="gate failed", packet="packet", round=1)
                 calls = Counter()
 
-                def read(endpoint, deadline):
+                def read(endpoint, deadline, *, calls=calls, failed_endpoint=failed_endpoint):
                     calls[endpoint] += 1
                     if endpoint == failed_endpoint and calls[endpoint] == 1:
                         raise EvidenceError("github_unavailable", "HTTP 504", endpoint)

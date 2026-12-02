@@ -85,7 +85,7 @@ def pending_fix(rows: list[dict], **decided: object) -> dict | None:
 
 
 def observe(cfg, n: int, escalation: dict, *, missing_pr: bool = False) -> dict | None:
-    """Read-only routing plus the PR link; None when the ticket cannot be read (no owner is guessed)."""
+    """Read-only routing plus the PR link; None when a routing source cannot be read."""
     from factory import plan
     from factory.evidence import EvidenceError
 
@@ -112,6 +112,8 @@ def observe(cfg, n: int, escalation: dict, *, missing_pr: bool = False) -> dict 
     try:
         plan.Reader(cfg, result).route(n, reason, paths)
     except EvidenceError:
+        return None
+    if not result["ok"]:
         return None
     return {"route": result["route"], "pr_url": (pr or {}).get("url"), "missing_pr": absent}
 
@@ -252,6 +254,9 @@ def handoff_pass(dry_run: bool = False) -> None:
                                  for e in events)
                 observed = observe(cfg, n, escalation, missing_pr=missing_pr)
                 if observed is None:
+                    if not dry_run:
+                        execution.outcome, execution.reason = "mechanism_failure", "github_command_failed"
+                        execution.error = "handoff routing source could not be read"
                     dispatch.log(f"#{n}: handoff request {request} deferred; the ticket could not be read for routing")
                     continue
                 if observed.get("missing_pr") and not missing_pr and not dry_run:
