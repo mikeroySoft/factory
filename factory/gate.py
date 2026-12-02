@@ -41,7 +41,7 @@ MUTATION_RESERVE = 60  # scripts/mutation.py's cleanup reserve; an explicit tota
 MUTATION_PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_survivors",
                          "not_started", "cut_short", "broken")
 MUTATION_PROOF_KEYS = {"protocol", "version", "mode", "status", "reason", "exit", "files", "counts",
-                       "scope"}
+                       "scope", "hot", "timeout_mutants"}
 SKIP_NO_FACTORY_CODE = "SKIP (no changed factory code)"
 # Fixed host namespace: never under a repo, gate.lock, or the gate's private TMPDIR.
 MUTATION_SLOT_PREFIX = Path("/tmp/factory-mutation")
@@ -180,12 +180,17 @@ def read_mutation_proof(
     if not isinstance(record, dict) or record.keys() != MUTATION_PROOF_KEYS:
         return "FAIL", "malformed completion record"
     counts, files = _proof_counts(record["counts"]), record["files"]
+    hot, timeout_mutants = record["hot"], record["timeout_mutants"]
     if (
         record["protocol"] != "factory-mutation-proof"
         or type(record["version"]) is not int or record["version"] != 1
         or type(record["exit"]) is not int
         or not all(isinstance(record[key], str) and record[key] for key in ("mode", "status", "reason"))
         or counts is None
+        or type(hot) is not int or hot < 0
+        or not isinstance(timeout_mutants, list)
+        or not all(isinstance(identity, str) and identity for identity in timeout_mutants)
+        or len(timeout_mutants) != counts["timeouts"]
         or not isinstance(files, list) or not all(isinstance(path, str) and path for path in files)
     ):
         return "FAIL", "malformed or unsupported completion record"
@@ -194,18 +199,22 @@ def read_mutation_proof(
     if record["mode"] != "blocking":
         return "FAIL", f"{record['mode']} run is not blocking mutation proof"
     status, reason = record["status"], record["reason"]
+    timeout_details = "".join(f"\ntimeout: {identity}" for identity in timeout_mutants)
     if status not in {"skip", "complete"}:
-        return "FAIL", f"{status} ({reason})"
+        return "FAIL", f"{status} ({reason}){timeout_details}"
     if record["scope"] != expected.receipt():
         return "FAIL", f"stale or mismatched scope: record {record['scope']!r}, gate {expected.receipt()!r}"
     applicable = expected.line_count
     if status == "skip":
         if (applicable == 0 and reason == "no-applicable-files" and not files
-                and not any(counts.values()) and returncode == 0):
+                and not any(counts.values()) and hot == 0 and returncode == 0):
             return SKIP_NO_FACTORY_CODE, "no added or modified factory/*.py destination lines"
         return "FAIL", f"contradictory skip record ({applicable} applicable changed lines)"
     if files != sorted(expected.lines):
         return "FAIL", "record files differ from the applicable files"
+    if counts["ran"] < hot:
+        return "FAIL", (f"incomplete hot coverage: ran {counts['ran']} of {hot} "
+                        f"changed-line mutants{timeout_details}")
     blocking = counts["blocking_survivors"]
     expected_reason = ("blocking-survivors" if blocking
                        else "no-mutation-candidates" if counts["planned"] == 0
@@ -222,14 +231,14 @@ def read_mutation_proof(
     ):
         return "FAIL", "contradictory complete record"
     if blocking:
-        return "FAIL", f"complete with {blocking} blocking survivors"
+        return "FAIL", f"complete with {blocking} blocking survivors{timeout_details}"
     if counts["planned"] == 0:
         return "PASS", (f"complete: 0 mutation candidates enumerated on {applicable} applicable "
                         f"changed lines (not a skip)")
     # Timeout-scored kills are the runner's legacy scoring, disclosed rather than re-judged.
     return "PASS", (f"complete: ran {counts['ran']} of {counts['planned']} mutants, "
                     f"{counts['killed']} killed ({counts['timeouts']} by timeout), "
-                    f"{counts['survived']} survived")
+                    f"{counts['survived']} survived{timeout_details}")
 
 
 def _read_proof_file(path: Path) -> bytes | None:

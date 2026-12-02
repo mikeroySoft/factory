@@ -54,6 +54,7 @@ class HotEnumerationTest(ProducerFixture):
                         json.dumps(record).encode(), code, mutation_scope.compute(self.base),
                     )
                     self.assertEqual(verdict, "FAIL")
+                    self.assertIn(f"{total + 1} changed-line mutants", why)
                     self.assertIn("hot", why)
 
 
@@ -75,6 +76,16 @@ class HotProofTest(RunnerHarness):
                 self.assertEqual(record["timeout_mutants"], [])
                 self.assertIn("incomplete:", output)
                 self.assertEqual(self.verdict(code), "FAIL")
+
+    def test_runner_cannot_call_a_truncated_hot_set_complete(self):
+        total = mutation.CAP + 7
+        code, output, _ = self.runner(["--blocking"],
+                                      sampled=([SPEC] * mutation.CAP, total))
+        record = self.record()
+        self.assertEqual((record["status"], record["reason"], record["hot"]),
+                         ("incomplete", "hot-not-run", total))
+        self.assertIn(f"incomplete: ran {mutation.CAP} of {total} changed-line mutants", output)
+        self.assertEqual(self.verdict(code), "FAIL")
 
     def test_timeout_identities_survive_proof_transport_into_gate_report(self):
         second = SimpleNamespace(**{**vars(SPEC), "operator_name": "core/OtherReplacer"})
