@@ -1,0 +1,98 @@
+"""Repository mutation thresholds through the gate and exact-head approval boundary."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from factory import config, dispatch, lifecycle
+from tests import test_mutation_caller_witness as witness
+from tests import test_mutation_proof_caller as proof_caller
+from scripts import mutation
+
+
+def survivor(child):
+    if mutation.PROOF_ENV in child.kwargs["env"]:
+        return witness.SURVIVOR_EXIT1(child)
+    return "1 survived\n", int("--blocking" in child.args)
+
+
+class BlockingTierConfig(unittest.TestCase):
+    def test_load_threshold_and_reject_invalid_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(config, "repo_root", return_value=root), mock.patch.object(config, "host_config", return_value={}):
+                for value in (None, "Low", "Medium", "High"):
+                    with self.subTest(value=value):
+                        text = '[repo]\nslug = "acme/widgets"\n[gate]\n'
+                        if value is not None:
+                            text += f'mutation_blocking_tier = {json.dumps(value)}\n'
+                        (root / config.CONFIG_NAME).write_text(text)
+                        cfg = config.load(root)
+                        self.assertEqual(cfg.mutation_blocking_tier, value or "High")
+                        self.assertEqual(config.unknown_keys(cfg.raw_repo), [])
+                for value in ('"medium"', '"Critical"', '""', 'false', '1', '[]', '{}'):
+                    with self.subTest(invalid=value):
+                        (root / config.CONFIG_NAME).write_text(
+                            '[repo]\nslug = "acme/widgets"\n[gate]\nmutation_blocking_tier = ' + value)
+                        with self.assertRaisesRegex(config.ConfigError, "mutation_blocking_tier"):
+                            config.load(root)
+
+
+class BlockingTierCaller(proof_caller.ProofCallerCases.__bases__[0]):
+    def test_medium_survivor_blocks_approval(self):
+        self.configure(tier="Medium")
+        self.cfg.mutation_blocking_tier = "Medium"
+        result = self.invoke([survivor])
+        self.assertEqual(result["verdict"], "REVISE")
+        self.assertEqual(result["gate_exit"], 1)
+        self.assertFalse(result["head_accepted"])
+        with mock.patch.object(dispatch, "gh_json") as gh:
+            self.assertFalse(dispatch.approve_pr(witness.N, self.head))
+        gh.assert_not_called()
+
+    def test_medium_default_and_high_remain_report_only(self):
+        self.configure(tier="Medium")
+        for threshold in (None, "High"):
+            with self.subTest(threshold=threshold):
+                if threshold is not None:
+                    self.cfg.mutation_blocking_tier = threshold
+                result = self.invoke([proof_caller.produced(output="1 survived\n", survived=1, killed=2,
+                                                            blocking_survivors=1)])
+                self.assertEqual((result["verdict"], result["head_accepted"], result["gate_exit"]),
+                                 ("APPROVE", True, 0))
+                self.assertNotIn("--blocking-mutation", self.gate_cmds[-1])
+                self.assertNotIn("--mutation-proof", self.gate_cmds[-1])
+
+    def test_threshold_matrix_and_low_fallback(self):
+        self.configure()
+        for threshold in ("Low", "Medium", "High"):
+            for tier in ("Low", "Medium", "High"):
+                for fallback in (False, True) if tier == "Low" else (False,):
+                    with self.subTest(threshold=threshold, tier=tier, fallback=fallback):
+                        dispatch.configure(self.cfg)
+                        self.record_ticket(tier)
+                        self.cfg.mutation_blocking_tier = threshold
+                        if fallback:
+                            dispatch._LOW_FALLBACK.add(witness.N)
+                        policy = "Medium" if fallback else tier
+                        blocking = ("Low", "Medium", "High").index(policy) >= ("Low", "Medium", "High").index(threshold)
+                        runs_gate = policy != "Low" or blocking
+                        result = self.invoke(*([[witness.COMPLETE_PASS]] if runs_gate else []))
+                        self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
+                        if runs_gate:
+                            self.assertEqual("--blocking-mutation" in self.gate_cmds[-1], blocking)
+                            self.assertEqual("--mutation-proof" in self.gate_cmds[-1], blocking)
+                        events = lifecycle.read_events(dispatch.EVENTS)
+                        without_proof = [e for e in events if e.get("event") != "risk-check"]
+                        self.assertEqual(dispatch._head_evidence_matches(without_proof, witness.N, self.head), not blocking)
+                        self.assertEqual(len(dispatch._PENDING_SECOND_REVIEWS), int(policy == "High"))
+
+    def test_medium_fixup_uses_blocking_flag(self):
+        self.configure(tier="Medium")
+        self.cfg.mutation_blocking_tier = "Medium"
+        self.cfg.fixups = [["repair"]]
+        with mock.patch.object(dispatch, "retry_gate_fixups", return_value=(False, "failed", self.head)) as retry:
+            result = self.invoke([survivor])
+        self.assertTrue(retry.call_args.kwargs["blocking_mutation"])
+        self.assertEqual(result["verdict"], "REVISE")
