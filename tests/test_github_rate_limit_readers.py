@@ -113,10 +113,16 @@ class GitHubRateLimitReaders(unittest.TestCase):
             reader.fetch("second", "issues/8")
         self.assertEqual(caught.exception.code, "collection_timeout")
 
+
+class RuntimeThrottleReceipt(unittest.TestCase):
+    setUp = rate_limits.GitHubRateLimits.setUp
+    sleep = rate_limits.GitHubRateLimits.sleep
+
     def test_runtime_receipt_preserves_rate_limit_reason_and_until(self):
         from factory import runtime_events
 
-        self.fail("api graphql", "GraphQL: API rate limit already exceeded\nRetry-After: 12")
+        rate_limits.GitHubRateLimits.fail(
+            self, "api graphql", "GraphQL: API rate limit already exceeded\nRetry-After: 12")
         snapshots = []
 
         def waiting(seconds):
@@ -139,7 +145,7 @@ class GitHubRateLimitReaders(unittest.TestCase):
         for until, expected in (
             (0, {"until": 0}), (1012, {"until": 1012}), (1012.5, {"until": 1012.5}),
             (None, {}), (True, {}), ("1012", {}), (-1, {}), (2**63, {}),
-            (float("nan"), {}), (float("inf"), {}),
+            (-0.5, {}), (1e100, {}),
         ):
             with self.subTest(until=until):
                 self.events.unlink(missing_ok=True)

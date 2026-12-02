@@ -78,6 +78,7 @@ class CommandFailureRetry(unittest.TestCase):
                 token = dispatch._GITHUB_WAIT_SECONDS.set(0)
                 try:
                     with lifecycle.scope(events, "manage", ticket=7), \
+                            mock.patch.object(dispatch, "EVENTS", events, create=True), \
                             mock.patch.object(dispatch, "_run", side_effect=[
                                 throttle if check else subprocess.CompletedProcess(
                                     command, 1, "", throttle.stderr),
@@ -113,6 +114,7 @@ class CommandFailureRetry(unittest.TestCase):
                 token = dispatch._GITHUB_WAIT_SECONDS.set(0)
                 try:
                     with lifecycle.scope(events, "manage", ticket=7) if pipeline else nullcontext(), \
+                            mock.patch.object(dispatch, "EVENTS", events, create=True), \
                             mock.patch.object(dashboard.subprocess, "run", side_effect=responses), \
                             mock.patch.object(dispatch, "_run", return_value=subprocess.CompletedProcess(
                                 [], 0, "", "")), mock.patch.object(dispatch._CANCEL, "wait") as wait, \
@@ -138,6 +140,7 @@ class CommandFailureRetry(unittest.TestCase):
                 token = dispatch._GITHUB_WAIT_SECONDS.set(0)
                 try:
                     with lifecycle.scope(events, "manage", ticket=7) if pipeline else nullcontext(), \
+                            mock.patch.object(dispatch, "EVENTS", events, create=True), \
                             mock.patch.object(evidence, "_github_read_attempt", side_effect=[
                                 failure, expected, AssertionError("successful evidence read retried"),
                             ]), mock.patch.object(dispatch, "_run", return_value=subprocess.CompletedProcess(

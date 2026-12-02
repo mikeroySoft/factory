@@ -2909,8 +2909,10 @@ Supported outcomes are `completed`, `mechanism_failure`, `interrupted`,
 null. Only known producer reason codes (including numeric worker/review/merge/push
 exit reasons) survive. Arbitrary diagnostic reasons become null, including
 `wait.reason` when unsupported. Wait details retain only nonnegative integer
-`active`, `max_active`, `pr`, and valid UTC `next_at` when present. Raw commands,
-exception messages, arbitrary details, and unknown extra fields are omitted.
+`active`, `max_active`, `pr`, valid UTC `next_at`, and a nonnegative finite Unix
+`until` deadline below 2⁶³ when present. GitHub throttle waits use reason
+`github_rate_limit` and `until`. Raw commands, exception messages, arbitrary
+details, and unknown extra fields are omitted.
 Identity/stage strings are at most 256 characters; paths at most 4096; each event
 has at most 64 recorded locks. Invalid authority is a gap, not confirmed activity.
 
