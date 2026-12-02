@@ -6,9 +6,12 @@ only cosmic-ray's database/trial and the baseline child are synthetic boundaries
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -237,6 +240,32 @@ class HotSavedReportTest(witness.MutationCallerWitness):
         self.assertIn("mutation proof: FAIL (incomplete (deadline))\n",
                       self.review_reports[-1])
 
+    def test_saved_report_retains_timeout_set_exceeding_compressed_wire_limit(self):
+        self.configure()
+        total = 2000
+        identities = [
+            f"factory/{hashlib.sha512(str(i).encode()).hexdigest()}.py:{i}: core/NumberReplacer"
+            for i in range(total)
+        ]
+        proof = record(hot=total, timeout_mutants=identities,
+                       counts={"planned": total, "ran": total, "killed": total, "timeouts": total})
+        self.assertGreater(len(gzip.compress(json.dumps(proof).encode())), 65536)
+        step = witness.produced(
+            "".join(f"noise {i}\n" for i in range(200)), 0,
+            hot=total, timeout_mutants=identities,
+            status="complete", reason="no-blocking-survivors",
+            planned=total, ran=total, killed=total, timeouts=total,
+        )
+        result = self.invoke([step])
+        self.assertEqual(result["report_status"], "PASS")
+        report = self.review_reports[-1]
+        self.assertIn(f"{total} changed-line mutants", report)
+        self.assertIn(f"complete: ran {total} of {total} mutants", report)
+        for identity in identities:
+            self.assertIn(f"\ntimeout: {identity}\n", report)
+        self.assertNotIn("noise 0\n", report)
+        self.assertIn("noise 199\n", report)
+
 
 for _name in dir(witness.MutationCallerWitness):
     if _name.startswith("test_"):
@@ -253,3 +282,54 @@ class CompressedProofBoundaryTest(unittest.TestCase):
                      gzip.compress(expanded)):
             with self.subTest(prefix=data[:10]):
                 self.assertEqual(read(data), "FAIL")
+
+    def test_exact_expansion_limit_is_accepted(self):
+        valid = json.dumps(record()).encode()
+        data = valid + b" " * (16777216 - len(valid))
+        self.assertEqual(read(gzip.compress(data)), "PASS")
+
+    def test_gzip_checksum_corruption_fails_closed(self):
+        data = bytearray(gzip.compress(json.dumps(record()).encode()))
+        data[-8] ^= 1
+        self.assertEqual(read(bytes(data)), "FAIL")
+
+
+class FramedProofBoundaryTest(unittest.TestCase):
+    def read_file(self, data):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "proof.json"
+            path.write_bytes(data)
+            return gate.read_mutation_proof(gate._read_proof_file(path), 0, SCOPE)
+
+    def test_streamed_timeout_records_are_bounded_and_fail_closed(self):
+        prefix = b"factory-mutation-proof-jsonl-v1\n"
+        header = json.dumps(record(counts={"timeouts": 1})).encode() + b"\n"
+        identity = b'"factory/example.py:1: core/NumberReplacer"\n'
+        valid = prefix + header + identity
+        self.assertEqual(self.read_file(valid)[0], "PASS")
+        for data in (
+            prefix,
+            prefix + b"null\n" + identity,
+            prefix + header,
+            prefix + header + b"null\n",
+            prefix + header + b'""\n',
+            prefix + header + b"bad json\n",
+            valid + identity,
+            valid + b"trailing junk",
+            prefix + b" " * 65537 + header + identity,
+            prefix + header + b'"' + b"x" * 65536 + b'"\n',
+            prefix + json.dumps(record(timeout_mutants=["hidden"],
+                                       counts={"timeouts": 2})).encode() + b"\n" + identity,
+        ):
+            with self.subTest(prefix=data[:80]):
+                self.assertEqual(self.read_file(data)[0], "FAIL")
+
+    def test_exact_identity_frame_limit_is_accepted(self):
+        prefix = b"factory-mutation-proof-jsonl-v1\n"
+        header = json.dumps(record(counts={"timeouts": 1})).encode() + b"\n"
+        identity = "factory/example.py:1: core/NumberReplacer"
+        line = json.dumps(identity).encode()
+        line += b" " * (65535 - len(line)) + b"\n"
+        status, why = self.read_file(prefix + header + line)
+        self.assertEqual(status, "PASS")
+        self.assertIn(f"timeout: {identity}", why)
