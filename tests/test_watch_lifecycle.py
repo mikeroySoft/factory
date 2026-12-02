@@ -68,6 +68,10 @@ class WatchLifecycleTest(unittest.TestCase):
 
         def run(command, **kwargs):
             calls.append(command)
+            if command[:3] == ["gh", "pr", "list"]:
+                return subprocess.CompletedProcess(command, 0, "[]", "")
+            if command[:2] == ["gh", "api"]:
+                return subprocess.CompletedProcess(command, 0, "[[]]", "")
             if command[:3] == ["gh", "issue", "view"]:
                 state = states[int(command[3])]
                 assignees = [{"login": "agent"}] if state == "CLAIMED" else []

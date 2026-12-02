@@ -299,6 +299,10 @@ class HostFakeGh(FakeGh):
                          labels=[{"name": label} for label in cmd[cmd.index("--label") + 1].split(",")])
             return result
         self.calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+        if cmd[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(cmd, 0, "[[]]", "")
         if cmd[:3] == ["gh", "issue", "view"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps(self.issues[int(cmd[3])]), "")
         if cmd[:3] == ["gh", "issue", "list"]:
