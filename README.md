@@ -612,8 +612,11 @@ contain a structured, parseable test ID.
 `factory watch` also closes an open, unassigned issue it opened, still at `needs-triage`
 or `ready-for-agent` (never one handed to a human), as completed when its
 newest evidence (or its filing time) is at least 24 hours old, the failure is not
-happening now, and no install has commented evidence on it in the last 24 hours. An
-install that only commented never closes it. Each pass closes at most five; `--dry-run`
+happening now, and no install has commented evidence on it in the last 24 hours.
+An open `agent/<issue-number>` PR or a PM resume within the last 24 hours prevents
+closure, including resumes recorded on another host or directly on GitHub.
+If those provider reads fail, the issue stays open.
+An install that only commented never closes it. Each pass closes at most five; `--dry-run`
 reports closures without applying them.
 
 ## Automatic releases

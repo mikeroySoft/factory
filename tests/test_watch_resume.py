@@ -11,7 +11,6 @@ from unittest import mock
 
 from factory import config, dispatch, lifecycle, watch
 
-
 NOW = datetime(2026, 12, 1, 17, 52, tzinfo=UTC)  # 9:52 AM PT, close comment 7319993042
 RESUMED = "2026-12-01T17:48:00Z"  # r4-0942, comment 7319881790, 9:48 AM PT
 LAST_SEEN = "2026-11-30T13:02:11.376808Z"
@@ -62,7 +61,7 @@ class WatchResumeTest(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, command, stderr="unavailable")
             value = self.prs
         elif command[:2] == ["gh", "api"]:
-            self.assertIn(f"repos/{self.repo}/issues/999/events", command)
+            self.assertIn(f"repos/{self.repo}/issues/999/events?per_page=100", command)
             self.assertIn("--paginate", command)
             if self.unavailable == "history":
                 raise subprocess.CalledProcessError(1, command, stderr="unavailable")
@@ -105,10 +104,16 @@ class WatchResumeTest(unittest.TestCase):
         self.assert_stays_open()
 
     def test_applied_requeue_alone_prevents_close(self):
-        for status in ("success", "partial", "uncertain"):
-            with self.subTest(status=status):
-                self.decision(status=status)
-                self.assert_stays_open()
+        self.decision()
+        self.assert_stays_open()
+
+    def test_partial_requeue_prevents_close(self):
+        self.decision(status="partial")
+        self.assert_stays_open()
+
+    def test_uncertain_requeue_prevents_close(self):
+        self.decision(status="uncertain")
+        self.assert_stays_open()
 
     def test_owner_generation_resume_prevents_close(self):
         lifecycle.append(dispatch.EVENTS, {

@@ -752,6 +752,30 @@ def _age(at: str) -> timedelta:
     return datetime.now(UTC) - datetime.fromisoformat(at)
 
 
+def _recent_resume(repo: str, number: int, events: list[dict]) -> bool:
+    for row in events:
+        if row.get("ticket") != number or row.get("repository", dispatch.REPO) != repo:
+            continue
+        action = row.get("action") or {}
+        resumed = (
+            row.get("event") == "human-decision"
+            and action.get("name") == "requeue_agent"
+            and row.get("status") in {"success", "partial", "uncertain"}
+        ) or (row.get("event") == "generation" and row.get("cause") == "owner_requeue")
+        if resumed and _age(row["at"]) < QUIET_PERIOD:
+            return True
+    # A PM may resume on another host, or relabel/reopen directly on GitHub.
+    pages = dispatch.gh_json([
+        "api", f"repos/{repo}/issues/{number}/events?per_page=100", "--paginate", "--slurp",
+    ])
+    return any(
+        (row["event"] == "reopened"
+         or (row["event"] == "labeled" and row["label"]["name"] == config.LABEL_AGENT))
+        and _age(row["created_at"]) < QUIET_PERIOD
+        for page in pages for row in page
+    )
+
+
 def run_pass(
     cfg: config.Config, dry_run: bool = False, now: datetime | None = None,
 ) -> list[dict]:
@@ -881,7 +905,8 @@ def run_pass(
             continue
         if dry_run:
             print(f"[watch] would close #{previous['issue']} in {repo} for {fp} if it is still open, unassigned, "
-                  f"not with a human and quiet in every install (no newer evidence than {evidence_at})")
+                  f"not with a human, without an open agent PR or resume in the last 24h, "
+                  f"and quiet in every install (no newer evidence than {evidence_at})")
             closed += 1
             continue
         try:
@@ -900,6 +925,11 @@ def run_pass(
             if any(c.get("body", "").startswith(COMMENT_PREFIX) and _age(c["createdAt"]) < QUIET_PERIOD
                    for c in state.get("comments") or []):
                 continue  # another install still reports it
+            if dispatch.gh_json([
+                "pr", "list", "--repo", repo, "--state", "open",
+                "--head", f"agent/{previous['issue']}", "--json", "number",
+            ]) or _recent_resume(repo, previous["issue"], events):
+                continue
             commit = (config.engine_commit() or "unknown")[:12]
             note = (
                 f"factory watch: fingerprint {fp} has not recurred since {evidence_at} on engine "

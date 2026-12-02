@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `factory watch` leaves quiet-fingerprint issues open while an `agent/<n>` PR is open or a PM resumed the issue within the last 24 hours, including requeues observed on another host. Failed activity reads leave the issue open (#1048).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926).
