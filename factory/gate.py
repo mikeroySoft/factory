@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -37,6 +38,8 @@ CHECK_TIMEOUT = 1200  # seconds; overridable via --check-timeout
 MUTATION_PROOF_ENV = "FACTORY_MUTATION_PROOF"
 MUTATION_PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the caller base, resolved by the gate
 MUTATION_PROOF_MAX_BYTES = 64 * 1024
+# Large timeout lists use gzip inside the same bounded wire record.
+MUTATION_PROOF_JSON_MAX_BYTES = 16 * 1024 * 1024
 MUTATION_RESERVE = 60  # scripts/mutation.py's cleanup reserve; an explicit total must exceed it
 MUTATION_PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_survivors",
                          "not_started", "cut_short", "broken")
@@ -173,6 +176,16 @@ def read_mutation_proof(
         return "FAIL", "missing completion record"
     if len(data) > MUTATION_PROOF_MAX_BYTES:
         return "FAIL", "oversized completion record"
+    if data.startswith(b"\x1f\x8b"):
+        try:
+            decoder = zlib.decompressobj(wbits=31)
+            data = decoder.decompress(data, MUTATION_PROOF_JSON_MAX_BYTES + 1)
+        except zlib.error:
+            return "FAIL", "malformed compressed completion record"
+        if len(data) > MUTATION_PROOF_JSON_MAX_BYTES:
+            return "FAIL", "oversized expanded completion record"
+        if not decoder.eof or decoder.unused_data:
+            return "FAIL", "malformed compressed completion record"
     try:
         record = json.loads(data)
     except ValueError:
@@ -199,7 +212,8 @@ def read_mutation_proof(
     if record["mode"] != "blocking":
         return "FAIL", f"{record['mode']} run is not blocking mutation proof"
     status, reason = record["status"], record["reason"]
-    timeout_details = "".join(f"\ntimeout: {identity}" for identity in timeout_mutants)
+    timeout_details = (f"\n{hot} changed-line mutants" if hot else "")
+    timeout_details += "".join(f"\ntimeout: {identity}" for identity in timeout_mutants)
     if status not in {"skip", "complete"}:
         return "FAIL", f"{status} ({reason}){timeout_details}"
     if record["scope"] != expected.receipt():
@@ -1295,6 +1309,7 @@ def execute(args: argparse.Namespace, execution) -> int:
     rank = config.CHECK_TIERS.index(args.tier)
     listed = [check for check in cfg.checks if config.CHECK_TIERS.index(check.when) >= rank]
     proofs: dict[str, tuple[str, str]] = {}  # check name -> (record-decided status, binding)
+    proof_details: dict[str, str] = {}
     slot_waits: dict[str, float] = {}
     test_evidence: dict[str, dict] = {}
     unittest_checks: set[str] = set()
@@ -1344,6 +1359,8 @@ def execute(args: argparse.Namespace, execution) -> int:
         cmd = [*command(check), *([] if duration is None else ["--duration", str(duration)])]
         passed, output, status, binding = run_mutation_proof(cmd, args.base, duration)
         proofs[check.name] = (status, binding)
+        output, _, details = output.rpartition("\nmutation proof: ")
+        proof_details[check.name] = f"mutation proof: {details}"
         return passed, output
 
     def run_configured(check: config.Check) -> tuple[bool, str]:
@@ -1448,6 +1465,8 @@ def execute(args: argparse.Namespace, execution) -> int:
     ]
     for name, status, _ in results:
         lines.append(f"- {name}: {status}")
+    for name, details in proof_details.items():
+        lines += ["", f"## {name} proof", "```", details.rstrip(), "```"]
     for name, status, output in results:
         if not rank and status == "PASS" and name in test_evidence:
             record = test_evidence[name]

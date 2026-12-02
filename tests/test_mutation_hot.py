@@ -14,6 +14,7 @@ from unittest import mock
 
 from factory import gate, mutation_scope
 from scripts import mutation
+from tests import test_mutation_caller_witness as witness
 from tests.test_mutation_input_integrity import ProducerFixture
 from tests.test_mutation_proof import (
     EMPTY,
@@ -28,7 +29,6 @@ from tests.test_mutation_proof import (
     read,
     record,
 )
-from tests import test_mutation_caller_witness as witness
 from tests.test_mutation_scope import commit
 
 
@@ -240,6 +240,11 @@ for _name in dir(witness.MutationCallerWitness):
 
 class CompressedProofBoundaryTest(unittest.TestCase):
     def test_malformed_and_oversized_expansion_fail_closed(self):
-        for data in (b"\x1f\x8bnot gzip", gzip.compress(b" " * (16 * 1024 * 1024 + 1))):
+        valid = json.dumps(record()).encode()
+        compressed = gzip.compress(valid)
+        self.assertEqual(read(compressed), "PASS")
+        expanded = valid + b" " * (16 * 1024 * 1024 + 1 - len(valid))
+        for data in (b"\x1f\x8bnot gzip", compressed[:-1], compressed + b"junk",
+                     gzip.compress(expanded)):
             with self.subTest(prefix=data[:10]):
                 self.assertEqual(read(data), "FAIL")
