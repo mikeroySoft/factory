@@ -340,6 +340,54 @@ class HandoffGithubFailures(unittest.TestCase):
                             if e.get("event") == "comment" and e.get("kind") == "handoff"]
                 self.assertEqual([e["ticket"] for e in receipts], [80])
 
+    def test_routing_read_failure_skips_issue_and_handles_later_issue(self):
+        from factory import plan
+        from factory.evidence import EvidenceError
+
+        for failed_endpoint in ("repos/example/project", "repos/example/project/issues/79"):
+            with self.subTest(failed_endpoint=failed_endpoint):
+                dispatch.EVENTS.unlink(missing_ok=True)
+                for n in (79, 80):
+                    dispatch.record("escalate", ticket=n, reason="gate failed", packet="packet", round=1)
+                calls = Counter()
+
+                def read(endpoint, deadline):
+                    calls[endpoint] += 1
+                    if endpoint == failed_endpoint and calls[endpoint] == 1:
+                        raise EvidenceError("github_unavailable", "HTTP 504", endpoint)
+                    if endpoint == "repos/example/project":
+                        return {"owner": {"type": "Organization"}}, False
+                    n = int(endpoint.rsplit("/", 1)[1])
+                    return {"number": n, "body": "**Decision owner**\n@example/pm"}, False
+
+                def gh_json(cmd):
+                    if cmd[:2] == ["issue", "list"]:
+                        return [{"number": 79}, {"number": 80}]
+                    self.assertEqual(cmd[:2], ["pr", "view"])
+                    return {"url": "https://github.com/example/project/pull/81", "files": []}
+
+                def publish(cmd, **kwargs):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, f"https://github.com/example/project/issues/{cmd[3]}#issuecomment-1", ""
+                    )
+
+                with (
+                    mock.patch.object(dispatch, "gh_json", side_effect=gh_json),
+                    mock.patch.object(dispatch, "initiative_kind", return_value=False),
+                    mock.patch.object(plan, "github_read", side_effect=read),
+                    mock.patch.object(plan, "config_revision", return_value={}),
+                    mock.patch.object(dispatch, "run", side_effect=publish) as publication,
+                ):
+                    manage.manage_pass()
+                rows = lifecycle.read_events(dispatch.EVENTS)
+                self.assertEqual([e["ticket"] for e in rows if e.get("event") == "handoff"], [80])
+                receipts = [e for e in rows if e.get("event") == "comment" and e.get("kind") == "handoff"]
+                self.assertEqual([(e["ticket"], e["target"]) for e in receipts], [(80, "@example/pm")])
+                self.assertEqual([c.args[0][3] for c in publication.call_args_list], ["80"])
+                failures = [e for e in rows if e.get("kind") == "exit"
+                            and e.get("reason") == "github_command_failed"]
+                self.assertEqual([(e["ticket"], e["outcome"]) for e in failures], [(79, "mechanism_failure")])
+
     def test_failed_pr_link_read_does_not_guess_a_route(self):
         with (
             mock.patch.object(dispatch, "gh_json", side_effect=self.error),

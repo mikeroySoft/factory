@@ -105,6 +105,14 @@ class GithubRetryBoundaries(unittest.TestCase):
                 self.assertEqual(self.attempts(cmd), 1)
                 self.sleep.assert_not_called()
 
+    def test_graphql_document_with_query_and_mutation_is_not_replayed(self) -> None:
+        document = (
+            "query Read { viewer { login } } "
+            "mutation Write { addComment(input: {}) { clientMutationId } }"
+        )
+        self.assertEqual(self.attempts(["gh", "api", "graphql", "-f", f"query={document}"]), 1)
+        self.sleep.assert_not_called()
+
     def test_run_honors_unchecked_results_with_realistic_runner_semantics(self) -> None:
         cmd = ["gh", "api", "repos/acme/widgets"]
 
