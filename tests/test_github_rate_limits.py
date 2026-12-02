@@ -370,6 +370,34 @@ class GitHubRateLimits(unittest.TestCase):
         self.assertEqual((attempts[0]["attempt"], attempts[0]["seconds"], attempts[0]["gate"]),
                          (1, 2, "PASS"))
 
+    def test_probe_reap_polling_does_not_count_as_a_throttle_wait(self):
+        real_try_wait = subprocess.Popen._try_wait
+        delayed = set()
+
+        def delay_first_reap(proc, flags):
+            if flags == os.WNOHANG and proc.pid not in delayed:
+                delayed.add(proc.pid)
+                return 0, 0  # Force the timed wait's real polling path, even for an exited child.
+            return real_try_wait(proc, flags)
+
+        for check in (True, False):
+            with self.subTest(check=check):
+                self.events.unlink(missing_ok=True)
+                self.sleeps.clear()
+                self.now = 100.0
+                self.fail("issue comment", "gh: secondary rate limit", result={"posted": True})
+                with mock.patch.object(subprocess.Popen, "_try_wait", new=delay_first_reap), \
+                        mock.patch.object(subprocess.time, "sleep", wraps=subprocess.time.sleep) as polling:
+                    result = dispatch.run(["gh", "issue", "comment", "7"], check=check)
+                polling.assert_called()
+                self.assertEqual(json.loads(result.stdout), {"posted": True})
+                self.assertIsNone(self.receipt()["remaining"])
+                assert self.sleeps == [60], self.sleeps
+                assert self.now == 160.0, self.now
+                self.assertEqual(json.loads(self.state.read_text())["calls"], [
+                    ["issue", "comment", "7"], ["api", "rate_limit"], ["issue", "comment", "7"],
+                ])
+
 
 if __name__ == "__main__":
     unittest.main()
