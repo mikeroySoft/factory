@@ -332,8 +332,8 @@ class InterruptsTest(unittest.TestCase):
 
     def test_six_signal_tests_ignore_launcher_disposition(self) -> None:
         tests = [
-            "tests.test_host_mutation_slots.HostMutationSlotsTest."
-            "test_interrupted_gate_keeps_slot_until_mutation_finishes",
+            ("tests.test_host_mutation_slots.HostMutationSlotsTest."
+             "test_interrupted_gate_keeps_slot_until_mutation_finishes"),
             *("tests.test_interrupts.InterruptsTest." + name for name in (
                 "test_blocked_only_runner_keeps_its_handler",
                 "test_deliverable_setup_failure_restores_mask_and_disposition",
