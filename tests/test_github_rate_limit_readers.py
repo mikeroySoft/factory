@@ -113,6 +113,42 @@ class GitHubRateLimitReaders(unittest.TestCase):
             reader.fetch("second", "issues/8")
         self.assertEqual(caught.exception.code, "collection_timeout")
 
+    def test_runtime_receipt_preserves_rate_limit_reason_and_until(self):
+        from factory import runtime_events
+
+        self.fail("api graphql", "GraphQL: API rate limit already exceeded\nRetry-After: 12")
+        snapshots = []
+
+        def waiting(seconds):
+            snapshots.append(runtime_events.project(self.events))
+            self.sleep(seconds)
+
+        with lifecycle.scope(self.events, "manage", ticket=7), \
+                mock.patch.object(dispatch._CANCEL, "wait", side_effect=waiting):
+            dispatch.run(["gh", "api", "graphql"])
+        wait = next(row["wait"] for row in snapshots[0]["events"] if row["kind"] == "wait")
+        self.assertEqual(wait, {
+            "reason": "github_rate_limit", "mode": "blocking", "resource": None,
+            "details": {"until": 1012.0},
+        })
+        self.assertFalse(any(row["wait"] for row in runtime_events.project(self.events)["executions"]))
+
+    def test_runtime_until_accepts_only_bounded_numeric_deadlines(self):
+        from factory import runtime_events
+
+        for until, expected in (
+            (0, {"until": 0}), (1012, {"until": 1012}), (1012.5, {"until": 1012.5}),
+            (None, {}), (True, {}), ("1012", {}), (-1, {}), (2**63, {}),
+            (float("nan"), {}), (float("inf"), {}),
+        ):
+            with self.subTest(until=until):
+                self.events.unlink(missing_ok=True)
+                with lifecycle.scope(self.events, "manage", ticket=7) as execution:
+                    execution.wait("github_rate_limit", until=until, private="not projected")
+                wait = next(row["wait"] for row in runtime_events.project(self.events)["events"]
+                            if row["kind"] == "wait")
+                self.assertEqual(wait["details"], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

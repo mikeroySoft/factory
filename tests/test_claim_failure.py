@@ -66,6 +66,92 @@ class CommandFailureRetry(unittest.TestCase):
                                  for row in lifecycle.read_events(events)))
             wait.assert_not_called()
 
+    def test_dispatch_throttle_retries_once_then_preserves_a_permanent_failure(self):
+        command = ["gh", "issue", "comment", "7"]
+        throttle = subprocess.CalledProcessError(1, command, "", "secondary rate limit")
+        failure = subprocess.CalledProcessError(1, command, "", "gh: permission denied")
+        result = subprocess.CompletedProcess(command, 1, "", failure.stderr)
+        probe = subprocess.CompletedProcess(["gh", "api", "rate_limit"], 0, "", "")
+        for check in (True, False):
+            with self.subTest(check=check), tempfile.TemporaryDirectory() as directory:
+                events = Path(directory) / "events.jsonl"
+                token = dispatch._GITHUB_WAIT_SECONDS.set(0)
+                try:
+                    with lifecycle.scope(events, "manage", ticket=7), \
+                            mock.patch.object(dispatch, "_run", side_effect=[
+                                throttle if check else subprocess.CompletedProcess(
+                                    command, 1, "", throttle.stderr),
+                                probe, failure if check else result,
+                                AssertionError("permanent failure retried"),
+                            ]), mock.patch.object(dispatch._CANCEL, "wait"):
+                        if check:
+                            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                                dispatch.run(command)
+                            self.assertIs(caught.exception, failure)
+                        else:
+                            self.assertIs(dispatch.run(command, check=False), result)
+                    rows = [row for row in lifecycle.read_events(events)
+                            if row.get("event") == "github-rate-limit"]
+                    self.assertEqual([row["error"] for row in rows], ["secondary rate limit"])
+                finally:
+                    dispatch._GITHUB_WAIT_SECONDS.reset(token)
+
+    def test_dashboard_failures_stop_retrying_and_interactive_throttles_do_not_wait(self):
+        from contextlib import nullcontext
+
+        from factory import dashboard
+
+        for pipeline, throttled in ((True, False), (True, True), (False, True)):
+            with self.subTest(pipeline=pipeline, throttled=throttled), \
+                    tempfile.TemporaryDirectory() as directory:
+                events = Path(directory) / "events.jsonl"
+                denied = subprocess.CompletedProcess([], 1, "", "gh: permission denied")
+                limited = subprocess.CompletedProcess([], 1, "", "secondary rate limit")
+                responses = ([limited] if throttled else []) + [
+                    denied, AssertionError("permanent dashboard failure retried"),
+                ]
+                token = dispatch._GITHUB_WAIT_SECONDS.set(0)
+                try:
+                    with lifecycle.scope(events, "manage", ticket=7) if pipeline else nullcontext(), \
+                            mock.patch.object(dashboard.subprocess, "run", side_effect=responses), \
+                            mock.patch.object(dispatch, "_run", return_value=subprocess.CompletedProcess(
+                                [], 0, "", "")), mock.patch.object(dispatch._CANCEL, "wait") as wait, \
+                            self.assertRaisesRegex(RuntimeError, "permission denied" if pipeline
+                                                   else "secondary rate limit"):
+                        dashboard.github(query="query { viewer { login } }")
+                    self.assertEqual(wait.call_count, int(pipeline and throttled))
+                finally:
+                    dispatch._GITHUB_WAIT_SECONDS.reset(token)
+
+    def test_evidence_throttle_retries_in_pipeline_but_not_interactively(self):
+        from contextlib import nullcontext
+
+        from factory import evidence
+
+        endpoint = "repos/local/claims/issues/7"
+        failure = subprocess.CalledProcessError(1, ["gh", "api", endpoint],
+                                               b"", b"HTTP 403: secondary rate limit")
+        expected = ({"number": 7}, False)
+        for pipeline in (True, False):
+            with self.subTest(pipeline=pipeline), tempfile.TemporaryDirectory() as directory:
+                events = Path(directory) / "events.jsonl"
+                token = dispatch._GITHUB_WAIT_SECONDS.set(0)
+                try:
+                    with lifecycle.scope(events, "manage", ticket=7) if pipeline else nullcontext(), \
+                            mock.patch.object(evidence, "_github_read_attempt", side_effect=[
+                                failure, expected, AssertionError("successful evidence read retried"),
+                            ]), mock.patch.object(dispatch, "_run", return_value=subprocess.CompletedProcess(
+                                [], 0, "", "")), mock.patch.object(dispatch._CANCEL, "wait") as wait:
+                        if pipeline:
+                            self.assertEqual(evidence.github_read(endpoint, 1000), expected)
+                        else:
+                            with self.assertRaises(evidence.EvidenceError) as caught:
+                                evidence.github_read(endpoint, 1000)
+                            self.assertEqual(caught.exception.code, "github_forbidden")
+                    self.assertEqual(wait.call_count, int(pipeline))
+                finally:
+                    dispatch._GITHUB_WAIT_SECONDS.reset(token)
+
 
 class ClaimFailure(unittest.TestCase):
     def setUp(self):
