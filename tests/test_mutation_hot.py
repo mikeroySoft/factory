@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -14,12 +15,17 @@ from factory import gate, mutation_scope
 from scripts import mutation
 from tests.test_mutation_input_integrity import ProducerFixture
 from tests.test_mutation_proof import (
+    EMPTY,
     KILLED,
     NOT_STARTED_CLOCK,
+    SCOPE,
+    SKIP,
     SPEC,
     RunnerHarness,
     TestOutcome,
     outcome,
+    read,
+    record,
 )
 from tests.test_mutation_scope import commit
 
@@ -141,3 +147,45 @@ class HotProofTest(RunnerHarness):
                 bad.pop(key, None)
                 self.assertEqual(gate.read_mutation_proof(json.dumps(bad).encode(), code, expected)[0],
                                  "FAIL")
+
+
+class HotRecordBoundaryTest(unittest.TestCase):
+    def test_hot_total_requires_a_nonnegative_json_integer(self):
+        for hot in (True, False, -1, 1.0, "1", None, [], {}):
+            with self.subTest(hot=hot):
+                self.assertEqual(read(record(hot=hot)), "FAIL")
+        self.assertEqual(read(record(hot=2)), "PASS")
+
+    def test_timeout_identities_must_be_nonempty_strings(self):
+        for identities in ([""], [42], [None], [False], [[]]):
+            with self.subTest(identities=identities):
+                self.assertEqual(
+                    read(record(timeout_mutants=identities, counts={"timeouts": 1})), "FAIL",
+                )
+
+    def test_timeout_count_requires_every_identity_and_no_extras(self):
+        identity = "factory/example.py:1: core/NumberReplacer"
+        for identities, timeouts in (([], 1), ([identity], 0)):
+            with self.subTest(identities=identities, timeouts=timeouts):
+                self.assertEqual(
+                    read(record(timeout_mutants=identities, counts={"timeouts": timeouts})), "FAIL",
+                )
+
+    def test_large_timeout_set_is_valid_and_every_identity_is_reported(self):
+        # Exceed CPython 3.15's integer cache so count equality is by value, not identity.
+        total = 1025
+        identities = [f"factory/example.py:{i}: core/NumberReplacer" for i in range(1, total + 1)]
+        proof = record(hot=total, timeout_mutants=identities,
+                       counts={"planned": total, "ran": total, "killed": total, "timeouts": total})
+        status, why = gate.read_mutation_proof(json.dumps(proof).encode(), 0, SCOPE)
+        self.assertEqual(status, "PASS")
+        for identity in identities:
+            self.assertIn(f"\ntimeout: {identity}", why)
+
+    def test_empty_scope_cannot_skip_an_unrun_hot_set(self):
+        for hot in (1, mutation.CAP + 7):
+            with self.subTest(hot=hot):
+                self.assertEqual(read(record(**SKIP, hot=hot), expected=EMPTY), "FAIL")
+
+    def test_signalled_producer_cannot_claim_a_successful_skip(self):
+        self.assertEqual(read(record(**SKIP, exit=-15), -15, EMPTY), "FAIL")

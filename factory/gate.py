@@ -187,7 +187,7 @@ def read_mutation_proof(
         or type(record["exit"]) is not int
         or not all(isinstance(record[key], str) and record[key] for key in ("mode", "status", "reason"))
         or counts is None
-        or type(hot) is not int or hot < 0
+        or not isinstance(hot, int) or isinstance(hot, bool) or hot < 0
         or not isinstance(timeout_mutants, list)
         or not all(isinstance(identity, str) and identity for identity in timeout_mutants)
         or len(timeout_mutants) != counts["timeouts"]
@@ -205,16 +205,16 @@ def read_mutation_proof(
     if record["scope"] != expected.receipt():
         return "FAIL", f"stale or mismatched scope: record {record['scope']!r}, gate {expected.receipt()!r}"
     applicable = expected.line_count
+    if counts["ran"] < hot:
+        return "FAIL", (f"incomplete hot coverage: ran {counts['ran']} of {hot} "
+                        f"changed-line mutants{timeout_details}")
     if status == "skip":
         if (applicable == 0 and reason == "no-applicable-files" and not files
-                and not any(counts.values()) and hot == 0 and returncode == 0):
+                and not any(counts.values()) and returncode == 0):
             return SKIP_NO_FACTORY_CODE, "no added or modified factory/*.py destination lines"
         return "FAIL", f"contradictory skip record ({applicable} applicable changed lines)"
     if files != sorted(expected.lines):
         return "FAIL", "record files differ from the applicable files"
-    if counts["ran"] < hot:
-        return "FAIL", (f"incomplete hot coverage: ran {counts['ran']} of {hot} "
-                        f"changed-line mutants{timeout_details}")
     blocking = counts["blocking_survivors"]
     expected_reason = ("blocking-survivors" if blocking
                        else "no-mutation-candidates" if counts["planned"] == 0

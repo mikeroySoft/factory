@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- PR-tier mutation proof runs every changed-line mutant, limiting only unchanged-line fill to the 200-candidate sample target. Reports disclose the full changed-line total, refuse incomplete coverage, and retain each timeout-scored mutant's file, line and operator in the completion record and gate report (#1074).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926).
