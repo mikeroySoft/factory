@@ -4094,12 +4094,7 @@ def approve_pr(n: int, head: str) -> bool:
         for role in ("primary", "second") if policy_tier == "High" else ("primary",):
             model = reviews[role].get("model")
             names[role] = f"{role} review" + (f" ({model})" if model else "")
-        rationale = (
-            f"gate, {names['primary']} and {names['second']} approved this exact head"
-            if policy_tier == "High" else
-            f"gate and {names['primary']} approved this exact head "
-            f"(second review not required at {policy_tier} risk)"
-        )
+        rationale = "gate and independent review approved this exact head"
         approval = trace.decision(
             ticket=n,
             stage="manager",

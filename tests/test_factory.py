@@ -3800,6 +3800,44 @@ class DispatchTest(unittest.TestCase):
             self.assertFalse(review_event["accepted"])
             self.assertNotEqual(review_event["actual_head"], expected)
 
+    def test_approve_pr_medium_primary_only_journal(self) -> None:
+        from unittest import mock
+
+        from factory import dispatch
+
+        with tempfile.TemporaryDirectory() as d:
+            repo = make_repo(Path(d))
+            dispatch.configure(config.Config(root=repo, repo="acme/widgets"))
+            head = git(repo, "rev-parse", "HEAD")
+            events = [
+                {"event": "attempt", "ticket": 7, "head": head, "actual_head": head,
+                 "gate": "PASS"},
+                {"event": "risk", "ticket": 7, "head": head, "tier": "Medium"},
+                {"event": "review", "ticket": 7, "head": head, "actual_head": head,
+                 "accepted": True, "verdict": "APPROVE", "role": "primary",
+                 "model": "primary/model"},
+            ]
+            pr = {"number": 17, "state": "OPEN", "headRefOid": head,
+                  "baseRefName": "main", "reviewDecision": ""}
+            rows = []
+            with mock.patch.object(dispatch.lifecycle, "read_events", return_value=events), \
+                    mock.patch.object(dispatch, "gh_json", return_value=pr), \
+                    mock.patch.object(dispatch, "run",
+                                      return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                    mock.patch.object(dispatch, "record",
+                                      side_effect=lambda event, **data: rows.append(
+                                          {"event": event, **data})):
+                self.assertTrue(dispatch.approve_pr(7, head))
+            decision = next(row for row in rows if row["event"] == "decision")
+            expected = (
+                "gate and primary review (primary/model) approved this exact head "
+                "(second review not required at Medium risk)"
+            )
+            self.assertEqual(decision["rationale"], expected)
+            self.assertEqual(next(option["reason"] for option in decision["options"]
+                                  if option["option"] == "APPROVE"), expected)
+            self.assertNotIn("independent", decision["rationale"])
+
     def test_approve_pr_rationale_names_exact_head_reviews(self) -> None:
         from unittest import mock
 
