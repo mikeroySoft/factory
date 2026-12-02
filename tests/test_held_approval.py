@@ -47,6 +47,9 @@ class HeldApprovalTest(unittest.TestCase):
         })
 
     def view(self, args: list[str]) -> dict:
+        if args[:2] == ["issue", "view"]:
+            self.assertEqual(args, ["issue", "view", "7", "--repo", "acme/widgets", "--json", "labels"])
+            return {"labels": []}
         self.assertEqual(args[:2], ["pr", "view"])
         self.pr["labels"] = [{"name": label} for label in sorted(self.labels)]
         return {key: self.pr[key] for key in args[args.index("--json") + 1].split(",")}

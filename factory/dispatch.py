@@ -5119,10 +5119,10 @@ def merge_pass_locked(dry_run: bool) -> None:
                     "eval_required", mode="eligibility", pr=pr_num, head=head, command=command,
                 )
                 continue
-            evidence_failure = _head_evidence_failure(
-                events, n, head, changed_paths=changed_paths, held=_approval_held(n, fresh),
-            )
-            approved = evidence_failure is None and any(
+            held = _approval_held(n, fresh)
+            approved = _head_evidence_matches(
+                events, n, head, changed_paths=changed_paths, held=held,
+            ) and any(
                 e.get("event") == "approved"
                 and e.get("ticket") == n
                 and e.get("pr") == pr_num
@@ -5132,6 +5132,9 @@ def merge_pass_locked(dry_run: bool) -> None:
                 for e in events
             )
             if not approved:
+                evidence_failure = _head_evidence_failure(
+                    events, n, head, changed_paths=changed_paths, held=held,
+                )
                 record_merge_decision(
                     n, pr_num, "remove stale factory-approved label",
                     f"approval refused for head {head}: {evidence_failure or 'SHA-bound approval missing'}",
@@ -5208,11 +5211,14 @@ def merge_pass_locked(dry_run: bool) -> None:
                 log(f"PR #{pr_num}: head, label, or human review changed before merge; not merging")
                 continue
             # Re-read both premises and holds immediately before the head-pinned merge.
-            evidence_failure = _head_evidence_failure(
-                lifecycle.read_events(EVENTS), n, head, changed_paths=changed_paths,
-                held=_approval_held(n, final),
-            )
-            if evidence_failure:
+            events = lifecycle.read_events(EVENTS)
+            held = _approval_held(n, final)
+            if not _head_evidence_matches(
+                events, n, head, changed_paths=changed_paths, held=held,
+            ):
+                evidence_failure = _head_evidence_failure(
+                    events, n, head, changed_paths=changed_paths, held=held,
+                )
                 record_merge_decision(
                     n, pr_num, "remove stale factory-approved label",
                     f"approval refused for head {head}: {evidence_failure}",
