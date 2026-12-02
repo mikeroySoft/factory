@@ -179,6 +179,15 @@ class DeadClaimExecutionTest(TestCase):
     def test_missing_execution_evidence_blocks_release(self):
         self.assert_release_blocked()
 
+    def test_rotated_legacy_owner_cannot_borrow_later_scope_evidence(self):
+        owner = self.execution(bind=False)
+        self.module.EVENTS.unlink()
+        self.module.record("claimed", ticket=7, execution_id=owner.execution_id)
+        # The old reviewer's lifecycle rows rotated away; its ownership did not.
+        self.memory.procs[424243] = test_darwin_observer.ident(424243, start=20)
+        self.execution(bind=False).emit("exit")
+        self.assert_release_blocked()
+
 
 class NativeDeadClaimExecutionTest(TestCase):
     """Use real process identities and context scanning, never a live ticket."""
