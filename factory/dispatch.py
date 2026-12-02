@@ -4924,12 +4924,16 @@ def _merge_front(dry_run: bool, report: dict) -> None:
     events = lifecycle.read_events(EVENTS)
     waiting = {}
     continuations: set[int] = set()
+    refreshed_heads: dict[int, str] = {}
     refreshed_prs = set()
     for event in events:
         if event.get("event") == "refresh-start":
             waiting[event["ticket"]] = event["pr"]
             refreshed_prs.add(event["pr"])
             continuations.discard(event["ticket"])
+            refreshed_heads.pop(event["ticket"], None)
+        elif event.get("event") == "refreshed" and waiting.get(event.get("ticket")) == event.get("pr"):
+            refreshed_heads[event["ticket"]] = event["head"]
         elif event.get("event") in {
             "conflict-requeue", "gate-requeue", "risk-requeue",
             "review-rework", "mutation-proof-wait",
@@ -4967,6 +4971,20 @@ def _merge_front(dry_run: bool, report: dict) -> None:
                 ) as execution:
                     execution.outcome, execution.reason = "not_eligible", "initiative"
             continue
+        if waiting.get(n) == pr["number"]:
+            if n in continuations and not issue_is_open(n):
+                log(f"PR #{pr['number']}: refresh worker ticket #{n} is closed; yielding the front")
+                continue
+            if (
+                refreshed_heads.get(n) == pr.get("headRefOid")
+                and (
+                    any(label["name"] == "factory-held" for label in pr["labels"])
+                    or cfg.manager and cfg.manager_review == "all"
+                    and not manager_approval(events, n, pr["headRefOid"])
+                )
+                and _head_evidence_matches(events, n, pr["headRefOid"])
+            ):
+                continuations.add(n)
         candidates.append((pr["number"], n, pr.get("headRefOid")))
     candidates.sort()
     front_selected = False
@@ -4991,8 +5009,8 @@ def _merge_front(dry_run: bool, report: dict) -> None:
             report["front_pr"] = pr_num
             report["deferred_prs"] = [number for number, _, _ in candidates[index + 1:]]
             if waiting.get(n) == pr_num:
-                # The merge lock excludes a live landing refresh. Only a durable
-                # worker continuation can still produce a verdict for this admission.
+                # The merge lock excludes a live landing refresh. A worker or a
+                # completed exact-head review awaiting approval can still continue.
                 if n not in continuations:
                     log(f"PR #{pr_num}: interrupted refresh without a worker continuation")
                     if not dry_run:

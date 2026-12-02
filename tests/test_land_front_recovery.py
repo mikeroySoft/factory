@@ -306,6 +306,51 @@ class TestLandFrontRecovery(unittest.TestCase):
         self.assertNotEqual(front.head(2), front.original[2])
         front.assert_untouched(3)
 
+    def test_manager_policy_does_not_hide_interruption_before_gate(self):
+        dispatch.cfg.manager = ["manager"]
+        dispatch.cfg.manager_review = "all"
+        self.assert_orphan_recovery("gate")
+
+    def test_manager_policy_does_not_hide_interruption_before_review(self):
+        front = self.front
+        dispatch.cfg.manager = ["manager"]
+        dispatch.cfg.manager_review = "all"
+        front.reviewer.side_effect = RuntimeError("interrupted review")
+        with self.assertRaisesRegex(RuntimeError, "interrupted review"):
+            front.land()
+        front.reviewer.side_effect = front.review
+
+        front.land()
+        self.assertEqual(len(self.escalations(1, "dispatcher_error")), 1)
+        self.assertEqual([row["pr"] for row in front.rows("refresh-start")], [101])
+        self.assertEqual(front.closed, set())
+        self.assertTrue((dispatch.FACTORY / "wt-1").is_dir())
+        front.assert_untouched(2, 3)
+
+    def test_hold_does_not_hide_interruption_before_gate(self):
+        self.front.labels[1].add("factory-held")
+        self.assert_orphan_recovery("gate")
+
+    def test_manager_wait_does_not_accept_an_unreviewed_replacement_head(self):
+        front = self.front
+        dispatch.cfg.manager = ["manager"]
+        dispatch.cfg.manager_review = "all"
+        front.land()
+        test_land_front.git(front.origin, "checkout", "-q", "agent/1")
+        (front.origin / "feature-1.txt").write_text("unreviewed replacement\n")
+        test_land_front.git(front.origin, "add", ".")
+        test_land_front.git(front.origin, "commit", "-qm", "unreviewed replacement")
+        test_land_front.git(front.origin, "checkout", "-q", "main")
+
+        front.land()
+        self.assertEqual(len(self.escalations(1, "dispatcher_error")), 1)
+        self.assertEqual([row["pr"] for row in front.rows("refresh-start")], [101])
+        self.assertNotIn(config.LABEL_APPROVED, front.labels[1])
+        self.assertEqual(front.closed, set())
+        front.gate.assert_called_once()
+        front.reviewer.assert_called_once()
+        front.assert_untouched(2, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -149,6 +149,7 @@ class CandidateAdmissionTest(unittest.TestCase):
                 mock.patch.object(dispatch, "gh_json", return_value=listing),
                 mock.patch.object(dispatch, "pr_checks") as checks,
                 mock.patch.object(dispatch, "initiative_kind", return_value=None),
+                mock.patch.object(dispatch, "issue_is_open", return_value=True),
                 mock.patch("factory.learn.promote_pass"),
             ):
                 dispatch._merge_front(False, report)
