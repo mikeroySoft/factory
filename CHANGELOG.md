@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Land re-reads an uncomputed GitHub merge policy once when exact-head required CI is green. Resolved policy proceeds to merge or refresh; persistent unknown policy records a reasoned skip and leaves the slot for the next candidate. Real policy vetoes and changed heads remain ineligible (#1033).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926).
