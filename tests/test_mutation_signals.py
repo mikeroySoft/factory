@@ -5,7 +5,7 @@ import sys
 from unittest import mock
 
 from scripts import mutation
-from tests.test_mutation_proof import RunnerHarness, SPEC, TestOutcome, outcome
+from tests.test_mutation_proof import SPEC, RunnerHarness, TestOutcome, outcome
 
 
 class SignalProofTest(RunnerHarness):
@@ -13,6 +13,7 @@ class SignalProofTest(RunnerHarness):
         import io
         import os
         import subprocess
+
         from tests.test_mutation_proof import fake_runner
 
         command = shlex.join([sys.executable, "-c", source])
@@ -41,10 +42,10 @@ class SignalProofTest(RunnerHarness):
         os.environ[mutation.PROOF_BASE_ENV] = self.base
         with mock.patch.object(mutation, "load_equivalents", return_value=registry), \
                 mock.patch.object(mutation, "stale_equivalents", side_effect=stale), \
-                fake_runner(None), contextlib.redirect_stdout(io.StringIO()):
-            with mock.patch("cosmic_ray.mutating.run_tests", cosmic_tests, create=True), \
-                    mock.patch("cosmic_ray.mutating.mutate_and_test", side_effect=execute):
-                code = mutation.main(["--blocking"])
+                fake_runner(None), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch("cosmic_ray.mutating.run_tests", cosmic_tests, create=True), \
+                mock.patch("cosmic_ray.mutating.mutate_and_test", side_effect=execute):
+            code = mutation.main(["--blocking"])
         return code, disproven
 
     def test_sigkill_is_error_and_gate_fails(self):
