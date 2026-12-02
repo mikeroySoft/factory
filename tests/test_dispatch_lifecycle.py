@@ -1977,12 +1977,33 @@ class GateDeadlineLifecycleTest(unittest.TestCase):
         self.merge_accepted()
 
     def test_expired_review_cannot_use_stale_unfinished_handoff(self):
-        events = self.dispatch_overrun(expire_during="review", committed=False, stale=True, worker_exit=1)
+        from unittest import mock
+
+        from factory import dispatch
+
+        real_worker = dispatch.run_worker
+
+        def worker(*args, **kwargs):
+            result = real_worker(*args, **kwargs)
+            # Exhaust the worker's minute, not the review's separate clock.
+            clock = dispatch.time.monotonic.side_effect
+            dispatch.time.monotonic.side_effect = lambda: clock() + 60
+            return result
+
+        with mock.patch.object(dispatch, "run_worker", side_effect=worker):
+            events = self.dispatch_overrun(
+                expire_during="review", committed=False, stale=True, worker_exit=1,
+            )
         attempt = next(row for row in events if row.get("event") == "attempt")
         self.assertEqual(attempt["gate"], "PASS")
         self.assertFalse(attempt["finished"])
         self.assertFalse(any(row.get("event") == "review-rework" for row in events))
         self.assertTrue(any(row.get("event") == "escalate" and row["code"] == "budget" for row in events))
+        self.assertEqual(attempt["worker_seconds"], 60)
+        self.assertEqual(
+            sum(row["factory_check_seconds"] for row in events if row.get("event") == "factory-check"),
+            120,
+        )
 
 
 class WorkerCompletionBoundaryLifecycleTest(unittest.TestCase):

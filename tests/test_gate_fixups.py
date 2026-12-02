@@ -262,16 +262,42 @@ class GateFixupsTest(unittest.TestCase):
         return repair["head"]
 
     def test_pr_repaired_finished_worker_defers_actionable_rework_after_deadline(self):
-        head = self.pr_repair_after_deadline(finished=True)
+        from contextlib import chdir
+
+        real_worker = dispatch.run_worker
+
+        def worker(*args, **kwargs):
+            result = real_worker(*args, **kwargs)
+            # Completion spends the worker budget; review remains Factory time.
+            clock = dispatch.time.monotonic.side_effect
+            dispatch.time.monotonic.side_effect = lambda: clock() + 60
+            return result
+
+        with chdir(self.f.repo), mock.patch.object(dispatch, "run_worker", side_effect=worker):
+            head = self.pr_repair_after_deadline(finished=True)
         self.assertEqual(self.events("escalate"), [])
         [rework] = self.events("review-rework")
         self.assertEqual((rework["head"], rework["deferred"], rework["round"]), (head, True, 1))
         self.assertIn("First review requires revision.", rework["findings"])
+        self.assertEqual(self.events("attempt")[0]["worker_seconds"], 60)
 
     def test_pr_repair_does_not_mark_unfinished_worker_finished(self):
-        self.pr_repair_after_deadline(finished=False)
+        from contextlib import chdir
+
+        real_worker = dispatch.run_worker
+
+        def worker(*args, **kwargs):
+            result = real_worker(*args, **kwargs)
+            # A mechanical repair cannot finish a worker that spent its budget.
+            clock = dispatch.time.monotonic.side_effect
+            dispatch.time.monotonic.side_effect = lambda: clock() + 60
+            return result
+
+        with chdir(self.f.repo), mock.patch.object(dispatch, "run_worker", side_effect=worker):
+            self.pr_repair_after_deadline(finished=False)
         self.assertEqual(self.events("review-rework"), [])
         self.assertEqual([row["code"] for row in self.events("escalate")], ["budget"])
+        self.assertEqual(self.events("attempt")[0]["worker_seconds"], 60)
 
 
 
