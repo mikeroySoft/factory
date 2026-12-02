@@ -2546,13 +2546,7 @@ def escalate(
         **evidence,
     )
     _ESCALATED.add(n)
-    claims = host_claims(n) if cfg.host_name else []
-    elected = elected_host_claim(claims)
-    unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
     body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
-    if elected:
-        first, _, rest = body.partition("\n")
-        body = f"{first}\nFactory requeue: nonce={elected['nonce']}\n{rest}"
     if log_path:
         body += f"\n\nWorker logs: `{log_path}`"
     handoff = wt / ".factory" / f"handoff-{n}.md"
@@ -2562,8 +2556,42 @@ def escalate(
         gate = wt / ".factory" / f"gate-report-{n}{suffix}.md"
         if cfg.fixups and gate.exists() and "\n## Mechanical fixups" in (text := gate.read_text()):
             body += "\n\n" + text[text.index("## Mechanical fixups"):][-2000:]
-    posted = run(["gh", "issue", "comment", str(n), "--repo", REPO, "--body", body], check=False)
-    comment_receipt(n, "escalation", posted.stdout if posted.returncode == 0 else "", round=round_number)
+    pending = FACTORY / "pending-escalations" / f"{n}.json"
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    local = _HOST_CLAIMS.get(n)
+    payload = {"ticket": n, "body": body, "round": round_number,
+               "nonce": local.comment["nonce"] if local else None}
+    temporary = pending.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload))
+    temporary.replace(pending)
+    _publish_escalation(pending, payload)
+
+
+def _publish_escalation(pending: Path, payload: dict) -> None:
+    """Keep failed GitHub transitions durable, including tickets absent from the frontier."""
+    n = payload["ticket"]
+    try:
+        claims = host_claims(n) if cfg.host_name else []
+        elected = elected_host_claim(claims)
+        if elected and payload["nonce"] and elected["nonce"] != payload["nonce"]:
+            # A later election owns this ticket; never release its resources.
+            pending.unlink()
+            return
+        body = payload["body"]
+        if elected and "Factory requeue: nonce=" not in body:
+            first, _, rest = body.partition("\n")
+            body = f"{first}\nFactory requeue: nonce={elected['nonce']}\n{rest}"
+            payload.update(body=body, nonce=elected["nonce"])
+            temporary = pending.with_suffix(".tmp")
+            temporary.write_text(json.dumps(payload))
+            temporary.replace(pending)
+        unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN, check=True)
+        posted = run(["gh", "issue", "comment", str(n), "--repo", REPO, "--body", body])
+        comment_receipt(n, "escalation", posted.stdout, round=payload["round"])
+    except (OSError, subprocess.CalledProcessError) as exc:
+        log(f"#{n}: escalation pending ({exc}); retry next pass")
+        return
+    pending.unlink()
 
 
 def _review_plan(n: int) -> str:
@@ -5964,6 +5992,9 @@ def process_ticket(
             # still surface the crash.
             if claimed:
                 escalate(n, f"dispatcher error: {exc!r}; worktree kept at {wt}", None, code="dispatcher_error")
+                if isinstance(exc, subprocess.CalledProcessError) and exc.cmd[0] == "gh":
+                    execution.outcome, execution.reason = "mechanism_failure", "github_command_failed"
+                    return False
                 execution.outcome, execution.reason = "unknown", f"{type(exc).__name__}: {exc}"
             raise
         finally:
@@ -6007,6 +6038,16 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     """
     from factory import schedule
 
+    if not dry_run:
+        for pending in sorted((FACTORY / "pending-escalations").glob("*.json")):
+            with ticket_lock(int(pending.stem)).open("w") as lock_fd:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                if pending.exists():
+                    _publish_escalation(pending, json.loads(pending.read_text()))
+
     with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True) as execution:
         active = active_tickets()
         capacity = MAX_ACTIVE - len(active)
@@ -6032,6 +6073,11 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     def work(issue: dict) -> bool | None:
         try:
             return process_ticket(issue, budget_min, dry_run)
+        except subprocess.CalledProcessError as exc:
+            if not exc.cmd or exc.cmd[0] != "gh":
+                raise
+            escalate(issue["number"], f"GitHub transition failed: {exc!r}", None, code="gh_failed")
+            return False
         finally:
             issue["_factory_admitted"].set()  # a skipped, refused or crashed pick releases the next one too
 

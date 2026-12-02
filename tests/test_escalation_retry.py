@@ -69,3 +69,78 @@ class EscalationRetryTest(unittest.TestCase):
         self.assertEqual(self.github.issue["assignees"], [])
         self.assertEqual(self.github.issue["labels"], [{"name": "ready-for-human"}])
         self.assertEqual(self.github.comments, [])
+
+    def test_dispatch_main_finishes_landing_and_other_ticket_after_outage(self):
+        module = self.dispatcher("tank")
+        issue = copy.deepcopy(self.github.issue)
+        original_json = module.gh_json
+        calls = []
+
+        def github(args):
+            if args[:2] == ["issue", "view"] and args[-1] in (
+                "title,body,comments", "labels,assignees",
+            ):
+                raise subprocess.CalledProcessError(1, ["gh", *args])
+            return original_json(args)
+
+        def worker(*args, **kwargs):
+            module.gh_json(["issue", "view", "7", "--json", "title,body,comments"])
+
+        with mock.patch.object(module, "pin_root", return_value=[]), \
+                mock.patch.object(module, "configure"), \
+                mock.patch("factory.config.load", return_value=module.cfg), \
+                mock.patch("factory.config.engine_commit", return_value=None), \
+                mock.patch("factory.config.engine_target", return_value=None), \
+                mock.patch.object(module, "github_preflight", return_value=None), \
+                mock.patch.object(module, "_sweep_stale_factory_tempdirs"), \
+                mock.patch.object(module, "worker_health_pass"), \
+                mock.patch("factory.results.prune", return_value={"status": "complete"}), \
+                mock.patch.object(module, "sync_pass", side_effect=lambda _: calls.append("sync")), \
+                mock.patch.object(module, "merge_pass_locked", side_effect=lambda _: calls.append("land")), \
+                mock.patch.object(module, "review_intake_pass"), \
+                mock.patch("factory.manage.manage_pass"), \
+                mock.patch("factory.learn.learn_pass", side_effect=lambda _: calls.append("learn")), \
+                mock.patch.object(module, "frontier", return_value=[issue]), \
+                mock.patch.object(module, "fairness_session", return_value={}), \
+                mock.patch.object(module, "gh_json", side_effect=github), \
+                mock.patch.object(module, "worker_round", side_effect=worker):
+            self.assertEqual(module.main([]), 0)
+        self.assertEqual(calls, ["sync", "land", "learn"])
+
+    def test_pending_retry_never_releases_a_replacement_owner(self):
+        module = self.dispatcher("tank")
+        pending = module.FACTORY / "pending-escalations" / "7.json"
+        pending.parent.mkdir(parents=True)
+        payload = {"ticket": 7, "body": "Old escalation", "round": 1, "nonce": "old"}
+        pending.write_text("{}")
+        self.github.add_claim("ultron", module.datetime.now(module.UTC))
+        before = copy.deepcopy(self.github.issue)
+        module._publish_escalation(pending, payload)
+        self.assertEqual(self.github.issue, before)
+        self.assertFalse(pending.exists())
+
+    def test_comment_failure_retains_nonce_until_retry_succeeds(self):
+        module = self.dispatcher("tank")
+        self.github.add_claim("tank", module.datetime.now(module.UTC))
+        pending = module.FACTORY / "pending-escalations" / "7.json"
+        pending.parent.mkdir(parents=True)
+        payload = {"ticket": 7, "body": "Escalation\nEvidence", "round": 1, "nonce": None}
+        pending.write_text("{}")
+        original_run = module.run
+        comments = []
+
+        def run(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "issue", "comment"]:
+                comments.append(cmd[-1])
+                if len(comments) == 1:
+                    raise subprocess.CalledProcessError(1, cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return original_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(module, "run", side_effect=run):
+            module._publish_escalation(pending, payload)
+            self.assertTrue(pending.exists())
+            module._publish_escalation(pending, module.json.loads(pending.read_text()))
+        self.assertFalse(pending.exists())
+        self.assertEqual(comments[0], comments[1])
+        self.assertIn("Factory requeue: nonce=", comments[1])
