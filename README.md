@@ -85,6 +85,12 @@ never opens a new release PR. It does not run ticket admission, worker probes,
 review intake, manager or learning, and cannot be combined with `--ticket`.
 No landing approval, exact-head CI, freshness or host ownership requirement changes.
 
+Landing and automatic merges refuse draft PRs and PRs carrying `factory-held`,
+including ticket, lessons/CURATE, and release PRs. Labels and draft state are
+re-read before merging; lessons PRs are checked before adding `factory-approved`.
+GitHub has no atomic label-conditioned merge, so a hold applied after the final
+read can still race the merge.
+
 `doctor` checks the configured dashboard bind address and port; `install --dashboard`
 refuses a foreign or unidentified holder before writing units. Each factory needs
 its own `[repo."owner/name".dashboard] port` in the host config. The preflight cannot
