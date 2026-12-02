@@ -62,5 +62,44 @@ class HostLabelSelectionTest(unittest.TestCase):
         tank.process_ticket(ticket, 1, False)
         self.assertEqual(self.launched, ["tank"])
 
+    def test_cleanup_keeps_host_label_for_lower_id_same_host_claim(self):
+        tank = self.dispatcher("tank")
+        self.github.add_claim("tank", datetime.now(UTC))
+        self.github.add_claim("tank", datetime.now(UTC))
+        older, current = tank.host_claims(7)
+        self.assertLess(older["id"], current["id"])
+
+        tank.delete_host_claim(7, current)
+
+        self.assertIn({"name": "host:tank"}, self.github.issue["labels"])
+        self.assertEqual([row["id"] for row in self.github.comments], [older["id"]])
+
+    def test_cleanup_keeps_host_label_for_higher_id_same_host_claim(self):
+        tank = self.dispatcher("tank")
+        self.github.add_claim("tank", datetime.now(UTC))
+        self.github.add_claim("tank", datetime.now(UTC))
+        current, newer = tank.host_claims(7)
+        self.assertGreater(newer["id"], current["id"])
+
+        tank.delete_host_claim(7, current)
+
+        self.assertIn({"name": "host:tank"}, self.github.issue["labels"])
+        self.assertEqual([row["id"] for row in self.github.comments], [newer["id"]])
+
+    def test_cleanup_removes_host_label_for_equal_id_distinct_integers(self):
+        tank = self.dispatcher("tank")
+        self.github.next_id = 100000
+        self.github.add_claim("tank", datetime.now(UTC))
+        [claim] = tank.host_claims(7)
+        claim["id"] = int(str(claim["id"]))
+        [row] = tank.host_claims(7)
+        self.assertEqual(row["id"], claim["id"])
+        self.assertIsNot(row["id"], claim["id"])
+
+        tank.delete_host_claim(7, claim)
+
+        self.assertNotIn({"name": "host:tank"}, self.github.issue["labels"])
+        self.assertEqual(self.github.comments, [])
+
 
 del Harness
