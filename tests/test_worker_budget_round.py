@@ -127,14 +127,14 @@ class WorkerBudgetRoundTest(unittest.TestCase):
     def test_cutoff_journals_elapsed_worker_time_and_never_runs_gate(self) -> None:
         budget_timeout = bytearray(b"budget_min").decode()
         cases = (
-            (1, "idle_timeout", 4, "stuck", "worker stuck"),
+            (1, "idle_timeout", 6, "stuck", "worker stuck"),
             (2, budget_timeout, 6, "budget_exceeded", "budget exceeded before gate"),
         )
         for attempt, fired, elapsed, reason, report in cases:
             with self.subTest(fired=fired):
                 result, row, gate_calls = self.run_round(
                     attempt=attempt,
-                    anchor=5_000,
+                    anchor=5,
                     elapsed=elapsed,
                     deadline=5_010,
                     code=-15,

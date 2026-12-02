@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import unittest
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -126,6 +126,77 @@ class WorkerBudgetMutantsTest(unittest.TestCase):
         self.assertEqual(deadlines, [90, 60])
         escalation, = [row for row in events if row.get("event") == "escalate"]
         self.assertEqual(escalation["code"], "gate_failed")
+
+    def test_review_with_no_worker_budget_never_launches_a_bounce(self):
+        events, deadlines = self.run_timed_ticket((90,), bounce=True)
+
+        self.assertEqual(deadlines, [90])
+        self.assertFalse([row for row in events if row.get("event") == "review-rework"])
+        escalation, = [row for row in events if row.get("event") == "escalate"]
+        self.assertEqual(escalation["code"], "budget")
+
+    def test_review_with_half_second_remaining_still_allows_rework(self):
+        events, deadlines = self.run_timed_ticket((90 - 0.5 / 60, 0), bounce=True)
+
+        self.assertAlmostEqual(deadlines[1] * 60, 0.5)
+        self.assertFalse([row for row in events if row.get("event") == "escalate"])
+        self.assertTrue(any(row.get("event") == "approved" for row in events))
+
+    @contextmanager
+    def completed_workers(self):
+        run_worker = dispatch.run_worker
+
+        def finish(argv, wt, logfile, handoff, deadline, **kwargs):
+            result = run_worker(argv, wt, logfile, handoff, deadline, **kwargs)
+            dispatch.run(["git", "add", "change.txt"], cwd=wt)
+            dispatch.run(["git", "commit", "-qm", "worker complete"], cwd=wt)
+            handoff.parent.mkdir(exist_ok=True)
+            handoff.write_text("## Still unverified\nNone.\n")
+            return result
+
+        with mock.patch.object(dispatch, "run_worker", side_effect=finish):
+            yield
+
+    def test_finished_overrun_defers_actionable_review_without_another_worker(self):
+        with self.completed_workers():
+            events, deadlines = self.run_timed_ticket((91,), bounce=True)
+
+        self.assertEqual(deadlines, [90])
+        self.assertFalse([row for row in events if row.get("event") == "escalate"])
+        rework, = [row for row in events if row.get("event") == "review-rework"]
+        self.assertTrue(rework["deferred"])
+
+    def test_finished_bounce_overrun_and_failed_gate_reports_worker_exhaustion(self):
+        with self.completed_workers():
+            events, deadlines = self.run_with_bounce_gate_failure((30, 61))
+
+        self.assertEqual(deadlines, [90, 60])
+        self.assertEqual([row["gate"] for row in events if row.get("event") == "attempt"],
+                         ["PASS", "FAIL"])
+        escalation, = [row for row in events if row.get("event") == "escalate"]
+        self.assertEqual(escalation["code"], "budget")
+
+    def test_bug_reproduction_policy_survives_review_bounce(self):
+        gh_json = dispatch.gh_json
+
+        def bug_issue(args, **kwargs):
+            result = gh_json(args, **kwargs)
+            if args[:2] == ["issue", "view"]:
+                result = {
+                    **result,
+                    "labels": [*result["labels"], {"name": "bug"}],
+                    "body": "No repro test: fixture checks policy transport, not a product fix",
+                }
+            return result
+
+        with mock.patch.object(dispatch, "gh_json", side_effect=bug_issue):
+            events, deadlines = self.run_timed_ticket((30, 30), bounce=True)
+
+        self.assertEqual(deadlines, [90, 60])
+        self.assertEqual([row["gate"] for row in events if row.get("event") == "attempt"],
+                         ["PASS", "PASS"])
+        self.assertFalse([row for row in events if row.get("event") == "escalate"])
+        self.assertTrue(any(row.get("event") == "approved" for row in events))
 
     def escalation_messages(self, timeout, reason):
         log = Path("worker.log")
