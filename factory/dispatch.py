@@ -757,7 +757,8 @@ def claim_executions_alive(n: int, claim: dict | None) -> bool:
     """Prove current ownership's executions dead, including exited scopes."""
     rows = lifecycle.read_events(FACTORY / "events.jsonl")
     attempts = [row for row in rows if row.get("event") == "claimed" and row.get("ticket") == n
-                and (claim is None or row.get("claim_nonce") == claim["nonce"])]
+                and (claim is None or not row.get("claim_nonce")
+                     or row.get("claim_nonce") == claim["nonce"])]
     selected = {row.get("execution_id") for row in attempts}
     if attempts and (None in selected or "" in selected):
         return True
