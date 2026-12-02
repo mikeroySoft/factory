@@ -112,6 +112,7 @@ class EscalationRetryTest(unittest.TestCase):
         pending = module.FACTORY / "pending-escalations" / "7.json"
         pending.parent.mkdir(parents=True)
         payload = {"ticket": 7, "body": "Old escalation", "round": 1, "nonce": "old"}
+        payload["labels"] = ["--remove-label", "ready-for-agent", "--add-label", "ready-for-human"]
         pending.write_text("{}")
         self.github.add_claim("ultron", module.datetime.now(module.UTC))
         before = copy.deepcopy(self.github.issue)
@@ -125,6 +126,7 @@ class EscalationRetryTest(unittest.TestCase):
         pending = module.FACTORY / "pending-escalations" / "7.json"
         pending.parent.mkdir(parents=True)
         payload = {"ticket": 7, "body": "Escalation\nEvidence", "round": 1, "nonce": None}
+        payload["labels"] = ["--remove-label", "ready-for-agent", "--add-label", "ready-for-human"]
         pending.write_text("{}")
         original_run = module.run
         comments = []

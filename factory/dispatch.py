@@ -2560,7 +2560,8 @@ def escalate(
     pending.parent.mkdir(parents=True, exist_ok=True)
     local = _HOST_CLAIMS.get(n)
     payload = {"ticket": n, "body": body, "round": round_number,
-               "nonce": local.comment["nonce"] if local else None}
+               "nonce": local.comment["nonce"] if local else None,
+               "labels": ["--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN]}
     temporary = pending.with_suffix(".tmp")
     temporary.write_text(json.dumps(payload))
     temporary.replace(pending)
@@ -2585,9 +2586,10 @@ def _publish_escalation(pending: Path, payload: dict) -> None:
             temporary = pending.with_suffix(".tmp")
             temporary.write_text(json.dumps(payload))
             temporary.replace(pending)
-        unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN, check=True)
+        unclaim(n, *payload["labels"], check=True)
         posted = run(["gh", "issue", "comment", str(n), "--repo", REPO, "--body", body])
-        comment_receipt(n, "escalation", posted.stdout, round=payload["round"])
+        comment_receipt(n, "escalation", posted.stdout if posted.returncode == 0 else "",
+                        round=payload["round"])
     except (OSError, subprocess.CalledProcessError) as exc:
         log(f"#{n}: escalation pending ({exc}); retry next pass")
         return
