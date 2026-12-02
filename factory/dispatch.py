@@ -5997,10 +5997,10 @@ def fairness_session() -> dict:
 def ticket_pass(budget_min: int, dry_run: bool) -> None:
     """Claim up to capacity frontier tickets in accepted-priority order and work them concurrently.
 
-    The frontier is re-read and re-ranked before each pick, so a Plan baseline re-bound while
-    an earlier pick was claimed ranks the next one; each admission decision records the
-    baseline it was ranked against. The fairness streak comes from this timer/engine session's
-    journal, the experiment slot from all claims; both advance by this pass's own picks.
+    The frontier is fetched once per pass and re-ranked in memory before each pick;
+    each admission decision records the baseline it was ranked against. The picked
+    issue is still re-read before claiming. The fairness streak comes from this timer/engine
+    session's journal, the experiment slot from all claims; both advance by this pass's own picks.
     Picks are ranked and claimed one at a time, in order; each pipeline runs in its own thread.
     Once all finish, every pipeline exception is logged and the pass raises its own, else the first pick's.
     An interrupt (Ctrl-C) stops every in-flight pipeline first, as it stopped the one before #579.
@@ -6025,6 +6025,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         session = fairness_session()
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
+        frontier_rows = frontier()
     picked = set()  # a skipped or dry-run pick can still be in the frontier
     pipelines = []
 
@@ -6038,7 +6039,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     try:
         for remaining in range(capacity, 0, -1):
             with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
-                rows = [issue for issue in frontier() if issue["number"] not in picked]
+                rows = [issue for issue in frontier_rows if issue["number"] not in picked]
                 if all(issue.get("held") for issue in rows):
                     if not picked:
                         log("frontier empty, nothing to do")
@@ -6142,7 +6143,12 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="AI-factory dispatcher (one pass, stateless)"
     )
-    parser.add_argument("--ticket", type=int, help="process exactly this open issue")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ticket", type=int, help="process exactly this open issue")
+    mode.add_argument(
+        "--land-only", action="store_true",
+        help="run only upstream sync, merge and refresh; do not launch ticket work",
+    )
     parser.add_argument(
         "--budget-min",
         type=int,
@@ -6164,7 +6170,7 @@ def main(argv: list[str]) -> int:
                 execution.emit("result", paths=dirty)
             return 1
     configure(config.load())  # from the tree now pinned at origin/<main>
-    if not args.dry_run:
+    if not args.dry_run and not args.land_only:
         _sweep_stale_factory_tempdirs()
     if args.budget_min is None:
         args.budget_min = cfg.budget_min
@@ -6184,6 +6190,24 @@ def main(argv: list[str]) -> int:
             if not args.dry_run:
                 record("engine-stale", installed_commit=installed, target_commit=target,
                        yield_for_update=cfg.engine_yield_for_update)
+
+        def release_step(open_pr: bool) -> None:
+            if not cfg.release_auto or args.dry_run:
+                return
+            if cfg.host_name is not None and cfg.release_host is not None and cfg.host_name != cfg.release_host:
+                log(f"release: skipped, release host is {cfg.release_host}")
+                return
+            try:
+                from factory import release
+
+                log(f"release: {release.run(cfg, open_pr=open_pr)}")
+            except Exception as exc:  # noqa: BLE001 - release failure never fails the dispatcher pass
+                log(f"release: failed ({type(exc).__name__}: {exc})")
+
+        if args.land_only:
+            release_step(open_pr=False)
+            land_pass(args.dry_run)
+            return 0
         if not args.dry_run:
             from factory import results
 
@@ -6211,19 +6235,6 @@ def main(argv: list[str]) -> int:
             if not args.dry_run and result == 0:
                 lifecycle.record_stage_success(EVENTS, "dispatch")
             return result
-
-        def release_step(open_pr: bool) -> None:
-            if not cfg.release_auto or args.dry_run:
-                return
-            if cfg.host_name is not None and cfg.release_host is not None and cfg.host_name != cfg.release_host:
-                log(f"release: skipped, release host is {cfg.release_host}")
-                return
-            try:
-                from factory import release
-
-                log(f"release: {release.run(cfg, open_pr=open_pr)}")
-            except Exception as exc:  # noqa: BLE001 - release failure never fails the dispatcher pass
-                log(f"release: failed ({type(exc).__name__}: {exc})")
 
         # A release PR merges before this pass lands a ticket (every ticket edits CHANGELOG.md,
         # which GitHub cannot union-merge), and a new one opens only after landing.
