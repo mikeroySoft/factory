@@ -5,6 +5,7 @@ import contextvars
 import json
 import subprocess
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from factory import dispatch
@@ -181,6 +182,55 @@ class GitHubRateLimitDiagnostics(unittest.TestCase):
 
         self.now += 3
         self.assertEqual(context.run(dispatch._budget_time), 103)
+
+
+    def test_absolute_noninterned_gh_command_waits_and_returns_retry_result(self):
+        # CPython 3.12 interns Path components; value equality must not depend on that.
+        class NonInternedPath(type(Path())):
+            @property
+            def name(self):
+                return "".join(super().name)
+
+        command = str(self.root / "bin" / "gh")
+        self.assertIsNot(NonInternedPath(command).name, "gh")
+        args = ["issue", "comment", "7"]
+        for check in (True, False):
+            with self.subTest(check=check):
+                self.events.unlink(missing_ok=True)
+                self.sleeps.clear()
+                self.fail("issue comment", "gh: secondary rate limit", result={"posted": True})
+                with mock.patch.object(dispatch, "Path", NonInternedPath):
+                    result = dispatch.run([command, *args], check=check)
+                assert result.returncode == 0
+                assert json.loads(result.stdout) == {"posted": True}
+                row = self.receipt()
+                assert row["error"] == "gh: secondary rate limit"
+                assert row["resource"] is None
+                assert self.sleeps == [60]
+                assert json.loads(self.state.read_text())["calls"] == [
+                    args, ["api", "rate_limit"], args,
+                ]
+
+    def test_unknown_resource_probe_rejects_negative_missing_and_none_remaining(self):
+        for budget in (
+            {"remaining": -1, "reset": 1300},
+            {"reset": 1300},
+            {"remaining": None, "reset": 1300},
+        ):
+            for exhausted in (False, True):
+                with self.subTest(budget=budget, exhausted=exhausted):
+                    resources = {"graphql": budget}
+                    if exhausted:
+                        resources["core"] = {"remaining": 0, "reset": 1100}
+                    row = self.throttle(
+                        ["gh", "issue", "comment", "7"],
+                        probe=json.dumps({"resources": resources}),
+                    )
+                    assert (row["resource"], row["remaining"], row["reset"]) == (
+                        ("core", 0, 1100) if exhausted else (None, None, None)
+                    )
+                    assert row["retry_after"] is None
+                    assert self.sleeps == [100 if exhausted else 60]
 
 
 if __name__ == "__main__":
