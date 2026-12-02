@@ -269,11 +269,14 @@ def _github_read_command(cmd: list[str]) -> bool:
     fields = [cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg in ("-f", "-F", "--field", "--raw-field")]
     if cmd[2] == "graphql":
         queries = [field[6:] for field in fields if field.startswith("query=")]
-        return (len(queries) == 1 and re.match(r"\s*(?:query\b|\{)", queries[0]) is not None
-                and re.search(r"\bmutation\b", queries[0]) is None)
+        match queries:
+            case [query]:
+                return (re.match(r"\s*(?:query\b|\{)", query) is not None
+                        and re.search(r"\bmutation\b", query) is None)
+        return False
     if method is not None:
         return method.upper() == "GET"
-    return not fields and not any(arg.startswith(("-f", "-F", "--field=", "--raw-field=")) for arg in cmd[2:])
+    return not fields and not any(arg.startswith(("-f", "-F", "--field=", "--raw-field=")) for arg in cmd)
 
 
 
