@@ -5,6 +5,7 @@ only cosmic-ray's database/trial and the baseline child are synthetic boundaries
 """
 from __future__ import annotations
 
+import gzip
 import json
 import subprocess
 import unittest
@@ -27,6 +28,7 @@ from tests.test_mutation_proof import (
     read,
     record,
 )
+from tests import test_mutation_caller_witness as witness
 from tests.test_mutation_scope import commit
 
 
@@ -189,3 +191,55 @@ class HotRecordBoundaryTest(unittest.TestCase):
 
     def test_signalled_producer_cannot_claim_a_successful_skip(self):
         self.assertEqual(read(record(**SKIP, exit=-15), -15, EMPTY), "FAIL")
+
+
+class HotSavedReportTest(witness.MutationCallerWitness):
+    def assert_saved_timeout_evidence(self, total, *, incomplete=False):
+        self.configure()
+        identities = [f"factory/example.py:{i}: core/NumberReplacer" for i in range(1, total + 1)]
+        counts = {"planned": total, "ran": total, "killed": total, "timeouts": total}
+        hot = total
+        if incomplete:
+            hot += 1
+            counts.update(planned=hot, not_started=1)
+        proof = record(hot=hot, timeout_mutants=identities, counts=counts)
+        if total == 2000:
+            self.assertGreater(len(json.dumps(proof).encode()), 64 * 1024)
+        noise = "".join(f"child noise {i}\n" for i in range(200))
+        result = self.invoke([witness.produced(noise, 0,
+            hot=hot, timeout_mutants=identities, **counts,
+            status="incomplete" if incomplete else "complete",
+            reason="deadline" if incomplete else "no-blocking-survivors",
+        )])
+        self.assertEqual(result["report_status"], "FAIL" if incomplete else "PASS")
+        report = self.review_reports[-1]
+        self.assertIn(f"{hot} changed-line mutants", report)
+        for identity in identities:
+            self.assertIn(f"timeout: {identity}", report)
+        self.assertNotIn("child noise 0\n", report)
+        self.assertIn("child noise 199\n", report)
+        if incomplete:
+            self.assertIn("incomplete (deadline)", report)
+            self.assertNotIn("mutation proof: PASS", report)
+        else:
+            self.assertIn(f"complete: ran {total} of {total} mutants", report)
+
+    def test_saved_report_retains_more_than_80_timeout_identities_and_hot_total(self):
+        for incomplete in (False, True):
+            with self.subTest(incomplete=incomplete):
+                self.assert_saved_timeout_evidence(81, incomplete=incomplete)
+
+    def test_saved_report_accepts_timeout_evidence_exceeding_old_record_limit(self):
+        self.assert_saved_timeout_evidence(2000)
+
+
+for _name in dir(witness.MutationCallerWitness):
+    if _name.startswith("test_"):
+        setattr(HotSavedReportTest, _name, None)
+
+
+class CompressedProofBoundaryTest(unittest.TestCase):
+    def test_malformed_and_oversized_expansion_fail_closed(self):
+        for data in (b"\x1f\x8bnot gzip", gzip.compress(b" " * (16 * 1024 * 1024 + 1))):
+            with self.subTest(prefix=data[:10]):
+                self.assertEqual(read(data), "FAIL")
