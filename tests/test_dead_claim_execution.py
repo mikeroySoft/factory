@@ -3,6 +3,8 @@ import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+import signal
+import time
 from unittest import TestCase, mock
 
 from factory import darwin_observer, lifecycle
@@ -124,6 +126,22 @@ class DeadClaimExecutionTest(TestCase):
         self.memory.procs[424244] = child
         self.assert_release_blocked()
 
+    def test_retained_dead_descendant_does_not_prove_no_other_descendants(self):
+        ticket = self.execution()
+        child = test_darwin_observer.ident(424244, start=20)
+        ticket.emit("exit", evidence={"descendants": [child]})
+        self.assert_release_blocked()
+
+    def test_pre_election_legacy_execution_does_not_hold_current_claim(self):
+        old = self.execution(bind=False)
+        terminal = old.emit("exit")
+        self.module.EVENTS.unlink()
+        # Legacy evidence has no claim nonce; the election bounds its relevance.
+        terminal["at"] = (self.claim["created"] - timedelta(days=30)).isoformat()
+        lifecycle.append(self.module.EVENTS, terminal)
+        self.execution(bind=False).emit("exit")
+        self.assertTrue(self.module.release_dead_claim(7, reason="legacy owner exited"))
+
     def test_proven_dead_execution_without_launches_can_be_released(self):
         self.execution().emit("exit")
         self.assertTrue(self.module.release_dead_claim(7, reason="owner exited"))
@@ -158,5 +176,74 @@ class DeadClaimExecutionTest(TestCase):
         lifecycle.append(self.module.EVENTS, terminal)
         self.assert_release_blocked()
 
-    def test_no_execution_history_keeps_legacy_process_probes(self):
-        self.assertTrue(self.module.release_dead_claim(7, reason="legacy owner exited"))
+    def test_missing_execution_evidence_blocks_release(self):
+        self.assert_release_blocked()
+
+
+class NativeDeadClaimExecutionTest(TestCase):
+    """Use real process identities and context scanning, never a live ticket."""
+
+    setUp = test_host_claims.HostClaimRaceTest.setUp
+    dispatcher = test_host_claims.HostClaimRaceTest.dispatcher
+    launch = test_host_claims.HostClaimRaceTest.launch
+
+    def test_native_orphan_reviewer_blocks_release_after_launcher_scope_exits(self):
+        self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
+        module = self.dispatcher("tank")
+        claim = module.host_claims(7)[0]
+        isolated = self.root / "isolated-review"
+        isolated.mkdir()
+        launcher = """
+import subprocess
+import sys
+from pathlib import Path
+from factory import lifecycle
+
+with lifecycle.scope(Path(sys.argv[1]), "review", ticket=7) as execution:
+    lifecycle.append(Path(sys.argv[1]), {
+        "event": "claimed", "ticket": 7, "claim_nonce": sys.argv[2],
+        "execution_id": execution.execution_id, "at": lifecycle._now(),
+    })
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"],
+        cwd=sys.argv[3], env=execution.env(), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    assert child.stdout.readline().strip() == "ready"
+    print(child.pid, flush=True)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", launcher, str(module.EVENTS), claim["nonce"], str(isolated)],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        pid = int(result.stdout.strip())
+        identity = lifecycle._identity(pid)
+        try:
+            rows = lifecycle.read_events(module.EVENTS)
+            entry = next(row for row in rows if row.get("kind") == "enter")
+            self.assertTrue(any(row.get("kind") == "exit" for row in rows))
+            self.assertEqual(lifecycle._process_state(entry["process"]), "dead")
+            descendants = lifecycle._descendants([entry])
+            self.assertIn(pid, [process["pid"]
+                               for process in descendants[entry["execution_id"]]["processes"]])
+            original_run = module.run
+
+            def run(command, *args, **kwargs):
+                if command[0] in {"ps", "lsof"}:
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                return original_run(command, *args, **kwargs)
+
+            with mock.patch.object(module, "run", side_effect=run):
+                self.assertFalse(module.release_dead_claim(7, reason="isolated launcher exited"))
+            self.assertEqual(len(module.host_claims(7)), 1)
+            self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
+        finally:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 2
+            while lifecycle._process_state(identity) == "alive" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertNotEqual(lifecycle._process_state(identity), "alive",
+                                "isolated native reviewer was not cleaned up")

@@ -750,8 +750,92 @@ def release_stale_claims(n: int, issue: dict, claims: list[dict], *, replacement
                     "state,labels,assignees,title,body,comments"])
 
 
-def claim_processes_alive(n: int) -> bool:
-    """Fail closed unless both command lines and working directories are readable."""
+def claim_executions_alive(n: int, claim: dict | None) -> bool:
+    """Prove current ownership's executions dead, including exited scopes."""
+    rows = lifecycle.read_events(FACTORY / "events.jsonl")
+    attempts = [row for row in rows if row.get("event") == "claimed" and row.get("ticket") == n
+                and (claim is None or row.get("claim_nonce") == claim["nonce"])]
+    selected = {row.get("execution_id") for row in attempts}
+    if attempts and (None in selected or "" in selected):
+        return True
+    groups = {}
+    for row in rows:
+        if row.get("event") == "lifecycle":
+            groups.setdefault(row.get("execution_id"), []).append(row)
+    if not attempts:
+        # Legacy journals have no nonce binding. Bound the fallback to this election,
+        # not every historical execution of a ticket whose PID may now be unreadable.
+        for execution_id, events in groups.items():
+            for row in events:
+                if row.get("ticket") != n:
+                    continue
+                try:
+                    at = datetime.fromisoformat(row["at"])
+                    if claim is None or at >= claim["created"]:
+                        selected.add(execution_id)
+                        break
+                except (KeyError, TypeError, ValueError):
+                    return True
+    if claim is not None and not selected:
+        return True
+    children = {}
+    for execution_id, events in groups.items():
+        for row in events:
+            children.setdefault(row.get("parent_execution_id"), set()).add(execution_id)
+    pending = list(selected)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in selected:
+                selected.add(child)
+                pending.append(child)
+    executions = []
+    recorded = {}
+    for execution_id in selected:
+        events = groups.get(execution_id, [])
+        if not events or not all(lifecycle._lifecycle(row) for row in events):
+            return True
+        events.sort(key=lambda row: row["sequence"])
+        entry = next((row for row in events if row["kind"] == "enter"), None)
+        if entry is None or any(row["sequence"] != index
+                                for index, row in enumerate(events, 1)):
+            return True
+        executions.append(entry)
+        recorded[execution_id] = lifecycle._open_children(events)
+        # Recheck retained identities, not the terminal outcome or old state strings.
+        # A scope's exit does not reap grandchildren or an isolated reviewer.
+        for row in events:
+            if (row.get("process") != entry.get("process")
+                    and lifecycle._process_state(row.get("process")) != "dead"):
+                return True
+            evidence = row.get("evidence") or {}
+            for child in evidence.get("children", []):
+                if lifecycle._process_state(child.get("process")) != "dead":
+                    return True
+            for process in evidence.get("descendants", []):
+                if lifecycle._process_state(process) != "dead":
+                    return True
+    descendants = lifecycle._descendants(executions, recorded)
+    for entry in executions:
+        execution_id = entry["execution_id"]
+        events = groups[execution_id]
+        evidence = descendants[execution_id]
+        # Even a reaped direct child may leave scrubbed, reparented descendants.
+        # A complete scan is not proof of their absence on the original boot.
+        evidence["launched"] = any(
+            row["kind"] in {"handoff", "child_start"}
+            or any((row.get("evidence") or {}).get(key)
+                   for key in ("children", "descendants", "pending_handoffs"))
+            or (row.get("evidence") or {}).get("descendant_absence_proven") is False
+            for row in events
+        )
+        state, _ = lifecycle._evidence(events, evidence)
+        if state != "interrupted":
+            return True
+    return False
+
+
+def claim_processes_alive(n: int, *, claim: dict | None = None) -> bool:
+    """Fail closed on worktree probes and current ownership's execution evidence."""
     wt = str((FACTORY / f"wt-{n}").resolve())
     probe = run(["ps", "-ax", "-o", "command="], timeout=10)
     if probe.stderr:
@@ -763,9 +847,11 @@ def claim_processes_alive(n: int) -> bool:
     if probe.stderr:
         raise RuntimeError("process working-directory probe incomplete")
     directories = probe.stdout
-    return any(line.startswith("n") and (
+    if any(line.startswith("n") and (
         line[1:] == wt or line[1:].startswith(wt + "/")
-    ) for line in directories.splitlines())
+    ) for line in directories.splitlines()):
+        return True
+    return claim_executions_alive(n, claim)
 
 
 def release_dead_claim(n: int, *, reason: str) -> bool:
@@ -785,7 +871,7 @@ def release_dead_claim(n: int, *, reason: str) -> bool:
         issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"])
         if any(row["login"].casefold() != host_claim_login() for row in issue["assignees"]):
             return False
-        if claim_processes_alive(n):
+        if claim_processes_alive(n, claim=owner):
             return False
         # A late heartbeat invalidates the proof, even if it is already expired.
         if host_claims(n) != claims:
