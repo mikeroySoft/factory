@@ -5252,19 +5252,6 @@ def _handoff_done(path: Path) -> bool:
 class _WorkerBudget:
     def __init__(self, remaining: float):
         self.remaining = remaining
-        self.factory_seconds = 0.0
-
-    @contextmanager
-    def working(self):
-        """Charge a worker round, less the Factory work it explicitly excludes."""
-        started, excluded = time.monotonic(), self.factory_seconds
-        try:
-            yield
-        finally:
-            self.remaining -= time.monotonic() - started - (self.factory_seconds - excluded)
-
-    def exclude_factory(self, started: float, worker_seconds: float) -> None:
-        self.factory_seconds += time.monotonic() - started - worker_seconds
 
 
 @contextmanager
@@ -5285,7 +5272,7 @@ def worker_round(
     title: str,
     extra: str,
     attempt: int,
-    deadline: float,
+    deadline: float = float("inf"),
     body: str = "",
     selected_worker: str | None = None,
     comments: list[dict] | None = None,
@@ -5293,7 +5280,6 @@ def worker_round(
     budget: _WorkerBudget | None = None,
 ) -> tuple[bool, str, Path, str]:
     """One worker + gate cycle, bound to one immutable head."""
-    round_started = time.monotonic()
     from factory import results
 
     if lifecycle.current() is not None:
@@ -5333,7 +5319,7 @@ def worker_round(
         offset = logfile.stat().st_size if logfile.exists() else 0
         worker_started = time.monotonic()
         if budget is not None:
-            deadline = worker_started + budget.remaining - worker_seconds
+            deadline = worker_started + budget.remaining
         try:
             code, fired = run_worker(argv, wt, logfile, handoff_path, deadline, **run_options)
         except FileNotFoundError as exc:
@@ -5349,6 +5335,8 @@ def worker_round(
             worker_ended = time.monotonic()
             elapsed = worker_ended - worker_started
             worker_seconds += elapsed
+            if budget is not None:
+                budget.remaining -= elapsed
         failure = None if code == 0 or fired else _launch_failure(wt, logfile, offset, launch_head, code)
         if failure is None:
             break
@@ -5413,8 +5401,6 @@ def worker_round(
             worker_seconds=worker_seconds, factory_check_seconds=0.0,
             **identity, **timeout,
         )
-        if budget is not None:
-            budget.exclude_factory(round_started, worker_seconds)
         return False, (
             f"worker stuck: idle_timeout fired ({cfg.idle_timeout:g} min without worker "
             "log output or worktree change); worker killed before the gate"
@@ -5427,8 +5413,6 @@ def worker_round(
             worker_seconds=worker_seconds, factory_check_seconds=0.0,
             **identity, **timeout,
         )
-        if budget is not None:
-            budget.exclude_factory(round_started, worker_seconds)
         return False, "budget exceeded before gate", logfile, head
     flags = gate_flags(
         sync, labels, body, handoff_path.read_text() if handoff_path.exists() else "",
@@ -5465,8 +5449,6 @@ def worker_round(
         finished=finished,
         handoff=handoff, **identity, **timeout,
     )
-    if budget is not None:
-        budget.exclude_factory(round_started, worker_seconds)
     return ok, report, logfile, head
 
 
@@ -5807,13 +5789,12 @@ def process_ticket(
             if staged is not None:
                 report, gate_head = staged
             for attempt in range(1, MAX_ATTEMPTS + 1 if staged is None else 1):
-                with budget.working():
-                    ok, report, logfile, gate_head = worker_round(
-                        n, wt, labels, title, extra, attempt, time.monotonic() + budget.remaining,
-                        body=fresh.get("body") or "", budget=budget,
-                        comments=fresh.get("comments"),
-                        fixups=attempt == MAX_ATTEMPTS,
-                    )
+                ok, report, logfile, gate_head = worker_round(
+                    n, wt, labels, title, extra, attempt,
+                    body=fresh.get("body") or "", budget=budget,
+                    comments=fresh.get("comments"),
+                    fixups=attempt == MAX_ATTEMPTS,
+                )
                 if ok:
                     break
                 if guidance := _protected_gate_guidance(report, labels):
@@ -5939,12 +5920,11 @@ def process_ticket(
                 if retry_decision:
                     record_worker_selection(n, labels, cause=retry_decision, relation="retries")
                     record_claim_decision(n, True, retry_decision, relation="retries")
-                with budget.working():
-                    ok, report, logfile, gate_head = worker_round(
-                        n, wt, labels, title, extra, MAX_ATTEMPTS + bounce,
-                        time.monotonic() + budget.remaining, budget=budget, body=fresh.get("body") or "",
-                        comments=fresh.get("comments"),
-                    )
+                ok, report, logfile, gate_head = worker_round(
+                    n, wt, labels, title, extra, MAX_ATTEMPTS + bounce,
+                    budget=budget, body=fresh.get("body") or "",
+                    comments=fresh.get("comments"),
+                )
                 if guidance := _protected_gate_guidance(report, labels):
                     tests = "- protected-tests: FAIL" in report or "- protected-paths: FAIL (add-only" in report
                     reason = (
