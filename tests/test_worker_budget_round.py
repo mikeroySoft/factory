@@ -86,10 +86,9 @@ class WorkerBudgetRoundTest(unittest.TestCase):
             budget = dispatch._WorkerBudget(30)
             with mock.patch.object(dispatch.time, "monotonic", side_effect=monotonic), \
                     mock.patch.object(dispatch, "run_worker", side_effect=worker), \
-                    mock.patch.object(dispatch, "run_gate", return_value=(True, "gate ok")), \
-                    budget.working():
-                ok, _report, _logfile, _head = dispatch.worker_round(
-                    7, self.repo, {"droid"}, "ticket", "", 1, budget=budget,
+                    mock.patch.object(dispatch, "run_gate", return_value=(True, "gate ok")):
+                ok, _report, _logfile, _head = budget.run_round(
+                    7, self.repo, {"droid"}, "ticket", "", 1,
                 )
 
         self.assertTrue(ok)

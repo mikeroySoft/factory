@@ -5253,11 +5253,10 @@ class _WorkerBudget:
     def __init__(self, remaining: float):
         self.remaining = remaining
 
-    @contextmanager
-    def working(self):
+    def run_round(self, *args, **kwargs):
         started = time.monotonic()
         try:
-            yield
+            return worker_round(*args, budget=self, **kwargs)
         finally:
             self.remaining -= time.monotonic() - started
 
@@ -5805,13 +5804,11 @@ def process_ticket(
             if staged is not None:
                 report, gate_head = staged
             for attempt in range(1, MAX_ATTEMPTS + 1 if staged is None else 1):
-                with budget.working():
-                    ok, report, logfile, gate_head = worker_round(
-                        n, wt, labels, title, extra, attempt,
-                        body=fresh.get("body") or "", budget=budget,
-                        comments=fresh.get("comments"),
-                        fixups=attempt == MAX_ATTEMPTS,
-                    )
+                ok, report, logfile, gate_head = budget.run_round(
+                    n, wt, labels, title, extra, attempt, body=fresh.get("body") or "",
+                    comments=fresh.get("comments"),
+                    fixups=attempt == MAX_ATTEMPTS,
+                )
                 if ok:
                     break
                 if guidance := _protected_gate_guidance(report, labels):
@@ -5937,12 +5934,10 @@ def process_ticket(
                 if retry_decision:
                     record_worker_selection(n, labels, cause=retry_decision, relation="retries")
                     record_claim_decision(n, True, retry_decision, relation="retries")
-                with budget.working():
-                    ok, report, logfile, gate_head = worker_round(
-                        n, wt, labels, title, extra, MAX_ATTEMPTS + bounce,
-                        budget=budget, body=fresh.get("body") or "",
-                        comments=fresh.get("comments"),
-                    )
+                ok, report, logfile, gate_head = budget.run_round(
+                    n, wt, labels, title, extra, MAX_ATTEMPTS + bounce,
+                    body=fresh.get("body") or "", comments=fresh.get("comments"),
+                )
                 if guidance := _protected_gate_guidance(report, labels):
                     tests = "- protected-tests: FAIL" in report or "- protected-paths: FAIL (add-only" in report
                     reason = (
