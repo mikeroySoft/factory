@@ -11,6 +11,8 @@ import ast
 import contextvars
 import fcntl
 import fnmatch
+import gzip
+import io
 import json
 import math
 import os
@@ -38,8 +40,9 @@ CHECK_TIMEOUT = 1200  # seconds; overridable via --check-timeout
 MUTATION_PROOF_ENV = "FACTORY_MUTATION_PROOF"
 MUTATION_PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the caller base, resolved by the gate
 MUTATION_PROOF_MAX_BYTES = 64 * 1024
-# Large timeout lists use gzip inside the same bounded wire record.
-MUTATION_PROOF_JSON_MAX_BYTES = 16 * 1024 * 1024
+# Legacy gzip records retain a bounded expansion; new large proofs stream 64 KiB JSON lines.
+MUTATION_PROOF_JSON_MAX_BYTES = 16777216
+MUTATION_PROOF_STREAM = b"factory-mutation-proof-jsonl-v1\n"
 MUTATION_RESERVE = 60  # scripts/mutation.py's cleanup reserve; an explicit total must exceed it
 MUTATION_PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_survivors",
                          "not_started", "cut_short", "broken")
@@ -163,7 +166,7 @@ def _proof_counts(counts: object) -> dict[str, int] | None:
 
 
 def read_mutation_proof(
-    data: bytes | None, returncode: int, expected: mutation_scope.Scope,
+    data: bytes | dict | None, returncode: int, expected: mutation_scope.Scope,
 ) -> tuple[str, str]:
     """`("PASS" | SKIP_NO_FACTORY_CODE | "FAIL", why)` from a mutation-v1 completion record.
 
@@ -174,22 +177,23 @@ def read_mutation_proof(
     factory.mutation_scope computation for the caller's base."""
     if data is None:
         return "FAIL", "missing completion record"
-    if len(data) > MUTATION_PROOF_MAX_BYTES:
-        return "FAIL", "oversized completion record"
-    if data.startswith(b"\x1f\x8b"):
+    if isinstance(data, dict):  # assembled from individually bounded JSON-lines frames
+        record = data
+    else:
+        if len(data) > MUTATION_PROOF_MAX_BYTES:
+            return "FAIL", "oversized completion record"
+        if data.startswith(b"\x1f\x8b"):
+            try:
+                with gzip.GzipFile(fileobj=io.BytesIO(data)) as source:
+                    data = source.read(MUTATION_PROOF_JSON_MAX_BYTES)
+                    if source.read1():
+                        return "FAIL", "oversized expanded completion record"
+            except (OSError, EOFError, zlib.error):
+                return "FAIL", "malformed compressed completion record"
         try:
-            decoder = zlib.decompressobj(wbits=31)
-            data = decoder.decompress(data, MUTATION_PROOF_JSON_MAX_BYTES + 1)
-        except zlib.error:
-            return "FAIL", "malformed compressed completion record"
-        if len(data) > MUTATION_PROOF_JSON_MAX_BYTES:
-            return "FAIL", "oversized expanded completion record"
-        if not decoder.eof or decoder.unused_data:
-            return "FAIL", "malformed compressed completion record"
-    try:
-        record = json.loads(data)
-    except ValueError:
-        return "FAIL", "malformed completion record"
+            record = json.loads(data)
+        except ValueError:
+            return "FAIL", "malformed completion record"
     if not isinstance(record, dict) or record.keys() != MUTATION_PROOF_KEYS:
         return "FAIL", "malformed completion record"
     counts, files = _proof_counts(record["counts"]), record["files"]
@@ -255,7 +259,7 @@ def read_mutation_proof(
                     f"{counts['survived']} survived{timeout_details}")
 
 
-def _read_proof_file(path: Path) -> bytes | None:
+def _read_proof_file(path: Path) -> bytes | dict | None:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -266,8 +270,24 @@ def _read_proof_file(path: Path) -> bytes | None:
         import stat
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return b"unreadable: completion record is not a regular file"
-        return os.read(fd, MUTATION_PROOF_MAX_BYTES + 1)
-    except OSError as exc:
+        data = os.read(fd, MUTATION_PROOF_MAX_BYTES + 1)
+        if not data.startswith(MUTATION_PROOF_STREAM):
+            return data
+        os.lseek(fd, len(MUTATION_PROOF_STREAM), os.SEEK_SET)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            frames = iter(lambda: stream.readline(MUTATION_PROOF_MAX_BYTES), b"")
+            header = next(frames, b"")
+            if not header.endswith(b"\n"):
+                raise ValueError("unterminated or oversized completion header")
+            record = json.loads(header)
+            if not isinstance(record, dict) or record.get("timeout_mutants") != []:
+                raise ValueError("malformed completion header")
+            for frame in frames:
+                if not frame.endswith(b"\n"):
+                    raise ValueError("unterminated or oversized timeout identity")
+                record["timeout_mutants"].append(json.loads(frame))
+            return record
+    except (OSError, ValueError) as exc:
         return f"unreadable: {exc}".encode()
     finally:
         os.close(fd)

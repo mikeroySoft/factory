@@ -316,6 +316,7 @@ class FramedProofBoundaryTest(unittest.TestCase):
             prefix + header + b"bad json\n",
             valid + identity,
             valid + b"trailing junk",
+            valid[:-1],
             prefix + b" " * 65537 + header + identity,
             prefix + header + b'"' + b"x" * 65536 + b'"\n',
             prefix + json.dumps(record(timeout_mutants=["hidden"],
@@ -333,3 +334,25 @@ class FramedProofBoundaryTest(unittest.TestCase):
         status, why = self.read_file(prefix + header + line)
         self.assertEqual(status, "PASS")
         self.assertIn(f"timeout: {identity}", why)
+
+    def test_exact_header_frame_limit_is_accepted(self):
+        header = json.dumps(record()).encode()
+        header += b" " * (65535 - len(header)) + b"\n"
+        status, _ = self.read_file(b"factory-mutation-proof-jsonl-v1\n" + header)
+        self.assertEqual(status, "PASS")
+
+    def test_total_stream_size_is_not_limited_by_legacy_gzip_expansion(self):
+        total = 260
+        identities = [f"factory/example.py:{i}: " + "x" * 65000 for i in range(total)]
+        proof = record(hot=total, timeout_mutants=identities,
+                       counts={"planned": total, "ran": total, "killed": total, "timeouts": total})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "proof.json"
+            mutation.write_proof(str(path), proof)
+            self.assertGreater(path.stat().st_size, 16777216)
+            decoded = gate._read_proof_file(path)
+            self.assertEqual(decoded["timeout_mutants"], identities)
+            status, why = gate.read_mutation_proof(decoded, 0, SCOPE)
+            self.assertEqual(status, "PASS")
+            for identity in identities:
+                self.assertIn(f"\ntimeout: {identity}", why)

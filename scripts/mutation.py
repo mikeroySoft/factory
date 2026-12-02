@@ -17,8 +17,8 @@ Each worker runs in its own copy of the tree because cosmic-ray mutates files on
 the worktree itself is never touched.
 
 When the gate sets ``FACTORY_MUTATION_PROOF`` (repositories that opted in with
-``proof = "mutation-v1"``), the runner writes one JSON completion record there (gzip
-compressed above 64 KiB) just before exiting: mode, status, reason, counts, the exit code it returns and the scope
+``proof = "mutation-v1"``), the runner writes one JSON completion record there (JSON-lines
+frames above 64 KiB) just before exiting: mode, status, reason, counts, the exit code it returns and the scope
 (resolved base, merge-base, head, fingerprint) of the lines it mutated. The gate also sets
 ``FACTORY_MUTATION_PROOF_BASE`` to its caller's resolved base commit, which then replaces
 ``origin/main``. Both variables are removed from this process's environment first, so
@@ -40,7 +40,6 @@ import argparse
 import ast
 import collections
 import errno
-import gzip
 import json
 import math
 import os
@@ -93,9 +92,15 @@ def write_proof(path: str, record: dict) -> None:
     target = Path(path)
     partial = target.with_name(target.name + ".partial")
     data = json.dumps(record, sort_keys=True).encode()
-    if len(data) > 64 * 1024:
-        data = gzip.compress(data)
-    partial.write_bytes(data)
+    with partial.open("wb") as stream:
+        if len(data) <= 64 * 1024:
+            stream.write(data)
+        else:
+            stream.write(b"factory-mutation-proof-jsonl-v1\n")
+            header = {**record, "timeout_mutants": []}
+            stream.write(json.dumps(header, sort_keys=True).encode() + b"\n")
+            for identity in record["timeout_mutants"]:
+                stream.write(json.dumps(identity).encode() + b"\n")
     os.replace(partial, target)  # never a half-written record at `path`
 
 
