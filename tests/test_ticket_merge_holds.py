@@ -118,3 +118,16 @@ class TicketMergeHoldsTest(unittest.TestCase):
         self.assertEqual([(row["pr"], row["head"]) for row in merged], [(70, HEAD)])
         self.cleanup.assert_called_once_with(7, HEAD)
         self.escalate.assert_not_called()
+
+    def test_unrelated_labels_do_not_block_ready_ticket(self) -> None:
+        for snapshot in self.snapshots:
+            snapshot["labels"] = [
+                *snapshot["labels"], {"name": "bug"}, {"name": "factory-ready"},
+            ]
+        dispatch.merge_pass_locked(False)
+        self.assertIn(
+            ["gh", "pr", "merge", "70", "--repo", "acme/widgets", "--squash",
+             "--match-head-commit", HEAD, "--subject", "feature", "--body", "Closes #7"],
+            [call.args[0] for call in self.command.call_args_list],
+        )
+        self.cleanup.assert_called_once_with(7, HEAD)
