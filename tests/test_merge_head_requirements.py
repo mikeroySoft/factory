@@ -216,6 +216,19 @@ class MergeHeadRequirementsTest(unittest.TestCase):
         self.assertEqual(row["mutation"], "MISSING")
         self.assertFalse(dispatch._head_evidence_matches(lifecycle.read_events(dispatch.EVENTS), 889, HEAD))
 
+    def test_configured_proof_name_allows_only_bound_vacuous_merge(self):
+        self.cfg.checks[1] = config.Check(
+            "proofs/mutation v1.py", ["mutation"], when="pr", proof=config.MUTATION_PROOF,
+        )
+        self.evidence()
+        dispatch.record("risk-check", ticket=889, head=HEAD, mutation="VACUOUS", mutation_n=0,
+                        mutation_proof=config.MUTATION_PROOF, mutation_base="c" * 40,
+                        mutation_scope="d" * 64, pr_gate="PASS",
+                        pr_checks={"test-pr-tier": "PASS", "proofs/mutation v1.py": "SKIP"})
+        self.assertTrue(dispatch.approve_pr(889, HEAD))
+        dispatch.merge_pass_locked(False)
+        self.assertTrue(self.merged())
+
 
 class VacuousProofJournalTest(unittest.TestCase):
     def test_real_zero_line_config_proof_is_distinct_from_not_run(self):
@@ -237,3 +250,55 @@ class VacuousProofJournalTest(unittest.TestCase):
         self.assertEqual(row["mutation_proof"], config.MUTATION_PROOF)
         self.assertEqual(row["pr_checks"], {"mutation": "SKIP"})
         self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
+
+
+class ConfiguredCheckJournalTest(unittest.TestCase):
+    def test_complete_configured_names_reach_approval_without_reading_check_output(self):
+        from tests import test_mutation_caller_witness as witness
+
+        for name in ("integration.py", "integration suite", "suites/api", "check: shard"):
+            with self.subTest(name=name):
+                harness = witness.MutationCallerWitness()
+                try:
+                    harness.setUp()
+                    harness.configure()
+                    harness.cfg.checks.insert(0, config.Check(name, ["integration"], when="pr"))
+                    # A successful child's output cannot overwrite its gate-written summary.
+                    output = f"- {name}: FAIL\n"
+                    result = harness.invoke([(output, 0)], [witness.COMPLETE_PASS])
+                    row = next(
+                        row for row in reversed(lifecycle.read_events(dispatch.EVENTS))
+                        if row.get("event") == "risk-check"
+                    )
+                    self.assertEqual(row["pr_checks"], {name: "PASS", "mutation": "PASS"})
+                    self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
+                finally:
+                    harness.doCleanups()
+
+    def test_configured_proof_names_preserve_pass_and_zero_line_vacuity(self):
+        from tests import test_mutation_caller_witness as witness
+
+        for name in ("mutation-proof", "proofs/mutation v1.py"):
+            for vacuous in (False, True):
+                with self.subTest(name=name, vacuous=vacuous):
+                    harness = witness.MutationCallerWitness()
+                    try:
+                        harness.setUp()
+                        if vacuous:
+                            harness.changed = "M\t.factory.toml\n"
+                        harness.configure()
+                        harness.cfg.checks[0].name = name
+                        result = harness.invoke([
+                            witness.NO_CHANGE_EXIT0 if vacuous else witness.COMPLETE_PASS,
+                        ])
+                        row = next(
+                            row for row in reversed(lifecycle.read_events(dispatch.EVENTS))
+                            if row.get("event") == "risk-check"
+                        )
+                        self.assertEqual(row["pr_checks"], {name: "SKIP" if vacuous else "PASS"})
+                        self.assertEqual(row["mutation"], "VACUOUS" if vacuous else "PASS")
+                        if vacuous:
+                            self.assertEqual(row["mutation_n"], 0)
+                        self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
+                    finally:
+                        harness.doCleanups()
