@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Repositories can set `[gate].mutation_blocking_tier` to `Low`, `Medium`, or `High` to choose the lowest mutation-blocking PR risk tier. The default remains `High`; reviewer selection and mutation-proof opt-in are unchanged (#1058).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926).

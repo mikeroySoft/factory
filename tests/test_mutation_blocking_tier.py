@@ -6,15 +6,21 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, lifecycle
+from scripts import mutation
 from tests import test_mutation_caller_witness as witness
 from tests import test_mutation_proof_caller as proof_caller
-from scripts import mutation
 
 
 def survivor(child):
     if mutation.PROOF_ENV in child.kwargs["env"]:
         return witness.SURVIVOR_EXIT1(child)
     return "1 survived\n", int("--blocking" in child.args)
+
+
+def complete(child):
+    if mutation.PROOF_ENV in child.kwargs["env"]:
+        return witness.COMPLETE_PASS(child)
+    return "0 survived\n", 0
 
 
 class BlockingTierConfig(unittest.TestCase):
@@ -57,8 +63,7 @@ class BlockingTierCaller(proof_caller.ProofCallerCases.__bases__[0]):
             with self.subTest(threshold=threshold):
                 if threshold is not None:
                     self.cfg.mutation_blocking_tier = threshold
-                result = self.invoke([proof_caller.produced(output="1 survived\n", survived=1, killed=2,
-                                                            blocking_survivors=1)])
+                result = self.invoke([survivor])
                 self.assertEqual((result["verdict"], result["head_accepted"], result["gate_exit"]),
                                  ("APPROVE", True, 0))
                 self.assertNotIn("--blocking-mutation", self.gate_cmds[-1])
@@ -78,7 +83,7 @@ class BlockingTierCaller(proof_caller.ProofCallerCases.__bases__[0]):
                         policy = "Medium" if fallback else tier
                         blocking = ("Low", "Medium", "High").index(policy) >= ("Low", "Medium", "High").index(threshold)
                         runs_gate = policy != "Low" or blocking
-                        result = self.invoke(*([[witness.COMPLETE_PASS]] if runs_gate else []))
+                        result = self.invoke(*([[complete]] if runs_gate else []))
                         self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
                         if runs_gate:
                             self.assertEqual("--blocking-mutation" in self.gate_cmds[-1], blocking)
