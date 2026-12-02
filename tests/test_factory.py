@@ -3861,7 +3861,7 @@ class DispatchTest(unittest.TestCase):
                         ), \
                         mock.patch.object(
                             dispatch, "record",
-                            side_effect=lambda event, **data: rows.append({"event": event, **data}),
+                            side_effect=lambda event, rows=rows, **data: rows.append({"event": event, **data}),
                         ):
                     self.assertTrue(dispatch.approve_pr(7, head))
 
