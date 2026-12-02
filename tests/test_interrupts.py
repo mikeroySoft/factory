@@ -139,6 +139,10 @@ def reported_foreign():
 
 
 class InterruptsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.keep_runner_sigint()
+        self.known_sigint()
+
     def keep_runner_sigint(self) -> None:
         # These tests replace the real handler and mask; put both back afterwards.
         handler = signal.getsignal(signal.SIGINT)
