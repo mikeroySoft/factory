@@ -3404,13 +3404,26 @@ def pr_gate_and_review(
         return None, primary_findings, False
     if tier == "Low" and primary != "APPROVE":
         _LOW_FALLBACK.add(n)
+    if blocking:
+        changed = run(
+            ["git", "diff", "--name-status", f"origin/{cfg.main}...{head}"], cwd=wt,
+        ).stdout.strip()
+        changed_factory_code = any(
+            path.startswith("factory/") and path.endswith(".py")
+            for line in changed.splitlines()
+            for path in line.split("\t")[1:]
+        )
+        mutation = proof_status if proof else _mutation_status(pr_report)
+        if not proof and mutation == "MISSING" and not changed_factory_code:
+            mutation = "SKIP"
     if policy_tier != "High":
         if blocking:
-            mutation = proof_status if proof else _mutation_status(pr_report)
             record(
                 "risk-check", ticket=n, head=head, mutation=mutation,
                 pr_gate="PASS" if ok else "FAIL", **proof_fields,
             )
+            if mutation == "MISSING":
+                return None, f"mutation check missing\n\n{pr_report}", False
             if mutation not in {"PASS", "SKIP"}:
                 return "REVISE", pr_report, True
         return primary, primary_findings, False
@@ -3434,20 +3447,6 @@ def pr_gate_and_review(
         return None, second_findings, False
     if len(set(models)) != 3:
         return None, f"{second_findings}\n\nHigh-risk reviewer models were not distinct: {models}.", False
-    changed = run(
-        ["git", "diff", "--name-status", f"origin/{cfg.main}...{head}"], cwd=wt,
-    ).stdout.strip()
-    changed_factory_code = any(
-        path.startswith("factory/") and path.endswith(".py")
-        for line in changed.splitlines()
-        for path in line.split("\t")[1:]
-    )
-    mutation = _mutation_status(pr_report)
-    if proof:
-        # The gate's validated, head- and base-bound verdict; no filename heuristic here.
-        mutation = proof_status
-    elif mutation == "MISSING" and not changed_factory_code:
-        mutation = "SKIP"
     record(
         "risk-check", ticket=n, head=head, mutation=mutation,
         primary=primary, second=second, models=list(models), pr_gate="PASS" if ok else "FAIL",
