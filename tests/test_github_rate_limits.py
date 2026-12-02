@@ -373,14 +373,13 @@ class GitHubRateLimits(unittest.TestCase):
                          (1, 2, "PASS"))
 
     def test_probe_reap_polling_does_not_count_as_a_throttle_wait(self):
-        real_try_wait = subprocess.Popen._try_wait
-        delayed = set()
+        real_wait = subprocess.Popen._wait
 
-        def delay_first_reap(proc, flags):
-            if flags == os.WNOHANG and proc.pid not in delayed:
-                delayed.add(proc.pid)
-                return 0, 0  # Force the timed wait's real polling path, even for an exited child.
-            return real_try_wait(proc, flags)
+        def polling_wait(proc, timeout):
+            if timeout is not None:
+                # Reproduce CPython 3.12 polling even on versions using a pidfd instead.
+                subprocess.time.sleep(0.001)
+            return real_wait(proc, timeout)
 
         for check in (True, False):
             with self.subTest(check=check):
@@ -388,7 +387,7 @@ class GitHubRateLimits(unittest.TestCase):
                 self.sleeps.clear()
                 self.now = 100.0
                 self.fail("issue comment", "gh: secondary rate limit", result={"posted": True})
-                with mock.patch.object(subprocess.Popen, "_try_wait", new=delay_first_reap), \
+                with mock.patch.object(subprocess.Popen, "_wait", new=polling_wait), \
                         mock.patch.object(subprocess.time, "sleep", wraps=subprocess.time.sleep) as polling:
                     result = dispatch.run(["gh", "issue", "comment", "7"], check=check)
                 polling.assert_called()
