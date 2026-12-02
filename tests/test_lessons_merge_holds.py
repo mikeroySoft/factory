@@ -91,6 +91,32 @@ class LessonsMergeHoldsTest(unittest.TestCase):
         self.assertIn(["gh", "pr", "merge", "42", "--repo", self.cfg.repo,
                        "--squash", "--match-head-commit", self.pr["headRefOid"]], commands)
 
+    def test_unrelated_labels_do_not_block_ready_lessons(self) -> None:
+        for entry in ("pass", "direct"):
+            for name in ("bug", "factory-ready"):
+                with self.subTest(entry=entry, label=name):
+                    self.pr["labels"] = [{"name": name}]
+                    self.fresh = {**self.pr, "headRefOid": self.pr["headRefOid"].encode().decode()}
+                    self.assertIsNot(self.fresh["headRefOid"], self.pr["headRefOid"])
+                    self.run.reset_mock()
+                    self.promote(entry)
+                    self.run.assert_any_call([
+                        "gh", "pr", "edit", "42", "--repo", self.cfg.repo,
+                        "--add-label", dispatch.FACTORY_APPROVED,
+                    ])
+                    self.run.assert_any_call([
+                        "gh", "pr", "merge", "42", "--repo", self.cfg.repo,
+                        "--squash", "--match-head-commit", self.pr["headRefOid"],
+                    ])
+
+    def test_fresh_lexically_smaller_head_is_not_approved_or_merged(self) -> None:
+        self.fresh["headRefOid"] = "0" * 40
+        for entry in ("pass", "direct"):
+            with self.subTest(entry=entry):
+                self.run.reset_mock()
+                self.promote(entry)
+                self.assert_vetoed()
+
 
 if __name__ == "__main__":
     unittest.main()

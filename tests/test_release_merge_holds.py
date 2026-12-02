@@ -97,3 +97,19 @@ class ReleaseMergeHoldsTest(unittest.TestCase):
                     self.assertEqual(dispatch.main(argv), 0)
                     self.view.assert_called_with(self.cfg, 7)
                     self.api.assert_not_called()
+
+    def test_unrelated_labels_do_not_block_ready_release(self) -> None:
+        for name in ("bug", "factory-ready"):
+            for entry in ("direct", "run"):
+                with self.subTest(label=name, entry=entry):
+                    self.view.return_value = {**self.pull, "labels": [{"name": name}]}
+                    self.api.reset_mock()
+                    if entry == "direct":
+                        result = release._merge_pull(self.cfg, 7, "Release 0.4.14")
+                        self.assertTrue(result["merged"])
+                    else:
+                        self.assertIn("merged release PR #7", release.run(self.cfg, open_pr=True))
+                    self.api.assert_called_once_with(
+                        self.cfg, "repos/acme/widgets/pulls/7/merge", "-X", "PUT",
+                        "-f", "merge_method=squash", "-f", "commit_title=Release 0.4.14",
+                    )
