@@ -3884,10 +3884,10 @@ class DispatchTest(unittest.TestCase):
                 )
                 self.assertEqual(reason, expected)
                 self.assertNotIn("independent", decision["rationale"])
-                self.assertEqual(rows[-1], {
+                self.assertEqual([row for row in rows if row["event"] == "approved"], [{
                     "event": "approved", "ticket": 7, "pr": 17, "head": head,
                     "gate_head": head, "review_head": head,
-                })
+                }])
 
     def test_approval_rejects_wrong_or_missing_base_before_label_mutation(self) -> None:
         from unittest import mock
