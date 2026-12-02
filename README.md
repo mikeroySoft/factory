@@ -1727,11 +1727,15 @@ Unset `triage_host` keeps triage enabled everywhere. `claim_ttl` defaults to
 To release a dead assigned claim, run on its configured claiming host:
 `factory release-claim --ticket N --reason 'why the owner is dead'`.
 The command requires expired TTL, an exclusive ticket lock, and no worktree
-process in `ps` command lines or `lsof` working directories; unreadable probes
-fail closed. Foreign claims and human assignments are refused. It removes the
-bot assignment and claim, journals the reason without a strike, and leaves a
-shared recovery receipt. The next pass resumes an existing `agent/N` PR through
-refresh, gate and review (merging main), without launching a worker.
+process in `ps` command lines or `lsof` working directories. Recorded execution
+identities and isolated descendants are checked even after the execution exits;
+unknown liveness or unreadable probes fail closed. Foreign claims and human
+assignments are refused. It removes the bot assignment and claim, journals the
+reason without a strike, and leaves a shared recovery receipt. The next pass
+resumes an existing `agent/N` PR through refresh, gate and review (merging main),
+without launching a worker. Recovery admission releases the next scheduling
+slot before gate/review begins. Successful recovery consumes the receipt and
+restores normal assigned/open-PR holds; explicit rework still runs a worker.
 
 `factory doctor` reports the effective host settings.
 

@@ -598,6 +598,9 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
             escalated = first.startswith("Factory dispatcher escalating:")
             if escalated:
                 first = comment["body"].split("\n", 2)[1] if "\n" in comment["body"] else ""
+            if re.fullmatch(r"Factory dead-claim recovered: pr=\d+", first):
+                context = ""
+                continue
             if match := re.fullmatch(r"Factory requeue: nonce=(\S+)", first):
                 context = comment["body"] if escalated else comment["body"].partition("\n")[2]
                 requeues[match[1]] = context
@@ -5777,13 +5780,44 @@ def process_ticket(
                 prs = gh_json(["pr", "list", "--repo", REPO, "--state", "open",
                                "--head", f"agent/{n}", "--json", "number"])
                 if any(row["number"] == int(match[1]) for row in prs):
+                    from factory import binding
+
+                    try:
+                        baseline = admit_plan(n, fresh)
+                    except binding.BindingError as exc:
+                        execution.outcome, execution.reason = "not_admitted", str(exc)
+                        log(f"#{n}: refused ({exc})")
+                        return
+                    if baseline is not None:
+                        record("plan-bound", ticket=n, schema_version=1, baseline=baseline,
+                               issue={key: fresh.get(key) for key in ("title", "body", "comments")})
                     host_claim = acquire_host_claim(n, fresh, host_claims(n), forced=False)
                     if host_claim is None:
                         return
+                    recovered = False
                     try:
-                        return refresh_pr_branch(n, int(match[1]), True)
+                        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-assignee", "@me"])
+                        claimed = True
+                        record_claim_decision(n, True, admission_id)
+                        record(
+                            "claimed", ticket=n, title=title, labels=sorted(labels),
+                            worker=worker_key, recovery_pr=int(match[1]),
+                            generation=generation.current(lifecycle.read_events(EVENTS), n).number,
+                            claim_nonce=host_claim.comment["nonce"],
+                            issue={key: fresh.get(key) for key in ("title", "body", "comments")},
+                        )
+                        if admitted := issue.get("_factory_admitted"):
+                            admitted.set()
+                        recovered = refresh_pr_branch(n, int(match[1]), True)
+                        if recovered:
+                            gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
+                                     "-f", f"body=Factory dead-claim recovered: pr={match[1]}"])
+                        return
                     finally:
-                        host_claim.release()
+                        # Success stays in the normal assigned/open-PR pipeline. Failed
+                        # refreshes retain their retry receipt or explicit rework transition.
+                        if not recovered:
+                            unclaim(n)
             if cfg.host_name and (interrupted := interrupted_host_claim(n, claims)):
                 # Admission reads can race a heartbeat or another host's replacement.
                 current = host_claims(n)

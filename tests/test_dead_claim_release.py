@@ -139,3 +139,25 @@ class DeadClaimReleaseTest(unittest.TestCase):
             self.assertIsNone(module.process_ticket(module.frontier()[0], 1, False))
         self.assertEqual(resume.call_count, 2)
         self.assertEqual(self.launched, [])
+
+    def test_recovery_rework_uses_worker_instead_of_repeating_refresh(self):
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+
+        def rework(*args):
+            module.unclaim(7, "--add-label", module.LABEL_AGENT)
+            return False
+
+        with mock.patch.object(module, "refresh_pr_branch", side_effect=rework) as resume:
+            self.assertIsNone(module.process_ticket(module.frontier()[0], 1, False))
+            self.assertIsNone(module.process_ticket(module.frontier()[0], 1, False))
+        resume.assert_called_once_with(7, 960, True)
+        self.assertEqual(self.launched, ["tank"])
+
+    def test_successful_recovery_consumes_shared_receipt(self):
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        with mock.patch.object(module, "refresh_pr_branch", return_value=True):
+            module.process_ticket(module.frontier()[0], 1, False)
+        module.delete_host_claim(7, module.host_claims(7)[0])
+        self.assertEqual(module.host_claim_state(7), ([], ""))
