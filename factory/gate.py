@@ -466,7 +466,8 @@ def run_mutation_proof(
         execution.reason = "configured_check_failed"
     binding = (f" base={scope.base} head={scope.head} scope={scope.fingerprint}"
                if passed and scope else "")
-    return passed, f"{output}\nmutation proof: {status} ({why})\n", status, binding
+    summary, separator, details = why.partition("\n")
+    return passed, f"{output}\nmutation proof: {status} ({summary}){separator}{details}\n", status, binding
 
 
 
