@@ -432,16 +432,18 @@ class HandoffCli(unittest.TestCase):
         self.assertIn("the escalation packet is missing on the runner", self.requests()[0]["body"])
         self.packet.write_text("# Escalation #7\n")
 
-    def test_unverifiable_team_owner_is_named_without_being_mentioned(self) -> None:
+    def test_unverifiable_team_owner_defers_publication(self) -> None:
         self.reset()
         self.configure(collaboration='[collaboration.reasons]\nci = "@acme/ci"\n')
         self.escalate("PR #9: CI failed (unit)", 1)
-        self.manage(mode="HUMAN", fail_repo=True)  # owner type unreadable: unknown, not authorization
-        body = self.requests()[0]["body"]
-        self.assertIn("&#64;acme/ci: team destinations could not be verified", body)
-        self.assertNotIn("@acme/ci", body)
-        self.assertNotIn("unassigned", body)
-        self.assertEqual(self.events("handoff")[0]["target"], "selected")
+        proc = self.manage(mode="HUMAN", fail_repo=True)
+        self.assertIn("deferred; the ticket could not be read for routing", proc.stdout)
+        self.assertEqual((self.requests(), self.events("handoff")), ([], []))
+        self.assertEqual([e for e in self.events("comment") if e["kind"] == "handoff"], [])
+        failures = [e for e in self.events("lifecycle")
+                    if e.get("kind") == "exit" and e.get("reason") == "github_command_failed"]
+        self.assertEqual([(e["stage"], e["ticket"], e["outcome"], e["error"]) for e in failures],
+                         [("manage", 7, "mechanism_failure", "handoff routing source could not be read")])
 
     def test_each_terminal_manager_path_publishes_once_and_recovery_never_notifies(self) -> None:
         proc = self.manage("--dry-run", mode="HUMAN")
