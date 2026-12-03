@@ -231,6 +231,67 @@ class LandOnlyRefreshTest(unittest.TestCase):
         self.assertTrue(self.github.merged)
         self.assertEqual(self.rows("landing-deferred"), [])
 
+    def upstream_ahead(self):
+        upstream = self.tmp / "upstream"
+        fixtures.git(self.tmp, "clone", "-q", str(self.origin), str(upstream))
+        fixtures.git(upstream, "config", "user.name", "Upstream")
+        fixtures.git(upstream, "config", "user.email", "upstream@example.com")
+        (upstream / "upstream.txt").write_text("new upstream change\n")
+        fixtures.git(upstream, "add", "upstream.txt")
+        fixtures.git(upstream, "commit", "-qm", "upstream change")
+        fixtures.git(self.module.ROOT, "remote", "add", "upstream", str(upstream))
+        self.module.UPSTREAM = "upstream"
+        return fixtures.git(upstream, "rev-parse", "HEAD")
+
+    def test_land_only_defers_upstream_gate_but_lands_ready_pr_and_releases_lock(self):
+        head = self.approve(self.module)
+        tip = self.upstream_ahead()
+        gate, review = self.no_gates()
+        for tick in range(2):
+            with self.subTest(tick=tick):
+                self.assertEqual(self.module.main(["--land-only"]), 0)
+                with (self.module.FACTORY / "locks" / "merge.lock").open("w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+        gate.assert_not_called()
+        review.assert_not_called()
+        self.assertTrue(self.github.merged)
+        self.assertEqual([row["head"] for row in self.rows("merged")], [head])
+        handoffs = self.rows("landing-deferred")
+        self.assertEqual(len(handoffs), 2)
+        for handoff in handoffs:
+            self.assertEqual((handoff["reason"], handoff["upstream"], handoff["resume"]),
+                             ("upstream sync required", tip, "regular dispatch"))
+        self.assertEqual(self.rows("upstream-sync"), [])
+        self.assertFalse((self.module.FACTORY / "wt-upstream").exists())
+        self.assertFalse(any(cmd[:2] in (["git", "worktree"], ["git", "merge"],
+                                        ["git", "rebase"], ["git", "push"])
+                             or cmd[:3] == ["gh", "issue", "create"]
+                             for cmd in self.commands["single"]))
+
+    def test_regular_dispatch_stages_and_gates_upstream_after_land_only_handoff(self):
+        tip = self.upstream_ahead()
+        self.github.merged = True  # No ticket PRs; only upstream work is pending.
+        main = fixtures.git(self.origin, "rev-parse", "main")
+        with mock.patch.object(self.module, "run_gate", return_value=(True, "gate passed")) as gate, \
+                mock.patch.object(self.module, "pr_gate_and_review") as review, \
+                mock.patch.object(self.module, "sync_issue", return_value=42) as issue:
+            self.assertEqual(self.module.main(["--land-only"]), 0)
+            gate.assert_not_called()
+            review.assert_not_called()
+            issue.assert_not_called()
+            self.assertEqual(self.module.main([]), 0)
+        wt = self.module.FACTORY / "wt-42"
+        gate.assert_called_once_with(self.module.FACTORY / "wt-upstream", "upstream",
+                                     skip="leak-scan", protected_override=True)
+        issue.assert_called_once()
+        self.assertEqual(fixtures.git(wt, "show", "HEAD:upstream.txt"), "new upstream change")
+        self.assertEqual(fixtures.git(wt, "merge-base", tip, "HEAD"), tip)
+        self.assertEqual(fixtures.git(self.origin, "rev-parse", "main"), main)
+        [staged] = self.rows("upstream-sync")
+        self.assertEqual((staged["ticket"], staged["upstream"], staged["result"], staged["gate"]),
+                         (42, tip, "staged", "PASS"))
+
 
 if __name__ == "__main__":
     unittest.main()
