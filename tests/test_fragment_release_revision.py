@@ -145,6 +145,22 @@ class FragmentReleaseRevisionTest(unittest.TestCase):
                 ("## Unreleased\r\n\n## 1.0 — 2026-12-03\n\n" + notes, []),
             )
 
+    def test_new_version_without_rendered_release_is_not_an_idempotent_retry(self) -> None:
+        fixture = self.fixture()
+        (fixture.repo / "factory/__init__.py").write_text('__version__ = "0.0.2"\n')
+        document = fixture.repo / "CHANGELOG.md"
+        document.write_text("# Changelog\n\n## Unreleased\n\n")
+        paths = (
+            fixture.repo / "factory/__init__.py", document,
+            fixture.repo / "README.md", fixture.repo / "docs/index.html",
+        )
+        before = {path: path.read_bytes() for path in paths}
+
+        with self.assertRaisesRegex(ValueError, "does not contain version 0.0.1"):
+            release._update_release_files(fixture.cfg, fixture.repo, "0.0.1", "0.0.2")
+
+        self.assertEqual({path: path.read_bytes() for path in paths}, before)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -157,3 +157,25 @@ class FragmentGateSurvivorTest(unittest.TestCase):
                 gate.check_changelog_fragments("origin/main", root),
                 (False, "do not edit CHANGELOG.md Unreleased lines; add changelog.d/<ticket>.md"),
             )
+
+    def test_unchanged_merged_migration_accepts_new_ticket_in_linked_worktree(self) -> None:
+        from tests.test_changelog_fragments import commit, git
+
+        with tempfile.TemporaryDirectory() as directory:
+            main, linked = Path(directory) / "main", Path(directory) / "linked"
+            main.mkdir()
+            init_repo(main)
+            legacy = b"- Previously migrated entry (#42).\n"
+            (main / "changelog.d/migrated.md").write_bytes(legacy)
+            commit(main, "merged migration")
+            git(main, "update-ref", "refs/remotes/origin/main", "HEAD")
+            git(main, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+            (linked / "changelog.d/43.md").write_text("- Independent ticket (#43).\n")
+            commit(linked, "new ticket after migration")
+
+            self.assertEqual(gate.check_changelog_fragments("origin/main", linked), (True, ""))
+            code, report = run_gate(linked)
+            self.assertEqual(code, 0, report)
+            self.assertIn("- changelog-fragments: PASS", report)
+            self.assertEqual((linked / "changelog.d/migrated.md").read_bytes(), legacy)
+            self.assertFalse((main / "changelog.d/43.md").exists())

@@ -237,6 +237,35 @@ check.assertEqual(exited.exception.code, 0)
                     (root / name).read_text(), f"# {name}\n\n## Feature map\n\n{table}",
                 )
 
+    def test_feature_map_rejects_non_markdown_suffixes_on_both_sides_of_md(self) -> None:
+        for suffix in (".csv", ".txt", ""):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                FeatureRowBoundaryTest().fixture(root, "| Item | entry | tests | gate |\n")
+                name = f"1{suffix}"
+                (root / "feature-map.d/1.md").rename(root / "feature-map.d" / name)
+                originals = {root / document: (root / document).read_bytes()
+                             for document in ("AGENTS.md", "README.md")}
+                with self.assertRaisesRegex(ValueError, "unknown feature-map file:"), \
+                        changelog.assembled_feature_maps(root):
+                    self.fail(f"accepted non-Markdown feature row {name}")
+                self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def test_non_main_module_execution_does_not_parse_arguments_or_write_documents(self) -> None:
+        import runpy
+        from contextlib import chdir
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            originals = FeatureMapConsumersTest().fixture(root)
+            with chdir(root), mock.patch.object(sys, "argv", ["feature-map-preview"]):
+                namespace = runpy.run_module(
+                    "factory.changelog", run_name="__feature_map_preview__",
+                )
+            self.assertIn("feature_documents", namespace)
+            self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
 
 if __name__ == "__main__":
     unittest.main()
