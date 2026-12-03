@@ -135,13 +135,13 @@ class ReviewMergeBaseTest(unittest.TestCase):
                 self.wt, 533, "PASS", self.head, {},
             )
 
-        self.assertEqual(verdict, "APPROVE", findings)
+        self.assertEqual(verdict, "REVISE", findings)
         self.assertFalse(failed)
         self.assertEqual(len(packets), 2)
         self.assertEqual(packets[0]["diff"], packets[1]["diff"])
         self.assertNotIn("factory/manager.py", packets[1]["diff"])
         risk = dispatch._PENDING_RISK[533]
-        self.assertEqual(risk["mutation"], "SKIP")
+        self.assertEqual(risk["mutation"], "MISSING")
         self.assertIn("note.md", risk["packet"])
         self.assertNotIn("factory/manager.py", risk["packet"])
 

@@ -169,7 +169,7 @@ class HighEvidenceTest(unittest.TestCase):
         self.assertFalse(dispatch._head_evidence_matches(high_events(second=False), 7, HEAD))
         self.assertFalse(dispatch._head_evidence_matches(high_events(distinct=False), 7, HEAD))
         self.assertFalse(dispatch._head_evidence_matches(high_events(mutation="FAIL"), 7, HEAD))
-        self.assertTrue(dispatch._head_evidence_matches(high_events(mutation="SKIP"), 7, HEAD))
+        self.assertFalse(dispatch._head_evidence_matches(high_events(mutation="SKIP"), 7, HEAD))
 
     def test_new_head_invalidates_all_high_evidence(self) -> None:
         self.assertFalse(dispatch._head_evidence_matches(high_events(), 7, NEW_HEAD))
@@ -215,6 +215,8 @@ class HighEvidenceTest(unittest.TestCase):
                 return [pr]
             if args[:2] == ["pr", "view"]:
                 return pr
+            if args[:2] == ["issue", "view"]:
+                return {"labels": []}
             if args[0] == "api":
                 return {"behind_by": 0}
             raise AssertionError(args)
@@ -333,8 +335,8 @@ class ReviewPolicyTest(unittest.TestCase):
                 ):
             verdict, _, _ = dispatch.pr_gate_and_review(Path("."), 7, "attempt", HEAD, {})
 
-        self.assertEqual(verdict, "APPROVE")
-        self.assertEqual(dispatch._PENDING_RISK[7]["mutation"], "SKIP")
+        self.assertEqual(verdict, "REVISE")
+        self.assertEqual(dispatch._PENDING_RISK[7]["mutation"], "MISSING")
         assert_journal_isolated(self, journal_root, journal_before)
 
     def test_mutation_blocking_fails_and_lists_changed_line_survivor(self) -> None:
