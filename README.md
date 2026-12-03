@@ -936,8 +936,8 @@ names (letters, digits, spaces and hyphens, starting with a letter) log a warnin
 and route to the required bot `fallback`, even if the name could be a login.
 Use `@login` or `@org/team` for explicit destinations on these hosts. Unknown names
 are recorded in public routing provenance. Empty, multiline or malformed bold
-sections remain invalid. Without host bot settings, inline declarations are ignored
-and existing bold-section explicit-login/team routing is unchanged.
+sections remain invalid. Without host bot settings, unbolded inline declarations
+are ignored; bold-section and bold inline explicit-login/team routing remain available.
 
 Role targets and the fallback accept only the vetted non-human account
 `mikeroysoft-grok`; adding another account requires extending
