@@ -108,3 +108,28 @@ class FragmentGateSurvivorTest(unittest.TestCase):
             self.assertIn("- changelog-fragments: FAIL", report)
             self.assertIn("changelog.d must be a real directory, not a symlink", report)
             self.assertFalse((main / "changelog.d").exists())
+
+    def test_deleting_keep_file_with_valid_fragment_is_rejected(self) -> None:
+        from tests.test_changelog_fragments import commit
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            keep = root / "changelog.d/.gitkeep"
+            (root / "changelog.d/973.md").write_text("- Valid pending note (#973).\n")
+            keep.unlink()
+            commit(root, "delete keep file but retain pending note")
+
+            self.assertEqual(
+                gate.check_changelog_fragments("origin/main", root),
+                (False, "changelog.d must retain its .gitkeep"),
+            )
+            code, report = run_gate(root)
+            self.assertEqual(code, 1, report)
+            self.assertIn("- changelog-fragments: FAIL", report)
+            self.assertIn("changelog.d must retain its .gitkeep", report)
+
+            keep.write_text("")
+            code, report = run_gate(root)
+            self.assertEqual(code, 0, report)
+            self.assertIn("- changelog-fragments: PASS", report)
