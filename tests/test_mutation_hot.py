@@ -163,6 +163,30 @@ class HotProofTest(RunnerHarness):
             for identity in identities:
                 self.assertIn(f"timeout: {identity}", report)
 
+    def test_post_run_changed_paths_are_bounded_before_timeout_details(self):
+        expected = mutation_scope.compute(self.base)
+        identity = "factory/example.py:1: core/NumberReplacer"
+        proof = record(hot=1, timeout_mutants=[identity], scope=expected.receipt(),
+                       counts={"planned": 1, "ran": 1, "killed": 1, "timeouts": 1})
+        changed = [f"factory/input{i:02}.py" for i in range(21)]
+
+        def timed(cmd, proof_path=None, **kwargs):
+            mutation.write_proof(str(proof_path), proof)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(gate, "timed", timed), \
+                mock.patch.object(gate, "_trusted_mutation_command", lambda cmd, *_: cmd), \
+                mock.patch.object(mutation_scope, "tracked_mismatches", side_effect=[[], changed]), \
+                mock.patch.object(gate.lifecycle, "current", return_value=None):
+            passed, report, status, binding = gate.run_mutation_proof(["mutation"], self.base)
+        self.assertEqual((passed, status, binding), (False, "FAIL", ""))
+        self.assertIn(
+            f"mutation proof: FAIL (tracked inputs changed during the run: "
+            f"{', '.join(changed[:20])})\n1 changed-line mutants\ntimeout: {identity}\n",
+            report,
+        )
+        self.assertNotIn(changed[20], report)
+
     def test_reader_requires_hot_total_and_consistent_timeout_identities(self):
         code, _, _ = self.runner(["--blocking"])
         record = self.record()
@@ -365,6 +389,41 @@ class HotSavedReportTest(witness.MutationCallerWitness):
 
     def test_post_run_scope_error_retains_all_timeout_evidence(self):
         self.assert_integrity_failure_retains_timeouts("scope-error")
+
+    def assert_terminated_producer_retains_timeouts(self, *, timed_out):
+        self.configure()
+        total = 81
+        identities = [f"factory/example.py:{i}: core/NumberReplacer" for i in range(total)]
+        noise = "".join(f"noise {i}\n" for i in range(200))
+        produced = witness.produced(
+            noise, 0, hot=total, timeout_mutants=identities,
+            status="complete", reason="no-blocking-survivors",
+            planned=total, ran=total, killed=total, timeouts=total,
+        )
+
+        def step(child):
+            output, _ = produced(child)
+            if timed_out:
+                raise subprocess.TimeoutExpired(child.args, 1)
+            return output, -15
+
+        result = self.invoke([step, (noise, -9)] if timed_out else [step])
+        self.assertEqual(self.summary(result), witness.BLOCKED)
+        report = self.review_reports[-1]
+        reason = "check_timeout" if timed_out else "check_terminated_by_signal"
+        self.assertIn(f"mutation proof: FAIL ({reason} overrides any completion record)\n", report)
+        self.assertIn(f"{total} changed-line mutants", report)
+        for identity in identities:
+            self.assertIn(f"\ntimeout: {identity}\n", report)
+        self.assertNotIn("Mutation proof: mutation PASS", report)
+        self.assertNotIn("noise 0\n", report)
+        self.assertIn("noise 199\n", report)
+
+    def test_saved_report_retains_timeouts_after_producer_timeout_with_complete_record(self):
+        self.assert_terminated_producer_retains_timeouts(timed_out=True)
+
+    def test_saved_report_retains_timeouts_after_producer_signal_with_complete_record(self):
+        self.assert_terminated_producer_retains_timeouts(timed_out=False)
 
 
 for _name in dir(witness.MutationCallerWitness):
