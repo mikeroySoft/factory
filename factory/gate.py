@@ -11,8 +11,6 @@ import ast
 import contextvars
 import fcntl
 import fnmatch
-import gzip
-import io
 import json
 import math
 import os
@@ -23,7 +21,6 @@ import sys
 import tempfile
 import time
 import tomllib
-import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -40,8 +37,6 @@ CHECK_TIMEOUT = 1200  # seconds; overridable via --check-timeout
 MUTATION_PROOF_ENV = "FACTORY_MUTATION_PROOF"
 MUTATION_PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the caller base, resolved by the gate
 MUTATION_PROOF_MAX_BYTES = 64 * 1024
-# Legacy gzip records retain a bounded expansion; new large proofs stream 64 KiB JSON lines.
-MUTATION_PROOF_JSON_MAX_BYTES = 16777216
 MUTATION_PROOF_STREAM = b"factory-mutation-proof-jsonl-v1\n"
 MUTATION_RESERVE = 60  # scripts/mutation.py's cleanup reserve; an explicit total must exceed it
 MUTATION_PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_survivors",
@@ -182,14 +177,6 @@ def read_mutation_proof(
     else:
         if len(data) > MUTATION_PROOF_MAX_BYTES:
             return "FAIL", "oversized completion record"
-        if data.startswith(b"\x1f\x8b"):
-            try:
-                with gzip.GzipFile(fileobj=io.BytesIO(data)) as source:
-                    data = source.read(MUTATION_PROOF_JSON_MAX_BYTES)
-                    if source.read1():
-                        return "FAIL", "oversized expanded completion record"
-            except (OSError, EOFError, zlib.error):
-                return "FAIL", "malformed compressed completion record"
         try:
             record = json.loads(data)
         except ValueError:
@@ -458,15 +445,17 @@ def _proof_run(
         )
         data = _read_proof_file(path)
     status, why = read_mutation_proof(data, proc.returncode, expected)
+    _, separator, details = why.partition("\n")
     try:
         after = mutation_scope.compute(expected.base)
         changed = mutation_scope.tracked_mismatches(expected.head, Path.cwd())
     except mutation_scope.ScopeError as exc:
         after, changed = exc, []
     if status != "FAIL" and after != expected:
-        status, why = "FAIL", "HEAD or the applicable scope changed during the run"
+        status, why = "FAIL", f"HEAD or the applicable scope changed during the run{separator}{details}"
     elif status != "FAIL" and changed:
-        status, why = "FAIL", f"tracked inputs changed during the run: {', '.join(changed[:20])}"
+        status, why = "FAIL", (f"tracked inputs changed during the run: "
+                               f"{', '.join(changed[:20])}{separator}{details}")
     return f"{proc.stdout}{proc.stderr}", status, why, expected
 
 
@@ -478,7 +467,8 @@ def run_mutation_proof(
     output, status, why, scope = _proof_run(cmd, base, duration)
     execution = lifecycle.current()
     if execution and execution.reason in {"check_timeout", "check_terminated_by_signal"}:
-        status, why = "FAIL", f"{execution.reason} overrides any completion record"
+        _, separator, details = why.partition("\n")
+        status, why = "FAIL", f"{execution.reason} overrides any completion record{separator}{details}"
     passed = status != "FAIL"
     if execution and not passed and execution.outcome == "completed":
         execution.outcome = "product_feedback"

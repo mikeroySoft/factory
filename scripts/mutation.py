@@ -722,6 +722,13 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         (mutation, result) for mutation, result in survivors
         if on_changed_line(mutation, lines) and mutation_key(mutation, result) not in accepted
     ]
+    timeout_mutants = sorted(
+        f"{m.module_path}:{m.start_pos[0]}: {m.operator_name}"
+        for m, result in results if result.output == "timeout"
+    )
+    timeouts = len(timeout_mutants)
+    for identity in timeout_mutants:
+        print(f"timeout: {identity}")
     for mutation, result in sorted(survivors, key=lambda mr: (str(mr[0].module_path), mr[0].start_pos)):
         print(f"{mutation.module_path}:{mutation.start_pos[0]}: {mutation.operator_name} "
               f"{describe(result.diff or '')}")
@@ -733,13 +740,6 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         name = (result.test_outcome or result.worker_outcome).value
         counts[name] = counts.get(name, 0) + 1
     summary = ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "none"
-    timeout_mutants = sorted(
-        f"{m.module_path}:{m.start_pos[0]}: {m.operator_name}"
-        for m, result in results if result.output == "timeout"
-    )
-    timeouts = len(timeout_mutants)
-    for identity in timeout_mutants:
-        print(f"timeout: {identity}")
     print(f"ran {len(results)} of {len(mutations)} mutants in {time.monotonic() - started:.0f}s: "
           f"{timeouts} timeouts (included in killed); {summary}; {len(survivors)} survived")
     print(f"{hot} changed-line mutants")

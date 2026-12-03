@@ -139,6 +139,30 @@ class HotProofTest(RunnerHarness):
         for identity in identities:
             self.assertIn(f"timeout: {identity}", report)
 
+    def test_lifecycle_override_retains_validated_timeout_evidence(self):
+        total = 81
+        identities = [f"factory/example.py:{i}: core/NumberReplacer" for i in range(total)]
+        proof = record(hot=total, timeout_mutants=identities,
+                       scope=mutation_scope.compute(self.base).receipt(),
+                       counts={"planned": total, "ran": total, "killed": total, "timeouts": total})
+
+        def timed(cmd, proof_path=None, **kwargs):
+            mutation.write_proof(str(proof_path), proof)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        for reason in ("check_timeout", "check_terminated_by_signal"):
+            with self.subTest(reason=reason), \
+                    mock.patch.object(gate, "timed", timed), \
+                    mock.patch.object(gate, "_trusted_mutation_command", lambda cmd, *_: cmd), \
+                    mock.patch.object(gate.lifecycle, "current",
+                                      return_value=SimpleNamespace(reason=reason, outcome="unknown")):
+                passed, report, status, binding = gate.run_mutation_proof(["mutation"], self.base)
+            self.assertEqual((passed, status, binding), (False, "FAIL", ""))
+            self.assertIn(f"mutation proof: FAIL ({reason} overrides", report)
+            self.assertIn(f"{total} changed-line mutants", report)
+            for identity in identities:
+                self.assertIn(f"timeout: {identity}", report)
+
     def test_reader_requires_hot_total_and_consistent_timeout_identities(self):
         code, _, _ = self.runner(["--blocking"])
         record = self.record()
@@ -346,28 +370,6 @@ class HotSavedReportTest(witness.MutationCallerWitness):
 for _name in dir(witness.MutationCallerWitness):
     if _name.startswith("test_"):
         setattr(HotSavedReportTest, _name, None)
-
-
-class CompressedProofBoundaryTest(unittest.TestCase):
-    def test_malformed_and_oversized_expansion_fail_closed(self):
-        valid = json.dumps(record()).encode()
-        compressed = gzip.compress(valid)
-        self.assertEqual(read(compressed), "PASS")
-        expanded = valid + b" " * (16 * 1024 * 1024 + 1 - len(valid))
-        for data in (b"\x1f\x8bnot gzip", compressed[:-1], compressed + b"junk",
-                     gzip.compress(expanded)):
-            with self.subTest(prefix=data[:10]):
-                self.assertEqual(read(data), "FAIL")
-
-    def test_exact_expansion_limit_is_accepted(self):
-        valid = json.dumps(record()).encode()
-        data = valid + b" " * (16777216 - len(valid))
-        self.assertEqual(read(gzip.compress(data)), "PASS")
-
-    def test_gzip_checksum_corruption_fails_closed(self):
-        data = bytearray(gzip.compress(json.dumps(record()).encode()))
-        data[-8] ^= 1
-        self.assertEqual(read(bytes(data)), "FAIL")
 
 
 class FramedProofBoundaryTest(unittest.TestCase):
