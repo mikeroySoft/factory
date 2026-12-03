@@ -241,6 +241,8 @@ class LandOnlyRefreshTest(unittest.TestCase):
         fixtures.git(upstream, "commit", "-qm", "upstream change")
         fixtures.git(self.module.ROOT, "remote", "add", "upstream", str(upstream))
         self.module.UPSTREAM = "upstream"
+        self.module.cfg.upstream = "upstream"
+        self.enterContext(mock.patch.object(config, "remote_slug", return_value="acme/upstream-widgets"))
         return fixtures.git(upstream, "rev-parse", "HEAD")
 
     def test_land_only_defers_upstream_gate_but_lands_ready_pr_and_releases_lock(self):
