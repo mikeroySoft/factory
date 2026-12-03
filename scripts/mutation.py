@@ -745,8 +745,10 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     }
     # Timeout-scored mutants stay "killed" here exactly as in the summary line above.
     status, reason = (
+        ("incomplete", f"deadline; {tally['broken']} tool-broken" if tally["broken"] else "deadline")
+        if cut else
         ("error", "tool-broken") if tally["broken"]
-        else ("incomplete", "deadline") if queue or cut
+        else ("incomplete", "deadline") if queue
         else ("error", "stale-equivalents") if stale
         else ("complete", "blocking-survivors" if args.blocking and hot_survivors
               # Applicable lines exist but enumerated no candidate: complete, never a skip.
