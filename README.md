@@ -58,7 +58,7 @@ factory init            # .factory.toml, .gitignore, issue template, labels
 $EDITOR .factory.toml   # put your real test/lint commands in [[gate.check]]
 git add .factory.toml .gitignore .github/ISSUE_TEMPLATE && git commit
 factory doctor          # tools, auth, remotes, model, dashboard port and .factory safety
-factory install --dashboard   # systemd user timer every 10 min + dashboard on :8765
+factory install --dashboard   # ticket timer every 10 min, land timer every 2 min + dashboard
 ```
 
 `factory install` enables and starts new units. On reinstall it snapshots each
@@ -72,6 +72,18 @@ explicitly enable and start all installed units.
 If `is-enabled` fails without stdout (as on older systemd versions), install
 checks `LoadState` to confirm a missing unit. An inconclusive query aborts before
 unit files are changed, rather than treating a query failure as a fresh install.
+
+Landing also has its own `factory-<repo>-land.service` and two-minute timer.
+It runs `factory dispatch --land-only`: upstream sync, merge and behind-main
+refresh through the same landing checks and nonblocking merge lock as a normal
+dispatch. A long-running ticket worker or gate does not hold up this service.
+The land service uses the dispatcher identity and drain admission; reinstall
+preserves its timer's paused state independently of the ticket timer.
+Normal dispatch still lands first. Before landing, `--land-only` advances or merges
+a pending release and can tag, advance `stable` and publish a GitHub Release, but
+never opens a new release PR. It does not run ticket admission, worker probes,
+review intake, manager or learning, and cannot be combined with `--ticket`.
+No landing approval, exact-head CI, freshness or host ownership requirement changes.
 
 `doctor` checks the configured dashboard bind address and port; `install --dashboard`
 refuses a foreign or unidentified holder before writing units. Each factory needs
@@ -207,7 +219,7 @@ To act on GitHub under a separate machine account, set host-owned
 `[install].dispatch_env` (same shape as `[install].env`), for example
 `GH_CONFIG_DIR` pointing at a gh config logged in as that account, plus
 `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`.
-Its lines are rendered only into the triage+dispatcher unit, after `[install].env`;
+Its lines are rendered into the triage+dispatcher and landing units, after `[install].env`;
 the dashboard unit keeps the human identity. The token stays in gh's store and is
 never written into a unit. `doctor` then reports both logins (`gh api user`) and
 fails when they are equal; unset, nothing changes. Worker and reviewer agents never
@@ -1090,9 +1102,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    engine version/commit; a transition to or from an observable timer also resets it.
    Journals predating session tracking are not reused. Each `scheduling` row
    records its `fairness_session`. Triage briefs, manager recommendations and
-   experiment results never set priority. A pass re-reads
-   and re-ranks the frontier before each pick, so a Plan baseline re-bound while
-   an earlier pick was claimed is honored. Each pick with eligible work and spare
+   experiment results never set priority. A pass fetches the frontier once and
+   re-ranks the remaining snapshot in memory before each pick. Mid-pass changes
+   to unpicked tickets affect ranking next pass; the picked issue is still read
+   fresh before claiming. Each pick with eligible work and spare
    capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
@@ -2172,10 +2185,13 @@ branches, or merge state.
   ignored; an uninterrupted streak spanning `[watch].host_failure_minutes`
   files with the `host` label rather than as a Factory lifecycle defect.
   Reviewer, gate, and isolated GitHub-config roots hold directory flocks for their
-  owner's lifetime. After normal exit or a crash, only confirmed live process use
+  owner's lifetime. After normal exit or a crash, confirmed live process use
   (cwd, open files, or inherited scratch environment) retains an unlocked root.
-  Unknown/unreadable process visibility alone never protects it. Linux process
-  state is parsed as bytes so non-UTF-8 process names do not interrupt cleanup.
+  On non-Linux hosts, non-recursive lsof and ps probes each have a 10-second
+  timeout; timeout, launch failure, nonzero exit, or diagnostic stderr also
+  retains the root. On Linux, unknown/unreadable process visibility alone does
+  not protect it; process state is parsed as bytes so non-UTF-8 process names do
+  not interrupt cleanup.
   Read-only review snapshots are removable, and legacy one-day temp sweeping
   remains in place.
 - **Audit trail**: `.factory/events.jsonl` retains the ticket outcome events
@@ -2207,8 +2223,9 @@ branches, or merge state.
   `journalctl --user -u factory-<repo>.service` for dispatcher passes.
 - **Re-run one ticket by hand**: `factory dispatch --ticket N` (bypasses the
   frontier and its label checks; respects the in-flight lock).
-- **Stop everything**: `systemctl --user disable --now factory-<repo>.timer`.
-  In-flight tickets finish their current pass; nothing new is claimed.
+- **Stop everything**: disable both the ticket and landing timers:
+  `systemctl --user disable --now factory-<repo>.timer factory-<repo>-land.timer`.
+  In-flight tickets and landing work finish their current pass; nothing new is claimed.
 - **Tear down a ticket**: verify any accepted handoff is retained before manually
   removing `.factory/wt-<n>` with `git worktree remove --force`, deleting `agent/<n>`,
   and re-labelling the issue. Manual removal bypasses the dispatcher's retention guard.
@@ -3593,3 +3610,21 @@ Operator and agent guide: [docs/guide/index.md](docs/guide/index.md).
 ## License
 
 MIT
+
+### Weekly self-work report
+
+`factory stats --week --self-work [--json]` compares the current repository and
+host-registered repository roots over the trailing seven UTC days. Attempt shares
+count existing `attempt` receipts; spend shares use worker `llm-usage` only, with
+reported costs or configured model prices. Shares are fractions of the observed
+fleet, not estimates of unregistered repositories. `unpriced_usage` exposes missing
+costs; spend shares describe known dollars only. Missing journals are listed, not
+invented as zero-activity product repositories.
+
+Factory watch filing share is distinct newly filed Factory issues with existing
+`watch` receipts across these journals divided by all Factory issues created in
+the window. Comments and closure receipts are excluded. Attempts and usage do not
+record issue creation, so the denominator requires one GitHub issue-list read
+(up to 10,000 issues); failure or reaching that cap yields an unknown denominator
+and share. No new journal event is needed. Missing source journals can undercount
+watch filings; this is observed local coverage, not a global GitHub provenance audit.
