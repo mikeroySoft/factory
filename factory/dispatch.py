@@ -39,7 +39,7 @@ from functools import cache
 from pathlib import Path
 from urllib.parse import quote
 
-from factory import __version__, brief, config, generation, lifecycle, risk, runner
+from factory import __version__, brief, config, generation, lifecycle, pass_profile, risk, runner
 from factory.claims import HostSetupError, host_setup_problem, repository_host_problem
 from factory.config import (
     LABEL_ADD_ONLY_OVERRIDE,
@@ -233,7 +233,9 @@ def run(
     A failed checked command logs its redacted stderr tail, then raises as before.
     """
     try:
-        return _run(cmd, cwd, check, stdout, stderr, env, timeout)
+        context = pass_profile.gh_call() if cmd and Path(cmd[0]).name == "gh" else nullcontext()
+        with context:
+            return _run(cmd, cwd, check, stdout, stderr, env, timeout)
     except subprocess.CalledProcessError as exc:
         tail = stderr_tail(exc.stderr)
         if tail:
@@ -6016,6 +6018,11 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             if execution:
                 execution.wait("capacity_reached", mode="admission", active=len(active), max_active=MAX_ACTIVE)
             return
+        frontier_rows = frontier()
+        if all(issue.get("held") for issue in frontier_rows):
+            log("frontier empty, nothing to do")
+            log("scheduling: skipped (fresh frontier has no eligible tickets)")
+            return
         events = lifecycle.read_events(EVENTS)
         parents = {
             row["ticket"]: row["parent"] for row in events
@@ -6025,7 +6032,6 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         session = fairness_session()
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
-        frontier_rows = frontier()
     picked = set()  # a skipped or dry-run pick can still be in the frontier
     pipelines = []
 
