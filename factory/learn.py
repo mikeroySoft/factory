@@ -1074,6 +1074,8 @@ def refresh(cfg: config.Config, n: int, branch: str, head: str) -> None:
     """Merge main into a behind chore PR, gate and push the new head, then review it.
 
     Refuse a changed remote head; normal pushes also reject non-fast-forward races."""
+    if dispatch._defer_landing_work(n, "refresh required", branch=branch, head=head):
+        return
     wt = cfg.factory / f"wt-{branch.removeprefix('agent/')}"
     dispatch.run(["git", "fetch", "origin", cfg.main, branch], cwd=cfg.root)
     dispatch.run(["git", "worktree", "add", "--force", "-B", branch, str(wt), head], cwd=cfg.root)
@@ -1671,6 +1673,8 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
     if not gates:
         if dry_run:
             dispatch.log(f"PR #{n}: would gate legacy head {head[:12]} on {branch}")
+            return
+        if dispatch._defer_landing_work(n, "gate required", branch=branch, head=head):
             return
         try:
             _gate_pr_head(cfg, branch, head)
