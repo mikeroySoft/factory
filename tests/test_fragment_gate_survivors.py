@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from factory import gate
 from tests.test_changelog_fragments import init_repo
@@ -43,3 +44,67 @@ class FragmentGateSurvivorTest(unittest.TestCase):
             self.assertIn("feature-map assembly failed:", report)
             self.assertIn("can't decode byte 0xff", report)
             self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def test_raw_timeout_preserves_non_utf8_output_and_reports_failure(self) -> None:
+        command = [
+            sys.executable, "-c",
+            "import os, time; os.write(1, b'\\xff partial output'); time.sleep(30)",
+        ]
+        with mock.patch.object(gate.lifecycle, "current", return_value=None):
+            result = gate.timed(command, raw=True, timeout=2)
+
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(result.stdout, b"\xff partial output\ncheck timed out after 2s")
+        self.assertEqual(result.stderr, b"")
+
+    def test_migrated_bundle_rejects_lexically_later_replacement(self) -> None:
+        from tests.test_changelog_fragments import commit, git
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            migrated = root / "changelog.d/migrated.md"
+            migrated.write_bytes(b"- Original note (#42).\n")
+            commit(root, "migrated bundle")
+            git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+            migrated.write_bytes(b"- Z replacement note (#42).\n")
+
+            self.assertEqual(
+                gate.check_changelog_fragments("origin/main", root),
+                (False, "the migrated Unreleased bundle must not be edited"),
+            )
+
+    def test_nonempty_legacy_body_cannot_be_edited_without_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root, "- Original note (#42).\n")
+            document = root / "CHANGELOG.md"
+            document.write_text(document.read_text().replace("Original note", "Replacement note"))
+            (root / "changelog.d/43.md").write_text("- Independent new note (#43).\n")
+
+            self.assertEqual(
+                gate.check_changelog_fragments("origin/main", root),
+                (False, "do not edit CHANGELOG.md Unreleased lines; add changelog.d/<ticket>.md"),
+            )
+
+    def test_dangling_fragment_directory_is_rejected_in_linked_worktree(self) -> None:
+        from tests.test_changelog_fragments import commit, git
+
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            main, linked = parent / "main", parent / "linked"
+            main.mkdir()
+            init_repo(main)
+            (main / "changelog.d/.gitkeep").unlink()
+            (main / "changelog.d").rmdir()
+            commit(main, "base without fragments")
+            git(main, "update-ref", "refs/remotes/origin/main", "HEAD")
+            git(main, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+            (linked / "changelog.d").symlink_to(linked / "absent", target_is_directory=True)
+
+            code, report = run_gate(linked)
+
+            self.assertEqual(code, 1, report)
+            self.assertIn("- changelog-fragments: FAIL", report)
+            self.assertIn("changelog.d must be a real directory, not a symlink", report)
+            self.assertFalse((main / "changelog.d").exists())

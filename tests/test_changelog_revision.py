@@ -187,5 +187,56 @@ class FeatureRowBoundaryTest(unittest.TestCase):
                 self.assertIn("\n|A|B|C|D|\n", text)
 
 
+class ChangelogValidationCoverageTest(unittest.TestCase):
+    def test_rejects_unknown_fragment_names_around_reserved_names(self) -> None:
+        for name in (".DS_Store", "notes.md"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "changelog.d").mkdir()
+                (root / "changelog.d" / name).write_text("- Unknown fragment.\n")
+                with self.assertRaisesRegex(ValueError, "unknown changelog fragment"):
+                    changelog.read_fragments(root)
+
+    def test_rejects_valid_feature_row_in_non_markdown_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            FeatureRowBoundaryTest().fixture(root, "| Item | entry | tests | gate |\n")
+            (root / "feature-map.d/1.md").rename(root / "feature-map.d/1.txt")
+            with self.assertRaisesRegex(ValueError, r"unknown feature-map file: 1\.txt"):
+                changelog.feature_documents(root)
+
+    def test_run_module_assembles_documents_with_dynamic_main_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            consumer = FeatureMapConsumersTest()
+            consumer.fixture(root)
+            result = consumer.run_child(root, [sys.executable, "-c", """
+import runpy
+import sys
+import unittest
+
+sys.argv = ["factory.changelog", "--feature-map"]
+check = unittest.TestCase()
+with check.assertRaises(SystemExit) as exited:
+    runpy.run_module(
+        "factory.changelog", run_name=bytearray(b"__main__").decode(), alter_sys=True,
+    )
+check.assertEqual(exited.exception.code, 0)
+"""])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            table = (
+                "<!-- feature-map:start -->\n"
+                "| Feature | Entry files | Tests | Gate checks |\n"
+                "|---|---|---|---|\n"
+                "| New | `factory/new.py` | `tests/test_agents_map.py` | `test` |\n"
+                "| Base | `factory/__init__.py`, `factory/changelog.py` | `tests/test_agents_map.py` | `test` |\n"
+                "<!-- feature-map:end -->\n"
+            )
+            for name in ("AGENTS.md", "README.md"):
+                self.assertEqual(
+                    (root / name).read_text(), f"# {name}\n\n## Feature map\n\n{table}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
