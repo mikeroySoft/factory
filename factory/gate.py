@@ -598,6 +598,8 @@ def check_changelog_fragments(base: str, root: Path | None = None) -> tuple[bool
         return (False, "changelog.d must retain its .gitkeep") if tracked.strip() else (True, "")
     try:
         changelog.read_fragments(root)
+        if not (directory / ".gitkeep").is_file():
+            return False, "changelog.d must retain its .gitkeep"
         changelog.feature_documents(root)
         ref = _git_bytes(root, "merge-base", base, "HEAD").strip().decode()
         before = _git_bytes(root, "show", f"{ref}:CHANGELOG.md")
