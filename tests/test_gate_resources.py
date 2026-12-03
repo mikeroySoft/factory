@@ -435,6 +435,24 @@ class GateResourcesTest(unittest.TestCase):
                 resume.join()
                 send_signal(proc, signal.SIGCONT)
 
+    def test_interrupted_requester_exit_with_parallel_gate(self) -> None:
+        other = GateResourcesTest()
+        other.setUp()
+        self.addCleanup(other.doCleanups)
+        parallel, control = other.gate("parallel")
+        other.until((control / "exclusive.ready").exists, "parallel gate did not start")
+        startup = self.base / "startup"
+        startup.mkdir()
+        (startup / "sitecustomize.py").write_text(
+            "import atexit, os, time\n"
+            "if os.environ.get('GATE_CONTROL', '').endswith('/interrupted-requester'):\n"
+            "    atexit.register(time.sleep, 1)\n"
+        )
+        self.env["PYTHONPATH"] = str(startup) + os.pathsep + self.env["PYTHONPATH"]
+        self.test_interrupted_requester_exit_tolerates_cpu_load()
+        self.assertIsNone(parallel.poll())
+        other.finish(parallel, control)
+
     def test_interrupted_requester_exits_under_detached_launcher_sigint(self) -> None:
         # A detached launcher can hand the suite SIGINT ignored and blocked; the
         # interrupted gate must still receive the test's SIGINT and emit exit.
