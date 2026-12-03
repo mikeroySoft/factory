@@ -361,7 +361,8 @@ def _listener_conflicts(local: str, target: str) -> bool:
 
 
 def _wildcard_held(port: int) -> bool:
-    """Whether a wildcard listener covers `port`; raises OSError when it cannot tell."""
+    """Whether a wildcard listener covers IPv4 `port`; raises OSError when it cannot tell."""
+    covers_ipv4 = True  # IPv4 is probed first; a dual-stack holder also collides there.
     for family, address in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
         with socket.socket(family, socket.SOCK_STREAM) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -372,7 +373,8 @@ def _wildcard_held(port: int) -> bool:
             except OSError as exc:
                 if exc.errno != errno.EADDRINUSE:
                     raise
-                return True
+                return covers_ipv4
+        covers_ipv4 = False
     return False
 
 
@@ -396,8 +398,8 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
                 return False, dashboard_port_error(cfg, host, port, f"cannot be bound: {exc.strerror or exc}")
             collision = True
 
-        # Darwin has no `ss`. There, the target bind plus both wildcard probes
-        # succeeding is the positive evidence that nothing serves host:port.
+        # Darwin has no `ss`. The target bind and absence of an IPv4 wildcard
+        # collision are positive evidence that nothing serves the IPv4 host:port.
         # (A `0.0.0.0` host collides with its own held probe and stays closed.)
         if not collision and platform_identity.darwin():
             return True, f"available on {host}"
@@ -499,6 +501,12 @@ def doctor(argv: list[str]) -> int:
         rows.append({"status": tag, "label": label, "detail": detail})
         if args.json and fix is not None:
             rows[-1]["fix"] = fix
+
+    from factory import darwin_observer
+
+    abi_problem = darwin_observer.abi_problem()
+    if abi_problem:
+        report(False, "Darwin observer ABI", abi_problem)
 
     present = (cfg.root / CONFIG_NAME).exists()
     report(present, f"{CONFIG_NAME} present", "" if present else "run `factory init`")
@@ -946,7 +954,7 @@ def units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
     # At boot the user manager's PATH is the systemd default (no ~/.local/bin),
     # so gh/omp/codex vanish; carry the installing shell's PATH into the units.
     # [install].env (host config) adds one line each: policy such as UV_EXCLUDE_NEWER.
-    # [install].dispatch_env goes only into the triage+dispatcher unit: its GitHub identity.
+    # [install].dispatch_env goes into ticket and landing units: their GitHub identity.
     env = f"Environment=PATH={os.environ['PATH']}\n"
     env += "".join(systemd_environment(k, v) for k, v in cfg.install["env"].items())
     dispatch_env = env + "".join(systemd_environment(k, v) for k, v in cfg.install.get("dispatch_env", {}).items())
@@ -965,6 +973,17 @@ def units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
             f"[Unit]\nDescription=Run the factory pass for {cfg.repo} every {every}\n\n"
             f"[Timer]\nOnBootSec=5min\nOnUnitActiveSec={every}\nRandomizedDelaySec=90\n\n"
             f"[Install]\nWantedBy=timers.target\n"
+        ),
+        f"{cfg.unit}-land.service": (
+            f"[Unit]\nDescription=factory landing for {cfg.repo} (one pass)\n\n"
+            f"[Service]\nType=oneshot\nWorkingDirectory={cfg.root}\n{dispatch_env}"
+            f"ExecCondition={exe} drain-check\n"
+            f"ExecStart={exe} dispatch --land-only\n"
+        ),
+        f"{cfg.unit}-land.timer": (
+            f"[Unit]\nDescription=Land approved factory PRs for {cfg.repo} every 2 minutes\n\n"
+            "[Timer]\nOnBootSec=2min\nOnUnitInactiveSec=2min\n\n"
+            "[Install]\nWantedBy=timers.target\n"
         ),
         f"{cfg.unit}-dashboard.service": (
             f"[Unit]\nDescription=factory dashboard for {cfg.repo}\nAfter=network.target\n\n"
@@ -1020,7 +1039,7 @@ def systemctl(*args: str) -> None:
 def install(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="factory install",
-        description="Install systemd user units: a dispatcher timer and, optionally, the dashboard. "
+        description="Install systemd user units: dispatcher and landing timers and, optionally, the dashboard. "
         "Defaults come from [install] in the host config; [install].python selects the service "
         "interpreter. --print only renders units and does not validate the interpreter.",
     )
@@ -1110,7 +1129,7 @@ def install(argv: list[str]) -> int:
                 (udir / name).unlink()
                 print(f"removed {udir / name}")
     systemctl("daemon-reload")
-    activation = [f"{cfg.unit}.timer"]
+    activation = [f"{cfg.unit}.timer", f"{cfg.unit}-land.timer"]
     if cfg.triage_service:
         activation.append(probe_timer)
     if cfg.eval_schedule:
