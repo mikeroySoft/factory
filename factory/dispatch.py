@@ -781,7 +781,7 @@ class HostClaim:
         if self.thread.ident is not None:
             self.thread.join()
 
-    def release(self, *, remove_label: bool = True) -> None:
+    def release(self, remove_label: bool = True) -> None:
         self.stop()
         if "id" in self.comment:
             delete_host_claim(self.n, {**self.comment, "host": cfg.host_name}, remove_label=remove_label)
