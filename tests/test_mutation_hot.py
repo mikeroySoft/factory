@@ -5,9 +5,12 @@ only cosmic-ray's database/trial and the baseline child are synthetic boundaries
 """
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
+import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -15,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from factory import gate, mutation_scope
+from factory import dispatch, gate, mutation_scope
 from scripts import mutation
 from tests import test_mutation_caller_witness as witness
 from tests.test_mutation_input_integrity import ProducerFixture
@@ -28,6 +31,7 @@ from tests.test_mutation_proof import (
     SPEC,
     RunnerHarness,
     TestOutcome,
+    fake_runner,
     outcome,
     read,
     record,
@@ -266,6 +270,78 @@ class HotSavedReportTest(witness.MutationCallerWitness):
         self.assertNotIn("noise 0\n", report)
         self.assertIn("noise 199\n", report)
 
+    def test_many_timeouts_keep_survivor_actionable_in_saved_report(self):
+        self.configure()
+        total = 82
+        specs = [SimpleNamespace(**{**vars(SPEC), "operator_name": f"core/Replacer{i}"})
+                 for i in range(total)]
+        survivor = outcome(TestOutcome.SURVIVED)
+        timeout = outcome(TestOutcome.KILLED, "timeout")
+
+        def step(child):
+            Path("mutation-equivalents.json").write_text("[]\n")
+            output = io.StringIO()
+            with mock.patch.dict(os.environ, child.kwargs["env"], clear=True), \
+                    fake_runner(None, sampled=(specs, total)), \
+                    mock.patch("cosmic_ray.mutating.mutate_and_test",
+                               side_effect=[survivor] + [timeout] * (total - 1)), \
+                    contextlib.redirect_stdout(output):
+                code = mutation.main(child.args[child.args.index("scripts/mutation.py") + 1:])
+            return output.getvalue(), code
+
+        result = self.invoke([step])
+        self.assertEqual(result["report_status"], "FAIL")
+        self.assertEqual(result["verdict"], "REVISE")
+        report = self.review_reports[-1]
+        self.assertIn("factory/example.py:1: core/Replacer0 `", report)
+        self.assertTrue(dispatch._actionable_mutation(report))
+        for spec in specs[1:]:
+            self.assertIn(f"timeout: {spec.module_path}:1: {spec.operator_name}", report)
+
+    def assert_integrity_failure_retains_timeouts(self, change):
+        self.configure()
+        total = 81
+        identities = [f"factory/example.py:{i}: core/NumberReplacer" for i in range(total)]
+        produced = witness.produced(
+            "".join(f"noise {i}\n" for i in range(200)), 0,
+            hot=total, timeout_mutants=identities,
+            status="complete", reason="no-blocking-survivors",
+            planned=total, ran=total, killed=total, timeouts=total,
+        )
+        compute = mutation_scope.compute
+
+        def step(child):
+            result = produced(child)
+            if change == "tracked":
+                (self.root / "factory/example.py").write_text("value = 99\n")
+            elif change == "head":
+                commit(self.root, {"factory/example.py": "value = 99\n"}, "moved head")
+            else:
+                def unavailable(*args, **kwargs):
+                    raise mutation_scope.ScopeError("scope unavailable after run")
+                mutation_scope.compute = unavailable
+            return result
+
+        try:
+            result = self.invoke([step])
+        finally:
+            mutation_scope.compute = compute
+        self.assertEqual(result["report_status"], "FAIL")
+        report = self.review_reports[-1]
+        self.assertIn(f"{total} changed-line mutants", report)
+        for identity in identities:
+            self.assertIn(f"timeout: {identity}", report)
+        self.assertNotIn("mutation proof: PASS", report)
+
+    def test_tracked_input_failure_retains_all_timeout_evidence(self):
+        self.assert_integrity_failure_retains_timeouts("tracked")
+
+    def test_moved_head_failure_retains_all_timeout_evidence(self):
+        self.assert_integrity_failure_retains_timeouts("head")
+
+    def test_post_run_scope_error_retains_all_timeout_evidence(self):
+        self.assert_integrity_failure_retains_timeouts("scope-error")
+
 
 for _name in dir(witness.MutationCallerWitness):
     if _name.startswith("test_"):
@@ -300,6 +376,16 @@ class FramedProofBoundaryTest(unittest.TestCase):
             path = Path(directory) / "proof.json"
             path.write_bytes(data)
             return gate.read_mutation_proof(gate._read_proof_file(path), 0, SCOPE)
+
+    def test_unsupported_gzip_format_is_rejected(self):
+        self.assertEqual(read(gzip.compress(json.dumps(record()).encode())), "FAIL")
+
+    def test_header_rejects_non_list_timeout_fields_without_raising(self):
+        prefix = b"factory-mutation-proof-jsonl-v1\n"
+        for value in (None, False, 0, "", {}):
+            with self.subTest(value=value):
+                header = json.dumps(record(timeout_mutants=value)).encode() + b"\n"
+                self.assertEqual(self.read_file(prefix + header)[0], "FAIL")
 
     def test_streamed_timeout_records_are_bounded_and_fail_closed(self):
         prefix = b"factory-mutation-proof-jsonl-v1\n"
