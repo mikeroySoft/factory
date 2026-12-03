@@ -133,3 +133,27 @@ class FragmentGateSurvivorTest(unittest.TestCase):
             code, report = run_gate(root)
             self.assertEqual(code, 0, report)
             self.assertIn("- changelog-fragments: PASS", report)
+
+    def test_first_migration_rejects_later_bundle_even_when_unreleased_is_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root, "- Original note (#42).\n")
+            (root / "changelog.d/migrated.md").write_bytes(b"- Z replacement note (#42).\n")
+
+            self.assertEqual(
+                gate.check_changelog_fragments("origin/main", root),
+                (False, "migration must preserve the exact pre-change Unreleased text"),
+            )
+
+    def test_removing_legacy_notes_without_a_migration_bundle_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root, "- Original note (#42).\n")
+            document = root / "CHANGELOG.md"
+            document.write_bytes(document.read_bytes().replace(b"- Original note (#42).\n", b""))
+            (root / "changelog.d/43.md").write_text("- Independent new note (#43).\n")
+
+            self.assertEqual(
+                gate.check_changelog_fragments("origin/main", root),
+                (False, "do not edit CHANGELOG.md Unreleased lines; add changelog.d/<ticket>.md"),
+            )
