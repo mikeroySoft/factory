@@ -4903,7 +4903,13 @@ def merge_pass_locked(dry_run: bool) -> None:
             skipped(int(m.group(1)), "changes_requested")
             continue
         candidates.append((pr["number"], int(m.group(1)), pr.get("headRefOid")))
-    for pr_num, n, listed_head in sorted(candidates):
+    remaining = iter(sorted(candidates))
+
+    def defer_remaining():
+        for _, ticket, _ in remaining:
+            skipped(ticket, "deferred")
+
+    for pr_num, n, listed_head in remaining:
         if cfg.host_name is not None:
             elected = elected_host_claim(host_claims(n))
             if elected is not None and elected["host"] != cfg.host_name:
@@ -5104,6 +5110,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                     execution.outcome = "refreshed"
                 else:
                     execution.outcome, execution.reason = "not_eligible", "refresh_failed"
+                defer_remaining()
                 return
             events = lifecycle.read_events(EVENTS)
             if (
@@ -5204,6 +5211,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                     execution.outcome = "refreshed"
                 else:
                     execution.outcome, execution.reason = "not_eligible", "refresh_failed"
+                defer_remaining()
                 return
             final = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
             final_labels = {label["name"] for label in final.get("labels", [])}
@@ -5258,6 +5266,7 @@ def merge_pass_locked(dry_run: bool) -> None:
             execution.outcome = "merged"
             log(f"PR #{pr_num}: merged into {cfg.main} ({method[2:]}, ticket #{n})")
             cleanup_after_merge(n, head)
+            defer_remaining()
             return
 
 
