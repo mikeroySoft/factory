@@ -313,7 +313,7 @@ class HandoffGithubFailures(unittest.TestCase):
                         raise self.error
                     return False
 
-                def observe(cfg, n, escalation, failing=failing, route=route):
+                def observe(cfg, n, escalation, failing=failing, route=route, *, missing_pr=False):
                     if n == 79 and failing == "observe":
                         raise self.error
                     return route
