@@ -74,9 +74,12 @@ checks `LoadState` to confirm a missing unit. An inconclusive query aborts befor
 unit files are changed, rather than treating a query failure as a fresh install.
 
 Landing also has its own `factory-<repo>-land.service` and two-minute timer.
-It runs `factory dispatch --land-only`: upstream sync, merge and behind-main
-refresh through the same landing checks and nonblocking merge lock as a normal
-dispatch. A long-running ticket worker or gate does not hold up this service.
+It runs `factory dispatch --land-only`: eligible merges through the same landing
+checks and nonblocking merge lock as a normal dispatch. It never runs gates:
+pending upstream sync and PRs needing refresh or new gate evidence are journaled
+and left for the regular ten-minute pass, including lessons PRs. It continues
+checking other PRs and releases the lock after landing; ticket workers and gates
+do not delay it.
 The land service uses the dispatcher identity and drain admission; reinstall
 preserves its timer's paused state independently of the ticket timer.
 Normal dispatch still lands first. Before landing, `--land-only` advances or merges

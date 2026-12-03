@@ -78,6 +78,7 @@ VERIFIED_WORKERS: set[str] = set()
 # Tickets this pass escalated: no owner can have released them yet (see `observe_owner_requeue`).
 _ESCALATED: set[int] = set()
 PR_GATE_WAIT = "WAIT"
+_LAND_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar("factory_land_only", default=False)
 
 
 
@@ -3888,6 +3889,8 @@ def sync_pass(dry_run: bool) -> None:
     if issue:
         log(f"upstream sync: {count} commit(s) behind; waiting on sync ticket #{issue}")
         return
+    if _defer_landing_work(None, "upstream sync required", upstream=tip):
+        return
     wt = FACTORY / "wt-upstream"
     if wt.is_dir():
         run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
@@ -4457,8 +4460,20 @@ def refresh_requeue_context(n: int) -> str:
     )
 
 
+def _defer_landing_work(pr: int | None, reason: str, **fields) -> bool:
+    """Keep evidence-producing work out of the independent landing timer."""
+    if not _LAND_ONLY.get():
+        return False
+    record("landing-deferred", pr=pr, reason=reason, resume="regular dispatch", **fields)
+    subject = f"PR #{pr}" if pr is not None else "upstream sync"
+    log(f"{subject}: {reason}; handed to regular dispatch")
+    return True
+
+
 def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
     """Refresh, gate, push, and independently review the resulting immutable head."""
+    if _defer_landing_work(pr, "refresh required", ticket=n):
+        return False
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
     if target.get("baseRefName") != cfg.main:
         log(f"PR #{pr}: targets {target.get('baseRefName')!r}, not {cfg.main!r}; not refreshing")
@@ -4804,8 +4819,8 @@ def cleanup_after_merge(n: int, head: str) -> None:
 
 
 def land_pass(dry_run: bool) -> None:
-    """Under one lock: upstream sync (stages a sync ticket, never moves main), then
-    the merge stage (at most ONE approved, green, up-to-date factory PR per pass).
+    """Under one lock: upstream sync (regular dispatch only), then the merge stage
+    (at most ONE approved, green, up-to-date factory PR per pass).
 
     A merge requires independently produced gate and reviewer evidence bound
     to the same head, a matching durable approval plus `factory-approved`,
@@ -5078,6 +5093,8 @@ def merge_pass_locked(dry_run: bool) -> None:
                 )
                 if refresh_pr_branch(n, pr_num, carries_upstream):
                     execution.outcome = "refreshed"
+                if _LAND_ONLY.get():
+                    continue
                 return
             events = lifecycle.read_events(EVENTS)
             if (
@@ -5174,6 +5191,8 @@ def merge_pass_locked(dry_run: bool) -> None:
                 )
                 if refresh_pr_branch(n, pr_num, carries_upstream):
                     execution.outcome = "refreshed"
+                if _LAND_ONLY.get():
+                    continue
                 return
             final = gh_json(["pr", "view", str(pr_num), "--repo", REPO, "--json", fields])
             final_labels = {label["name"] for label in final.get("labels", [])}
@@ -6153,7 +6172,7 @@ def main(argv: list[str]) -> int:
     mode.add_argument("--ticket", type=int, help="process exactly this open issue")
     mode.add_argument(
         "--land-only", action="store_true",
-        help="run only upstream sync, merge and refresh; do not launch ticket work",
+        help="run only upstream sync and eligible merges; hand refresh and gates to regular dispatch",
     )
     parser.add_argument(
         "--budget-min",
@@ -6211,8 +6230,12 @@ def main(argv: list[str]) -> int:
                 log(f"release: failed ({type(exc).__name__}: {exc})")
 
         if args.land_only:
-            release_step(open_pr=False)
-            land_pass(args.dry_run)
+            token = _LAND_ONLY.set(True)
+            try:
+                release_step(open_pr=False)
+                land_pass(args.dry_run)
+            finally:
+                _LAND_ONLY.reset(token)
             return 0
         if not args.dry_run:
             from factory import results
