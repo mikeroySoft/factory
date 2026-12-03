@@ -3889,6 +3889,8 @@ def sync_pass(dry_run: bool) -> None:
     if issue:
         log(f"upstream sync: {count} commit(s) behind; waiting on sync ticket #{issue}")
         return
+    if _defer_landing_work(None, "upstream sync required", upstream=tip):
+        return
     wt = FACTORY / "wt-upstream"
     if wt.is_dir():
         run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
@@ -4458,12 +4460,13 @@ def refresh_requeue_context(n: int) -> str:
     )
 
 
-def _defer_landing_work(pr: int, reason: str, **fields) -> bool:
+def _defer_landing_work(pr: int | None, reason: str, **fields) -> bool:
     """Keep evidence-producing work out of the independent landing timer."""
     if not _LAND_ONLY.get():
         return False
     record("landing-deferred", pr=pr, reason=reason, resume="regular dispatch", **fields)
-    log(f"PR #{pr}: {reason}; handed to regular dispatch")
+    subject = f"PR #{pr}" if pr is not None else "upstream sync"
+    log(f"{subject}: {reason}; handed to regular dispatch")
     return True
 
 
@@ -4816,8 +4819,8 @@ def cleanup_after_merge(n: int, head: str) -> None:
 
 
 def land_pass(dry_run: bool) -> None:
-    """Under one lock: upstream sync (stages a sync ticket, never moves main), then
-    the merge stage (at most ONE approved, green, up-to-date factory PR per pass).
+    """Under one lock: upstream sync (regular dispatch only), then the merge stage
+    (at most ONE approved, green, up-to-date factory PR per pass).
 
     A merge requires independently produced gate and reviewer evidence bound
     to the same head, a matching durable approval plus `factory-approved`,
