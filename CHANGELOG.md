@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- GitHub API throttles in dispatch, manager, handoff and list commands journal bounded, credential-redacted limit diagnostics and wait before retrying the rejected command. Waits do not spend ticket budgets or restart workers, rounds or generations; ordinary GitHub failures retain their existing behavior (#1037).
+  Partial response bodies cannot turn ordinary failures into throttles; stalled diagnostic reads are killed after five seconds and leave unknown fields without blocking the journal or wait.
+  Runtime wait receipts retain the `github_rate_limit` reason and numeric `until` deadline.
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926).

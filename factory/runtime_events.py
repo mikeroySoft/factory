@@ -38,6 +38,7 @@ REASONS = {
     "upstream_sync", "upstream_staged", "check_terminated_by_signal", "check_timeout", "configured_check_failed",
     "conflict_markers", "git_grep_failed", "git_diff_failed", "leak_scan_matches",
     "github_command_failed", "triage_endpoint_timeout", "triage_endpoint_unavailable",
+    "github_rate_limit",
     "no_tickets", "unparseable_decision", "triage_feedback", "identity_mismatch", "ci_pending", "no_passing_ci",
     "exclusive_resource", "merge_lock_contended", "ticket_lock_contended", "capacity_reached", "worker_unavailable",
     "claim_failed",
@@ -139,6 +140,9 @@ def _wait(value) -> dict | None:
             details[key] = value["details"][key]
     if _utc(value["details"].get("next_at")):
         details["next_at"] = value["details"]["next_at"]
+    until = value["details"].get("until")
+    if type(until) in (int, float) and 0 <= until < 2**63:
+        details["until"] = until
     return {"reason": _reason(value["reason"]), "mode": value["mode"],
             "resource": _resource(value["resource"]) if value["resource"] is not None else None,
             "details": details}

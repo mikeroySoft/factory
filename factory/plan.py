@@ -14,7 +14,7 @@ import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from factory import binding, config
+from factory import binding, config, dispatch
 from factory.evidence import (
     PAGE_SIZE,
     READ_SECONDS,
@@ -109,12 +109,14 @@ class Reader:
     def __init__(self, cfg: config.Config, result: dict):
         self.cfg, self.prefix, self.result, self.deadline = cfg, f"repos/{cfg.repo}", result, time.monotonic() + READ_SECONDS
         self.cache: dict[str, object] = {}
+        self._github_wait_start = dispatch._GITHUB_WAIT_SECONDS.get()
 
     def fetch(self, label: str, path: str):
         endpoint = f"{self.prefix}/{path}" if path else self.prefix
         if endpoint in self.cache:
             return self.cache[endpoint]
-        value, truncated = github_read(endpoint, self.deadline)
+        deadline = self.deadline + dispatch._GITHUB_WAIT_SECONDS.get() - self._github_wait_start
+        value, truncated = github_read(endpoint, deadline)
         self.result["sources"].append(source(label, value, url=f"https://api.github.com/{endpoint}", truncated=truncated))
         if truncated:
             raise EvidenceError("incomplete_source", "GitHub returned a truncated response; omitted content is not evidence.", endpoint)

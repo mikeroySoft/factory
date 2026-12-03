@@ -492,6 +492,24 @@ hunk ranges (old-side ranges for deleted files, adjacent anchor for pure deletio
 This counts all validated findings before the nit cap, without filtering findings
 or changing verdicts; unavailable/unparsed evidence records `null`.
 
+### GitHub rate-limit waits
+
+Dispatch, manager, handoff and list commands retry a rate-limited `gh` command in
+place after its `Retry-After` or reset hint. Each wait is capped at one hour;
+missing or expired hints wait one minute. Repeated throttles repeat this bounded
+wait, without replaying earlier worker or manager steps, opening a generation,
+charging an attempt/round, or escalating. Waiting time is excluded from the
+ticket's wall-clock budget. Only stderr identifies throttles; partial response
+bodies on stdout do not change how other nonzero `gh` exits are handled.
+
+Each failure writes one `github-rate-limit` journal row: bounded redacted stderr
+(`error`), `resource` (`graphql`, `core`, `search` or null), `remaining`, `reset`,
+`retry_after` (seconds), and `wait_until` (Unix seconds). Missing values are null.
+One `gh api rate_limit` read may fill missing resource budgets; blank, failed or
+unreadable diagnostics stay unknown. The diagnostic read is capped at five seconds;
+if it times out, the row is still journaled and the normal wait proceeds.
+HTTP/auth headers are not journaled.
+
 ### Decision records and explanations
 
 Routing from triage through merge or wontfix writes `event: "decision"` rows
@@ -2904,8 +2922,10 @@ Supported outcomes are `completed`, `mechanism_failure`, `interrupted`,
 null. Only known producer reason codes (including numeric worker/review/merge/push
 exit reasons) survive. Arbitrary diagnostic reasons become null, including
 `wait.reason` when unsupported. Wait details retain only nonnegative integer
-`active`, `max_active`, `pr`, and valid UTC `next_at` when present. Raw commands,
-exception messages, arbitrary details, and unknown extra fields are omitted.
+`active`, `max_active`, `pr`, valid UTC `next_at`, and a nonnegative finite Unix
+`until` deadline below 2⁶³ when present. GitHub throttle waits use reason
+`github_rate_limit` and `until`. Raw commands, exception messages, arbitrary
+details, and unknown extra fields are omitted.
 Identity/stage strings are at most 256 characters; paths at most 4096; each event
 has at most 64 recorded locks. Invalid authority is a gap, not confirmed activity.
 
