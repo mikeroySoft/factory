@@ -696,7 +696,7 @@ def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
     return None
 
 
-def delete_host_claim(n: int, claim: dict, *, remove_label: bool = True) -> None:
+def delete_host_claim(n: int, claim: dict, remove_label: bool = True) -> None:
     remove_label = remove_label and not any(
         row["host"] == claim["host"] and row["id"] != claim["id"] for row in host_claims(n)
     )
@@ -899,10 +899,15 @@ def unclaim(
         run(["gh", "label", "create", label, "--repo", REPO, "--color", "ededed", "--force"],
             check=True)
         run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label], check=True)
-    # A pre-pin contender keeps its comment until label cleanup finishes. Post-pin
-    # contenders observe the pin at final admission and cannot remove it.
-    if host is not None and host_claims(n):
-        reason = "cannot pin requeue with an unresolved host claim"
+    # Cleanup removes the label before its comment. Read claims, then labels, so
+    # a completed pre-pin contender cannot leave a ready but unpinned ticket.
+    if host is not None and (
+        host_claims(n) or not any(
+            row["name"] == f"host:{host}" for row in
+            gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels"])["labels"]
+        )
+    ):
+        reason = "cannot pin requeue with an unresolved host claim or missing host label"
         lifecycle.append(EVENTS, {
             "at": datetime.now(UTC).isoformat(), "event": "requeue-host-refused",
             "ticket": n, "host": host, "reason": reason,

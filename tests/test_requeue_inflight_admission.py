@@ -478,7 +478,9 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
         events = lifecycle.read_events(self.cfg.factory / "events.jsonl")
         events += lifecycle.read_events(tank.EVENTS)
         self.assertFalse(any(row.get("event") == "requeue-host-pinned" for row in events))
-        self.dispatcher("ultron").process_ticket(copy.deepcopy(self.issue), 1, False)
+        self.dispatcher("ultron" if during_claim_read else "thor").process_ticket(
+            copy.deepcopy(self.issue), 1, False,
+        )
         self.assertEqual(self.launched, [])
 
     def test_dispatcher_completed_loser_cleanup_blocks_unpinned_publication(self):
@@ -512,5 +514,50 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
         self.assertEqual({row["name"] for row in self.issue["labels"]},
                          {config.LABEL_AGENT, "host:tank"})
         self.assertEqual(self.github.comments, [])
+
+    def assert_post_pin_label_read_failure_nonready(self, named_action):
+        tank = self.tank
+        read, run = tank.gh_json, tank.run
+        self.issue["labels"] = [{"name": config.LABEL_HUMAN}, {"name": config.LABEL_AGENT}]
+        preview = self.via_mcp("requeue_agent", {"number": 7, "host": "tank"}) if named_action else None
+        pinned = False
+
+        def edit(argv, *args, **kwargs):
+            nonlocal pinned
+            result = run(argv, *args, **kwargs)
+            if "--add-label" in argv and "host:tank" in argv:
+                pinned = True
+            return result
+
+        def failed_read(argv):
+            if pinned and argv[:2] == ["issue", "view"]:
+                raise subprocess.CalledProcessError(1, argv)
+            return read(argv)
+
+        def transport(argv, **kwargs):
+            nonlocal pinned
+            if pinned and argv[:3] == ["gh", "issue", "view"]:
+                return subprocess.CompletedProcess(argv, 1, "", "label read failed")
+            result = self.transport(argv, **kwargs)
+            if "--add-label" in argv and "host:tank" in argv:
+                pinned = True
+            return result
+
+        with mock.patch.object(tank, "run", side_effect=edit), \
+                mock.patch.object(tank, "gh_json", side_effect=failed_read), \
+                mock.patch.object(decisions, "_run", side_effect=transport):
+            if named_action:
+                self.assertEqual(self.apply_mcp(preview)["status"], "uncertain")
+            else:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    tank.unclaim(7, "--remove-label", config.LABEL_HUMAN,
+                                 "--add-label", config.LABEL_AGENT, host="tank")
+        self.assertTrue(pinned)
+        self.assertEqual(self.issue["labels"], [{"name": "host:tank"}])
+
+    def test_post_pin_label_read_failure_keeps_both_requeue_paths_nonready(self):
+        for named_action in (False, True):
+            with self.subTest(named_action=named_action):
+                self.assert_post_pin_label_read_failure_nonready(named_action)
 
 del ActionHarness, ClaimHarness

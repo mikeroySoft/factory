@@ -3417,9 +3417,10 @@ block requeues or hide a genuine dispatcher claim. Unknown authors are ignored.
 Claim or dispatcher-identity read failure refuses the action. Requeue does not retire these claims.
 Author filtering precedes the bounded projected read, so large outsider
 claim-looking comments do not consume its output budget.
-Explicit-host requeues revoke readiness before cleanup, recheck retained claims
-after cleanup, then pin and audit before publishing `ready-for-agent`. A racing
-admitted claim blocks publication until its normal release completes. A losing
+Explicit-host requeues revoke readiness before cleanup, then pin and recheck
+retained claims followed by current labels before audit and readiness publication.
+A missing pin or failed read leaves the ticket non-ready. A racing admitted claim
+blocks publication until its normal release completes. A losing
 contender preserves its own explicit pin observed at the fresh pre-claim admission
 read; otherwise its own label cleanup must succeed before its claim is retired.
 It never removes a foreign host label. Pin or audit failure leaves the issue

@@ -1381,6 +1381,9 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                                 _check_requeue_host(
                                     cfg, step["number"], step["host"], deadline, preview["caller"],
                                 )
+                                current, _ = _issue_target(cfg, step["number"], deadline)
+                                if f"host:{step['host']}" not in current["labels"]:
+                                    raise DecisionError("host pin removed during requeue", "target_busy")
                                 try:
                                     lifecycle.append(cfg.factory / "events.jsonl", {
                                         "at": _format_time(_now()), "event": "requeue-host-pinned",
