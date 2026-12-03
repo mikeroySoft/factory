@@ -366,6 +366,36 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
             )
             self.assertEqual(self.launched, [])
 
+    def test_pre_admission_pin_survives_transient_label_absence(self):
+        tank = self.tank
+        self.issue["labels"] = json.loads(
+            '[{"name": "ready-for-agent"}, {"name": "host:tank"}]'
+        )
+        admission = copy.deepcopy(self.issue)
+        read = tank.gh_json
+        posted = False
+
+        def interleave(args):
+            nonlocal posted
+            result = read(args)
+            if "--method" in args and args[args.index("--method") + 1] == "POST":
+                posted = True
+                self.issue["labels"] = []
+            elif posted and args[:2] == ["issue", "view"]:
+                # The final admission snapshot is unready and temporarily unpinned;
+                # restore the explicit pin before the losing contender cleans up.
+                self.issue["labels"] = [{"name": "host:tank"}]
+            return result
+
+        with mock.patch.object(tank, "gh_json", side_effect=interleave):
+            self.assertIsNone(tank.acquire_host_claim(7, admission, []))
+
+        self.assertTrue(posted)
+        self.assertEqual(self.issue["labels"], [{"name": "host:tank"}])
+        self.assertEqual(self.github.comments, [])
+        self.assertFalse(any("--remove-label" in args and "host:tank" in args
+                             for _, args in self.github.calls))
+
     def test_failed_claim_post_cannot_remove_a_concurrent_explicit_pin(self):
         tank = self.tank
         read = tank.gh_json
