@@ -809,7 +809,8 @@ def acquire_host_claim(n: int, issue: dict, claims: list[dict], *, forced: bool 
         elected = live_host_claims(claims)
         # Recheck explicit pins at final admission; expired claim labels remain recoverable.
         foreign = {row["name"][5:] for row in current["labels"] if row["name"].startswith("host:")}
-        foreign -= {row["host"] for row in claims} | {cfg.host_name}
+        foreign -= {row["host"] for row in claims} - {row["host"] for row in elected}
+        foreign.discard(cfg.host_name)
         ready = forced or any(label["name"] == LABEL_AGENT for label in current["labels"])
         if foreign or not ready or not elected or elected[0]["id"] != claim.comment["id"]:
             claim.release(remove_label=remove_label)
