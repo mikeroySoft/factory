@@ -99,7 +99,7 @@ class FragmentReleaseRevisionTest(unittest.TestCase):
         release._update_release_files(fixture.cfg, fixture.repo, "0.0.1", "0.0.2")
 
         rendered = document.read_bytes()
-        self.assertTrue(rendered.startswith(prefix))
+        self.assertTrue(rendered.startswith(b"# Changelog\r\n\r\n## Unreleased\r\n\n## 0.0.2 "))
         self.assertIn(legacy + b"- New entry (#43).\n\n" + suffix, rendered)
         self.assertEqual({path.name for path in fragments.iterdir()}, {".gitkeep"})
         self.assertIn("<li>Legacy entry (#42).</li>", (fixture.repo / "docs/index.html").read_text())

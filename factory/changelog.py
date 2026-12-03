@@ -73,16 +73,16 @@ def render_changelog(root: Path, version: str, released: date) -> tuple[str, lis
     path = root / "CHANGELOG.md"
     text = _read(path)
     try:
-        heading, = re.finditer(r"(?m)^## Unreleased[ \t]*\n", text)
+        heading, = re.finditer(r"(?m)^## Unreleased[ \t]*\r?\n", text)
     except ValueError as error:
         raise ValueError("CHANGELOG.md must contain one ## Unreleased heading") from error
     following = re.search(r"(?m)^## ", text[heading.end():])
     body_end = heading.end() + following.start() if following else len(text)
-    inline = text[heading.end():body_end].removeprefix("\n")
+    inline = re.sub(r"^\r?\n", "", text[heading.end():body_end], count=1)
 
     fragments = read_fragments(root)
     version_count = len(re.findall(
-        rf"(?m)^## {re.escape(version)}(?: — \d{{4}}-\d{{2}}-\d{{2}})?[ \t]*$",
+        rf"(?m)^## {re.escape(version)}(?: — \d{{4}}-\d{{2}}-\d{{2}})?[ \t]*\r?$",
         text,
     ))
     if version_count > 1:
