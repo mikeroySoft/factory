@@ -414,4 +414,103 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
                          {config.LABEL_AGENT, "host:tank"})
         self.assertEqual(self.github.comments, [])
 
+    def assert_completed_loser_cleanup_blocks_publication(self, named_action, during_claim_read):
+        tank = self.tank
+        self.issue["labels"] = [{"name": config.LABEL_HUMAN}, {"name": config.LABEL_AGENT}]
+        stale = copy.deepcopy(self.issue)
+        preview = self.via_mcp("requeue_agent", {"number": 7, "host": "tank"}) if named_action else None
+        read, run, release = tank.gh_json, tank.run, tank.HostClaim.release
+        pending = []
+        started = pinned = cleaned = False
+
+        def defer_release(claim, **kwargs):
+            self.assertTrue(kwargs["remove_label"])
+            pending.append((claim, kwargs))
+
+        def finish_cleanup():
+            nonlocal cleaned
+            claim, kwargs = pending.pop()
+            cleaned = True
+            release(claim, **kwargs)
+            self.assertEqual(self.github.comments, [])
+            self.assertNotIn({"name": "host:tank"}, self.issue["labels"])
+
+        def after_command(argv, result):
+            nonlocal started, pinned
+            if not started and "--remove-label" in argv and config.LABEL_AGENT in argv:
+                started = True
+                self.assertIsNone(tank.acquire_host_claim(7, stale, []))
+                self.assertEqual(len(pending), 1)
+            if "--add-label" in argv and "host:tank" in argv:
+                pinned = True
+                if not during_claim_read:
+                    finish_cleanup()
+            return result
+
+        def read_claims(argv):
+            if pinned and pending and argv[0] == "api" and "--method" not in argv:
+                finish_cleanup()
+            return read(argv)
+
+        def edit(argv, *args, **kwargs):
+            return after_command(argv, run(argv, *args, **kwargs))
+
+        def transport(argv, **kwargs):
+            if argv[:2] == ["gh", "api"] and any("/comments" in arg for arg in argv):
+                if pinned and pending:
+                    finish_cleanup()
+                pages = [[{**row, "user": {"login": "alice"}} for row in self.github.comments]]
+                return subprocess.CompletedProcess(argv, 0, json.dumps(pages), "")
+            return after_command(argv, self.transport(argv, **kwargs))
+
+        with mock.patch.object(tank.HostClaim, "release", defer_release), \
+                mock.patch.object(tank, "gh_json", side_effect=read_claims), \
+                mock.patch.object(tank, "run", side_effect=edit), \
+                mock.patch.object(decisions, "_run", side_effect=transport):
+            if named_action:
+                self.assertEqual(self.apply_mcp(preview)["status"], "uncertain")
+            else:
+                with self.assertRaisesRegex(ValueError, "pin"):
+                    tank.unclaim(7, "--remove-label", config.LABEL_HUMAN,
+                                 "--add-label", config.LABEL_AGENT, host="tank")
+        self.assertTrue(cleaned)
+        self.assertNotIn({"name": config.LABEL_AGENT}, self.issue["labels"])
+        events = lifecycle.read_events(self.cfg.factory / "events.jsonl")
+        events += lifecycle.read_events(tank.EVENTS)
+        self.assertFalse(any(row.get("event") == "requeue-host-pinned" for row in events))
+        self.dispatcher("ultron").process_ticket(copy.deepcopy(self.issue), 1, False)
+        self.assertEqual(self.launched, [])
+
+    def test_dispatcher_completed_loser_cleanup_blocks_unpinned_publication(self):
+        for during_read in (False, True):
+            with self.subTest(during_claim_read=during_read):
+                self.assert_completed_loser_cleanup_blocks_publication(False, during_read)
+
+    def test_mcp_completed_loser_cleanup_blocks_unpinned_publication(self):
+        for during_read in (False, True):
+            with self.subTest(during_claim_read=during_read):
+                self.assert_completed_loser_cleanup_blocks_publication(True, during_read)
+
+    def test_failed_final_admission_read_preserves_concurrent_explicit_pin(self):
+        tank = self.tank
+        read = tank.gh_json
+        posted = False
+
+        def interleave(argv):
+            nonlocal posted
+            if "--method" in argv and argv[argv.index("--method") + 1] == "POST":
+                tank.unclaim(7, "--remove-label", config.LABEL_HUMAN,
+                             "--add-label", config.LABEL_AGENT, host="tank")
+                posted = True
+            elif posted and argv[:2] == ["issue", "view"]:
+                raise subprocess.CalledProcessError(1, argv, stderr="admission read failed")
+            return read(argv)
+
+        with mock.patch.object(tank, "gh_json", side_effect=interleave), \
+                self.assertRaises(subprocess.CalledProcessError):
+            tank.acquire_host_claim(7, copy.deepcopy(self.issue), [])
+        self.assertEqual({row["name"] for row in self.issue["labels"]},
+                         {config.LABEL_AGENT, "host:tank"})
+        self.assertEqual(self.github.comments, [])
+
 del ActionHarness, ClaimHarness
