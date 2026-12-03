@@ -238,3 +238,29 @@ class MergeHeadAdversarialTest(unittest.TestCase):
                            pr_checks={"test-pr-tier": "PASS", "mutation": "SKIP"})
                 self.assertFalse(dispatch.approve_pr(889, requirements.HEAD))
                 h.assert_refused(f"mutation: {outcome or 'MISSING'}")
+
+    def test_bound_positive_mutation_count_cannot_be_vacuous(self):
+        with isolated() as h:
+            h.evidence()
+            append_row("risk-check", mutation="VACUOUS", mutation_n=1,
+                       mutation_proof=config.MUTATION_PROOF, mutation_base="c" * 40,
+                       mutation_scope="d" * 64, pr_gate="PASS",
+                       pr_checks={"test-pr-tier": "PASS", "mutation": "SKIP"})
+            self.assertFalse(dispatch.approve_pr(889, requirements.HEAD))
+            h.assert_refused("mutation: VACUOUS")
+
+    def test_deserialized_custom_proof_keeps_bound_vacuous_merge(self):
+        with isolated() as h:
+            h.cfg.checks[1] = config.Check(
+                "proofs/mutation v1.py", ["mutation"], when="pr",
+                proof=json.loads('"mutation-v1"'),
+            )
+            h.pr["files"] = [{"path": ".factory.toml"}]
+            h.evidence()
+            append_row("risk-check", mutation="VACUOUS", mutation_n=0,
+                       mutation_proof=config.MUTATION_PROOF, mutation_base="c" * 40,
+                       mutation_scope="d" * 64, pr_gate="PASS",
+                       pr_checks={"test-pr-tier": "PASS", "proofs/mutation v1.py": "SKIP"})
+            self.assertTrue(dispatch.approve_pr(889, requirements.HEAD))
+            dispatch.merge_pass_locked(False)
+            self.assertTrue(h.merged())
