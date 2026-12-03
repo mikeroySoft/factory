@@ -180,3 +180,53 @@ class MergeListingTest(unittest.TestCase):
                 self.assertEqual(exits[-1]["reason"], reason)
                 self.assertEqual(exits[-1]["outcome"],
                                  "project_escalation" if reason == "ci_failed" else "not_eligible")
+
+    def test_remaining_approved_candidates_are_deferred(self):
+        for phase in ("behind", "latest_behind", "merge", "dry_run"):
+            with self.subTest(phase=phase):
+                self.events.unlink(missing_ok=True)
+                self.prs = self.open_prs(3)
+                for pr in self.prs:
+                    pr["labels"] = [{"name": dispatch.FACTORY_APPROVED}]
+                fresh = dict(self.prs[-1], state="OPEN", files=[], title="First PR")
+                comparisons = iter([int(phase == "behind"), int(phase == "latest_behind")])
+
+                def gh(args, comparisons=comparisons, fresh=fresh):
+                    if args[:2] == ["pr", "list"]:
+                        return self.gh_json(args)
+                    if args[:2] == ["pr", "view"]:
+                        return fresh
+                    return {"behind_by": next(comparisons)}
+
+                with mock.patch.object(dispatch, "gh_json", side_effect=gh), \
+                        mock.patch.object(dispatch, "pr_checks", return_value=[
+                            {"name": "ci", "bucket": "pass"},
+                        ]) as checks, \
+                        mock.patch.object(dispatch, "triage_cancelled",
+                                          side_effect=lambda pr, rows, *args: rows), \
+                        mock.patch.object(dispatch, "latest_head_review_verdict", return_value=None), \
+                        mock.patch.object(dispatch, "_head_evidence_matches", return_value=True), \
+                        mock.patch.object(dispatch, "record_merge_decision"), \
+                        mock.patch.object(dispatch, "run"), \
+                        mock.patch.object(dispatch, "refresh_pr_branch", return_value=True) as refresh, \
+                        mock.patch.object(dispatch, "cleanup_after_merge"), \
+                        mock.patch.object(dispatch, "ROOT", self.events.parent.parent, create=True), \
+                        mock.patch.object(dispatch, "UPSTREAM", None, create=True):
+                    if phase != "dry_run":
+                        dispatch.record("approved", ticket=1, pr=1, head="head-1",
+                                        gate_head="head-1", review_head="head-1")
+                    dispatch.merge_pass_locked(phase == "dry_run")
+                self.assertTrue(all(call.args[0] == 1 for call in checks.call_args_list))
+                if phase == "dry_run":
+                    self.assertFalse(self.events.exists())
+                    refresh.assert_not_called()
+                    continue
+                exits = [row for row in lifecycle.read_events(self.events)
+                         if row.get("stage") == "merge-eligibility" and row.get("kind") == "exit"]
+                deferred = [row for row in exits if row["ticket"] != 1]
+                self.assertEqual(
+                    [(row["ticket"], row["outcome"], row["reason"]) for row in deferred],
+                    [(2, "not_eligible", "deferred"), (3, "not_eligible", "deferred")],
+                )
+                first = next(row for row in exits if row["ticket"] == 1)
+                self.assertEqual(first["outcome"], "merged" if phase == "merge" else "refreshed")
