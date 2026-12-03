@@ -571,6 +571,58 @@ class PassRefillTest(unittest.TestCase):
         self.finish(2)
         self.assertEqual(polls, 5)
 
+    def test_external_locks_fill_capacity_before_first_pick_without_journaling(self):
+        def frontier():
+            for n in (8, 9):
+                self.hold(n)
+            return self.rows(1, 2)
+
+        with patch.object(dispatch, "MAX_ACTIVE", 2), \
+                patch.object(dispatch, "frontier", side_effect=frontier), \
+                patch.object(dispatch, "process_ticket") as work:
+            dispatch.ticket_pass(1, False)
+        work.assert_not_called()
+        self.assertEqual(set(dispatch.active_tickets()), {8, 9})
+        self.assertFalse(any(row.get("event") == "scheduling" and "capacity" in row
+                             for row in lifecycle.read_events(dispatch.EVENTS)),
+                         "exactly full capacity journaled an admission plan")
+
+    def test_full_capacity_defers_deadline_refresh_until_a_pipeline_finishes(self):
+        clock = self.enterContext(patch.object(dispatch.time, "monotonic", return_value=0.0))
+        reads = []
+        polls = 0
+        real_wait = dispatch.wait
+
+        def frontier():
+            reads.append(clock.return_value)
+            return self.rows(1, 2, 3)
+
+        def poll(pending, **kwargs):
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                self.admitted(1)
+                self.admitted(2)
+                clock.return_value = 300.0
+                return set(), pending
+            if polls == 2:
+                self.assertEqual(reads, [0.0], "full capacity refreshed the ready frontier")
+                self.assertFalse(self.started[3].is_set())
+                self.release[1].set()
+                return real_wait(pending, timeout=WAIT, return_when=dispatch.FIRST_COMPLETED)
+            self.assertEqual(reads, [0.0, 300.0])
+            self.admitted(3)
+            self.assertFalse(self.finished[2].is_set())
+            for release in self.release.values():
+                release.set()
+            return real_wait(pending, timeout=WAIT)
+
+        self.enterContext(patch.object(dispatch, "wait", side_effect=poll))
+        self.start_pass(frontier)
+        self.runner.join(WAIT)
+        self.finish(2)
+        self.assertEqual(polls, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
