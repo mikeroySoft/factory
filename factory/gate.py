@@ -198,13 +198,14 @@ def read_mutation_proof(
         or not isinstance(files, list) or not all(isinstance(path, str) and path for path in files)
     ):
         return "FAIL", "malformed or unsupported completion record"
+    timeout_details = (f"\n{hot} changed-line mutants" if hot else "")
+    timeout_details += "".join(f"\ntimeout: {identity}" for identity in timeout_mutants)
     if record["exit"] != returncode:
-        return "FAIL", f"record exit {record['exit']} contradicts observed exit {returncode}"
+        return "FAIL", (f"record exit {record['exit']} contradicts observed exit {returncode}"
+                        f"{timeout_details}")
     if record["mode"] != "blocking":
         return "FAIL", f"{record['mode']} run is not blocking mutation proof"
     status, reason = record["status"], record["reason"]
-    timeout_details = (f"\n{hot} changed-line mutants" if hot else "")
-    timeout_details += "".join(f"\ntimeout: {identity}" for identity in timeout_mutants)
     if status not in {"skip", "complete"}:
         return "FAIL", f"{status} ({reason}){timeout_details}"
     if record["scope"] != expected.receipt():
