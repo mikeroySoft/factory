@@ -416,7 +416,10 @@ class RequeueInflightAdmissionTest(unittest.TestCase):
 
     def assert_completed_loser_cleanup_blocks_publication(self, named_action, during_claim_read):
         tank = self.tank
-        self.issue["labels"] = [{"name": config.LABEL_HUMAN}, {"name": config.LABEL_AGENT}]
+        self.issue["labels"] = [
+            {"name": config.LABEL_HUMAN}, {"name": config.LABEL_AGENT},
+            {"name": "bug"}, {"name": "retained-work"},
+        ]
         stale = copy.deepcopy(self.issue)
         preview = self.via_mcp("requeue_agent", {"number": 7, "host": "tank"}) if named_action else None
         read, run, release = tank.gh_json, tank.run, tank.HostClaim.release
