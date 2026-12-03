@@ -3856,6 +3856,7 @@ class DispatchTest(unittest.TestCase):
                 repo = make_repo(Path(d))
                 dispatch.configure(config.Config(root=repo, repo="acme/widgets"))
                 head = git(repo, "rev-parse", "HEAD")
+                self.enterContext(mock.patch.object(dispatch, "_LOW_FALLBACK", set()))
                 if fallback:
                     dispatch._LOW_FALLBACK.add(7)
                 events = [

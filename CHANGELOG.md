@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Mutation test commands terminated by signals or exits 137/143 now produce error proofs and fail the gate, rather than counting as caught mutants or disproving reviewed equivalents. Ordinary failures and timeout scoring are unchanged (#1039).
-- Approval journal decisions and their APPROVE options name the exact-head primary reviewer and known model, state when a second review is not required at Low or Medium risk, and name both reviewers and models at High risk. Low-to-Medium fallback reports the effective review tier; approval policy is unchanged (#1056).
+- Approval journal decisions and their APPROVE options name the exact-head primary reviewer and known model, state when a second review is not required at Low or Medium risk, and name both reviewers and models at High risk; approval policy is unchanged (#1056).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926).
