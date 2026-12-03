@@ -362,6 +362,7 @@ def _run_reviewer(
     *,
     env_overrides: dict[str, str] | None = None,
     timeout: float | None = None,
+    prompt: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Launch outside any checkout, optionally with a read-only revision snapshot."""
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -371,6 +372,8 @@ def _run_reviewer(
             without_github({**clean, "TMPDIR": tmp}) as env:
         review_dir = Path(tmp)
         try:
+            if prompt is not None:
+                (review_dir / "review-prompt.md").write_text(prompt, encoding="utf-8")
             if source is not None:
                 snapshot = review_dir / "snapshot"
                 snapshot.mkdir()
@@ -1104,14 +1107,15 @@ def review_external_pr(n: int, base: str, head: str, branch: str = "", author: s
                 f"{policy_prompt}\n"
                 f"--- BEGIN UNTRUSTED DIFF ---\n{diff}\n--- END UNTRUSTED DIFF ---"
             )
-            # ponytail: cap inline prompts below Linux's 128 KiB argv limit; use files for larger diffs.
-            if len(prompt.encode()) > 120 * 1024:
+            omp = Path(cfg.reviewer[0]).name == "omp"
+            # Non-OMP reviewers still receive inline prompts.
+            if not omp and len(prompt.encode()) > 120 * 1024:
                 execution.outcome = "unknown"
                 execution.reason = "prompt_too_large"
                 log(f"PR #{n}: diff too large to review at {head}")
                 return
-            command, structured = _review_command(prompt)
-            proc = _run_reviewer(command)
+            command, structured = _review_command("@review-prompt.md" if omp else prompt)
+            proc = _run_reviewer(command, **({"prompt": prompt} if omp else {}))
         except (OSError, subprocess.CalledProcessError) as exc:
             execution.outcome = "unknown"
             execution.reason = f"{type(exc).__name__}: {exc}"
@@ -2934,7 +2938,8 @@ def run_reviewer(
     attempts = 0
     structured = False
     if before == expected_head:
-        command, structured = _review_command(prompt, reviewer)
+        omp = Path((reviewer or cfg.reviewer)[0]).name == "omp"
+        command, structured = _review_command("@review-prompt.md" if omp else prompt, reviewer)
         for attempts in range(1, 4):
             proc = None
             launch_error = None
@@ -2946,7 +2951,7 @@ def run_reviewer(
                     cwd=wt,
                     env=clean,
                 ).stdout
-                kwargs = {}
+                kwargs = {"prompt": prompt} if omp else {}
                 if env is not None:
                     kwargs["env_overrides"] = env
                 if deadline is not None:

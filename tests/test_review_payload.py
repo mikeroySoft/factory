@@ -40,8 +40,9 @@ payload = Path(argument[1:]).read_text() if argument.startswith('@') else argume
 Path(sys.argv[sys.argv.index('--receipt') + 1]).write_text(json.dumps({
     'sha256': hashlib.sha256(payload.encode()).hexdigest(),
     'argv_bytes': sum(len(arg.encode()) + 1 for arg in sys.argv),
+    'payload_bytes': len(payload.encode()),
     'cwd': str(Path.cwd()),
-    'snapshot': Path('snapshot/source.txt').read_text(),
+    'snapshot': Path('snapshot/source.txt').read_text() if Path('snapshot').exists() else None,
 }))
 reply = '```json\\n{"verdict":"APPROVE","findings":[]}\\n```\\nVERDICT: APPROVE'
 mode = sys.argv[sys.argv.index('--mode') + 1]
@@ -64,7 +65,9 @@ print(json.dumps({'type': 'message_end', 'message': {
                     with self.subTest(json_mode=json_mode):
                         cfg.reviewer_json_mode = json_mode
                         cfg.reviewer[1:1] = ["--mode", "text"] if not json_mode else []
-                        result = dispatch.run_reviewer(repo, prompt, head)
+                        result = dispatch.run_reviewer(
+                            repo, prompt, head, reviewer=list(cfg.reviewer),
+                        )
                         self.assertTrue(result["accepted"], result["findings"])
                         self.assertEqual(result["verdict"], "APPROVE")
                         self.assertEqual(result["attempts"], 1)
@@ -74,6 +77,27 @@ print(json.dumps({'type': 'message_end', 'message': {
                         self.assertEqual(seen["snapshot"], "base\n")
                         self.assertNotEqual(Path(seen["cwd"]), repo)
                         self.assertFalse(Path(seen["cwd"]).exists(), "review payload leaked after launch")
+                cfg.reviewer_json_mode = True
+                real_run = dispatch.run
+
+                def run(command, **kwargs):
+                    if command[:2] == ["gh", "api"]:
+                        return subprocess.CompletedProcess(
+                            command, 0, prompt if "--method" not in command else "", "",
+                        )
+                    return real_run(command, **kwargs)
+
+                with mock.patch.object(dispatch, "ROOT", repo, create=True), \
+                        mock.patch.object(dispatch, "EVENTS", root / "events.jsonl", create=True), \
+                        mock.patch.object(dispatch, "REPO", cfg.repo, create=True), \
+                        mock.patch.object(dispatch, "run", side_effect=run) as launched:
+                    dispatch.review_external_pr(1085, head, head)
+                self.assertTrue(any("--method" in call.args[0] for call in launched.call_args_list))
+                seen = json.loads(receipt.read_text())
+                self.assertGreater(seen["payload_bytes"], arg_max)
+                self.assertLess(seen["argv_bytes"], arg_max)
+                self.assertIsNone(seen["snapshot"])
+                self.assertFalse(Path(seen["cwd"]).exists())
 
 
 if __name__ == "__main__":

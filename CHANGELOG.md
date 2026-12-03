@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- OMP reviewer launches use prompt files instead of argv, avoiding `E2BIG` for payloads larger than `ARG_MAX` in ticket and PR reviews (#1085). This failure blocked #875 / PR #883 and likely any large-diff review; #875's pin, bar, and resume are unchanged.
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926).
