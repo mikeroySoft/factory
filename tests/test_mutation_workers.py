@@ -131,7 +131,7 @@ class MutationWorkersTest(unittest.TestCase):
                     self.assertEqual([int(line.split(":")[1]) for line in survivor_lines],
                                      [i + 1 for i in sorted(expected_sets["survived"])])
                     self.assertIn("12 timeouts (included in killed)", report)
-                    self.assertIn("0 cut short", report)
+                    self.assertNotIn("cut short", report)
                     result = (code, record, survivor_lines, seen)
                     if reference is None:
                         reference = result
