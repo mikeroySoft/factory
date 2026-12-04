@@ -11,6 +11,7 @@ COMMANDS = {
     "install": ("onboard", "install", "install the systemd user timer (and dashboard)"),
     "drain-check": ("drain", "main", "admit a scheduled pass unless District is draining (0 run, 1 skip)"),
     "claims": ("claims", "main", "probe host-claims protocol support with --supported"),
+    "release-claim": ("dispatch", "release_claim_main", "release an expired, dead claim on its claiming host"),
     "triage": ("triage", "main", "label needs-triage issues with the local model"),
     "triage-probe": ("triage", "probe_main", "probe the triage endpoint and restart its configured service"),
     "dispatch": ("dispatch", "main", "one pass: sync, merge stage, claim and work tickets"),

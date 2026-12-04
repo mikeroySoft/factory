@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `factory release-claim --ticket N --reason R` releases expired, dead assigned claims on their claiming host, with lock/process checks and a reason receipt; an existing PR resumes through refresh, gate and review without a new worker (#1043). Recovery runs once after success, admits the next ticket before review, and refuses surviving isolated execution descendants or unknown liveness.
 - OMP reviewer launches use prompt files instead of argv, avoiding `E2BIG` for payloads larger than `ARG_MAX` in ticket and PR reviews (#1085). This failure blocked #875 / PR #883 and likely any large-diff review; #875's pin, bar, and resume are unchanged.
 - Mutation test commands terminated by signals or exits 137/143 now produce error proofs and fail the gate, rather than counting as caught mutants or disproving reviewed equivalents. Ordinary failures and timeout scoring are unchanged (#1039).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
