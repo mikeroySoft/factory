@@ -100,6 +100,8 @@ class RunnerDurationTest(unittest.TestCase):
 
         def process(cmd, **kwargs):
             seen["processes"].append(cmd[:2])
+            if cmd[:2] == ["git", "config"]:
+                return REAL_RUN(cmd, **kwargs)
             if cmd[:2] == ["git", "merge-base"]:  # first call: scope computation (startup)
                 merge_bases.append(cmd)
                 if len(merge_bases) == 1:

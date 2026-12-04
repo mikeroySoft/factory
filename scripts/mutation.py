@@ -677,6 +677,7 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         workers = max(1, min(workers, len(mutations)))
         print(f"workers: {workers} (source: {worker_source}; mutants: {len(mutations)})")
         copies = [scratch / f"copy{i}" for i in range(workers)]
+        origin = None
         for copy in copies:
             # Isolate Git metadata, but overlay current files rather than checking out HEAD:
             # unopted baselines include uncommitted edits/deletions and untracked files too
@@ -684,10 +685,21 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return baseline_timed_out()
+            if origin is None:
+                origin = subprocess.run(
+                    ["git", "config", "--get", "remote.origin.url"],
+                    capture_output=True, text=True, check=False, timeout=remaining,
+                ).stdout.strip()
             subprocess.run(
                 ["git", "clone", "--quiet", "--shared", "--no-checkout", str(root), str(copy)],
                 check=True, timeout=remaining,
             )
+            # Local cloning preserves objects, not the source repository's identity.
+            if origin:
+                subprocess.run(
+                    ["git", "config", "--file", str(copy / ".git" / "config"), "remote.origin.url", origin],
+                    check=True, timeout=remaining,
+                )
             shutil.copytree(root, copy, ignore=COPY_IGNORE, dirs_exist_ok=True)
             # Each prepared child, before any use: only the pinned head's paths, holding
             # exactly its tracked bytes.

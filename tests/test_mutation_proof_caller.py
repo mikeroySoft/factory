@@ -48,6 +48,8 @@ def real_runner(sampled=([SPEC], 1)):
         Path("mutation-equivalents.json").write_text("[]\n")
 
         def process(cmd, **kwargs):
+            if cmd[:2] == ["git", "config"]:
+                return witness.REAL_RUN(cmd, **kwargs)
             # draft3: the tracked-byte check and the copy clone run for real (copies verified).
             if cmd[:2] in (["git", "rev-parse"], ["git", "merge-base"], ["git", "diff"],
                            ["git", "ls-tree"], ["git", "clone"]):

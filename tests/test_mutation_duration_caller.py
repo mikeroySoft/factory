@@ -92,6 +92,8 @@ def clocked_runner(seen: dict, *, sample_cost: float = 0.0, clone_cost: float = 
         clock = Clock()
 
         def process(cmd, **kwargs):
+            if cmd[:2] == ["git", "config"]:
+                return REAL_RUN(cmd, **kwargs)
             if cmd[:2] == ["git", "clone"]:
                 seen.setdefault("clone", []).append(kwargs.get("timeout"))
                 done = REAL_RUN(cmd, **{k: v for k, v in kwargs.items() if k != "timeout"})

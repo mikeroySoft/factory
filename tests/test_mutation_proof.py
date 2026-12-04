@@ -67,6 +67,8 @@ def fake_runner(result, *, clock=None, baseline_returncode: int = 0, sampled=([S
 
     def process(cmd, **kwargs):
         observed.append((cmd[0], hidden(), cmd[:2]))
+        if cmd[:2] == ["git", "config"]:
+            return REAL_RUN(cmd, **kwargs)
         # draft3: the tracked-byte check (`git ls-tree`) and the copy clone run for real too,
         # since proof runs verify each prepared copy's bytes against the pinned head.
         if cmd[:2] in (*SCOPE_GIT, ["git", "ls-tree"], ["git", "clone"]):
