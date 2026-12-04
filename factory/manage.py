@@ -393,8 +393,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             ])["closedAt"]
             closed_at = datetime.fromisoformat(closed_at).astimezone(UTC).isoformat().replace("+00:00", "Z")
             rows = lifecycle.read_events(dispatch.EVENTS)
-            if not any(row.get("event") == "pr-closed" and row.get("pr") == number
-                       and row.get("at") == closed_at for row in rows):
+            if not any((row.get("event"), row.get("pr"), row.get("at")) == ("pr-closed", number, closed_at)
+                       for row in rows):
                 dispatch.record("pr-closed", at=closed_at, pr=number, ticket=n, by="manager", reason=body)
 
     if decision in {"REWRITE", "SPLIT"}:

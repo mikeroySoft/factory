@@ -213,6 +213,48 @@ class ManagerResolveTest(unittest.TestCase):
                 self.assertEqual([(row["by"], row["reason"]) for row in closes],
                                  [(by, "Earlier closure.")])
 
+    def test_pr_close_deduplicates_only_the_same_event_pr_and_timestamp(self) -> None:
+        stamp = "2026-12-04T12:00:00Z"
+        cases = (
+            ("same-close", "pr-closed", 513, stamp, False),
+            ("other-pr", "pr-closed", 514, stamp, True),
+            ("lower-pr", "pr-closed", 512, stamp, True),
+            ("non-close", "pr-opened", 513, stamp, True),
+            ("future-close", "pr-closed", 513, "2026-12-05T12:00:00Z", True),
+        )
+        for decision in ("RESOLVE", "CLOSE"):
+            for name, event, prior_pr, prior_at, records_close in cases:
+                with self.subTest(decision=decision, case=name), \
+                        mock.patch.object(dispatch, "EVENTS",
+                                          Path(self.root.name) / f"{decision}-{name}.jsonl"), \
+                        mock.patch.object(manage.lifecycle, "MAX_BYTES", 1):
+                    dispatch.record(event, at=prior_at, pr=prior_pr, ticket=7,
+                                    by="external", reason="Prior event.")
+                    self.assertTrue(dispatch.EVENTS.with_name(dispatch.EVENTS.name + ".1.gz").exists())
+                    # Provider and journal decode their PR numbers independently.
+                    pr = json.loads('{"number":513,"state":"OPEN","changedFiles":0,'
+                                    '"baseRefName":"main","closedAt":"2026-12-04T12:00:00Z"}')
+                    with mock.patch.object(dispatch, "gh_json", return_value=pr), \
+                            mock.patch.object(dispatch, "run",
+                                              return_value=subprocess.CompletedProcess([], 0, stdout="")) as run, \
+                            mock.patch.object(dispatch, "comment_receipt"), \
+                            mock.patch.object(manage, "_record_wontfix"):
+                        manage.apply(7, {}, decision, "Current closure.", None, Path("unused"))
+                    self.assertIn(mock.call(["gh", "pr", "close", "513", "--repo", dispatch.REPO]),
+                                  run.call_args_list)
+                    closes = [row for row in manage.lifecycle.read_events(dispatch.EVENTS)
+                              if row.get("event") == "pr-closed"]
+                    expected = ([{
+                        "event": "pr-closed", "at": prior_at, "pr": prior_pr,
+                        "ticket": 7, "by": "external", "reason": "Prior event.",
+                    }] if event == "pr-closed" else [])
+                    if records_close:
+                        expected.append({
+                            "event": "pr-closed", "at": stamp, "pr": 513,
+                            "ticket": 7, "by": "manager", "reason": "Current closure.",
+                        })
+                    self.assertEqual(closes, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

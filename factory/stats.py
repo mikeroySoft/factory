@@ -406,26 +406,26 @@ def weekly_metrics(
     opened: dict[int, datetime] = {}
     merged_prs = set()
     settlements: dict[str, dict[int, tuple[datetime, dict]]] = {"merged": {}, "pr-closed": {}}
+    select = {"merged": min, "pr-closed": max}
     for row in rows:
         pr = row.get("pr")
-        if type(pr) is not int:
+        if type(pr) not in (int,):
             continue
         event = row.get("event")
         at = _timestamp(row.get("at"))
-        if at is None:
+        if at is None or at > end:
             continue
-        if event == "merged" and at <= end:
+        if event == "merged":
             merged_prs.add(pr)
         if event == "pr-opened":
             opened[pr] = min(opened.get(pr, at), at)
-        elif at <= end and event in settlements and type(row.get("ticket")) is int:
-            previous = settlements[event].get(pr)
-            if previous is None or (at < previous[0] if event == "merged" else at > previous[0]):
-                settlements[event][pr] = (at, row)
+        elif event in settlements and type(row.get("ticket")) in (int,):
+            previous = settlements[event].get(pr, (at, row))
+            settlements[event][pr] = select[event](previous, (at, row), key=lambda outcome: outcome[0])
     merged_outcomes = {pr: at for pr, (at, _) in settlements["merged"].items()
-                       if start <= at <= end}
+                       if start <= at}
     closed = [row for pr, (at, row) in settlements["pr-closed"].items()
-              if pr not in merged_prs and start <= at <= end]
+              if pr not in merged_prs and start <= at]
     closed_by = Counter(row.get("by") or "unknown" for row in closed)
     settled = len(merged_outcomes) + len(closed)
     durations = [(at - opened[pr]).total_seconds() / 3600
@@ -522,7 +522,9 @@ def reconcile_pr_closes(path: Path, start: datetime, end: datetime) -> str:
              "--json", "number,closedAt,mergedAt"],
             text=True, capture_output=True, check=False, timeout=10,
         )
-        pulls = json.loads(completed.stdout) if completed.returncode == 0 else None
+        if completed.returncode:
+            return "unavailable"
+        pulls = json.loads(completed.stdout)
         if not isinstance(pulls, list) or len(pulls) >= 1000:
             return "unavailable"
         closed = {}
@@ -540,11 +542,11 @@ def reconcile_pr_closes(path: Path, start: datetime, end: datetime) -> str:
                 closed[pull["number"]] = pull["closedAt"]
         with lifecycle.pr_close_lock(path), lifecycle.journal_snapshot(path) as (rows, handle):
             merged = {row["pr"] for row in rows
-                      if row.get("event") == "merged" and type(row.get("pr")) is int}
+                      if row.get("event") == "merged" and type(row.get("pr")) in (int,)}
             settled = {(row["pr"], _timestamp(row.get("at"))) for row in rows
-                       if row.get("event") == "pr-closed" and type(row.get("pr")) is int}
+                       if row.get("event") == "pr-closed" and type(row.get("pr")) in (int,)}
             tickets = {row["pr"]: row["ticket"] for row in rows
-                       if type(row.get("pr")) is int and type(row.get("ticket")) is int}
+                       if type(row.get("pr")) in (int,) and type(row.get("ticket")) in (int,)}
             for pr, at in closed.items():
                 if pr not in merged and (pr, _timestamp(at)) not in settled:
                     lifecycle._write(handle, {"at": at, "event": "pr-closed", "pr": pr,
