@@ -32,7 +32,7 @@ import threading
 import time
 import tomllib
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from functools import cache
@@ -6001,12 +6001,13 @@ def fairness_session() -> dict:
 
 
 def ticket_pass(budget_min: int, dry_run: bool) -> None:
-    """Claim up to capacity frontier tickets in accepted-priority order and work them concurrently.
+    """Work frontier tickets concurrently, refilling free slots while siblings run.
 
-    The frontier is fetched once per pass and re-ranked in memory before each pick;
-    each admission decision records the baseline it was ranked against. The picked
-    issue is still re-read before claiming. The fairness streak comes from this timer/engine
-    session's journal, the experiment slot from all claims; both advance by this pass's own picks.
+    Initial picks share one frontier snapshot; refill refreshes it on completion, lock
+    release or a coarse deadline. Each admission records its ranking baseline and
+    still re-reads the picked issue before claiming.
+    The fairness streak comes from this timer/engine session's journal; the experiment
+    slot counts active claims. Neither capacity nor ticket admission is bypassed.
     Picks are ranked and claimed one at a time, in order; each pipeline runs in its own thread.
     Once all finish, every pipeline exception is logged and the pass raises its own, else the first pick's.
     An interrupt (Ctrl-C) stops every in-flight pipeline first, as it stopped the one before #579.
@@ -6032,8 +6033,11 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
         frontier_rows = frontier()
+    previous_active = set(active)
+    refresh_after = time.monotonic() + 60 * WATCH_POLL  # five minutes at the normal worker poll
     picked = set()  # a skipped or dry-run pick can still be in the frontier
     pipelines = []
+    pending = set()
 
     def work(issue: dict) -> bool | None:
         try:
@@ -6041,39 +6045,69 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         finally:
             issue["_factory_admitted"].set()  # a skipped, refused or crashed pick releases the next one too
 
-    pool = ThreadPoolExecutor(max_workers=capacity)
+    def admit(refresh: bool = False):
+        nonlocal frontier_rows, streak, experiments, previous_active, refresh_after
+        with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
+            active = active_tickets()
+            released = previous_active.difference(active)
+            previous_active = set(active)
+            # External locks and unfinished local pipelines each reserve one slot.
+            running = {n for n, future in pipelines if not future.done()}
+            occupied = set(active) | running
+            remaining = MAX_ACTIVE - len(occupied)
+            if remaining <= 0:
+                return
+            if refresh or released or time.monotonic() >= refresh_after:
+                frontier_rows = frontier()
+                refresh_after = time.monotonic() + 60 * WATCH_POLL
+                experiments = schedule.active_experiments(lifecycle.read_events(EVENTS), occupied)
+            rows = [issue for issue in frontier_rows if issue["number"] not in picked
+                    and issue["number"] not in active]
+            if all(issue.get("held") for issue in rows):
+                if not picked:
+                    log("frontier empty, nothing to do")
+                return
+            decided = schedule.plan(
+                rows, remaining, repo=REPO, streak=streak, experiments=experiments, parents=parents,
+            )
+            if picked and not decided["selected"]:
+                return
+            for row in decided["explained"]:
+                log(f"#{row['ticket']}: {row['decision']} ({row['reason']})")
+            admission = None
+            if not dry_run:
+                for payload in decided["decisions"][:1]:
+                    record("decision", **payload)
+                    admission = payload["decision_id"]
+                record("scheduling", capacity=remaining, active=active, explained=decided["explained"],
+                       fairness_session=session)
+        if not decided["selected"]:
+            return
+        issue = decided["selected"][0]
+        picked.add(issue["number"])
+        streak, experiments = schedule.advance(streak, experiments, decided["explained"][0])
+        # A fresh context copy per ticket: its scope parents to the dispatcher's, which
+        # record("scheduling") has committed, so no thread flushes a shared lazy buffer.
+        # The next pick is ranked only once this one is claimed (or gone).
+        admitted = threading.Event()
+        ticket = {**issue, "_factory_admission_id": admission, "_factory_admitted": admitted}
+        future = pool.submit(contextvars.copy_context().run, work, ticket)
+        pipelines.append((issue["number"], future))
+        pending.add(future)
+        admitted.wait()
+        return future
+
+    pool = ThreadPoolExecutor(max_workers=MAX_ACTIVE)
     try:
-        for remaining in range(capacity, 0, -1):
-            with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
-                rows = [issue for issue in frontier_rows if issue["number"] not in picked]
-                if all(issue.get("held") for issue in rows):
-                    if not picked:
-                        log("frontier empty, nothing to do")
-                    break
-                decided = schedule.plan(
-                    rows, remaining, repo=REPO, streak=streak, experiments=experiments, parents=parents,
-                )
-                for row in decided["explained"]:
-                    log(f"#{row['ticket']}: {row['decision']} ({row['reason']})")
-                admission = None
-                if not dry_run:
-                    for payload in decided["decisions"][:1]:
-                        record("decision", **payload)
-                        admission = payload["decision_id"]
-                    record("scheduling", capacity=remaining, active=active, explained=decided["explained"],
-                           fairness_session=session)
-            if not decided["selected"]:
+        for _ in range(capacity):
+            if not admit():
                 break
-            issue = decided["selected"][0]
-            picked.add(issue["number"])
-            streak, experiments = schedule.advance(streak, experiments, decided["explained"][0])
-            # A fresh context copy per ticket: its scope parents to the dispatcher's, which
-            # record("scheduling") has committed, so no thread flushes a shared lazy buffer.
-            # The next pick is ranked only once this one is claimed (or gone).
-            admitted = threading.Event()
-            ticket = {**issue, "_factory_admission_id": admission, "_factory_admitted": admitted}
-            pipelines.append((issue["number"], pool.submit(contextvars.copy_context().run, work, ticket)))
-            admitted.wait()
+        while pending and not dry_run:
+            completed, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
+            if pending:
+                refresh = bool(completed)
+                while admit(refresh=refresh):
+                    refresh = False
         pool.shutdown()  # wait for every pipeline here, where a Ctrl-C is handled below
     except BaseException as error:
         # Ctrl-C reaches only this thread: stop the claimed pipelines too (each within WATCH_POLL).
