@@ -4910,10 +4910,16 @@ def _merge_front(dry_run: bool, report: dict) -> None:
             REPO,
             "--state",
             "open",
+            "--limit",
+            "1000",
             "--json",
             "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
         ]
     )
+    if len(prs) > 999:
+        log("WARN merge: open PR listing reached --limit 1000; older PRs may be omitted")
+        if not dry_run:
+            record("listing-saturated", listing="merge", limit=1000)
     from factory.learn import promote_pass
 
     try:

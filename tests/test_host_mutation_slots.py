@@ -15,6 +15,11 @@ from unittest import mock
 
 from factory import config
 
+try:
+    from interrupts import deliverable_sigint
+except ImportError:  # full-suite discovery imports tests as a package
+    from tests.interrupts import deliverable_sigint
+
 GATE = r'''
 import sys
 from pathlib import Path
@@ -45,6 +50,7 @@ raise SystemExit(int(release.read_text() or "0"))
 
 class HostMutationSlotsTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(deliverable_sigint())
         self.temp = tempfile.TemporaryDirectory(prefix="factory-slots-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
