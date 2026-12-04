@@ -146,3 +146,69 @@ class EscalationRetryTest(unittest.TestCase):
         self.assertFalse(pending.exists())
         self.assertEqual(comments[0], comments[1])
         self.assertIn("Factory requeue: nonce=", comments[1])
+
+    def test_preclaim_github_failure_retries_without_escalation(self):
+        module = self.dispatcher("tank")
+        issue = copy.deepcopy(self.github.issue)
+        original_json = module.gh_json
+
+        def gh_json(args):
+            if args[:2] == ["issue", "view"]:
+                raise subprocess.CalledProcessError(1, ["gh", *args])
+            return original_json(args)
+
+        with mock.patch.object(module, "frontier", return_value=[issue]), \
+                mock.patch.object(module, "fairness_session", return_value={}), \
+                mock.patch.object(module, "gh_json", side_effect=gh_json):
+            module.ticket_pass(1, False)
+        self.assertEqual(self.github.issue["labels"], issue["labels"])
+        self.assertEqual(self.github.comments, [])
+        self.assertFalse(list((module.FACTORY / "pending-escalations").glob("*.json")))
+        self.assertFalse((module.FACTORY / "escalations" / "7.md").exists())
+        with mock.patch.object(module, "frontier", return_value=[issue]), \
+                mock.patch.object(module, "fairness_session", return_value={}), \
+                mock.patch.object(module, "process_ticket") as process:
+            module.ticket_pass(1, False)
+        process.assert_called_once()
+
+    def test_dry_run_github_failure_never_persists_or_publishes(self):
+        module = self.dispatcher("tank")
+        issue = copy.deepcopy(self.github.issue)
+        before = copy.deepcopy(self.github.issue)
+        with mock.patch.object(module, "frontier", return_value=[issue]), \
+                mock.patch.object(module, "fairness_session", return_value={}), \
+                mock.patch.object(module, "initiative_kind", side_effect=
+                                  subprocess.CalledProcessError(1, ["gh", "issue", "view"])):
+            module.ticket_pass(1, True)
+        self.assertEqual(self.github.issue, before)
+        self.assertEqual(self.github.comments, [])
+        self.assertFalse(list((module.FACTORY / "pending-escalations").glob("*.json")))
+        self.assertFalse((module.FACTORY / "escalations" / "7.md").exists())
+
+    def test_comment_only_retry_preserves_owner_requeue(self):
+        module = self.dispatcher("tank")
+        pending = module.FACTORY / "pending-escalations" / "7.json"
+        pending.parent.mkdir(parents=True)
+        payload = {"ticket": 7, "body": "Escalation", "round": 1, "nonce": None,
+                   "labels": ["--remove-label", "ready-for-agent",
+                              "--add-label", "ready-for-human"]}
+        pending.write_text(module.json.dumps(payload))
+        original_run = module.run
+        comments = []
+
+        def run(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "issue", "comment"]:
+                comments.append(cmd[-1])
+                if len(comments) == 1:
+                    raise subprocess.CalledProcessError(1, cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return original_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(module, "run", side_effect=run):
+            module._publish_escalation(pending, payload)
+            self.assertTrue(pending.exists())
+            self.github.issue["labels"] = [{"name": "ready-for-agent"}]
+            module._publish_escalation(pending, module.json.loads(pending.read_text()))
+        self.assertEqual(self.github.issue["labels"], [{"name": "ready-for-agent"}])
+        self.assertEqual(len(comments), 2)
+        self.assertFalse(pending.exists())
