@@ -162,6 +162,7 @@ def _proof_counts(counts: object) -> dict[str, int] | None:
 
 def read_mutation_proof(
     data: bytes | dict | None, returncode: int, expected: mutation_scope.Scope,
+    *, evidence: list[str] | None = None,
 ) -> tuple[str, str]:
     """`("PASS" | SKIP_NO_FACTORY_CODE | "FAIL", why)` from a mutation-v1 completion record.
 
@@ -169,7 +170,8 @@ def read_mutation_proof(
     incomplete or self-contradictory record fails, as does one whose `exit` differs from
     the observed returncode (the gate reports a timeout as 124, a signal as negative), and
     a skip or complete record whose scope or files differ from `expected`, the gate's own
-    factory.mutation_scope computation for the caller's base."""
+    factory.mutation_scope computation for the caller's base. `evidence` receives validated
+    hot/timeout details for incomplete/error records, separately from their summary."""
     if data is None:
         return "FAIL", "missing completion record"
     if isinstance(data, dict):  # assembled from individually bounded JSON-lines frames
@@ -207,7 +209,9 @@ def read_mutation_proof(
         return "FAIL", f"{record['mode']} run is not blocking mutation proof"
     status, reason = record["status"], record["reason"]
     if status not in {"skip", "complete"}:
-        return "FAIL", f"{status} ({reason}){timeout_details}"
+        if evidence is not None:
+            evidence.append(timeout_details)
+        return "FAIL", f"{status} ({reason})"
     if record["scope"] != expected.receipt():
         return "FAIL", f"stale or mismatched scope: record {record['scope']!r}, gate {expected.receipt()!r}"
     applicable = expected.line_count
@@ -445,7 +449,9 @@ def _proof_run(
             cmd, proof_path=path, proof_base=expected.base, **limit,
         )
         data = _read_proof_file(path)
-    status, why = read_mutation_proof(data, proc.returncode, expected)
+    evidence: list[str] = []
+    status, why = read_mutation_proof(data, proc.returncode, expected, evidence=evidence)
+    why += "".join(evidence)
     _, separator, details = why.partition("\n")
     try:
         after = mutation_scope.compute(expected.base)
