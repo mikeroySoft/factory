@@ -1364,14 +1364,17 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    `[review].second_command` is a host-only override of the code default.
    Non-mutation PR-check failures use the ordinary gate-failure loop, not the
    disagreement path. Mutation runs related tests first and stops after the first
-   failure; a surviving mutant still has to pass every discovered test. The
-   deterministic 200-mutant sample uses the gate timeout minus 60 seconds for
-   preparation, baseline, and mutants together. After baseline completes, each
-   mutant gets `min(max(60, 3 * baseline), remaining / 4)` seconds, with `remaining`
-   fixed at baseline completion. Per-mutant timeouts count as killed, with their
-   timeout count shown separately in summaries and gate reports, unless the cap
-   is below baseline duration: those runs stay incomplete and cannot disprove
-   reviewed equivalents. Workers continue with remaining mutants after such cuts.
+   failure; a surviving mutant still has to pass every discovered test. Every
+   changed-line mutant runs; deterministic unchanged-line fill brings smaller
+   samples up to 200. The report and completion record carry the full changed-line
+   total; a complete proof must have run at least that many mutants.
+   The gate timeout minus 60 seconds covers preparation, baseline, and mutants
+   together. After baseline completes, each mutant gets
+   `min(max(60, 3 * baseline), remaining / 4)` seconds, with `remaining` fixed at
+   baseline completion. Per-mutant timeouts count as killed; their count and each
+   mutant's file, line and operator appear in the report and completion record.
+   A per-mutant cap below baseline duration leaves the run incomplete and cannot
+   disprove reviewed equivalents. Workers continue with remaining mutants after such cuts.
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
    after the absolute deadline are also incomplete, not survivors or blocking failures;
    a baseline that never passes within the deadline and tool failures still fail.
