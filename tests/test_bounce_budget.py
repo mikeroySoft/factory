@@ -147,3 +147,69 @@ class BounceBudgetTest(unittest.TestCase):
         self.assertIn("after review bounce 1", escalation["reason"])
         self.assertIn("repaired-pr-evidence", Path(escalation["packet"]).read_text())
         self.assertEqual(gates, [7, "7-pr", 7])
+
+    def test_fixup_failed_gate_supersedes_previous_attempt_pass(self):
+        original = dispatch.escalate
+
+        def escalate(*args, **kwargs):
+            self.assertIn("last attempt-gate result: FAIL", args[1])
+            return original(*args, **kwargs)
+
+        with mock.patch.object(dispatch, "escalate", side_effect=escalate):
+            self.test_passing_pr_fixup_then_failed_attempt_then_budget()
+
+    def test_fixup_candidate_cannot_reuse_medium_gate_for_high(self):
+        original = dispatch.pr_gate_and_review
+        original_gate = dispatch.run_gate
+        blocking_runs = []
+
+        def gate(wt, ticket, **kwargs):
+            if kwargs.get("blocking_mutation"):
+                blocking_runs.append(ticket)
+                return False, "- mutation: FAIL\nhigh-tier blocking failure"
+            return original_gate(wt, ticket, **kwargs)
+
+        def check_candidate(wt, ticket, report, head, runs, **kwargs):
+            result = original(wt, ticket, report, head, runs, **kwargs)
+            candidate = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+            with mock.patch.object(dispatch, "risk_for_head", return_value=("High", ["high:fixture"])):
+                verdict, findings, failed = original(wt, ticket, report, candidate, runs, fixups=False)
+            self.assertEqual(verdict, "REVISE")
+            self.assertTrue(failed)
+            self.assertIn("high-tier blocking failure", findings)
+            return result
+
+        with mock.patch.object(dispatch, "pr_gate_and_review", side_effect=check_candidate), \
+                mock.patch.object(dispatch, "run_gate", side_effect=gate):
+            self.test_passing_pr_fixup_then_failed_attempt_then_budget()
+        self.assertEqual(blocking_runs, ["7-pr"])
+
+    def test_real_stale_high_proof_then_bounce_budget(self):
+        original_gate = dispatch.run_gate
+        stale_report = (
+            "Mutation proof: mutation PASS\n"
+            "- mutation: PASS\nstale-proof-evidence"
+        )
+
+        def gate(wt, ticket, **kwargs):
+            if kwargs.get("tier") == "pr":
+                self.assertTrue(kwargs["blocking_mutation"])
+                self.assertTrue(kwargs["mutation_proof"])
+                head = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                base = dispatch._resolved_commit(wt, "origin/main")
+                self.assertEqual(dispatch._mutation_proof(stale_report, head, base), ("STALE", None))
+                return True, stale_report
+            return original_gate(wt, ticket, **kwargs)
+
+        with mock.patch.object(dispatch, "risk_for_head", return_value=("High", ["high:fixture"])), \
+                mock.patch.object(dispatch, "_mutation_proof_opted", return_value=True), \
+                mock.patch.object(dispatch, "run_gate", side_effect=gate):
+            events, escalation, gates = self.exercise_bounce(True)
+        self.assertEqual(escalation["code"], "budget")
+        self.assertIn("after review bounce 1", escalation["reason"])
+        self.assertIn("last PR-tier result: FAIL", escalation["reason"])
+        self.assertIn("stale-proof-evidence", Path(escalation["packet"]).read_text())
+        self.assertEqual(gates, [7, "7-pr"])
+        attempts = [row for row in events if row.get("event") == "attempt"]
+        self.assertIsNone(attempts[-1]["gate"])
+        self.assertEqual(attempts[-1]["timeout"], "budget_min")
