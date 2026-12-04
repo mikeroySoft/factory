@@ -4087,6 +4087,24 @@ def approve_pr(n: int, head: str) -> bool:
         from factory import trace
 
         cause = _latest_decision_id(n, {"review"})
+        reviews = {
+            event.get("role") or "primary": event
+            for event in events
+            if event.get("event") == "review"
+            and event.get("ticket") == n and event.get("head") == head
+        }
+        tier, _ = risk_for_head(n, head, events)
+        policy_tier = "Medium" if tier == "Low" and n in _LOW_FALLBACK else tier
+        names = {}
+        for role in ("primary", "second") if policy_tier == "High" else ("primary",):
+            model = reviews[role].get("model")
+            names[role] = f"{role} review" + (f" ({model})" if model else "")
+        rationale = (
+            f"gate, {names['primary']} and {names['second']} approved this exact head"
+            if policy_tier == "High" else
+            f"gate and {names['primary']} approved this exact head "
+            f"(second review not required at {policy_tier} risk)"
+        )
         approval = trace.decision(
             ticket=n,
             stage="manager",
@@ -4097,7 +4115,7 @@ def approve_pr(n: int, head: str) -> bool:
             ],
             options=[
                 {"option": option, "eligible": option == "APPROVE",
-                 "reason": "gate and independent review approved this head"
+                 "reason": rationale
                  if option == "APPROVE" else "approval path selected instead"}
                 for option in (
                     "RETRY", "REWRITE", "HUMAN", "CLOSE", "RESOLVE",
@@ -4105,7 +4123,7 @@ def approve_pr(n: int, head: str) -> bool:
                 )
             ],
             chosen="APPROVE",
-            rationale="gate and independent review approved this exact head",
+            rationale=rationale,
             causes=[{"decision_id": cause, "relation": "follows"}] if cause else [],
             cost=None,
             actor=_decision_actor("deterministic", "dispatch.approve_pr"),
