@@ -1107,7 +1107,7 @@ def review_external_pr(n: int, base: str, head: str, branch: str = "", author: s
                 f"{policy_prompt}\n"
                 f"--- BEGIN UNTRUSTED DIFF ---\n{diff}\n--- END UNTRUSTED DIFF ---"
             )
-            omp = Path(cfg.reviewer[0]).name == "omp"
+            omp = os.path.basename(cfg.reviewer[0]) == "omp"
             # Non-OMP reviewers still receive inline prompts.
             if not omp and len(prompt.encode()) > 120 * 1024:
                 execution.outcome = "unknown"
@@ -2938,7 +2938,7 @@ def run_reviewer(
     attempts = 0
     structured = False
     if before == expected_head:
-        omp = Path((reviewer or cfg.reviewer)[0]).name == "omp"
+        omp = os.path.basename((reviewer or cfg.reviewer)[0]) == "omp"
         command, structured = _review_command("@review-prompt.md" if omp else prompt, reviewer)
         for attempts in range(1, 4):
             proc = None
