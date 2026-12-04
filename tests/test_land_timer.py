@@ -261,7 +261,7 @@ class LandTimerTest(unittest.TestCase):
         fixtures.git(self.origin, "commit", "-qm", "main moved")
         with mock.patch.object(module, "refresh_pr_branch", return_value=True) as refresh:
             self.assertEqual(module.main(["--land-only"]), 0)
-        refresh.assert_called_once_with(9, 102, False)
+        refresh.assert_called_once_with(9, 102, False, main_head=fixtures.git(self.origin, "rev-parse", "main"))
         self.assertFalse(self.github.merged)
 
     def test_land_only_skips_contended_merge_lock_without_waiting(self):

@@ -1467,6 +1467,25 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    head, target branch, label, and veto are then re-read immediately before
    `gh pr merge --match-head-commit <sha>`. Missing,
    unbound, legacy, or stale approval evidence never merges.
+   Front of line is the lowest PR number among eligible approved ticket PRs
+   (excluding foreign-host claims, initiatives, drafts, wrong-base PRs and human vetoes).
+   Only that PR is refreshed or considered for landing; later PRs retain their
+   approval labels and stale heads while the front waits for CI. Runner outages
+   requiring human action and missing eval claims yield the front to the next
+   eligible PR; recovered PRs can re-enter the line. A worker requeue retains
+   its place until reapproval, escalation or closure. An interrupted refresh
+   without a durable worker continuation is escalated on the next land pass,
+   with its worktree preserved and stale approval withdrawn. A `refresh-start`
+   journal row admits at most one refresh per PR/main SHA; the immutable recorded
+   main tip is the rebase/merge target. A worker reapproval still behind that same
+   tip loses approval and escalates, retaining the worktree and admission history
+   rather than retrying the refresh. A foreign head without exact-head proofs
+   loses stale approval and escalates rather than waiting for a nonexistent verdict.
+   Nonempty land passes journal a `land-pass` report naming `front_pr`,
+   `deferred_prs` and `refresh_counts` (`pr`, `main_head`, `count`), including
+   unsuccessful attempts. If every candidate yields, the last considered front
+   remains in the report with no deferred PRs. Empty passes report to the landing
+   log only, preserving the idle journal's no-op contract.
    With `[eval] schedule = true`, a PR changing worker configuration/routing,
    standing prompts, lessons, or skills also needs an `eval-summary` `keep`
    verdict bound to that exact head; a missing or `revert` claim waits without
