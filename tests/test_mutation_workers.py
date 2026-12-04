@@ -34,7 +34,7 @@ class MutationWorkersTest(unittest.TestCase):
 
         def process(cmd, **kwargs):
             if cmd[0] == "env":
-                now[0] = 0.5  # baseline consumes half the one-second test window
+                now[0] = 0.5  # baseline consumes half a second
             return subprocess.CompletedProcess(cmd, 0, "baseline passed\n", "")
 
         def mutate_and_test(local, command, timeout):
@@ -63,7 +63,7 @@ class MutationWorkersTest(unittest.TestCase):
                     "factory/example.py": set(range(1, count + 1)),
                 }), \
                 mock.patch.object(runner, "sample", return_value=(mutants, count)), \
-                mock.patch.object(runner, "gate_timeout", return_value=61), \
+                mock.patch.object(runner, "gate_timeout", return_value=60 * (count + 1) + 61), \
                 mock.patch.object(runner.time, "monotonic", side_effect=lambda: now[0]), \
                 mock.patch.object(runner.subprocess, "run", side_effect=process), \
                 mock.patch.object(runner.shutil, "copytree"), \
