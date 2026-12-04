@@ -2586,7 +2586,12 @@ def _publish_escalation(pending: Path, payload: dict) -> None:
             temporary = pending.with_suffix(".tmp")
             temporary.write_text(json.dumps(payload))
             temporary.replace(pending)
-        unclaim(n, *payload["labels"], check=True)
+        if not payload.get("transition_complete"):
+            unclaim(n, *payload["labels"], check=True)
+            payload["transition_complete"] = True
+            temporary = pending.with_suffix(".tmp")
+            temporary.write_text(json.dumps(payload))
+            temporary.replace(pending)
         posted = run(["gh", "issue", "comment", str(n), "--repo", REPO, "--body", body])
         comment_receipt(n, "escalation", posted.stdout if posted.returncode == 0 else "",
                         round=payload["round"])
@@ -6088,7 +6093,10 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         except subprocess.CalledProcessError as exc:
             if not exc.cmd or exc.cmd[0] != "gh":
                 raise
-            escalate(issue["number"], f"GitHub transition failed: {exc!r}", None, code="gh_failed")
+            if not dry_run and issue["_factory_admitted"].is_set():
+                escalate(issue["number"], f"GitHub transition failed: {exc!r}", None, code="gh_failed")
+            else:
+                log(f"#{issue['number']}: GitHub command failed ({exc}); retry next pass")
             return False
         finally:
             issue["_factory_admitted"].set()  # a skipped, refused or crashed pick releases the next one too
