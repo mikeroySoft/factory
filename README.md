@@ -1132,11 +1132,15 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    (commit incrementally, never touch `main`, never `git stash`, finish with
    `factory gate`), and — on retries — the previous gate report or the
    reviewer's findings. Up to `max_attempts` attempts within `budget_min`.
-   A fresh handoff with an empty `Still unverified` or `Unverified` section
-   (blank or `None.`) and a clean, committed worktree is the finish signal:
-   after expiry, the dispatcher still gates that head and proceeds through
-   push, PR-tier gate, review and merge normally, without charging a rework
-   round. Unfinished work and failing gate tiers still escalate.
+   That budget is cumulative worker runtime across all attempts and review
+   bounces: it charges only time in `run_worker`, including commands launched
+   by the worker. Dispatcher-owned gates, PR mutation checks, and reviews do
+   not consume it. A fresh handoff with an empty `Still unverified` or
+   `Unverified` section (blank or `None.`) and a clean, committed worktree is
+   the finish signal: after the worker budget expires, the dispatcher still
+   gates that head and proceeds through push, PR-tier gate, review and merge
+   normally, without charging a rework round. Unfinished work and failing gate
+   tiers still escalate.
    Nested headings remain part of the unverified section; only a same-level
    or higher-level heading ends it, so a subsection cannot hide blocking work.
    A worker that exits before the deadline keeps its passing gate result even
@@ -1345,10 +1349,11 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    revising uses the normal Medium loop. Concrete required REVISE findings
    from either reviewer, and completed surviving mutants after approval,
    use the normal `[dispatch].review_rounds` budget, not the second-head
-   disagreement cutoff. When the wall-clock expires after a clean finish
-   recorded for the current attempt and head, Factory retains the findings in
-   a `review-rework` journal row and returns the ticket to the next pass,
-   charging one round before releasing its claim and clearing `ready-for-human`.
+   disagreement cutoff. When the cumulative worker budget is exhausted after
+   a clean finish recorded for the current attempt and head, Factory retains
+   the findings in a `review-rework` journal row and returns the ticket to the
+   next pass, charging one round before releasing its claim and clearing
+   `ready-for-human`.
    Charges survive pass boundaries; the next worker receives the full packet.
    Rework after a merge-stage refresh uses the same mechanism and budget.
    Protected-path blockers come from gate status rows, not quoted reviewer
@@ -1551,8 +1556,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
 written by `factory init` documents them all. The ones you will actually set:
 
 The dashboard's **Settings** view (`/#settings`) edits exactly five controls:
-`dispatch.max_active` (concurrent tickets), `dispatch.budget_min` (time limit
-per ticket, in minutes), `dispatch.max_attempts` (worker and gate attempts),
+`dispatch.max_active` (concurrent tickets), `dispatch.budget_min` (cumulative
+worker runtime per ticket, in minutes, across attempts and review bounces),
+`dispatch.max_attempts` (worker and gate attempts),
 `dispatch.review_rounds` (reviewer revision rounds), and `manager.model` (the
 Factory Manager model). It shows each effective value and its source
 (Repository, Host repository override, Host default, or Built-in default), plus
@@ -1569,6 +1575,11 @@ refused with `root_dirty` until the edit lands on `origin/<main>` through a PR
 (or is reverted); it takes effect on the first pass after it lands. The selected
 model applies to the next new Factory Manager request. Running work and
 in-flight requests keep their captured configuration unchanged.
+
+The worker budget excludes dispatcher-owned gate, mutation, and review time;
+worker-launched commands remain part of worker runtime. This accounting changes
+no configuration key or default and does not change `idle_timeout`,
+`exit_grace`, or any gate or mutation timeout.
 
 Clearing `manager.model` removes the repository override and restores the
 existing host value, a legacy `manager.command --model` fallback, or OMP's
@@ -2215,7 +2226,12 @@ branches, or merge state.
   `transcript = "omp-session"` run with
   `--session-dir .factory/transcripts/<n>/`, so each attempt's compatible JSONL
   session stays on disk per ticket. The `attempt` row's `transcript` field
-  names the file (null for undeclared workers or `--no-session`). Worker usage,
+  names the file (null for undeclared workers or `--no-session`).
+  Each attempt row also records `worker_seconds` and `factory_check_seconds`;
+  both are seconds (divide by 60 for minutes). `worker_seconds` is the charged
+  `run_worker` time, while `factory_check_seconds` reports the excluded
+  dispatcher-owned attempt check. Separate `factory-check` journal rows report
+  PR-tier gate and review time in `factory_check_seconds`. Worker usage,
   `factory score`, and `factory learn` consume these sessions.
 - **Handoff notes**: each worker attempt ends by writing
   `.factory/wt-<n>/.factory/handoff-<n>.md` (what changed, what is unverified,
