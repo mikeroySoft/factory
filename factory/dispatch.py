@@ -699,9 +699,10 @@ def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
     return None
 
 
-def delete_host_claim(n: int, claim: dict) -> None:
-    remove_label = not any(row["host"] == claim["host"] and row["id"] != claim["id"]
-                           for row in host_claims(n))
+def delete_host_claim(n: int, claim: dict, remove_label: bool = True) -> None:
+    remove_label = remove_label and not any(
+        row["host"] == claim["host"] and row["id"] != claim["id"] for row in host_claims(n)
+    )
     if remove_label:
         # Keep the comment as durable TTL recovery evidence until label cleanup succeeds.
         run(["gh", "issue", "edit", str(n), "--repo", REPO,
@@ -783,13 +784,10 @@ class HostClaim:
         if self.thread.ident is not None:
             self.thread.join()
 
-    def release(self) -> None:
+    def release(self, remove_label: bool = True) -> None:
         self.stop()
         if "id" in self.comment:
-            delete_host_claim(self.n, {**self.comment, "host": cfg.host_name})
-        elif not any(row["host"] == cfg.host_name for row in host_claims(self.n)):
-            run(["gh", "issue", "edit", str(self.n), "--repo", REPO,
-                 "--remove-label", f"host:{cfg.host_name}"])
+            delete_host_claim(self.n, {**self.comment, "host": cfg.host_name}, remove_label=remove_label)
 
 
 def acquire_host_claim(n: int, issue: dict, claims: list[dict], *, forced: bool = False) -> HostClaim | None:
@@ -798,29 +796,39 @@ def acquire_host_claim(n: int, issue: dict, claims: list[dict], *, forced: bool 
         log(f"#{n}: skipped ({held})")
         return None
     label = f"host:{cfg.host_name}"
+    admission = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels"])
+    pinned = any(row["name"] == label for row in admission["labels"])
     run(["gh", "label", "create", label, "--repo", REPO, "--color", "ededed", "--force"])
-    run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label])
     claim = HostClaim(n, {"nonce": str(uuid.uuid4())})
+    # No advisory label has been published yet; failed reads cannot authorize removal.
+    remove_label = False
     try:
         comment = gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                            "-f", f"body={claim.body()}"])
         claim.comment.update(comment)
         current = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels"])
-        elected = live_host_claims(host_claim_state(n, require_shared_login=True)[0])
-        # Labels are advisory during a race, but escalation must still stop admission.
+        remove_label = not pinned and not any(row["name"] == label for row in current["labels"])
+        claims = host_claim_state(n, require_shared_login=True)[0]
+        elected = live_host_claims(claims)
+        # Recheck explicit pins at final admission; expired claim labels remain recoverable.
+        foreign = {row["name"][5:] for row in current["labels"] if row["name"].startswith("host:")}
+        foreign -= {row["host"] for row in claims} - {row["host"] for row in elected}
+        foreign.discard(cfg.host_name)
         ready = forced or any(label["name"] == LABEL_AGENT for label in current["labels"])
-        if not ready or not elected or elected[0]["id"] != claim.comment["id"]:
-            claim.release()
+        if foreign or not ready or not elected or elected[0]["id"] != claim.comment["id"]:
+            claim.release(remove_label=remove_label)
             record("claim_lost", ticket=n, host=cfg.host_name,
                    winner=elected[0]["host"] if elected else None)
             return None
+        # Publish the advisory label only after election and readiness admit this host.
+        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label])
     except HostSetupError as exc:
-        claim.release()
+        claim.release(remove_label=remove_label)
         log(f"#{n}: refused ({exc})")
         record("claim_lost", ticket=n, host=cfg.host_name, reason=str(exc))
         return None
     except BaseException:
-        claim.release()
+        claim.release(remove_label=remove_label)
         raise
     _HOST_CLAIMS[n] = claim
     claim.thread.start()
@@ -841,10 +849,30 @@ def owned_host_claim(n: int, claims: list[dict] | None = None) -> dict | None:
     return None
 
 
-def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool = False) -> None:
+def unclaim(
+    n: int, *label_args: str, check: bool = False, assignee_last: bool = False, host: str | None = None,
+) -> None:
     """Apply lifecycle transitions; release host resources only when this host owns them."""
-    claims = host_claims(n) if cfg.host_name else []
+    if host is not None and (
+        not isinstance(host, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,44}", host) is None
+        or ("--add-label", LABEL_AGENT) not in zip(label_args[::2], label_args[1::2])
+    ):
+        raise ValueError("host requires a valid host name and a ready-for-agent requeue")
+    claims = host_claims(n) if cfg.host_name or host is not None else []
     owned = owned_host_claim(n, claims)
+    if host is not None and any(claim["host"] == host or owned is None for claim in claims):
+        reason = "cannot pin requeue with an unresolved host claim"
+        lifecycle.append(EVENTS, {
+            "at": datetime.now(UTC).isoformat(), "event": "requeue-host-refused",
+            "ticket": n, "host": host, "reason": reason,
+        })
+        raise ValueError(reason)
+    # Close admission before releasing any ownership, including stale claims.
+    if host is not None and run(
+        ["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-label", LABEL_AGENT],
+        check=check,
+    ).returncode:
+        return
     if cfg.host_name and any(
         flag == "--add-label" and label == LABEL_AGENT
         for flag, label in zip(label_args[::2], label_args[1::2])
@@ -852,6 +880,13 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
         context = refresh_requeue_context(n)
         gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                  "-f", f"body=Factory requeue: nonce={elected['nonce']}\n{context}"])
+    if host is not None:
+        label_args = tuple(
+            arg
+            for flag, label in zip(label_args[::2], label_args[1::2])
+            if (flag, label) != ("--add-label", LABEL_AGENT)
+            for arg in (flag, label)
+        )
     if owned is not None:
         fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels,assignees"])
         release_stale_claims(n, fresh, claims, replacement=owned["id"])
@@ -863,6 +898,29 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
         return
     if owned is not None:
         delete_host_claim(n, owned)
+    if host is not None:
+        label = f"host:{host}"
+        run(["gh", "label", "create", label, "--repo", REPO, "--color", "ededed", "--force"],
+            check=True)
+        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label], check=True)
+    # Cleanup removes the label before its comment. Read claims, then labels, so
+    # a completed pre-pin contender cannot leave a ready but unpinned ticket.
+    if host is not None and (
+        host_claims(n) or not any(
+            row["name"] == f"host:{host}" for row in
+            gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels"])["labels"]
+        )
+    ):
+        reason = "cannot pin requeue with an unresolved host claim or missing host label"
+        lifecycle.append(EVENTS, {
+            "at": datetime.now(UTC).isoformat(), "event": "requeue-host-refused",
+            "ticket": n, "host": host, "reason": reason,
+        })
+        raise ValueError(reason)
+    if host is not None:
+        record("requeue-host-pinned", ticket=n, host=host)
+        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", LABEL_AGENT],
+            check=check)
 
 
 def frontier() -> list[dict]:

@@ -1807,13 +1807,14 @@ after publishing a contender, closing the different-login election window.
 Foreign comments never gain cleanup authority; inspect and resolve incompatible
 claims before restarting.
 
-Inside the existing per-ticket lock, dispatch adds `host:<name>` and a comment
-whose first line is `Factory claim: host=<name> nonce=<uuid> at=<iso8601>`.
+Inside the existing per-ticket lock, dispatch posts a comment whose first line is
+`Factory claim: host=<name> nonce=<uuid> at=<iso8601>`.
 Only comments authored by the authenticated dispatcher account count as claims.
 After fresh label/comment reads, the earliest live comment wins, ordered by
 GitHub creation time and then numeric comment ID. A loser records `claim_lost`
-and removes its own comment and label without assigning or launching a worker.
-The winner assigns `@me` and refreshes its comment every TTL/4 while the ticket
+and removes its own comment and host label, except an own-host pin observed at
+either admission read. Cleanup failures retain the comment as recovery evidence.
+The winner adds `host:<name>`, assigns `@me` and refreshes its comment every TTL/4 while the ticket
 pipeline runs. Unclaim always applies escalation/requeue labels; only the owning
 host can remove an existing claim's `@me`, host label and comment, even after expiry.
 An in-process claim must also match the elected nonce before cleanup. Tickets
@@ -3413,7 +3414,7 @@ two MCP tools call that same function. Nothing else composes these label edits.
 
 | Action | `args` | Preconditions | Effect |
 |---|---|---|---|
-| `requeue_agent` | `number`, `intent?` (`resume` or `fresh`), `comment?` | issue open and `ready-for-human`; not an `upstream sync:` issue (`routing_refused`) | add `ready-for-agent`, remove `ready-for-human`, unassign the actor; opens a [ticket generation](#owner-requeues-and-ticket-generations) |
+| `requeue_agent` | `number`, `intent?` (`resume` or `fresh`), `host?`, `comment?` | issue open and `ready-for-human`; not an `upstream sync:` issue (`routing_refused`) | add `ready-for-agent`, remove `ready-for-human`, unassign the actor; optionally add `host:<host>` in a separate step after cleanup; opens a [ticket generation](#owner-requeues-and-ticket-generations) |
 | `resolve_and_close` | `number`, `reason` (`completed` or `not planned`), `comment?` | issue open | close with that reason |
 | `add_needs_triage` | `number`, `comment?` | issue open, no pipeline label (`needs-triage`, `ready-for-agent`, `ready-for-human`, `needs-info`), not an `upstream sync:` issue | add `needs-triage` |
 | `approve_pr` | PR `number`, `ruling_id?` (string) | PR open, not draft or `factory-held`, targets configured `main`, no changes-requested review; existing exact-head gate, independent review and required manager evidence | add only `factory-approved` through `decisions.apply` → `_approve` → `_approval_policy` |
@@ -3425,6 +3426,41 @@ structured `{ok: false, error: {code, message}}` with the same `code` on both pa
 `decisions` code. Every proposal records `caller` (`dashboard` or `mcp`) and
 `action` (`{name, args}`); the `human-decision` journal rows for `prepared`,
 `started` and the final status, and the receipt, carry both.
+
+To resume unpublished work on Tank, prepare `{"action": "requeue_agent",
+"args": {"number": 875, "host": "tank"}}`, then confirm that proposal with
+`factory_apply_action`. `host` uses the configured host-name syntax (1–45 ASCII
+letters/digits, `.`, `_`, `-`; first character alphanumeric). The explicit pin is
+visible in the proposal and records `requeue-host-pinned` with host, ticket,
+actor, caller and decision ID. It does not transfer commits or replace other
+host labels. An explicit `host` suppresses restoration of historical host pins.
+Omit `host` to keep the existing requeue behavior, including historical pin recovery.
+An existing pin with no claim survives another named requeue. The dispatcher's `unclaim(...,
+host=...)` API likewise re-pins after claim cleanup; automated callers do not
+select a replacement host. Both explicit-host paths refuse an unretired target-host
+claim, expired or live, before any GitHub mutation and record `requeue-host-refused`.
+Named actions conservatively refuse any authenticated retained claim; dispatcher
+requeue also refuses any claim when it has no owned claim. Named actions check
+all retained claims during prepare and again during apply;
+only comments by the authenticated dispatcher identity, resolved with
+`install.dispatch_env`, and valid timezone-aware claim and creation timestamps
+count. The human action identity is separate. Human or outsider claim text cannot
+block requeues or hide a genuine dispatcher claim. Unknown authors are ignored.
+Claim or dispatcher-identity read failure refuses the action. Requeue does not retire these claims.
+Author filtering precedes the bounded projected read, so large outsider
+claim-looking comments do not consume its output budget.
+Explicit-host requeues revoke readiness before cleanup, then pin and recheck
+retained claims followed by current labels before audit and readiness publication.
+A missing pin or failed read leaves the ticket non-ready. A racing admitted claim
+blocks publication until its normal release completes. A losing
+contender preserves its own explicit pin observed at the fresh pre-claim admission
+read; otherwise its own label cleanup must succeed before its claim is retired.
+It never removes a foreign host label. Pin or audit failure leaves the issue
+non-ready. Later escalation still removes the owning claim's host label, and
+manager RETRY is unchanged.
+Final host admission rechecks fresh foreign pins after reading claims, so a
+foreign admission already in flight cannot cross a completed explicit re-pin.
+Pins backed by retained expired claims remain recoverable under the existing election.
 
 For agent re-approval, prepare `{"action": "approve_pr", "args": {"number": 257,
 "ruling_id": "r3-0740"}}` with `factory_prepare_action` and the registered
