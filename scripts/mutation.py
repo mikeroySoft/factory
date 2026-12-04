@@ -60,7 +60,7 @@ CAP = 200
 BASE = "origin/main"  # without a gate-named base (report-only and unopted runs)
 SEED = 197
 RESERVE = 60  # seconds kept for cleanup after the one deadline
-WORKERS = min(16, os.cpu_count() or 1)
+WORKERS = os.cpu_count() or 1
 COPY_IGNORE = shutil.ignore_patterns(".git", ".venv", ".factory", "__pycache__", ".ruff_cache")
 PROOF_ENV = "FACTORY_MUTATION_PROOF"
 PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the gate's resolved caller base commit
@@ -652,7 +652,17 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                            planned=len(mutations), not_started=len(mutations))
             return 1
 
-        workers = max(1, min(WORKERS, len(mutations)))
+        workers = WORKERS
+        worker_source = f"os.cpu_count() or 1 = {WORKERS}"
+        cap = os.environ.get("FACTORY_MUTATION_MAX_WORKERS")
+        if cap is not None:
+            worker_source += f"; FACTORY_MUTATION_MAX_WORKERS={cap!r}"
+            try:
+                workers = min(workers, max(1, int(cap)))
+            except ValueError:
+                worker_source += " invalid/empty, using cpu_count"
+        workers = max(1, min(workers, len(mutations)))
+        print(f"workers: {workers} (source: {worker_source}; mutants: {len(mutations)})")
         copies = [scratch / f"copy{i}" for i in range(workers)]
         for copy in copies:
             # Isolate Git metadata, but overlay current files rather than checking out HEAD:
