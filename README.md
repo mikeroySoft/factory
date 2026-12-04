@@ -58,7 +58,7 @@ factory init            # .factory.toml, .gitignore, issue template, labels
 $EDITOR .factory.toml   # put your real test/lint commands in [[gate.check]]
 git add .factory.toml .gitignore .github/ISSUE_TEMPLATE && git commit
 factory doctor          # tools, auth, remotes, model, dashboard port and .factory safety
-factory install --dashboard   # systemd user timer every 10 min + dashboard on :8765
+factory install --dashboard   # ticket timer every 10 min, land timer every 2 min + dashboard
 ```
 
 `factory install` enables and starts new units. On reinstall it snapshots each
@@ -72,6 +72,18 @@ explicitly enable and start all installed units.
 If `is-enabled` fails without stdout (as on older systemd versions), install
 checks `LoadState` to confirm a missing unit. An inconclusive query aborts before
 unit files are changed, rather than treating a query failure as a fresh install.
+
+Landing also has its own `factory-<repo>-land.service` and two-minute timer.
+It runs `factory dispatch --land-only`: upstream sync, merge and behind-main
+refresh through the same landing checks and nonblocking merge lock as a normal
+dispatch. A long-running ticket worker or gate does not hold up this service.
+The land service uses the dispatcher identity and drain admission; reinstall
+preserves its timer's paused state independently of the ticket timer.
+Normal dispatch still lands first. Before landing, `--land-only` advances or merges
+a pending release and can tag, advance `stable` and publish a GitHub Release, but
+never opens a new release PR. It does not run ticket admission, worker probes,
+review intake, manager or learning, and cannot be combined with `--ticket`.
+No landing approval, exact-head CI, freshness or host ownership requirement changes.
 
 `doctor` checks the configured dashboard bind address and port; `install --dashboard`
 refuses a foreign or unidentified holder before writing units. Each factory needs
@@ -207,7 +219,7 @@ To act on GitHub under a separate machine account, set host-owned
 `[install].dispatch_env` (same shape as `[install].env`), for example
 `GH_CONFIG_DIR` pointing at a gh config logged in as that account, plus
 `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`.
-Its lines are rendered only into the triage+dispatcher unit, after `[install].env`;
+Its lines are rendered into the triage+dispatcher and landing units, after `[install].env`;
 the dashboard unit keeps the human identity. The token stays in gh's store and is
 never written into a unit. `doctor` then reports both logins (`gh api user`) and
 fails when they are equal; unset, nothing changes. Worker and reviewer agents never
@@ -672,8 +684,9 @@ inside one of its worktrees. A dispatch pass first pins that checkout to
 uncommitted edit; keep the root clean and land config through PRs.
 
 Worker and manager commands receive `{prompt}` as a prompt-file path and `{cwd}`
-as the worktree (or repository root); reviewers receive `{prompt}` as inline
-text. OMP loads a prompt file only when it is prefixed with `@`, so use
+as the worktree (or repository root). OMP reviewers receive `{prompt}` as an
+`@`-prefixed file in the isolated review directory, removed after each attempt;
+other reviewers receive inline text. OMP loads a prompt file only when it is prefixed with `@`, so use
 `@{prompt}`: bare `omp {prompt}` passes the path as prompt text. Factory rejects
 that bare argument for manager commands, not worker commands.
 
@@ -1090,10 +1103,13 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    engine version/commit; a transition to or from an observable timer also resets it.
    Journals predating session tracking are not reused. Each `scheduling` row
    records its `fairness_session`. Triage briefs, manager recommendations and
-   experiment results never set priority. A pass fetches the frontier once and
-   re-ranks the remaining snapshot in memory before each pick. Mid-pass changes
-   to unpicked tickets affect ranking next pass; the picked issue is still read
-   fresh before claiming. Each pick with eligible work and spare
+   experiment results never set priority. Initial picks share one frontier
+   snapshot, re-ranked in memory before each pick. While any pipeline remains
+   running, freed capacity is refilled from cached rows. The frontier refreshes
+   on pipeline completion, ticket-lock release, or every five minutes with spare
+   capacity, including tickets that became eligible mid-pass. Multiple picks
+   share each refreshed snapshot. A ticket is picked at most once per pass;
+   every picked issue is still read fresh before claiming. Each pick with spare
    capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
@@ -1106,9 +1122,11 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    ranked and claimed one at a time, in order, so `claimed` rows follow pick
    order; once a pick's `claimed` row is written the next pick is ranked while
    it works. Each ticket runs its pipeline in its own thread with its own
-   worktree and lock, so up to `max_active` tickets (counting ones already in
-   flight when the pass started) work at once. The pass waits for all of them;
-   a failing ticket does not stop the others, and a ranking error for the next
+   worktree and lock, so up to `max_active` tickets (counting external live locks
+   and unfinished local pipelines once each) work at once. Refill checks run
+   when a pipeline finishes or on the worker poll (5 s); once all pipelines
+   finish, the pass ends. Dry runs plan only the initial capacity.
+   A failing ticket does not stop the others, and a ranking error for the next
    pick does not stop tickets already claimed. Every ticket failure is logged at
    the end; the pass then raises its own ranking error, else the first failed
    pick's. On Ctrl-C each in-flight ticket runs nothing further: within one
@@ -1346,19 +1364,28 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    `[review].second_command` is a host-only override of the code default.
    Non-mutation PR-check failures use the ordinary gate-failure loop, not the
    disagreement path. Mutation runs related tests first and stops after the first
-   failure; a surviving mutant still has to pass every discovered test. The
-   deterministic 200-mutant sample uses the gate timeout minus 60 seconds for
-   preparation, baseline, and mutants together. After baseline completes, each
-   mutant gets `min(max(60, 3 * baseline), remaining / 4)` seconds, with `remaining`
-   fixed at baseline completion. Per-mutant timeouts count as killed, with their
-   timeout count shown separately in summaries and gate reports, unless the cap
-   is below baseline duration: those runs stay incomplete and cannot disprove
-   reviewed equivalents. Workers continue with remaining mutants after such cuts.
+   failure; a surviving mutant still has to pass every discovered test. Every
+   changed-line mutant runs; deterministic unchanged-line fill brings smaller
+   samples up to 200. The report and completion record carry the full changed-line
+   total; a complete proof must have run at least that many mutants.
+   The gate timeout minus 60 seconds covers preparation, baseline, and mutants
+   together. After baseline completes, each mutant gets
+   `min(max(60, 3 * baseline), remaining / 4)` seconds, with `remaining` fixed at
+   baseline completion. Per-mutant timeouts count as killed; their count and each
+   mutant's file, line and operator appear in the report and completion record.
+   A per-mutant cap below baseline duration leaves the run incomplete and cannot
+   disprove reviewed equivalents. Workers continue with remaining mutants after such cuts.
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
    after the absolute deadline are also incomplete, not survivors or blocking failures;
    a baseline that never passes within the deadline and tool failures still fail.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
+   Mutation workers default to `os.cpu_count() or 1`, bounded by the sampled mutant
+   count (at least one worker). Set the runtime environment variable
+   `FACTORY_MUTATION_MAX_WORKERS=8` to lower concurrency without changing repository
+   configuration. Caps above CPU count do not raise it; empty or invalid values
+   fall back to CPU count, and integer values below 1 clamp to 1. The report prints
+   the effective worker count, CPU default, any supplied cap, and mutant-count bound.
    Baseline and mutant subprocesses disable bytecode writes, preventing cached
    baseline code from masking same-size mutations in reused scratch copies.
    On `proof = "mutation-v1"` checks, the gate recomputes committed scope from raw
@@ -2220,8 +2247,9 @@ branches, or merge state.
   `journalctl --user -u factory-<repo>.service` for dispatcher passes.
 - **Re-run one ticket by hand**: `factory dispatch --ticket N` (bypasses the
   frontier and its label checks; respects the in-flight lock).
-- **Stop everything**: `systemctl --user disable --now factory-<repo>.timer`.
-  In-flight tickets finish their current pass; nothing new is claimed.
+- **Stop everything**: disable both the ticket and landing timers:
+  `systemctl --user disable --now factory-<repo>.timer factory-<repo>-land.timer`.
+  In-flight tickets and landing work finish their current pass; nothing new is claimed.
 - **Tear down a ticket**: verify any accepted handoff is retained before manually
   removing `.factory/wt-<n>` with `git worktree remove --force`, deleting `agent/<n>`,
   and re-labelling the issue. Manual removal bypasses the dispatcher's retention guard.
@@ -2886,7 +2914,7 @@ execution sequence; `dispatcher.latest_transition` uses physical order.
 Event common keys/types are F01 above. Supported kinds are `enter`, `exit`,
 `handoff`, `child_start`, `child_exit`, `check`, `result`, `timeout`,
 `lock_acquired`, `lock_released`, `resource_requested`, `wait`, `wait_end`,
-`resource_observation`, and `scheduling_observation`. Kind-specific optional
+`resource_observation`, `scheduling_observation`, and `warning`. Kind-specific optional
 fields are `handoff_id`, `wait_event_id`, `acquisition_id` (identity strings,
 nullable where F01/F02 permits); `blocking`, `parsed`, `timed_out`, `reconciled`,
 `passed` (booleans); `returncode`, `timeout_seconds` (integers); `check` (bounded
