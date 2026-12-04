@@ -1102,10 +1102,13 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    engine version/commit; a transition to or from an observable timer also resets it.
    Journals predating session tracking are not reused. Each `scheduling` row
    records its `fairness_session`. Triage briefs, manager recommendations and
-   experiment results never set priority. A pass fetches the frontier once and
-   re-ranks the remaining snapshot in memory before each pick. Mid-pass changes
-   to unpicked tickets affect ranking next pass; the picked issue is still read
-   fresh before claiming. Each pick with eligible work and spare
+   experiment results never set priority. Initial picks share one frontier
+   snapshot, re-ranked in memory before each pick. While any pipeline remains
+   running, freed capacity is refilled from cached rows. The frontier refreshes
+   on pipeline completion, ticket-lock release, or every five minutes with spare
+   capacity, including tickets that became eligible mid-pass. Multiple picks
+   share each refreshed snapshot. A ticket is picked at most once per pass;
+   every picked issue is still read fresh before claiming. Each pick with spare
    capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
@@ -1118,9 +1121,11 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    ranked and claimed one at a time, in order, so `claimed` rows follow pick
    order; once a pick's `claimed` row is written the next pick is ranked while
    it works. Each ticket runs its pipeline in its own thread with its own
-   worktree and lock, so up to `max_active` tickets (counting ones already in
-   flight when the pass started) work at once. The pass waits for all of them;
-   a failing ticket does not stop the others, and a ranking error for the next
+   worktree and lock, so up to `max_active` tickets (counting external live locks
+   and unfinished local pipelines once each) work at once. Refill checks run
+   when a pipeline finishes or on the worker poll (5 s); once all pipelines
+   finish, the pass ends. Dry runs plan only the initial capacity.
+   A failing ticket does not stop the others, and a ranking error for the next
    pick does not stop tickets already claimed. Every ticket failure is logged at
    the end; the pass then raises its own ranking error, else the first failed
    pick's. On Ctrl-C each in-flight ticket runs nothing further: within one
@@ -1371,6 +1376,12 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    a baseline that never passes within the deadline and tool failures still fail.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
+   Mutation workers default to `os.cpu_count() or 1`, bounded by the sampled mutant
+   count (at least one worker). Set the runtime environment variable
+   `FACTORY_MUTATION_MAX_WORKERS=8` to lower concurrency without changing repository
+   configuration. Caps above CPU count do not raise it; empty or invalid values
+   fall back to CPU count, and integer values below 1 clamp to 1. The report prints
+   the effective worker count, CPU default, any supplied cap, and mutant-count bound.
    Baseline and mutant subprocesses disable bytecode writes, preventing cached
    baseline code from masking same-size mutations in reused scratch copies.
    On `proof = "mutation-v1"` checks, the gate recomputes committed scope from raw
@@ -2889,7 +2900,7 @@ execution sequence; `dispatcher.latest_transition` uses physical order.
 Event common keys/types are F01 above. Supported kinds are `enter`, `exit`,
 `handoff`, `child_start`, `child_exit`, `check`, `result`, `timeout`,
 `lock_acquired`, `lock_released`, `resource_requested`, `wait`, `wait_end`,
-`resource_observation`, and `scheduling_observation`. Kind-specific optional
+`resource_observation`, `scheduling_observation`, and `warning`. Kind-specific optional
 fields are `handoff_id`, `wait_event_id`, `acquisition_id` (identity strings,
 nullable where F01/F02 permits); `blocking`, `parsed`, `timed_out`, `reconciled`,
 `passed` (booleans); `returncode`, `timeout_seconds` (integers); `check` (bounded
