@@ -72,7 +72,8 @@ PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_su
 
 def proof_record(*, mode: str, status: str, reason: str, exit_code: int,
                  files: list[str] | tuple[str, ...] = (), scope: dict | None = None,
-                 **counts: int) -> dict:
+                 required_duration: float | None = None,
+                 cut_short_mutants: list[dict] | None = None, **counts: int) -> dict:
     """The runner's completion record; the gate re-checks every field against its exit
     and `scope` against its own factory.mutation_scope computation."""
     unknown = counts.keys() - set(PROOF_COUNTS)
@@ -82,6 +83,8 @@ def proof_record(*, mode: str, status: str, reason: str, exit_code: int,
         "protocol": PROOF_PROTOCOL, "version": PROOF_VERSION, "mode": mode, "status": status,
         "reason": reason, "exit": exit_code, "files": sorted(files), "scope": scope,
         "counts": {name: int(counts.get(name, 0)) for name in PROOF_COUNTS},
+        **({"required_duration": required_duration} if required_duration is not None else {}),
+        **({"cut_short_mutants": cut_short_mutants} if cut_short_mutants else {}),
     }
 
 
@@ -709,10 +712,21 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         exclude(*copies)
         if drifted("baseline-changed-inputs", root, *copies, rescope=True):
             return 1
-        remaining = deadline - baseline_finished
-        timeout = min(max(60.0, 3 * baseline), remaining / 4)
+        remaining = deadline - time.monotonic()
+        timeout = max(60.0, 3 * baseline)
         print(f"baseline: {baseline:.0f}s, per-mutant timeout {timeout:.0f}s, "
               f"{remaining:.0f}s left before the deadline")
+        # Budget baseline-length waves, not full timeouts: early kills can make the
+        # hot set fit without reserving every mutant's worst-case execution time.
+        required = math.ceil(min(hot, len(mutations)) / workers) * max(60.0, baseline)
+        if remaining < required:
+            required_duration = window - remaining + required + RESERVE
+            print(f"incomplete: window-too-small; need --duration {required_duration:.2f}; "
+                  f"{len(mutations)} mutants not started and 0 cut short")
+            outcome.update(status="incomplete", reason="window-too-small",
+                           required_duration=required_duration,
+                           planned=len(mutations), not_started=len(mutations))
+            return 1
 
         queue = collections.deque(mutations)  # popleft is atomic under the GIL
         results = []
@@ -790,9 +804,8 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     }
     # Timeout-scored mutants stay "killed" here exactly as in the summary line above.
     status, reason = (
-        ("incomplete", f"deadline; {tally['broken']} tool-broken" if tally["broken"] else "deadline")
-        if cut else
-        ("error", "tool-broken") if tally["broken"]
+        ("incomplete", "deadline") if cut
+        else ("error", "tool-broken") if tally["broken"]
         else ("incomplete", "deadline") if queue
         else ("error", "stale-equivalents") if stale
         else ("complete", "blocking-survivors" if args.blocking and hot_survivors
@@ -801,6 +814,13 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
               else "no-blocking-survivors")
     )
     outcome.update(status=status, reason=reason, **tally)
+    if cut:
+        outcome["cut_short_mutants"] = [
+            {"file": str(m.module_path), "line": m.start_pos[0], "operator": m.operator_name}
+            for m in sorted(cut, key=lambda m: (str(m.module_path), m.start_pos, m.operator_name))
+        ]
+        for mutant in outcome["cut_short_mutants"]:
+            print(f"{mutant['file']}:{mutant['line']}: {mutant['operator']} (cut short)")
     # cosmic-ray swallows its own failures (a mutation it could not write, a test command it
     # could not launch) into INCOMPETENT results. NO_TEST also leaves the sampled
     # mutation untested; neither is evidence of a killed or surviving mutant.

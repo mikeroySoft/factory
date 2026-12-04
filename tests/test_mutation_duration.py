@@ -16,8 +16,8 @@ Contract under test (absent duration = legacy, unchanged):
   computation), becomes anchor + (SECONDS - 60) exactly: no clamp, no minimum work window,
   `[gate].timeout` not consulted. 60.25 gives 0.25s, 60.5 gives 0.5s, 61 gives 1s, 1800
   gives 1740s. The 60s cleanup reserve, preparation accounting (enumeration and clones count
-  against the window), sampling/order/cap/seed, the per-mutant timeout rule and timeout
-  scoring are unchanged;
+  against the window), sampling/order/cap/seed and timeout scoring are unchanged;
+  the hot set now requires full baseline-scaled timeout waves before any mutant starts;
 - SECONDS must be finite and strictly greater than the existing 60s reserve: 0, negatives,
   59.99, 60, 60.0, NaN, infinities and non-numbers are refused before any process starts,
   with a nonzero exit (argparse's 2 or a returned error code) and never a complete or skip
@@ -88,7 +88,8 @@ class RunnerDurationTest(unittest.TestCase):
 
     def run_runner(self, argv: list[str], *, result=KILLED, sampled=([SPEC], 1),
                    scope_cost: float = 0.0, sample_cost: float = 0.0, clone_cost: float = 0.0,
-                   baseline_cost: float = 0.0, mutant_cost: float = 0.0):
+                   baseline_cost: float = 0.0, mutant_cost: float = 0.0, workers: int = 1,
+                   post_baseline_cost: float = 0.0):
         """`(code, stdout, stderr, seen, record)`; code is `("exit", n)` on SystemExit."""
         self.proof.unlink(missing_ok=True)
         os.environ[mutation.PROOF_ENV] = str(self.proof)
@@ -104,6 +105,8 @@ class RunnerDurationTest(unittest.TestCase):
                 merge_bases.append(cmd)
                 if len(merge_bases) == 1:
                     clock.advance(scope_cost)
+                else:
+                    clock.advance(post_baseline_cost)
                 return REAL_RUN(cmd, **kwargs)
             if cmd[:2] == ["git", "clone"]:  # preparation
                 seen["clone"].append(kwargs.get("timeout"))
@@ -126,7 +129,7 @@ class RunnerDurationTest(unittest.TestCase):
         def mutate_and_test(_mutations, _command, timeout):
             seen["mutant"].append(timeout)
             clock.advance(mutant_cost)
-            return result
+            return result() if callable(result) else result
 
         attrs = types.ModuleType("attrs")
         attrs.evolve = lambda value, **changes: SimpleNamespace(**{**vars(value), **changes})
@@ -138,7 +141,7 @@ class RunnerDurationTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(sys.modules, modules), \
                 mock.patch.object(mutation.time, "monotonic", clock), \
-                mock.patch.object(mutation, "WORKERS", 1), \
+                mock.patch.object(mutation, "WORKERS", workers), \
                 mock.patch.object(mutation, "sample", sample), \
                 mock.patch.object(mutation.subprocess, "run", process), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -159,6 +162,136 @@ class RunnerDurationTest(unittest.TestCase):
     def assert_budgets(self, seen: dict, clone: list, baseline: list, mutant: list) -> None:
         self.assertEqual((seen["clone"], seen["baseline"], seen["mutant"]), (clone, baseline, mutant))
 
+    def test_slow_baseline_keeps_three_baseline_timeout(self) -> None:
+        self.build()
+        code, out, _, seen, record = self.run_runner(
+            ["--blocking", "--duration", "10800"], baseline_cost=2200)
+        self.assertEqual(seen["mutant"], [6600.0])
+        self.assertIn("baseline: 2200s, per-mutant timeout 6600s", out)
+        self.assertEqual((code, record["status"]), (0, "complete"))
+
+    def test_baseline_waves_admit_large_hot_sets_and_slow_single_wave(self) -> None:
+        self.build()
+        for baseline, hot, workers in ((672, 200, 16), (672, 139, 16), (3925, 11, 16),
+                                       (3925, 1, 1), (2200, 3, 2)):
+            with self.subTest(baseline=baseline, hot=hot, workers=workers):
+                code, _, _, seen, record = self.run_runner(
+                    ["--blocking", "--duration", "10800"], baseline_cost=baseline,
+                    sampled=([SPEC] * hot, hot), workers=workers, mutant_cost=1)
+                self.assertEqual((code, record["status"]), (0, "complete"))
+                self.assertEqual(record["counts"]["killed"], hot)
+                self.assertEqual(record["counts"]["timeouts"], 0)
+                self.assertEqual(len(seen["mutant"]), hot)
+                self.assertTrue(all(value >= baseline for value in seen["mutant"]))
+
+    def test_window_too_small_stops_before_any_mutant_and_records_total_duration(self) -> None:
+        self.build()
+        code, _, _, seen, record = self.run_runner(
+            ["--blocking", "--duration", "6600"], baseline_cost=2200,
+            sampled=([SPEC, SPEC2, SPEC], 3), workers=2, sample_cost=5, clone_cost=7,
+            post_baseline_cost=3)
+        self.assertEqual((code, record["status"], record["reason"]),
+                         (1, "incomplete", "window-too-small"))
+        self.assertEqual(seen["mutant"], [])
+        self.assertEqual(record["required_duration"], 6682.0)
+        self.assertEqual((record["counts"]["planned"], record["counts"]["not_started"],
+                          record["counts"]["ran"]), (3, 3, 0))
+
+    def test_hot_set_worker_waves_admit_exact_fit_and_reject_short_window(self) -> None:
+        self.build()
+        for baseline in (10, 100):
+            for workers in (1, 2, 3):
+                remaining = ((3 + workers - 1) // workers) * max(60, baseline)
+                required = baseline + remaining + mutation.RESERVE
+                for short in (0, 0.25):
+                    with self.subTest(baseline=baseline, workers=workers, short=short):
+                        code, _, _, seen, record = self.run_runner(
+                            ["--blocking", "--duration", str(required - short)],
+                            baseline_cost=baseline, sampled=([SPEC, SPEC2, SPEC], 3),
+                            workers=workers)
+                        if short:
+                            self.assertEqual((code, record["reason"]), (1, "window-too-small"))
+                            self.assertEqual(record["required_duration"], required)
+                            self.assertEqual(seen["mutant"], [])
+                        else:
+                            self.assertEqual((code, record["status"]), (0, "complete"))
+                            self.assertEqual(seen["mutant"],
+                                             [min(max(60, 3 * baseline), remaining)] * 3)
+
+    def test_report_only_admission_requires_hot_set_not_cold_sample(self) -> None:
+        self.build()
+        code, _, _, seen, record = self.run_runner(
+            ["--duration", "130"], baseline_cost=10, sampled=([SPEC, SPEC2], 1))
+        self.assertEqual((code, record["status"]), (0, "complete"))
+        self.assertEqual(seen["mutant"], [60.0, 60.0])
+
+    def test_cut_short_mutant_record_names_file_line_and_operator(self) -> None:
+        self.build()
+        cut_spec = SimpleNamespace(**{**vars(SPEC2), "start_pos": (2, 0),
+                                      "operator_name": "BooleanReplacer"})
+        _, _, _, seen, record = self.run_runner(
+            ["--blocking", "--duration", "240"], baseline_cost=10, mutant_cost=200,
+            sampled=([cut_spec, SPEC], 2), result=outcome(TestOutcome.KILLED, "timeout"))
+        self.assertEqual(seen["mutant"], [60.0])
+        self.assertEqual(record["counts"]["cut_short"], 1)
+        self.assertEqual(record["counts"]["not_started"], 1)
+        self.assertEqual((record["counts"]["killed"], record["counts"]["timeouts"]), (0, 0))
+        self.assertEqual(record["cut_short_mutants"], [
+            {"file": "factory/example.py", "line": 2, "operator": "BooleanReplacer"},
+        ])
+
+    def test_gate_output_preserves_cut_short_mutant_names(self) -> None:
+        self.build()
+        proof_paths = []
+
+        def timed(cmd, *, proof_path, proof_base):
+            self.assertEqual(proof_base, self.base)
+            code, out, err, _, _ = self.run_runner(
+                ["--blocking", "--duration", "240"], baseline_cost=10, mutant_cost=200,
+                result=outcome(TestOutcome.KILLED, "timeout"))
+            proof_path.write_bytes(self.proof.read_bytes())
+            proof_paths.append(proof_path)
+            return subprocess.CompletedProcess(cmd, code, out, err)
+
+        with mock.patch.object(gate, "timed", timed), \
+                mock.patch.object(gate, "_trusted_mutation_command", lambda cmd, *_: cmd), \
+                mock.patch.object(gate.lifecycle, "current", return_value=None):
+            passed, output, status, _ = gate.run_mutation_proof(["mutation"], self.base)
+        self.assertEqual((passed, status), (False, "FAIL"))
+        self.assertFalse(proof_paths[0].exists())
+        self.assertIn("factory/example.py:1: NumberReplacer (cut short)", output)
+
+    def test_mixed_broken_and_cut_short_results_keep_gate_deadline_diagnostics(self) -> None:
+        self.build()
+        for broken in (TestOutcome.INCOMPETENT, None):
+            with self.subTest(broken=broken):
+                results = iter((outcome(broken), outcome(TestOutcome.KILLED, "timeout")))
+                proof_paths = []
+
+                def timed(cmd, *, proof_path, proof_base, results=results, proof_paths=proof_paths):
+                    self.assertEqual(proof_base, self.base)
+                    code, _, _, _, record = self.run_runner(
+                        ["--blocking", "--duration", "300"], baseline_cost=10, mutant_cost=120,
+                        sampled=([SPEC, SPEC2, SPEC], 3), result=lambda: next(results))
+                    self.assertEqual(code, 1)
+                    self.assertEqual(record["counts"], {
+                        "planned": 3, "ran": 1, "killed": 0, "survived": 0, "timeouts": 0,
+                        "blocking_survivors": 0, "not_started": 1, "cut_short": 1, "broken": 1,
+                    })
+                    proof_path.write_bytes(self.proof.read_bytes())
+                    proof_paths.append(proof_path)
+                    return subprocess.CompletedProcess(cmd, code, "", "")
+
+                with mock.patch.object(gate, "timed", timed), \
+                        mock.patch.object(gate, "_trusted_mutation_command", lambda cmd, *_: cmd), \
+                        mock.patch.object(gate.lifecycle, "current", return_value=None):
+                    passed, output, status, binding = gate.run_mutation_proof(["mutation"], self.base)
+                self.assertEqual((passed, status, binding), (False, "FAIL", ""))
+                self.assertFalse(proof_paths[0].exists())
+                self.assertIn(
+                    ("mutation proof: FAIL (incomplete (deadline)\n"
+                     "factory/example.py:1: NumberReplacer (cut short))"), output)
+
     # -- controls: absent duration is the legacy budget, exactly ----------------------
     def test_control_absent_duration_keeps_default_1200_and_deadline_1140(self) -> None:
         self.build()
@@ -178,9 +311,9 @@ class RunnerDurationTest(unittest.TestCase):
     def test_control_absent_duration_keeps_the_legacy_one_second_clamp(self) -> None:
         self.build(TOML_30)  # max(1, 30 - 60) == 1: legacy only, never applied to explicit totals
         code, _, _, seen, record = self.run_runner(["--blocking"])
-        self.assertEqual(code, 0)
-        self.assert_budgets(seen, [1.0], [1.0], [0.25])
-        self.assertEqual(record["status"], "complete")
+        self.assertEqual(code, 1)
+        self.assert_budgets(seen, [1.0], [1.0], [])
+        self.assertEqual(record["reason"], "window-too-small")
 
     def test_control_startup_is_not_counted_and_enumeration_is(self) -> None:
         self.build()
@@ -207,18 +340,16 @@ class RunnerDurationTest(unittest.TestCase):
         for total, window in ((60.25, 0.25), (60.5, 0.5)):
             with self.subTest(total=total):
                 code, _, _, seen, record = self.explicit(["--blocking", "--duration", str(total)])
-                self.assertEqual(code, 0)
-                # Per-mutant timeout: the unchanged min(max(60, 3 * baseline), remaining / 4).
-                self.assert_budgets(seen, [window], [window], [window / 4])
-                self.assertEqual((record["mode"], record["status"], record["exit"]),
-                                 ("blocking", "complete", 0))
+                self.assert_budgets(seen, [window], [window], [])
+                self.assertEqual((code, record["status"], record["reason"]),
+                                 (1, "incomplete", "window-too-small"))
 
     def test_explicit_61_is_an_ordinary_one_second_window_not_a_minimum(self) -> None:
         self.build()
         code, _, _, seen, record = self.explicit(["--blocking", "--duration", "61"])
-        self.assertEqual(code, 0)
-        self.assert_budgets(seen, [1.0], [1.0], [0.25])
-        self.assertEqual((record["mode"], record["status"]), ("blocking", "complete"))
+        self.assertEqual(code, 1)
+        self.assert_budgets(seen, [1.0], [1.0], [])
+        self.assertEqual((record["status"], record["reason"]), ("incomplete", "window-too-small"))
 
     def test_startup_before_the_existing_anchor_is_unchanged(self) -> None:
         # The deadline stays anchored where it is today (after scope computation).
@@ -228,7 +359,7 @@ class RunnerDurationTest(unittest.TestCase):
         _, _, _, tiny, record = self.explicit(["--blocking", "--duration", "60.5"], scope_cost=5000)
         self.assertEqual(legacy["clone"], [1140.0])
         self.assertEqual(seen["clone"], [1740.0])
-        self.assertEqual((tiny["clone"], record["status"]), ([0.5], "complete"))
+        self.assertEqual((tiny["clone"], record["reason"]), ([0.5], "window-too-small"))
 
     def test_enumeration_exhausting_a_fractional_window_never_starts_a_clone(self) -> None:
         self.build()
@@ -269,8 +400,8 @@ class RunnerDurationTest(unittest.TestCase):
     def test_expiry_during_mutants_under_explicit_duration_is_incomplete(self) -> None:
         self.build()
         code, _, _, seen, record = self.explicit(
-            ["--blocking", "--duration", "100"], sampled=([SPEC, SPEC2], 2), mutant_cost=41)
-        self.assertEqual(seen["mutant"], [10.0])  # min(max(60, baseline), 40 / 4): unchanged rule
+            ["--blocking", "--duration", "240"], sampled=([SPEC, SPEC2], 2), mutant_cost=181)
+        self.assertEqual(seen["mutant"], [60.0])
         self.assertEqual((record["status"], record["reason"], record["exit"]), ("incomplete", "deadline", code))
         self.assertEqual((record["counts"]["ran"], record["counts"]["not_started"]), (1, 1))
 

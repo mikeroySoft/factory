@@ -30,7 +30,7 @@ class MutationRelocationTest(unittest.TestCase):
         (self.root / "tests/test_example.py").write_text("import factory.example\n")
         (self.root / "AGENTS.md").write_text("`factory/example.py` `tests/test_example.py`\n")
         (self.root / ".factory.toml").write_text(
-            '[repo]\nslug = "fixture/project"\n[gate]\ntimeout = 120\n'
+            '[repo]\nslug = "fixture/project"\n[gate]\ntimeout = 180\n'
             '[[gate.check]]\nname = "mutation"\n'
             f'run = {json.dumps([sys.executable, "scripts/mutation.py", "--equivalents", "reviewed.json"])}\n'
             'when = "pr"\n'

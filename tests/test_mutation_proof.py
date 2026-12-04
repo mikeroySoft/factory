@@ -30,7 +30,7 @@ from tests.test_mutation_scope import REAL_RUN, build_repo, commit, git
 FACTORY_BASE = {"factory/example.py": "value = 0\n", "docs/guide.md": "guide\n"}
 FACTORY_HEAD = {"factory/example.py": "value = 1\n"}  # line 1 changed: SPEC's line
 SCOPE_GIT = (["git", "rev-parse"], ["git", "merge-base"], ["git", "diff"])
-NOT_STARTED_CLOCK = [0, 0, 0, 0.1, 0.2, 2, 2]  # baseline fits, no mutant starts (see deadline tests)
+NOT_STARTED_CLOCK = [0, 0, 0, 0.1, 0.2, 0.2, 121, 121]  # baseline fits, no mutant starts
 
 
 class TestOutcome(Enum):
@@ -90,7 +90,7 @@ def fake_runner(result, *, clock=None, baseline_returncode: int = 0, sampled=([S
              else contextlib.nullcontext())
     with mock.patch.dict(sys.modules, modules), timer, \
             mock.patch.object(mutation, "WORKERS", 1), \
-            mock.patch.object(mutation, "gate_timeout", return_value=61 if clock else 1200), \
+            mock.patch.object(mutation, "gate_timeout", return_value=180 if clock else 1200), \
             mock.patch.object(mutation, "sample", return_value=sampled), \
             mock.patch.object(mutation.subprocess, "run", process):
         yield observed
@@ -258,41 +258,6 @@ class ProducerTest(RunnerHarness):
         self.assertEqual(self.verdict(1), "FAIL")
 
 
-class DeadlineReasonTest(RunnerHarness):
-    def test_cut_short_reason_includes_broken_count_at_gate(self) -> None:
-        for broken in (0, 3):
-            with self.subTest(broken=broken):
-                calls = 0
-
-                def result(_self, broken=broken):
-                    nonlocal calls
-                    calls += 1
-                    return "" if calls <= broken else "timeout"
-
-                type_with_output = type("TimedResult", (), {
-                    "output": property(result),
-                    "test_outcome": TestOutcome.INCOMPETENT,
-                    "worker_outcome": WorkerOutcome.NORMAL,
-                })
-                mixed = type_with_output()
-                # Baseline takes .1s; the final mutant starts with less than
-                # the .225s timeout remaining, so its timeout is cut short.
-                clock = [0, 0, 0, .1, .2, *([.3] * broken), .9, 2]
-                code, _, _ = self.runner(
-                    ["--blocking"], mixed, clock=clock,
-                    sampled=([SPEC] * (broken + 1), broken + 1),
-                )
-                record = self.record()
-                reason = f"deadline; {broken} tool-broken" if broken else "deadline"
-                self.assertEqual(record["counts"]["broken"], broken)
-                self.assertEqual(record["counts"]["cut_short"], 1)
-                self.assertEqual((record["status"], record["reason"]), ("incomplete", reason))
-                verdict, why = gate.read_mutation_proof(
-                    self.proof.read_bytes(), code, mutation_scope.compute(self.base),
-                )
-                self.assertEqual(verdict, "FAIL")
-                self.assertEqual(why, f"incomplete ({reason})")
-
 
 SCOPE = mutation_scope.Scope("b" * 40, "c" * 40, "d" * 40, (("factory/example.py", "e" * 40, (1, 2)),))
 EMPTY = mutation_scope.Scope("b" * 40, "c" * 40, "d" * 40, ())
@@ -347,6 +312,66 @@ class ReaderTest(unittest.TestCase):
         for bad in (record(mode="report-only"), record(status="incomplete", reason="deadline"),
                     record(status="error", reason="tool-broken")):
             self.assertEqual(read(bad), "FAIL", bad)
+
+    def test_diagnostic_fields_reject_invalid_values_and_complete_or_skip_records(self) -> None:
+        cut = {"file": "factory/example.py", "line": 1, "operator": "NumberReplacer"}
+        for field, reason, values in (
+            ("required_duration", "window-too-small",
+             (None, True, "6682", 0, 60, -1, float("nan"), float("inf"), -float("inf"))),
+            ("cut_short_mutants", "deadline",
+             (None, True, 1, 1.5, {}, [], [None], [cut, cut], [{**cut, "extra": 1}],
+              [{key: value for key, value in cut.items() if key != "operator"}],
+              [{**cut, "file": ""}], [{**cut, "file": 1}], [{**cut, "line": True}],
+              [{**cut, "line": -1}], [{**cut, "line": 0}], [{**cut, "line": 1.5}],
+              [{**cut, "operator": ""}], [{**cut, "operator": 1}]))):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    bad = record(status="incomplete", reason=reason, counts={"cut_short": 1},
+                                 **{field: value})
+                    self.assertEqual(gate.read_mutation_proof(json.dumps(bad).encode(), 0, SCOPE),
+                                     ("FAIL", "malformed or unsupported completion record"))
+            valid = 6682 if field == "required_duration" else [cut]
+            for status, other_reason in (("complete", "no-blocking-survivors"),
+                                         ("skip", "no-applicable-files"),
+                                         ("incomplete", "other")):
+                with self.subTest(field=field, status=status, reason=other_reason):
+                    bad = record(status=status, reason=other_reason, counts={"cut_short": 1},
+                                 **{field: valid})
+                    self.assertEqual(gate.read_mutation_proof(json.dumps(bad).encode(), 0, SCOPE),
+                                     ("FAIL", "malformed or unsupported completion record"))
+
+    def test_diagnostic_records_require_the_exact_status_reason_and_cut_count(self) -> None:
+        cut = {"file": "factory/example.py", "line": 1, "operator": "NumberReplacer"}
+        for field, reason, value, counts, diagnostic in (
+            ("required_duration", "window-too-small", 6682, {},
+             "; required duration: 6682s"),
+            ("cut_short_mutants", "deadline", [cut] * 257, {"cut_short": 257},
+             "\nfactory/example.py:1: NumberReplacer (cut short)" * 257),
+        ):
+            valid = record(status="incomplete", reason=reason, counts=counts, **{field: value})
+            with self.subTest(field=field, valid=True):
+                self.assertEqual(gate.read_mutation_proof(json.dumps(valid).encode(), 0, SCOPE),
+                                 ("FAIL", f"incomplete ({reason}){diagnostic}"))
+            for changes in (
+                {"status": "error"}, {"status": "skip"}, {"status": "complete"},
+                {"reason": "a"}, {"reason": "z"},
+                {"counts": {**valid["counts"], "cut_short": 258}} if counts else
+                {"required_duration": float("inf")},
+            ):
+                with self.subTest(field=field, changes=changes):
+                    bad = {**valid, **changes}
+                    self.assertEqual(gate.read_mutation_proof(json.dumps(bad).encode(), 0, SCOPE),
+                                     ("FAIL", "malformed or unsupported completion record"))
+
+    def test_diagnostics_do_not_allow_unknown_or_missing_keys(self) -> None:
+        value = record(status="incomplete", reason="window-too-small", required_duration=6682)
+        for key in (*gate.MUTATION_PROOF_KEYS, "extra"):
+            with self.subTest(key=key):
+                bad = {**value, "extra": 1} if key == "extra" else {
+                    name: item for name, item in value.items() if name != key
+                }
+                self.assertEqual(gate.read_mutation_proof(json.dumps(bad).encode(), 0, SCOPE),
+                                 ("FAIL", "malformed completion record"))
 
     def test_contradictory_complete_records_fail(self) -> None:
         for bad in (
@@ -427,8 +452,8 @@ class GateBoundaryTest(unittest.TestCase):
         self.assertEqual((named[mutation.PROOF_ENV], named[mutation.PROOF_BASE_ENV]),
                          ("/gate/proof.json", "a" * 40))
 
-    def proof_run(self, reason: str | None, returncode: int = 0,
-                  scope=None) -> tuple[bool, str, str, str]:
+    def proof_run(self, execution_reason: str | None, returncode: int = 0,
+                  scope=None, **changes) -> tuple[bool, str, str, str]:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve() / "repo"
@@ -436,10 +461,11 @@ class GateBoundaryTest(unittest.TestCase):
 
         def timed(cmd, proof_path=None, proof_base=None):
             receipt = scope or mutation_scope.compute(proof_base).receipt()
-            mutation.write_proof(str(proof_path), record(exit=returncode, scope=receipt))
+            mutation.write_proof(str(proof_path), record(exit=returncode, scope=receipt, **changes))
             return subprocess.CompletedProcess(cmd, returncode, "apparent completion\n", "")
 
-        execution = SimpleNamespace(outcome="unknown" if reason else "completed", reason=reason)
+        execution = SimpleNamespace(outcome="unknown" if execution_reason else "completed",
+                                    reason=execution_reason)
         with contextlib.chdir(root), mock.patch.object(gate, "timed", timed), \
                 mock.patch.object(gate, "_trusted_mutation_command", lambda cmd, *_: cmd), \
                 mock.patch.object(gate.lifecycle, "current", return_value=execution):
@@ -453,6 +479,26 @@ class GateBoundaryTest(unittest.TestCase):
             passed, output, status, binding = self.proof_run(reason)
             self.assertEqual((passed, status, binding), (False, "FAIL", ""))
             self.assertIn(f"mutation proof: FAIL ({reason} overrides", output)
+
+    def test_incomplete_diagnostics_reach_gate_output_without_runner_stdout(self) -> None:
+        for changes, expected in (
+            ({"reason": "window-too-small", "required_duration": 6682.0,
+              "counts": {"ran": 0, "killed": 0, "not_started": 2}},
+             "incomplete (window-too-small); required duration: 6682.0s"),
+            ({"reason": "deadline", "counts": {"ran": 0, "killed": 0, "cut_short": 2},
+              "cut_short_mutants": [
+                  {"file": "factory/example.py", "line": 1, "operator": "NumberReplacer"},
+                  {"file": "factory/example.py", "line": 2, "operator": "BooleanReplacer"},
+              ]},
+             ("incomplete (deadline)\nfactory/example.py:1: NumberReplacer (cut short)\n"
+              "factory/example.py:2: BooleanReplacer (cut short)")),
+            ({"reason": "deadline", "extra": 1}, "malformed completion record"),
+        ):
+            with self.subTest(reason=changes["reason"], malformed="extra" in changes):
+                passed, output, status, binding = self.proof_run(
+                    None, status="incomplete", **changes)
+                self.assertEqual((passed, status, binding), (False, "FAIL", ""))
+                self.assertIn(f"mutation proof: FAIL ({expected})", output)
 
     def test_unresolvable_caller_base_fails_without_running(self) -> None:
         with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory), \

@@ -34,13 +34,13 @@ class MutationWorkersTest(unittest.TestCase):
 
         def process(cmd, **kwargs):
             if cmd[0] == "env":
-                now[0] = 0.5  # baseline consumes half the one-second test window
+                now[0] = 0.5  # baseline consumes half a second
             return subprocess.CompletedProcess(cmd, 0, "baseline passed\n", "")
 
         def mutate_and_test(local, command, timeout):
             i = local[0].occurrence
             kind = i % 3 if mixed else 0
-            seen[i] = ("killed", "survived", "incomplete")[kind]
+            seen[i] = ("killed", "survived", "timeout")[kind]
             return outcome(TestOutcome.SURVIVED if kind == 1 else TestOutcome.KILLED,
                            "timeout" if kind == 2 else "")
 
@@ -63,7 +63,7 @@ class MutationWorkersTest(unittest.TestCase):
                     "factory/example.py": set(range(1, count + 1)),
                 }), \
                 mock.patch.object(runner, "sample", return_value=(mutants, count)), \
-                mock.patch.object(runner, "gate_timeout", return_value=61), \
+                mock.patch.object(runner, "gate_timeout", return_value=60 * (count + 1) + 61), \
                 mock.patch.object(runner.time, "monotonic", side_effect=lambda: now[0]), \
                 mock.patch.object(runner.subprocess, "run", side_effect=process), \
                 mock.patch.object(runner.shutil, "copytree"), \
@@ -110,7 +110,7 @@ class MutationWorkersTest(unittest.TestCase):
 
     def test_verdict_and_classifications_equivalent_at_1_4_32_workers(self):
         expected_sets = {kind: set(range(offset, 36, 3))
-                         for offset, kind in enumerate(("killed", "survived", "incomplete"))}
+                         for offset, kind in enumerate(("killed", "survived", "timeout"))}
         for blocking in (False, True):
             reference = None
             for workers in (1, 4, 32):
@@ -120,16 +120,18 @@ class MutationWorkersTest(unittest.TestCase):
                     )
                     self.assertEqual(actual, workers)
                     self.assertEqual(code, int(blocking))
-                    self.assertEqual(record["status"], "incomplete")
+                    self.assertEqual(record["status"], "complete")
                     self.assertEqual((record["killed"], record["survived"], record["cut_short"],
-                                      record["not_started"]), (12, 12, 12, 0))
+                                      record["not_started"], record["timeouts"]),
+                                     (24, 12, 0, 0, 12))
                     self.assertEqual({kind: {i for i, result in seen.items() if result == kind}
                                       for kind in expected_sets}, expected_sets)
                     survivor_lines = [line for line in report.splitlines()
                                       if line.startswith("factory/example.py:")]
                     self.assertEqual([int(line.split(":")[1]) for line in survivor_lines],
                                      [i + 1 for i in sorted(expected_sets["survived"])])
-                    self.assertIn("12 cut short", report)
+                    self.assertIn("12 timeouts (included in killed)", report)
+                    self.assertNotIn("cut short", report)
                     result = (code, record, survivor_lines, seen)
                     if reference is None:
                         reference = result

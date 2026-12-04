@@ -59,7 +59,9 @@ class HostMutationDurationTest(real_config.RealConfigCallerTest):
                      '[repo."acme/widgets".gate]\nmutation_duration = 60.25\n')
         seen = {}
         result = self.invoke([duration.clocked_runner(seen)])
-        self.assertEqual(result["verdict"], "APPROVE")
+        self.assertEqual(result["verdict"], "REVISE")
+        self.assertIn("window-too-small", self.review_reports[0])
+        self.assertNotIn("mutant", seen)
         self.assertEqual(self.children[0].timeouts, [60.25])
         self.assertEqual(seen["clone"], [0.25])
 
