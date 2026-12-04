@@ -172,8 +172,9 @@ class BounceBudgetTest(unittest.TestCase):
         def check_candidate(wt, ticket, report, head, runs, **kwargs):
             result = original(wt, ticket, report, head, runs, **kwargs)
             candidate = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-            with mock.patch.object(dispatch, "risk_for_head", return_value=("High", ["high:fixture"])):
-                verdict, findings, failed = original(wt, ticket, report, candidate, runs, fixups=False)
+            with mock.patch.object(dispatch, "risk_for_head", return_value=("High", ["high:fixture"])), \
+                    mock.patch.object(dispatch, "run_gate", side_effect=gate):
+                verdict, findings, failed = original(wt, ticket, report, candidate, dict(runs), fixups=False)
             self.assertEqual(verdict, "REVISE")
             self.assertTrue(failed)
             self.assertIn("high-tier blocking failure", findings)

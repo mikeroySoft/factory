@@ -3303,8 +3303,13 @@ def pr_gate_and_review(
                         ":(exclude).factory-prompt.md", ":(exclude).factory",
                     ], cwd=wt).stdout.strip()
                     actual = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-                    pr_runs[candidate] = ok, pr_report
                     if not attempt_ok or actual != candidate or status:
+                        record(
+                            "gate-fixup", ticket=n, head=candidate, previous_head=head,
+                            gate="PASS" if attempt_ok else "FAIL", actual_head=actual,
+                            clean=not status, pr_gate="PASS" if ok else "FAIL",
+                            pr_report=pr_report,
+                        )
                         return "REVISE", f"{attempt_report}\n{pr_report}", True
                     record(
                         "gate-fixup", ticket=n, head=candidate, previous_head=head,
@@ -5869,6 +5874,14 @@ def process_ticket(
                 rounds_used += 1
                 execution.review_round = bounce + 1
                 bounced_pr_run = pr_runs.get(gate_head)
+                if bounced_pr_run is None:
+                    fixup_run = next((
+                        row for row in reversed(generation.current(lifecycle.read_events(EVENTS), n).rows)
+                        if row.get("event") == "gate-fixup" and row.get("head") == gate_head
+                        and row.get("pr_gate") in {"PASS", "FAIL"}
+                    ), None)
+                    if fixup_run is not None:
+                        bounced_pr_run = fixup_run["pr_gate"] == "PASS", fixup_run["pr_report"]
                 last_pr_result = (
                     ("PASS" if bounced_pr_run[0] else "FAIL")
                     if bounced_pr_run is not None else "FAIL" if pr_failed else "not run"
@@ -5921,7 +5934,8 @@ def process_ticket(
                     if budget_cut:
                         last_attempt_gate = next((
                             row["gate"] for row in reversed(rows)
-                            if row.get("event") == "attempt" and row.get("gate") in {"PASS", "FAIL"}
+                            if row.get("event") in {"attempt", "gate-fixup"}
+                            and row.get("gate") in {"PASS", "FAIL"}
                         ), "unknown")
                         escalate(
                             n,
