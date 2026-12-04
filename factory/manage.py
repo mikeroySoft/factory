@@ -9,7 +9,7 @@ import json
 import re
 import time
 from contextlib import nullcontext
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import CalledProcessError
 from tempfile import NamedTemporaryFile
@@ -388,10 +388,14 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
     def close_pr(number: int) -> None:
         with lifecycle.pr_close_lock(dispatch.EVENTS):
             dispatch.run(["gh", "pr", "close", str(number), "--repo", dispatch.REPO])
+            closed_at = dispatch.gh_json([
+                "pr", "view", str(number), "--repo", dispatch.REPO, "--json", "closedAt",
+            ])["closedAt"]
+            closed_at = datetime.fromisoformat(closed_at).astimezone(UTC).isoformat().replace("+00:00", "Z")
             rows = lifecycle.read_events(dispatch.EVENTS)
-            if not any(row.get("event") in {"pr-closed", "merged"} and row.get("pr") == number
-                       for row in rows):
-                dispatch.record("pr-closed", pr=number, ticket=n, by="manager", reason=body)
+            if not any(row.get("event") == "pr-closed" and row.get("pr") == number
+                       and row.get("at") == closed_at for row in rows):
+                dispatch.record("pr-closed", at=closed_at, pr=number, ticket=n, by="manager", reason=body)
 
     if decision in {"REWRITE", "SPLIT"}:
         fresh = dispatch.gh_json(

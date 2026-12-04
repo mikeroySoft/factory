@@ -440,6 +440,8 @@ and CLOSE record their own successful closes. Close-and-record and reconciliatio
 share a separate lock, including across journal rotation, so a concurrent weekly
 read cannot misattribute a manager close; command children can still append
 lifecycle events.
+Closures are deduplicated by PR number and GitHub close time, not PR number alone.
+A reopened PR can settle again; the weekly count uses its latest close as of the window end.
 
 Skill health comes from the same persisted worker transcripts: `factory score`
 journals each `read` of `skill://<name>` or `*/SKILL.md` as an idempotent

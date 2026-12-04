@@ -72,6 +72,8 @@ class FrontierTest(unittest.TestCase):
         if args[:2] == ["pr", "list"]:
             return [self.pr]
         if args[:2] == ["pr", "view"]:
+            if args[-1] == "closedAt":
+                return {"closedAt": NOW}
             return self.pr
         if args[:2] == ["api", "repos/example/project"]:
             return {"id": "R_1"}
@@ -474,6 +476,7 @@ class CloseDecisionTest(unittest.TestCase):
                     dispatch, "gh_json",
                     return_value={"number": 80, "state": "OPEN", "baseRefName": "main"},
                 ), mock.patch.object(dispatch, "run", side_effect=run):
+                    dispatch.gh_json.return_value["closedAt"] = NOW
                     manage.apply(79, {"title": "t", "body": "b"}, "CLOSE", "Not worth landing", None, repo / "packet.md")
 
                 def actions(subject, action, calls=calls):
@@ -609,6 +612,7 @@ class CloseDecisionTest(unittest.TestCase):
                     "state": state,
                     "baseRefName": bytearray(b"main").decode(),
                 }
+                pr["closedAt"] = NOW
                 result = subprocess.CompletedProcess(
                     [], 0, stdout="https://example.test/comment\n",
                 )

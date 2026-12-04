@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +20,7 @@ TOKEN = "ghp_" + "a1B2c3D4e5" * 3
 GH = r'''
 import json, sys
 from pathlib import Path
+from datetime import UTC, datetime
 p = Path(__file__).with_name("state.json")
 s = json.loads(p.read_text())
 a = sys.argv[1:]
@@ -27,6 +29,10 @@ if op == s.get("fail"):
     print(s["error"], file=sys.stderr)
     sys.exit(1)
 if op == "pr list":
+    if s.get("reconcile_closes") and s["pr"]["state"] == "CLOSED":
+        print(json.dumps([{"number": s["pr"]["number"],
+                          "closedAt": s["pr"]["closedAt"], "mergedAt": None}]))
+        sys.exit(0)
     print("[]")
 elif op == "pr view":
     if s["pr"] is None:
@@ -51,6 +57,7 @@ elif op == "issue close":
     s["issue"].update(state="CLOSED", reason=a[a.index("--reason") + 1])
 elif op == "pr close":
     s["pr"]["state"] = "CLOSED"
+    s["pr"]["closedAt"] = s.get("next_closed_at", datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
 else:
     raise AssertionError(a)
 p.write_text(json.dumps(s))
@@ -169,6 +176,56 @@ class ManagerCloseJournalTest(unittest.TestCase):
         rows, _ = self.run_manager(*scenario)
         self.assertEqual([row for row in rows if row.get("event") == "pr-closed"], closes)
 
+
+    def test_reopened_pr_settles_again_through_manager_and_weekly_cli(self):
+        from factory import stats
+
+        now = datetime.now(UTC).replace(microsecond=0)
+        stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        start = now - timedelta(days=7)
+        for decision in ("RESOLVE", "CLOSE"):
+            for rotate in (False, True):
+                with self.subTest(decision=decision, rotate=rotate):
+                    repo, stubs, state_path = self.scenario(
+                        pr={"number": 9, "state": "OPEN", "changedFiles": 0, "baseRefName": "main"},
+                        child=True,
+                    )
+                    (repo / config.CONFIG_NAME).write_text(
+                        f'[manager]\ncommand = ["printf", "DECISION: {decision}\\nAlready handled."]\n'
+                    )
+                    state = json.loads(state_path.read_text())
+                    state.update(next_closed_at=stamp, reconcile_closes=True)
+                    state_path.write_text(json.dumps(state))
+                    journal = repo / ".factory/events.jsonl"
+                    opened = (now - timedelta(days=40)).isoformat()
+                    old_close = (now - timedelta(days=30)).isoformat()
+                    lifecycle.append(journal, {"event": "pr-opened", "at": opened, "pr": 9, "ticket": 7})
+                    lifecycle.append(journal, {"event": "pr-closed", "at": old_close, "pr": 9,
+                                               "ticket": 7, "by": "external", "reason": "Old closure"})
+                    lifecycle.append(journal, {"event": "merged", "at": stamp, "pr": 10, "ticket": 8})
+                    if rotate:
+                        with mock.patch.object(lifecycle, "MAX_BYTES", 1):
+                            lifecycle.append(journal, {"event": "fixture", "at": stamp})
+                        self.assertTrue(journal.with_name("events.jsonl.1.gz").exists())
+                    rows, _ = self.run_manager(repo, stubs, state_path)
+                    closes = [row for row in rows if row.get("event") == "pr-closed"]
+                    self.assertEqual([(row["at"], row["by"]) for row in closes],
+                                     [(old_close, "external"), (stamp, "manager")])
+                    metrics = stats.weekly_metrics(rows, start, now, None)
+                    self.assertEqual((metrics["merge_rate"], metrics["closed_unmerged"],
+                                      metrics["closed_unmerged_by"]), (0.5, 1, {"manager": 1}))
+                    for flags in (("--week", "--json"), ("--week",)):
+                        result = test_factory.factory(repo, "stats", *flags, path=stubs)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        if "--json" in flags:
+                            metrics = json.loads(result.stdout)
+                            self.assertEqual((metrics["merge_rate"], metrics["closed_unmerged"],
+                                              metrics["closed_unmerged_by"]), (0.5, 1, {"manager": 1}))
+                        else:
+                            self.assertIn("Merge rate: 0.5 (1/2)", result.stdout)
+                            self.assertIn("Closed unmerged: 1 ({'manager': 1})", result.stdout)
+                    self.assertEqual([row for row in lifecycle.read_events(journal)
+                                      if row.get("event") == "pr-closed"], closes)
 
 if __name__ == "__main__":
     unittest.main()

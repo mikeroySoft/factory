@@ -89,6 +89,7 @@ class ManagerResolveTest(unittest.TestCase):
                 with self.subTest(decision=decision, fails=fails):
                     dispatch.EVENTS.unlink(missing_ok=True)
                     pr = {"number": 17, "state": "OPEN", "changedFiles": 0, "baseRefName": "main"}
+                    pr["closedAt"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
                     commands = []
 
                     def run(command, *, commands=commands, fails=fails, **kwargs):
@@ -145,6 +146,7 @@ class ManagerResolveTest(unittest.TestCase):
         fetched = threading.Event()
         reconciled = threading.Event()
         pr = {"number": 17, "state": "OPEN", "changedFiles": 0, "baseRefName": "main"}
+        pr["closedAt"] = stamp
 
         def run(command, **kwargs):
             if command[1:3] == ["pr", "close"]:
@@ -196,6 +198,8 @@ class ManagerResolveTest(unittest.TestCase):
                 dispatch.EVENTS.unlink(missing_ok=True)
                 dispatch.record("pr-closed", pr=17, ticket=7, by=by, reason="Earlier closure.")
                 pr = {"number": 17, "state": "OPEN", "changedFiles": 0, "baseRefName": "main"}
+                # Same provider closure observed again, not a distinct closedAt.
+                pr["closedAt"] = manage.lifecycle.read_events(dispatch.EVENTS)[-1]["at"]
                 with mock.patch.object(dispatch, "gh_json", return_value=pr), \
                         mock.patch.object(dispatch, "run",
                                           return_value=subprocess.CompletedProcess([], 0, stdout="")) as run, \

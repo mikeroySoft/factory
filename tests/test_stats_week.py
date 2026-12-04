@@ -255,6 +255,62 @@ class WeeklyPROutcomesTest(unittest.TestCase):
         self.assertEqual(result["closed_unmerged"], 2)
         self.assertEqual(result["closed_unmerged_by"], {"human": 2})
 
+    def test_latest_close_as_of_end_is_order_independent(self) -> None:
+        rows = [
+            {"at": at(timedelta(days=day)), "event": "pr-closed", "pr": 1,
+             "ticket": 1, "by": by}
+            for day, by in ((-9, "manager"), (-2, "external"), (1, "human"))
+        ] + [
+            {"at": at(timedelta(days=-1)), "event": "merged", "pr": 2, "ticket": 2},
+            {"at": at(timedelta(days=-3)), "event": "pr-closed", "pr": 3,
+             "ticket": 3, "by": "external"},
+            {"at": at(), "event": "pr-closed", "pr": 3, "ticket": 3, "by": "manager"},
+        ]
+        rows = json.loads(json.dumps(rows))
+        for ordered in (rows, list(reversed(rows))):
+            with self.subTest(reverse=ordered != rows):
+                result = self.metrics(ordered)
+                self.assertEqual(result["closed_unmerged"], 2)
+                self.assertEqual(result["closed_unmerged_by"], {"external": 1, "manager": 1})
+                self.assertEqual(result["merge_rate"], 1 / 3)
+                self.assertEqual(result["merge_rate_denominator"], 3)
+
+    def test_closed_window_boundaries_are_inclusive(self) -> None:
+        rows = [
+            {"at": at(delta), "event": "pr-closed", "pr": pr, "ticket": pr, "by": by}
+            for pr, delta, by in (
+                (1, timedelta(days=-7), "manager"),
+                (2, timedelta(), "external"),
+                (3, timedelta(days=-7, microseconds=-1), "human"),
+                (4, timedelta(microseconds=1), "dispatcher"),
+            )
+        ] + [{"at": at(), "event": "merged", "pr": 5, "ticket": 5}]
+        result = self.metrics(rows)
+        self.assertEqual(result["closed_unmerged_by"], {"manager": 1, "external": 1})
+        self.assertEqual(result["closed_unmerged"], 2)
+        self.assertEqual(result["merge_rate"], 1 / 3)
+
+    def test_malformed_pr_before_valid_rows_and_fractional_zero_durations(self) -> None:
+        rows = [
+            {"at": at(), "event": "merged", "pr": "bad", "ticket": 99},
+            {"at": "bad", "event": "merged", "pr": 99, "ticket": 99},
+            {"at": at(), "event": "merged", "pr": 1, "ticket": 1},
+            {"at": at(timedelta(minutes=-30)), "event": "merged", "pr": 1, "ticket": 1},
+            {"at": at(timedelta(hours=-1)), "event": "pr-opened", "pr": 1, "ticket": 1},
+            {"at": at(), "event": "merged", "pr": 2, "ticket": 2},
+            {"at": at(), "event": "pr-opened", "pr": 2, "ticket": 2},
+            {"at": at(timedelta(days=-6)), "event": "merged", "pr": 3, "ticket": 3},
+            {"at": at(timedelta(days=-8)), "event": "merged", "pr": 3, "ticket": 3},
+        ]
+        for ordered in (rows, list(reversed(rows))):
+            with self.subTest(reverse=ordered != rows):
+                result = self.metrics(ordered)
+                self.assertEqual(result["merge_rate_numerator"], 2)
+                self.assertEqual(result["merge_rate_denominator"], 2)
+                self.assertEqual(result["median_open_to_merge_hours"], 0.25)
+                self.assertEqual(result["median_open_to_merge_hours_numerator"], 2)
+                self.assertEqual(result["median_open_to_merge_hours_denominator"], 2)
+
 
 class WeeklyCloseReconciliationTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -287,6 +343,7 @@ class WeeklyCloseReconciliationTest(unittest.TestCase):
         pulls += [{"number": 5, "closedAt": at(), "mergedAt": at()},
                   {"number": 6, "closedAt": at(timedelta(days=-8)), "mergedAt": None},
                   {"number": 7, "closedAt": at(timedelta(seconds=1)), "mergedAt": None}]
+        pulls[0]["closedAt"] = archived[-1]["at"]
         with mock.patch.object(stats.subprocess, "run", return_value=self.response(pulls)) as runner:
             self.assertEqual(self.reconcile(), "available")
             self.assertEqual(self.reconcile(), "available")
@@ -298,6 +355,9 @@ class WeeklyCloseReconciliationTest(unittest.TestCase):
         self.assertEqual(command[command.index("--json") + 1], "number,closedAt,mergedAt")
         self.assertEqual(command[command.index("--limit") + 1], "1000")
         self.assertEqual(runner.call_args.kwargs["timeout"], 10)
+        self.assertEqual(runner.call_args.kwargs["capture_output"], True)
+        self.assertEqual(runner.call_args.kwargs["text"], True)
+        self.assertEqual(runner.call_args.kwargs["check"], False)
         closes = [row for row in stats.lifecycle.read_events(self.path) if row["event"] == "pr-closed"]
         self.assertEqual(closes, [archived[-1],
             {"at": at(timedelta(hours=-2)), "event": "pr-closed", "pr": 2, "ticket": 12,
@@ -368,6 +428,9 @@ class WeeklyCloseReconciliationTest(unittest.TestCase):
             self.response([{"number": 2, "closedAt": at()}]),
             self.response([{"number": 2, "closedAt": at(), "mergedAt": "bad"}]),
             self.response([{"number": 2, "closedAt": at(), "mergedAt": None}] * 1000),
+            subprocess.CompletedProcess([], -9, "[]", "terminated"),
+            self.response([None]),
+            self.response([{"number": 2, "closedAt": at(), "mergedAt": None}] * 1001),
         ]
         for failure in failures:
             with self.subTest(failure=failure):
@@ -382,6 +445,60 @@ class WeeklyCloseReconciliationTest(unittest.TestCase):
                 self.assertEqual(result["merge_rate"], 1)
                 self.assertEqual(result["closed_unmerged"], 0)
         self.assertEqual(len(stats.lifecycle.read_events(self.path)), 1)
+
+    def test_reopened_archived_manager_close_is_reconciled_once(self) -> None:
+        archived = [
+            {"at": at(timedelta(days=-10)), "event": "pr-opened", "pr": 1, "ticket": 11},
+            {"at": at(timedelta(days=-9)), "event": "pr-closed", "pr": 1,
+             "ticket": 11, "by": "manager"},
+        ]
+        with gzip.open(self.cfg.factory / "events.jsonl.1.gz", "wt") as stream:
+            stream.write("".join(json.dumps(row) + "\n" for row in archived))
+        stats.lifecycle.append(self.path, {"at": at(), "event": "merged", "pr": 2, "ticket": 12})
+        pulls = [{"number": 1, "closedAt": at(timedelta(hours=-2)), "mergedAt": None}]
+        with mock.patch.object(stats.subprocess, "run", return_value=self.response(pulls)):
+            self.assertEqual(self.reconcile(), "available")
+            self.assertEqual(self.reconcile(), "available")
+            pulls[0]["closedAt"] = pulls[0]["closedAt"].replace("Z", "+00:00")
+            runner_response = self.response(pulls)
+            with mock.patch.object(stats.subprocess, "run", return_value=runner_response):
+                self.assertEqual(self.reconcile(), "available")
+        rows = stats.lifecycle.read_events(self.path)
+        closes = [row for row in rows if row["event"] == "pr-closed"]
+        self.assertEqual(closes, archived[1:] + [{
+            "at": at(timedelta(hours=-2)), "event": "pr-closed", "pr": 1,
+            "ticket": 11, "by": "external", "reason": "closed outside factory",
+        }])
+        result = stats.weekly_metrics(rows, self.start, NOW, None)
+        self.assertEqual(result["closed_unmerged_by"], {"external": 1})
+        self.assertEqual(result["closed_unmerged"], 1)
+        self.assertEqual(result["merge_rate"], 0.5)
+        self.assertEqual(result["merge_rate_denominator"], 2)
+
+    def test_merged_candidate_does_not_skip_later_unmerged_or_window_edges(self) -> None:
+        for pr in (2, 3):
+            stats.lifecycle.append(self.path, {"at": at(timedelta(days=-8)),
+                                             "event": "pr-opened", "pr": pr, "ticket": pr})
+        pulls = [
+            {"number": 1, "closedAt": at(), "mergedAt": at()},
+            {"number": 2, "closedAt": at(timedelta(days=-7)), "mergedAt": None},
+            {"number": 3, "closedAt": at(), "mergedAt": None},
+        ]
+        with mock.patch.object(stats.subprocess, "run", return_value=self.response(pulls)):
+            self.assertEqual(self.reconcile(), "available")
+        closes = [row for row in stats.lifecycle.read_events(self.path) if row["event"] == "pr-closed"]
+        self.assertEqual([(row["pr"], row["at"]) for row in closes],
+                         [(2, at(timedelta(days=-7))), (3, at())])
+        self.assertEqual([row["ticket"] for row in closes], [2, 3])
+
+    def test_999_candidates_are_complete_and_journaled(self) -> None:
+        pulls = [{"number": pr, "closedAt": at(), "mergedAt": None} for pr in range(1, 1000)]
+        with mock.patch.object(stats.subprocess, "run", return_value=self.response(pulls)):
+            self.assertEqual(self.reconcile(), "available")
+            self.assertEqual(self.reconcile(), "available")
+        closes = [row for row in stats.lifecycle.read_events(self.path) if row["event"] == "pr-closed"]
+        self.assertEqual({row["pr"] for row in closes}, set(range(1, 1000)))
+        self.assertEqual(len(closes), 999)
 
 
 if __name__ == "__main__":

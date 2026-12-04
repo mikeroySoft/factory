@@ -418,9 +418,9 @@ def weekly_metrics(
             merged_prs.add(pr)
         if event == "pr-opened":
             opened[pr] = min(opened.get(pr, at), at)
-        elif event in settlements and type(row.get("ticket")) is int:
+        elif at <= end and event in settlements and type(row.get("ticket")) is int:
             previous = settlements[event].get(pr)
-            if previous is None or at < previous[0]:
+            if previous is None or (at < previous[0] if event == "merged" else at > previous[0]):
                 settlements[event][pr] = (at, row)
     merged_outcomes = {pr: at for pr, (at, _) in settlements["merged"].items()
                        if start <= at <= end}
@@ -539,13 +539,14 @@ def reconcile_pr_closes(path: Path, start: datetime, end: datetime) -> str:
             if start <= at <= end:
                 closed[pull["number"]] = pull["closedAt"]
         with lifecycle.pr_close_lock(path), lifecycle.journal_snapshot(path) as (rows, handle):
-            settled = {row["pr"] for row in rows
-                       if row.get("event") in {"pr-closed", "merged"}
-                       and type(row.get("pr")) is int}
+            merged = {row["pr"] for row in rows
+                      if row.get("event") == "merged" and type(row.get("pr")) is int}
+            settled = {(row["pr"], _timestamp(row.get("at"))) for row in rows
+                       if row.get("event") == "pr-closed" and type(row.get("pr")) is int}
             tickets = {row["pr"]: row["ticket"] for row in rows
                        if type(row.get("pr")) is int and type(row.get("ticket")) is int}
             for pr, at in closed.items():
-                if pr not in settled:
+                if pr not in merged and (pr, _timestamp(at)) not in settled:
                     lifecycle._write(handle, {"at": at, "event": "pr-closed", "pr": pr,
                                               "ticket": tickets.get(pr), "by": "external",
                                               "reason": "closed outside factory"})
