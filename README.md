@@ -1372,6 +1372,12 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    a baseline that never passes within the deadline and tool failures still fail.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
+   Mutation workers default to `os.cpu_count() or 1`, bounded by the sampled mutant
+   count (at least one worker). Set the runtime environment variable
+   `FACTORY_MUTATION_MAX_WORKERS=8` to lower concurrency without changing repository
+   configuration. Caps above CPU count do not raise it; empty or invalid values
+   fall back to CPU count, and integer values below 1 clamp to 1. The report prints
+   the effective worker count, CPU default, any supplied cap, and mutant-count bound.
    Baseline and mutant subprocesses disable bytecode writes, preventing cached
    baseline code from masking same-size mutations in reused scratch copies.
    On `proof = "mutation-v1"` checks, the gate recomputes committed scope from raw
@@ -2890,7 +2896,7 @@ execution sequence; `dispatcher.latest_transition` uses physical order.
 Event common keys/types are F01 above. Supported kinds are `enter`, `exit`,
 `handoff`, `child_start`, `child_exit`, `check`, `result`, `timeout`,
 `lock_acquired`, `lock_released`, `resource_requested`, `wait`, `wait_end`,
-`resource_observation`, and `scheduling_observation`. Kind-specific optional
+`resource_observation`, `scheduling_observation`, and `warning`. Kind-specific optional
 fields are `handoff_id`, `wait_event_id`, `acquisition_id` (identity strings,
 nullable where F01/F02 permits); `blocking`, `parsed`, `timed_out`, `reconciled`,
 `passed` (booleans); `returncode`, `timeout_seconds` (integers); `check` (bounded
