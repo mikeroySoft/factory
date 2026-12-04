@@ -207,6 +207,17 @@ class HotProofTest(RunnerHarness):
 
 
 class HotRecordBoundaryTest(unittest.TestCase):
+    def test_named_proof_fields_preserve_full_hot_coverage_validation(self):
+        total = mutation.CAP + 7
+        for hot, status in ((total, "PASS"), (total + 1, "FAIL")):
+            with self.subTest(hot=hot):
+                proof = record(hot=hot, counts={"planned": total, "ran": total, "killed": total})
+                verdict, why = gate.read_mutation_proof(
+                    data=json.dumps(proof).encode(), returncode=0, expected=SCOPE,
+                )
+                self.assertEqual(verdict, status)
+                self.assertIn(f"{hot} changed-line mutants", why)
+
     def test_hot_total_requires_a_nonnegative_json_integer(self):
         for hot in (True, False, -1, 1.0, "1", None, [], {}):
             with self.subTest(hot=hot):
