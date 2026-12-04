@@ -214,3 +214,26 @@ class BounceBudgetTest(unittest.TestCase):
         attempts = [row for row in events if row.get("event") == "attempt"]
         self.assertIsNone(attempts[-1]["gate"])
         self.assertEqual(attempts[-1]["timeout"], "budget_min")
+
+    def test_fixup_attempt_head_change_preserves_pr_result(self):
+        original_review = dispatch.pr_gate_and_review
+        moved = []
+
+        def review(*args, **kwargs):
+            original_gate = dispatch.run_gate
+
+            def gate(wt, ticket, **gate_kwargs):
+                if ticket == 7 and (wt / "fixed.txt").exists():
+                    before = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                    dispatch.run(["git", "commit", "--allow-empty", "-m", "attempt moved head"], cwd=wt)
+                    after = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                    self.assertNotEqual(before, after)
+                    moved.append(after)
+                return original_gate(wt, ticket, **gate_kwargs)
+
+            with mock.patch.object(dispatch, "run_gate", side_effect=gate):
+                return original_review(*args, **kwargs)
+
+        with mock.patch.object(dispatch, "pr_gate_and_review", side_effect=review):
+            self.test_passing_pr_fixup_then_failed_attempt_then_budget()
+        self.assertEqual(len(moved), 1)
