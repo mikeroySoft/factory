@@ -5877,7 +5877,8 @@ def process_ticket(
                 if bounced_pr_run is None:
                     fixup_run = next((
                         row for row in reversed(generation.current(lifecycle.read_events(EVENTS), n).rows)
-                        if row.get("event") == "gate-fixup" and row.get("head") == gate_head
+                        if row.get("event") == "gate-fixup"
+                        and gate_head in {row.get("head"), row.get("actual_head")}
                         and row.get("pr_gate") in {"PASS", "FAIL"}
                     ), None)
                     if fixup_run is not None:
