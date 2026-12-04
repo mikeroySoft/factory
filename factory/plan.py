@@ -33,7 +33,7 @@ SECTION_CAP = 4000
 STATUSES = ("proposed", "shaping", "ready", "underway", "delivered")
 SECTIONS = ("Status", "Outcome", "Owner", "Areas", "Boundaries", "Plan",
             "Open decisions", "Success evidence", "Implementation links")
-HEADER = re.compile(r"^\*\*([^*\n]+)\*\*[ \t]*$", re.MULTILINE)
+HEADER = re.compile(r"^\*\*([^*\n]+)\*\*(?:(?<=\*\*Decision owner\*\*):[ \t]*|[ \t]*$)", re.MULTILINE)
 LOGIN = re.compile(r"@?([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)")
 LINK = re.compile(r"(?<![\w/#])#(\d{1,9})\b")
 PROGRAMME = re.compile(r"^Programme:[ \t]*#(\d{1,9})\b", re.MULTILINE | re.IGNORECASE)
