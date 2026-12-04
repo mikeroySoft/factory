@@ -88,6 +88,63 @@ class ScratchGitTest(unittest.TestCase):
                     self.assertEqual(status, 0, output.getvalue())
                     self.assertIn("baseline:", output.getvalue())
 
+    def test_scratch_origin_allows_config_inference_without_host_config(self) -> None:
+        modules = {
+            "attrs": types.SimpleNamespace(evolve=None),
+            "cosmic_ray": types.ModuleType("cosmic_ray"),
+            "cosmic_ray.mutating": types.SimpleNamespace(mutate_and_test=None),
+            "cosmic_ray.work_item": types.SimpleNamespace(TestOutcome=None),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            shutil.copytree(ROOT / "factory", root / "factory",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            (root / "tests").mkdir()
+            shutil.copy2(ROOT / "tests/test_dispatch_budget_config.py",
+                         root / "tests/test_dispatch_budget_config.py")
+            (root / ".factory.toml").write_text(
+                "[dispatch]\nbudget_min = 300\nexit_grace = 3600\n")
+            (root / "AGENTS.md").write_text("")
+            (root / "tests/test_identity.py").write_text('''\
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+from factory import config
+
+class IdentityTest(unittest.TestCase):
+    def test_config_infers_repository(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(
+                os.environ, HOME=home, XDG_CONFIG_HOME=home):
+            cfg = config.load()
+        self.assertEqual(cfg.repo, "acme/widgets")
+        self.assertEqual(cfg.root.resolve(), Path.cwd().resolve())
+''')
+            git = [
+                "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                "-c", "commit.gpgsign=false", "-C", str(root),
+            ]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-qm", "identity fixture"], check=True)
+            linked = Path(directory) / "linked"
+            subprocess.run([*git, "worktree", "add", "-q", "--detach", str(linked)], check=True)
+            for origin in ("https://github.com/acme/widgets.git", "git@github.com:acme/widgets.git"):
+                subprocess.run([*git, "config", "remote.origin.url", origin], check=True)
+                for source in (root, linked):
+                    with self.subTest(origin=origin, linked=source == linked):
+                        output = io.StringIO()
+                        with contextlib.chdir(source), mock.patch.dict(sys.modules, modules), \
+                                mock.patch.object(mutation, "changed_lines",
+                                                  return_value={"factory/config.py": {1}}), \
+                                mock.patch.object(mutation, "sample", return_value=([], 0)), \
+                                contextlib.redirect_stdout(output):
+                            status = mutation.main(["--blocking"])
+                        self.assertEqual(status, 0, output.getvalue())
+                        self.assertIn("baseline:", output.getvalue())
+
     def test_isolated_child_imports_the_copy_but_runs_the_trusted_producer(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             copy = Path(directory).resolve() / "copy"
