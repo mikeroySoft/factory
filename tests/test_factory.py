@@ -225,6 +225,21 @@ def gate(cwd: Path, *args: str) -> tuple[int, str, str]:
 
 
 class ConfigTest(unittest.TestCase):
+    def test_repository_config_loads_in_local_origin_clone(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            repo = make_repo(root, (ROOT / config.CONFIG_NAME).read_text())
+            clone = root / "copy"
+            git(root, "clone", "-q", str(repo), str(clone))
+            self.assertEqual(git(clone, "remote", "get-url", "origin"), str(repo))
+            with mock.patch.object(config, "host_config", return_value={}), \
+                    mock.patch.object(config, "remote_slug", wraps=config.remote_slug) as remote_slug:
+                loaded = config.load(clone, worktree=True)
+            self.assertEqual(loaded.repo, "mikeroySoft/factory")
+            remote_slug.assert_not_called()
+
     def test_worker_inherited_execution_uses_loaded_journal_settings(self) -> None:
         from unittest import mock
 
