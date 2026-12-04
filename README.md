@@ -421,6 +421,26 @@ landed on its own, and partial progress needs its own reviewed PR.
 | `factory plan baseline N` / `factory plan drift TICKET` | Read-only schema 1 JSON for proposing a complete immutable initiative baseline or comparing a ticket's latest accepted baseline with the live complete source. Results are under top-level `baseline` or `drift`; neither command edits issues, rebaselines work, or grants execution authority. |
 | `factory doctor` / `init` / `install` | Onboarding, above. |
 
+Weekly PR outcomes are journal-backed: `merge_rate` divides distinct merged PRs
+by merged plus closed-unmerged PRs settled in the window; with no merges it is
+`null`. `closed_unmerged_by` retains the closer (`manager`, `human`, `dispatcher`
+or `external`). Both metrics include numerator, denominator (settled PRs), and
+window fields. Ticketless automation PRs are excluded from these outcomes.
+`median_open_to_merge_hours` joins retained `pr-opened` history to merges in the
+window, including opens before the window. Missing or invalid open times are
+excluded; no valid pairs yields `null`. Its numerator/denominator report paired
+PRs/eligible merged PRs (coverage, not the median calculation).
+
+`stats --week` also reconciles closed, unmerged PRs with one bounded
+`gh pr list --state closed` read. Newly observed closes are journaled once as
+`pr-closed` with GitHub's close time and `by: external`; known ticket identities
+are retained. `closed_pr_reconciliation` reports `unavailable` on failed or
+incomplete reads rather than claiming complete close coverage. Manager RESOLVE
+and CLOSE record their own successful closes. Close-and-record and reconciliation
+share a separate lock, including across journal rotation, so a concurrent weekly
+read cannot misattribute a manager close; command children can still append
+lifecycle events.
+
 Skill health comes from the same persisted worker transcripts: `factory score`
 journals each `read` of `skill://<name>` or `*/SKILL.md` as an idempotent
 `skill-load`, plus `skill-coverage` for attempts without a transcript. The weekly

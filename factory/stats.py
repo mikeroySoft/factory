@@ -1,4 +1,4 @@
-"""Print read-only factory ticket metrics from GitHub and events.jsonl."""
+"""Print factory ticket metrics from GitHub and events.jsonl."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from statistics import pstdev
+from statistics import median, pstdev
 from typing import Any
 
 from factory import config, feedback, lifecycle, onboard, risk
@@ -402,7 +402,35 @@ def print_skills(rows: list[dict], coverage: float | None) -> None:
 def weekly_metrics(
     rows: list[dict], start: datetime, end: datetime, local_model: str | None,
 ) -> dict[str, Any]:
-    """Aggregate one already-windowed journal snapshot without external reads."""
+    """Aggregate retained history, settling PR outcomes in the inclusive UTC window."""
+    opened: dict[int, datetime] = {}
+    merged_prs = set()
+    settlements: dict[str, dict[int, tuple[datetime, dict]]] = {"merged": {}, "pr-closed": {}}
+    for row in rows:
+        pr = row.get("pr")
+        if type(pr) is not int:
+            continue
+        event = row.get("event")
+        at = _timestamp(row.get("at"))
+        if at is None:
+            continue
+        if event == "merged" and at <= end:
+            merged_prs.add(pr)
+        if event == "pr-opened":
+            opened[pr] = min(opened.get(pr, at), at)
+        elif event in settlements and type(row.get("ticket")) is int:
+            previous = settlements[event].get(pr)
+            if previous is None or at < previous[0]:
+                settlements[event][pr] = (at, row)
+    merged_outcomes = {pr: at for pr, (at, _) in settlements["merged"].items()
+                       if start <= at <= end}
+    closed = [row for pr, (at, row) in settlements["pr-closed"].items()
+              if pr not in merged_prs and start <= at <= end]
+    closed_by = Counter(row.get("by") or "unknown" for row in closed)
+    settled = len(merged_outcomes) + len(closed)
+    durations = [(at - opened[pr]).total_seconds() / 3600
+                 for pr, at in merged_outcomes.items() if pr in opened and opened[pr] <= at]
+    rows = window_rows(rows, start, end)
     window = {"start": _stamp(start), "end": _stamp(end)}
     merged = {row["ticket"] for row in rows
               if row.get("event") == "merged" and type(row.get("ticket")) is int}
@@ -451,6 +479,19 @@ def weekly_metrics(
     result = {
         "window": window,
         "merges": len(merged),
+        "merge_rate": len(merged_outcomes) / settled if merged_outcomes else None,
+        "merge_rate_numerator": len(merged_outcomes),
+        "merge_rate_denominator": settled,
+        "merge_rate_window": window,
+        "closed_unmerged": len(closed),
+        "closed_unmerged_by": dict(closed_by),
+        "closed_unmerged_numerator": len(closed),
+        "closed_unmerged_denominator": settled,
+        "closed_unmerged_window": window,
+        "median_open_to_merge_hours": median(durations) if durations else None,
+        "median_open_to_merge_hours_numerator": len(durations),
+        "median_open_to_merge_hours_denominator": len(merged_outcomes),
+        "median_open_to_merge_hours_window": window,
         "human_touches": touches,
         "human_touches_per_merge": touches / len(merged) if merged else None,
         "escalations_7d": len(escalations),
@@ -470,6 +511,47 @@ def weekly_metrics(
     if any(row.get("event") in {"skill-load", "skill-coverage"} for row in rows):
         result.update(skills=skill_metrics(rows), skill_coverage=skill_coverage(rows))
     return result
+
+
+def reconcile_pr_closes(path: Path, start: datetime, end: datetime) -> str:
+    """Journal unmerged GitHub closes once, preserving an existing close's attribution."""
+    try:
+        completed = subprocess.run(
+            ["gh", "pr", "list", "--repo", REPOSITORY, "--state", "closed",
+             "--search", f"closed:>={_stamp(start)}", "--limit", "1000",
+             "--json", "number,closedAt,mergedAt"],
+            text=True, capture_output=True, check=False, timeout=10,
+        )
+        pulls = json.loads(completed.stdout) if completed.returncode == 0 else None
+        if not isinstance(pulls, list) or len(pulls) >= 1000:
+            return "unavailable"
+        closed = {}
+        for pull in pulls:
+            if not isinstance(pull, dict) or type(pull.get("number")) is not int:
+                return "unavailable"
+            at = _timestamp(pull.get("closedAt"))
+            if at is None or "mergedAt" not in pull:
+                return "unavailable"
+            if pull["mergedAt"] is not None:
+                if _timestamp(pull["mergedAt"]) is None:
+                    return "unavailable"
+                continue
+            if start <= at <= end:
+                closed[pull["number"]] = pull["closedAt"]
+        with lifecycle.pr_close_lock(path), lifecycle.journal_snapshot(path) as (rows, handle):
+            settled = {row["pr"] for row in rows
+                       if row.get("event") in {"pr-closed", "merged"}
+                       and type(row.get("pr")) is int}
+            tickets = {row["pr"]: row["ticket"] for row in rows
+                       if type(row.get("pr")) is int and type(row.get("ticket")) is int}
+            for pr, at in closed.items():
+                if pr not in settled:
+                    lifecycle._write(handle, {"at": at, "event": "pr-closed", "pr": pr,
+                                              "ticket": tickets.get(pr), "by": "external",
+                                              "reason": "closed outside factory"})
+        return "available"
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return "unavailable"
 
 
 def stuck_over_days(now: datetime, days: int = 7) -> list[dict] | str:
@@ -1167,7 +1249,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="factory stats", description=__doc__)
     parser.add_argument("--json", action="store_true", help="print metric rows as JSON")
     parser.add_argument("--week", action="store_true",
-                        help="trailing seven-day journal metrics plus one bounded stuck-ticket read")
+                        help="trailing seven-day metrics, reconciling closed PRs and reading stuck tickets")
     parser.add_argument("--self-work", action="store_true",
                         help="weekly fleet attempt/spend shares and Factory watch filing share")
     parser.add_argument("--by-worker", action="store_true",
@@ -1211,21 +1293,30 @@ def main(argv: list[str]) -> int:
     if args.week:
         now = _now()
         start = now - timedelta(days=7)
+        reconciliation = reconcile_pr_closes(journal, start, now)
         all_journal_rows = lifecycle.read_events(journal)
         journal_rows = window_rows(all_journal_rows, start, now)
         rows = weekly_metrics(
-            journal_rows, start, now,
+            all_journal_rows, start, now,
             cfg.llm_model if config.local_endpoint(cfg.llm_url) else None,
         )
         rows.setdefault("skills", skill_metrics(journal_rows))
         rows.setdefault("skill_coverage", skill_coverage(journal_rows))
         rows["post_fix"] = post_fix_metrics(all_journal_rows, start, now)
+        rows["closed_pr_reconciliation"] = reconciliation
         rows["stuck_over_days"] = stuck_over_days(now)
         if args.json:
             print(json.dumps(rows, indent=2))
         else:
             print(f"Window: {rows['window']['start']} to {rows['window']['end']}")
             print(f"Merges: {rows['merges']}")
+            print(f"Merge rate: {rows['merge_rate']} "
+                  f"({rows['merge_rate_numerator']}/{rows['merge_rate_denominator']})")
+            print(f"Closed unmerged: {rows['closed_unmerged']} ({rows['closed_unmerged_by']})")
+            print(f"Median open→merge (hours): {rows['median_open_to_merge_hours']} "
+                  f"({rows['median_open_to_merge_hours_numerator']}/"
+                  f"{rows['median_open_to_merge_hours_denominator']} paired)")
+            print(f"Closed PR reconciliation: {rows['closed_pr_reconciliation']}")
             print(f"Human touches: {rows['human_touches']} ({rows['human_touches_per_merge']} per merge)")
             print(f"Escalations: {rows['escalations_7d']} ({rows['escalations_by_code']})")
             print(f"First pass: {rows['first_pass']} "

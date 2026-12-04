@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `factory stats --week` reports PR merge rate, closed-unmerged counts by closer, and median open-to-merge hours, with window and coverage counts in JSON. Manager closes are journaled and weekly reads reconcile external closes without duplicate rows (#437).
 - PR-tier mutation proof runs every changed-line mutant, limiting only unchanged-line fill to the 200-candidate sample target. Reports disclose the full changed-line total, refuse incomplete coverage, and retain each timeout-scored mutant's file, line and operator in the completion record and gate report (#1074).
 - OMP reviewer launches use prompt files instead of argv, avoiding `E2BIG` for payloads larger than `ARG_MAX` in ticket and PR reviews (#1085). This failure blocked #875 / PR #883 and likely any large-diff review; #875's pin, bar, and resume are unchanged.
 - Mutation test commands terminated by signals or exits 137/143 now produce error proofs and fail the gate, rather than counting as caught mutants or disproving reviewed equivalents. Ordinary failures and timeout scoring are unchanged (#1039).

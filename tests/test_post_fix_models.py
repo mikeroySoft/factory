@@ -184,6 +184,7 @@ class PostFixCommandTest(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(stats, "resolve", return_value=self.cfg), \
              mock.patch.object(stats, "_now", return_value=NOW), \
+             mock.patch.object(stats, "reconcile_pr_closes", return_value="available"), \
              mock.patch.object(stats, "stuck_over_days", return_value=[]), \
              contextlib.redirect_stdout(out):
             self.assertEqual(stats.main(["--week", *args]), 0)

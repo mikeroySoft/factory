@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -78,6 +82,132 @@ class ManagerResolveTest(unittest.TestCase):
                 self.assertRaises(subprocess.CalledProcessError):
             manage.apply(7, {"title": "Already fixed"}, "RESOLVE", "Present on main.", None, Path("unused"))
         run.assert_not_called()
+
+    def test_pr_close_journal_fields_failure_and_repeat(self) -> None:
+        for decision in ("RESOLVE", "CLOSE"):
+            for fails in (False, True):
+                with self.subTest(decision=decision, fails=fails):
+                    dispatch.EVENTS.unlink(missing_ok=True)
+                    pr = {"number": 17, "state": "OPEN", "changedFiles": 0, "baseRefName": "main"}
+                    commands = []
+
+                    def run(command, *, commands=commands, fails=fails, **kwargs):
+                        commands.append(command)
+                        if command[1:3] == ["pr", "close"] and fails:
+                            raise subprocess.CalledProcessError(1, command, stderr="close failed")
+                        return subprocess.CompletedProcess(command, 0, stdout="")
+
+                    with mock.patch.object(dispatch, "gh_json", return_value=pr), \
+                            mock.patch.object(dispatch, "run", side_effect=run), \
+                            mock.patch.object(dispatch, "comment_receipt"), \
+                            mock.patch.object(manage, "_record_wontfix"):
+                        if fails:
+                            with self.assertRaises(subprocess.CalledProcessError):
+                                manage.apply(7, {}, decision, "Already handled.", None, Path("unused"))
+                        else:
+                            # Keep a stale OPEN response to exercise journal idempotency too.
+                            for _ in range(2):
+                                manage.apply(7, {}, decision, "Already handled.", None, Path("unused"))
+                    closes = [row for row in manage.lifecycle.read_events(dispatch.EVENTS)
+                              if row.get("event") == "pr-closed"]
+                    self.assertEqual(len(closes), 0 if fails else 1)
+                    if not fails:
+                        self.assertEqual(closes[0], {
+                            "at": closes[0]["at"], "event": "pr-closed", "pr": 17,
+                            "ticket": 7, "by": "manager", "reason": "Already handled.",
+                        })
+                        self.assertRegex(closes[0]["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                    self.assertEqual(sum(command[1:3] == ["pr", "close"] for command in commands),
+                                     1 if fails else 2)
+
+    def test_resolve_absent_or_closed_pr_has_no_close_row(self) -> None:
+        missing = subprocess.CalledProcessError(1, ["gh"], stderr="no pull requests found")
+        for lookup in ([{"number": 17, "state": "CLOSED"}],
+                       [missing, {"ahead_by": 0}]):
+            with self.subTest(lookup=lookup), \
+                    mock.patch.object(dispatch, "gh_json", side_effect=lookup), \
+                    mock.patch.object(dispatch, "run",
+                                      return_value=subprocess.CompletedProcess([], 0, stdout="")), \
+                    mock.patch.object(dispatch, "comment_receipt"), \
+                    mock.patch.object(manage, "_record_wontfix"):
+                manage.apply(7, {}, "RESOLVE", "Already handled.", None, Path("unused"))
+                self.assertFalse(any(row.get("event") == "pr-closed"
+                                     for row in manage.lifecycle.read_events(dispatch.EVENTS)))
+
+    def test_reconciliation_waits_for_manager_close_and_rotation(self) -> None:
+        from factory import stats
+
+        now = datetime.now(UTC)
+        stamp = now.isoformat().replace("+00:00", "Z")
+        dispatch.record("pr-opened", pr=17, ticket=7)
+        closing = threading.Event()
+        release = threading.Event()
+        fetched = threading.Event()
+        reconciled = threading.Event()
+        pr = {"number": 17, "state": "OPEN", "changedFiles": 0, "baseRefName": "main"}
+
+        def run(command, **kwargs):
+            if command[1:3] == ["pr", "close"]:
+                closing.set()
+                if not release.wait(5):
+                    raise TimeoutError("manager close was not released")
+            return subprocess.CompletedProcess(command, 0, stdout="")
+
+        def fetch(*args, **kwargs):
+            fetched.set()
+            return subprocess.CompletedProcess([], 0, stdout=json.dumps([
+                {"number": 17, "closedAt": stamp, "mergedAt": None},
+            ]))
+
+        def reconcile():
+            try:
+                return stats.reconcile_pr_closes(
+                    dispatch.EVENTS, now - timedelta(days=1), now + timedelta(days=1),
+                )
+            finally:
+                reconciled.set()
+
+        with mock.patch.object(dispatch, "gh_json", return_value=pr), \
+                mock.patch.object(dispatch, "run", side_effect=run), \
+                mock.patch.object(dispatch, "comment_receipt"), \
+                mock.patch.object(manage, "_record_wontfix"), \
+                mock.patch.object(stats.subprocess, "run", side_effect=fetch), \
+                mock.patch.object(manage.lifecycle, "MAX_BYTES", 1), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            manager = pool.submit(manage.apply, 7, {}, "CLOSE", "Already handled.", None, Path("unused"))
+            try:
+                self.assertTrue(closing.wait(5))
+                reconciliation = pool.submit(reconcile)
+                self.assertTrue(fetched.wait(5))
+                self.assertFalse(reconciled.wait(0.1), "reconciliation bypassed the close lock")
+            finally:
+                release.set()
+            manager.result(timeout=5)
+            self.assertEqual(reconciliation.result(timeout=5), "available")
+        self.assertTrue(dispatch.EVENTS.with_name(dispatch.EVENTS.name + ".1.gz").exists())
+        closes = [row for row in manage.lifecycle.read_events(dispatch.EVENTS)
+                  if row.get("event") == "pr-closed"]
+        self.assertEqual([(row["pr"], row["by"], row["reason"]) for row in closes],
+                         [(17, "manager", "Already handled.")])
+
+    def test_reopened_pr_is_closed_despite_historical_close(self) -> None:
+        for by in ("external", "manager"):
+            with self.subTest(by=by):
+                dispatch.EVENTS.unlink(missing_ok=True)
+                dispatch.record("pr-closed", pr=17, ticket=7, by=by, reason="Earlier closure.")
+                pr = {"number": 17, "state": "OPEN", "changedFiles": 0, "baseRefName": "main"}
+                with mock.patch.object(dispatch, "gh_json", return_value=pr), \
+                        mock.patch.object(dispatch, "run",
+                                          return_value=subprocess.CompletedProcess([], 0, stdout="")) as run, \
+                        mock.patch.object(dispatch, "comment_receipt"), \
+                        mock.patch.object(manage, "_record_wontfix"):
+                    manage.apply(7, {}, "CLOSE", "Close the reopened PR.", None, Path("unused"))
+                self.assertIn(mock.call(["gh", "pr", "close", "17", "--repo", dispatch.REPO]),
+                              run.call_args_list)
+                closes = [row for row in manage.lifecycle.read_events(dispatch.EVENTS)
+                          if row.get("event") == "pr-closed"]
+                self.assertEqual([(row["by"], row["reason"]) for row in closes],
+                                 [(by, "Earlier closure.")])
 
 
 if __name__ == "__main__":

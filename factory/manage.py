@@ -385,6 +385,14 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         ).stdout.strip()
         dispatch.comment_receipt(number, "manager", out, decision=decision, **fields)
 
+    def close_pr(number: int) -> None:
+        with lifecycle.pr_close_lock(dispatch.EVENTS):
+            dispatch.run(["gh", "pr", "close", str(number), "--repo", dispatch.REPO])
+            rows = lifecycle.read_events(dispatch.EVENTS)
+            if not any(row.get("event") in {"pr-closed", "merged"} and row.get("pr") == number
+                       for row in rows):
+                dispatch.record("pr-closed", pr=number, ticket=n, by="manager", reason=body)
+
     if decision in {"REWRITE", "SPLIT"}:
         fresh = dispatch.gh_json(
             ["issue", "view", str(n), "--repo", dispatch.REPO, "--json", "title,body"]
@@ -583,7 +591,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             if pr.get("changedFiles") != 0 or pr.get("baseRefName") != dispatch.cfg.main:
                 raise ValueError("RESOLVE refuses an open agent PR with changes or another base")
             post_comment("pr", pr["number"], message, pr=pr["number"])
-            dispatch.run(["gh", "pr", "close", str(pr["number"]), "--repo", dispatch.REPO])
+            close_pr(pr["number"])
         post_comment("issue", n, message, **({"pr": pr["number"]} if pr else {}))
         issue_action("close", "--reason", "completed")
         issue_action("edit", "--remove-label", LABEL_HUMAN)
@@ -606,7 +614,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             if pr.get("state") != "OPEN" or pr.get("baseRefName") != dispatch.cfg.main:
                 raise ValueError(f"CLOSE requires an open PR targeting the configured target `{dispatch.cfg.main}`")
             post_comment("pr", pr["number"], message, pr=pr["number"])
-            dispatch.run(["gh", "pr", "close", str(pr["number"]), "--repo", dispatch.REPO])
+            close_pr(pr["number"])
         post_comment("issue", n, message, **({"pr": pr["number"]} if pr else {}))
         if any(e.get("event") == "issue-created" and e.get("ticket") == n for e in lifecycle.read_events(dispatch.EVENTS)):
             issue_action("close", "--reason", "not planned")

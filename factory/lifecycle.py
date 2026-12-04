@@ -200,6 +200,20 @@ def append(path: Path, row: dict) -> None:
         _write(handle, row)
 
 
+@contextmanager
+def pr_close_lock(path: Path):
+    """Serialize PR close-and-record with reconciliation, before the journal lock.
+
+    A separate stable inode lets command children append lifecycle rows and
+    remains locked when the journal rotates.
+    """
+    path = Path(path)
+    path.parent.mkdir(exist_ok=True)
+    with path.with_name(path.name + ".pr-close.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def read_events(path: Path) -> list[dict]:
     """Read committed JSON objects from gzip segments and the live journal, oldest first."""
     try:

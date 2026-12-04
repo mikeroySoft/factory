@@ -95,6 +95,7 @@ class ManagerCloseJournalTest(unittest.TestCase):
             for child in (False, True):
                 with self.subTest(code=code, child=child):
                     rows, state = self.run_manager(*self.scenario(code, pr, child))
+                    self.assertFalse(any(row.get("event") == "pr-closed" for row in rows))
                     self.assertEqual(state["comments"], [
                         {"subject": "issue", "body": "Factory manager: No change should land."},
                     ])
@@ -128,6 +129,10 @@ class ManagerCloseJournalTest(unittest.TestCase):
                 self.assertLessEqual(len(terminal["error"]), 2000)
                 self.assertNotIn("discarded prefix", terminal["error"])
                 self.assertNotIn(TOKEN, json.dumps(rows))
+                self.assertEqual(
+                    [row.get("pr") for row in rows if row.get("event") == "pr-closed"],
+                    [9] if command in ("issue comment", "issue edit", "issue close") else [],
+                )
 
     def test_failed_apply_without_stderr_keeps_exception_diagnosis(self):
         rows, _ = self.run_manager(*self.scenario(fail="pr view"))
@@ -150,6 +155,19 @@ class ManagerCloseJournalTest(unittest.TestCase):
                 self.assertNotIn({"name": config.LABEL_WONTFIX}, state["issue"]["labels"])
                 self.assertFalse(any(comment["body"] == "Factory manager: No change should land."
                                      for comment in state["comments"]))
+
+    def test_successful_close_records_exactly_one_pr_close(self):
+        scenario = self.scenario(pr={"number": 9, "state": "OPEN", "baseRefName": "main"})
+        rows, state = self.run_manager(*scenario)
+        self.assertEqual(state["pr"]["state"], "CLOSED")
+        closes = [row for row in rows if row.get("event") == "pr-closed"]
+        self.assertEqual(len(closes), 1)
+        self.assertEqual({key: closes[0][key] for key in ("pr", "ticket", "by", "reason")}, {
+            "pr": 9, "ticket": 7, "by": "manager", "reason": "No change should land.",
+        })
+        self.assertRegex(closes[0]["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        rows, _ = self.run_manager(*scenario)
+        self.assertEqual([row for row in rows if row.get("event") == "pr-closed"], closes)
 
 
 if __name__ == "__main__":

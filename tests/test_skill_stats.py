@@ -105,6 +105,7 @@ class SkillStatsCommandTest(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(stats, "resolve", return_value=self.cfg), \
              mock.patch.object(stats, "_now", return_value=NOW), \
+             mock.patch.object(stats, "reconcile_pr_closes", return_value="available"), \
              mock.patch.object(stats.subprocess, "run", return_value=self.response), \
              contextlib.redirect_stdout(out):
             self.assertEqual(stats.main(["--week"]), 0)
