@@ -195,6 +195,11 @@ class PassIssueListingTest(unittest.TestCase):
         self.assertEqual(len([call for call in calls if call[1:3] == ["issue", "list"]]), 2)
         self.assertEqual(len([call for call in calls if call[1:3] == ["issue", "view"]]), 1)
         self.assertTrue(any(call[1:3] == ["pr", "list"] for call in calls))
+        # Learn isolates exceptions, including assertions raised by the transport fake.
+        # Inspect the recorded calls outside every stage's exception handler.
+        for call in calls:
+            if call[1:3] in (["issue", "list"], ["pr", "list"]):
+                self.assertFalse({"body", "comments"} & set(call[call.index("--json") + 1].split(",")), call)
 
     def test_saturation_rejects_exact_and_overfull_noninterned_limits(self):
         for count in (257, 258):
@@ -233,3 +238,65 @@ class PassIssueListingTest(unittest.TestCase):
             self.assertEqual(dispatch._selection_body(issue), "")
             self.assertEqual(dispatch._selection_body(issue), "")
         read.assert_called_once()
+
+    def test_refill_observes_added_and_removed_body_blockers_without_relisting(self):
+        import threading
+
+        for added in (True, False):
+            with self.subTest(added=added), tempfile.TemporaryDirectory() as directory:
+                dispatch.configure(config.Config(Path(directory), "example/project", max_active=2))
+                listed = [{k: v for k, v in ticket(n, f"2026-01-0{n}").items() if k != "body"}
+                          | {"updatedAt": "v1"} for n in (1, 2, 3)]
+                remote = {n: {"body": "unbound", "updatedAt": "v1"} for n in (1, 2, 3)}
+                remote[3]["body"] += "" if added else "\nBlocked by: #99"
+                sibling = threading.Event()
+                refreshed = threading.Event()
+                calls, picked = [], []
+
+                def github(args):
+                    calls.append(args)
+                    if args[:2] == ["issue", "list"]:
+                        return [dict(row) for row in listed]
+                    self.assertEqual(args[:2], ["issue", "view"])
+                    n = int(args[2])
+                    if n == 3 and args[-1] == "updatedAt":
+                        refreshed.set()
+                    return dict(remote[n])
+
+                def work(issue, budget_min, dry_run):
+                    n = issue["number"]
+                    picked.append(n)
+                    issue["_factory_admitted"].set()
+                    if n == 1:
+                        if not sibling.wait(2):
+                            raise AssertionError("slow sibling did not start")
+                        remote[3] = {"body": "unbound" + ("\nBlocked by: #99" if added else ""),
+                                     "updatedAt": "v2"}
+                    elif n == 2:
+                        sibling.set()
+                        if not refreshed.wait(2):
+                            raise AssertionError("frontier did not refresh while sibling ran")
+
+                with patch.object(dispatch, "gh_json", side_effect=github), \
+                        patch.object(dispatch, "fairness_session", return_value={}), \
+                        patch.object(dispatch, "process_ticket", side_effect=work), \
+                        patch.object(dispatch, "open_blockers",
+                                     side_effect=lambda n, body: [99] if "Blocked by:" in body else []), \
+                        dispatch.issue_discovery_pass():
+                    dispatch.ticket_pass(1, False)
+                self.assertEqual(picked, [1, 2] if added else [1, 2, 3])
+                self.assertEqual(sum(args[:2] == ["issue", "list"] for args in calls), 1)
+                self.assertEqual(sum(args[:3] == ["issue", "view", "3"]
+                                     and args[-1] == "body,updatedAt" for args in calls), 2)
+                self.assertTrue(all("body" not in row for row in listed))
+
+    def test_admission_refuses_a_body_blocker_added_after_ranking(self):
+        ranked = ticket(7, "2026-01-01", body="unbound")
+        fresh = {**ranked, "state": "OPEN", "comments": [], "body": "Blocked by: #99"}
+        with patch.object(dispatch, "gh_json", return_value=fresh), \
+                patch.object(dispatch.runner, "preflight", return_value=None), \
+                patch.object(dispatch, "open_blockers", return_value=[99]) as blockers, \
+                patch.object(dispatch, "run") as mutations:
+            dispatch.process_ticket(ranked, 1, False)
+        blockers.assert_called_once_with(7, "Blocked by: #99")
+        mutations.assert_not_called()
