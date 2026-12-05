@@ -146,3 +146,15 @@ class HeldApprovalTest(unittest.TestCase):
         self.assertNotIn(config.LABEL_APPROVED, self.labels)
         self.assertEqual(self.approvals(), [])
         self.retain.assert_not_called()
+
+    def test_discovery_scope_does_not_cache_live_hold_labels(self) -> None:
+        with dispatch.issue_discovery_pass():
+            self.assert_held_skip(False)
+            self.labels.clear()
+            self.assertTrue(dispatch.approve_pr(7, HEAD))
+            self.assertEqual([row["head"] for row in self.approvals()], [HEAD])
+            self.labels.add("factory-held")
+            self.command.reset_mock()
+            self.assertTrue(dispatch.approve_pr(7, HEAD))
+            self.command.assert_not_called()
+            self.assertEqual([row["head"] for row in self.approvals()], [HEAD])
