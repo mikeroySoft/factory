@@ -683,32 +683,39 @@ class LocalCLI(unittest.TestCase):
         self.assertTrue(any(e.get("event") == "approved" for e in events))
         self.assertFalse(any(e.get("event") == "escalate" for e in events))
 
-    def test_nonzero_reviewer_with_approve_verdict_is_error(self):
+    def test_nonzero_reviewer_with_approve_verdict_is_accepted(self):
         findings = '```json\n{"verdict":"APPROVE","findings":[]}\n```\nVERDICT: APPROVE'
-        self.assert_reviewer_unavailable(
-            f"print({findings!r})\nprint('retry-after-ms=0', file=__import__('sys').stderr)\nraise SystemExit(1)\n",
-            "review_exit:1",
-        )
+        self.write_config(reviewer=[
+            sys.executable, "-c", f"print({findings!r})\nraise SystemExit(1)\n",
+        ])
+        self.commit_config()
+        self.cli("dispatch", "--ticket", "7")
         events = lifecycle.read_events(self.events)
-        self.assertFalse(any(e.get("event") in {"approved", "review-rework"} for e in events))
+        reviews = [e for e in events if e.get("event") == "review"]
+        self.assertTrue(reviews)
+        self.assertTrue(all(e["accepted"] and e["verdict"] == ReviewVerdict.APPROVE
+                            for e in reviews))
+        self.assertTrue(any(e.get("event") == "approved" for e in events))
+        self.assertFalse(any(e.get("event") == "escalate" for e in events))
 
-    def test_nonzero_reviewer_with_revise_verdict_is_error(self):
+    def test_nonzero_reviewer_with_revise_verdict_is_accepted(self):
         findings = (
             '```json\n{"verdict":"REVISE","findings":[{"severity":"important",'
             '"pass":"bug","path":"change.txt","line":1,"summary":"Incomplete review."}]}\n```\n'
             'VERDICT: REVISE'
         )
-        self.assert_reviewer_unavailable(
-            f"print({findings!r})\nprint('retry-after-ms=0', file=__import__('sys').stderr)\nraise SystemExit(1)\n",
-            "review_exit:1",
-        )
+        self.write_config(reviewer=[
+            sys.executable, "-c", f"print({findings!r})\nraise SystemExit(1)\n",
+        ])
+        self.commit_config()
+        self.cli("dispatch", "--ticket", "7")
         events = lifecycle.read_events(self.events)
-        self.assertFalse(any(e.get("event") in {"approved", "review-rework"} for e in events))
-        decisions = [e for e in events if e.get("event") == "decision" and e.get("stage") == "review"]
-        self.assertTrue(decisions)
-        self.assertFalse(any(
-            item["kind"] == "finding" for decision in decisions for item in decision["inputs"]
-        ))
+        reviews = [e for e in events if e.get("event") == "review"]
+        self.assertTrue(reviews)
+        self.assertTrue(all(e["accepted"] and e["verdict"] == ReviewVerdict.REVISE
+                            for e in reviews))
+        self.assertTrue(any(e.get("event") == "review-rework" for e in events))
+        self.assertFalse(any(e.get("event") == "approved" for e in events))
 
     def test_repeated_review_crashes_record_no_change_request(self):
         self.assert_reviewer_unavailable(
