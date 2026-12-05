@@ -3864,6 +3864,7 @@ class DispatchTest(unittest.TestCase):
             ("High", False, "primary/model", "primary"),
             ("Low", False, "primary/model", "primary"),
             ("Low", True, "primary/model", "primary"),
+            ("Low", "reset", "primary/model", "primary"),
         )
         for tier, fallback, model, role in cases:
             with self.subTest(tier=tier, fallback=fallback, model=model), \
@@ -3874,6 +3875,10 @@ class DispatchTest(unittest.TestCase):
                 self.enterContext(mock.patch.object(dispatch, "_LOW_FALLBACK", set()))
                 if fallback:
                     dispatch._LOW_FALLBACK.add(7)
+                if fallback == "reset":
+                    # A manager process configures afresh; fallback memory is absent.
+                    dispatch.configure(config.Config(root=repo, repo="acme/widgets"))
+                    self.assertNotIn(7, dispatch._LOW_FALLBACK)
                 events = [
                     {"event": "attempt", "ticket": 7, "head": head, "actual_head": head,
                      "gate": "PASS", "worker_model": "worker/model"},
@@ -3927,6 +3932,8 @@ class DispatchTest(unittest.TestCase):
                     )
                 else:
                     policy_tier = "Medium" if fallback else tier
+                    if tier == "Low":
+                        policy_tier = "Low or Medium"
                     expected = (
                         f"gate and {primary} approved this exact head "
                         f"(second review not required at {policy_tier} risk)"

@@ -4094,7 +4094,7 @@ def approve_pr(n: int, head: str) -> bool:
             and event.get("ticket") == n and event.get("head") == head
         }
         tier, _ = risk_for_head(n, head, events)
-        policy_tier = "Medium" if tier == "Low" and n in _LOW_FALLBACK else tier
+        policy_tier = "Low or Medium" if tier == "Low" else tier
         names = {}
         for role in ("primary", "second") if policy_tier == "High" else ("primary",):
             model = reviews[role].get("model")
