@@ -716,6 +716,11 @@ def repair_claim_requeue(n: int, claims: list[dict]) -> None:
     elected = elected_host_claim(claims)
     if escalation is None or "requeue" in elected:
         return
+    # Election evidence can predate the latest failure; retire the current sweep round.
+    round_number = next(
+        row.get("round") for row in reversed(lifecycle.read_events(EVENTS))
+        if row.get("ticket") == n and row.get("event") == "escalate"
+    )
     context = (
         f"Factory dispatcher escalating: {escalation['reason']}.\n\n"
         f"Escalation packet: `{escalation.get('packet', '')}`"
@@ -729,7 +734,7 @@ def repair_claim_requeue(n: int, claims: list[dict]) -> None:
         return
     elected["requeue"] = context
     comment_receipt(n, "escalation", posted.get("html_url", ""),
-                    round=escalation.get("round"), repair=True)
+                    round=round_number, repair=True)
 
 
 def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
@@ -6117,7 +6122,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         session = fairness_session()
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
-        read_frontier = partial(frontier, repair_markers=False) if cfg.host_name else frontier
+        read_frontier = partial(frontier, repair_markers=not dry_run) if cfg.host_name else frontier
         frontier_rows = read_frontier()
     previous_active = set(active)
     refresh_after = time.monotonic() + 60 * WATCH_POLL  # five minutes at the normal worker poll
