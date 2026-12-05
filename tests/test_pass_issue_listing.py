@@ -308,3 +308,18 @@ class PassIssueListingTest(unittest.TestCase):
                 patch.object(dispatch, "gh_json", return_value=[{"number": n} for n in range(3)]), \
                 self.assertRaisesRegex(RuntimeError, "saturated"):
             dispatch.listed_issues("ready-for-agent")
+
+    def test_standalone_discovery_keeps_oldest_tickets_beyond_search_ceiling(self):
+        for count in (1000, 1001, 1201):
+            with self.subTest(count=count):
+                rows = [{"number": n, "labels": [{"name": "ready-for-agent"}]}
+                        for n in range(count, 0, -1)]
+
+                def run(argv, rows=rows, **kwargs):
+                    limit = int(argv[argv.index("--limit") + 1])
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(rows[:limit]), "")
+
+                with patch.object(dispatch, "run", side_effect=run):
+                    discovered = dispatch.listed_issues("ready-for-agent")
+                self.assertEqual(discovered, rows)
+                self.assertEqual(discovered[-1]["number"], 1)
