@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Dispatcher issue discovery shares one body-free open-issue scan per pass across manager, handoff and scheduling stages, using gh cursor pagination beyond 1,000 issues and refusing saturated results. Ranking-needed bodies are cached by repository, issue number and `updatedAt`; held/unrelated issues are not hydrated. Live claim and merge eligibility reads remain unchanged (#1038).
+- Dispatcher issue discovery shares one body-free open-issue scan per pass across manager, handoff and scheduling stages, using gh cursor pagination beyond 1,000 issues and refusing saturated results. Ranking-needed bodies are cached by repository, issue number and `updatedAt`; held/unrelated issues are not hydrated. Refill checks current body revisions, and admission rechecks changed-body blockers. Historical escape scans reuse revision-keyed bodies after their first read. New issues and discovery-label changes appear next pass. Live claim and merge eligibility reads remain unchanged (#1038).
 
 ## 0.4.15 — 2026-12-04
 

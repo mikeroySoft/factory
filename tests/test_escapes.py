@@ -132,3 +132,86 @@ class EscapesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EscapeBodyCacheTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        stats.configure(config.Config(self.root, "acme/widgets"))
+        self.bugs = [
+            {"number": n, "title": f"bug {n}", "closedAt": "2026-10-01T00:00:00Z",
+             "updatedAt": "2026-10-02T00:00:00Z"}
+            for n in (9, 11, 12)
+        ]
+        self.bodies = {9: "Regressed-by: #5", 11: "", 12: "Regressed-by: #7"}
+        self.views = []
+        self.requests = []
+        self.enterContext(mock.patch.object(stats, "agent_commits", return_value=[]))
+        self.enterContext(mock.patch.object(dispatch, "FACTORY", self.root / "wrong-factory", create=True))
+        self.enterContext(mock.patch.object(dispatch, "REPO", "wrong/repository", create=True))
+        self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=AssertionError("wrong transport")))
+        self.enterContext(mock.patch.object(stats.subprocess, "run", side_effect=self.transport))
+
+    def transport(self, command, **kwargs):
+        self.requests.append(command)
+        self.assertEqual(command[0], "gh")
+        self.assertEqual(command.count("--repo"), 1)
+        self.assertEqual(command[command.index("--repo") + 1], stats.cfg.repo)
+        self.assertEqual(kwargs, {"text": True, "capture_output": True, "check": False})
+        fields = command[command.index("--json") + 1].split(",")
+        if command[1:3] == ["issue", "list"]:
+            self.assertEqual(command[command.index("--state") + 1], "closed")
+            self.assertEqual(command[command.index("--label") + 1], "bug")
+            self.assertEqual(set(fields), {"number", "title", "closedAt", "updatedAt"})
+            result = self.bugs
+        elif command[1:3] == ["issue", "view"]:
+            number = int(command[3])
+            self.views.append(number)
+            self.assertEqual(set(fields), {"body", "updatedAt"})
+            result = {"body": self.bodies[number],
+                      "updatedAt": next(b["updatedAt"] for b in self.bugs if b["number"] == number)}
+        elif command[1:3] == ["pr", "list"]:
+            self.assertEqual(set(fields), {"mergeCommit", "closingIssuesReferences"})
+            result = []
+        else:
+            self.fail(f"unexpected transport request: {command}")
+        if command[2] == "list":
+            self.assertTrue({"body", "comments"}.isdisjoint(fields))
+        return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+
+    def test_cold_warm_changed_and_empty_bodies_through_stats_and_learn(self) -> None:
+        cold = stats.escapes()
+        # All three historical bugs need hydration, including empty and unlinked bodies.
+        self.assertEqual(self.views, [9, 11, 12])
+        self.assertEqual([(r["bug"], r["source"], [c["ticket"] for c in r["candidates"]])
+                          for r in cold], [(9, "declared", [5]), (11, "blame", []),
+                                          (12, "declared", [7])])
+        self.assertEqual(stats.escapes(), cold)
+        self.assertEqual(self.views, [9, 11, 12])
+        self.bugs[1]["updatedAt"] = "2026-10-03T00:00:00Z"
+        self.bodies[11] = "Regressed-by: #8"
+        changed = stats.escapes()
+        self.assertEqual(self.views, [9, 11, 12, 11])
+        self.assertEqual([c["ticket"] for c in changed[1]["candidates"]], [8])
+        with mock.patch.object(dispatch, "EVENTS", self.root / "events.jsonl", create=True):
+            _, evidence = learn.evidence(10)
+        self.assertIn("Bug #11: bug 11 <- candidate #8", evidence)
+        self.assertEqual(self.views, [9, 11, 12, 11])
+        self.assertFalse((self.root / "wrong-factory").exists())
+        cached = json.loads((stats.cfg.factory / "issue-bodies" / "11.json").read_text())
+        self.assertEqual(cached, {"repo": "acme/widgets", "updatedAt": self.bugs[1]["updatedAt"],
+                                  "body": "Regressed-by: #8"})
+
+    def test_foreign_repository_cache_never_supplies_declared_regressions(self) -> None:
+        stats.escapes()
+        self.assertEqual(self.views, [9, 11, 12])
+        stats.configure(config.Config(self.root, "other/widgets"))
+        self.bodies = {9: "Regressed-by: #90", 11: "", 12: ""}
+        rows = stats.escapes()
+        self.assertEqual(self.views, [9, 11, 12, 9, 11, 12])
+        self.assertEqual([c["ticket"] for c in rows[0]["candidates"]], [90])
+        self.assertEqual(rows[2]["candidates"], [])
+        self.assertEqual(stats.escapes(), rows)
+        self.assertEqual(self.views, [9, 11, 12, 9, 11, 12])

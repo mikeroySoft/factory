@@ -313,7 +313,7 @@ def issue_discovery_pass():
 
 def listed_issues(label: str) -> list[dict]:
     snapshot = _ISSUE_DISCOVERY.get()
-    limit = _ISSUE_LIST_LIMIT if snapshot is not None else 1000
+    limit = _ISSUE_LIST_LIMIT
     args = ["issue", "list", "--repo", REPO, "--state", "open", "--limit", str(limit),
             "--json", "number,title,labels,assignees,createdAt,updatedAt"]
     if snapshot is None:
@@ -331,19 +331,22 @@ def listed_issues(label: str) -> list[dict]:
             if any(item["name"] == label for item in issue["labels"])]
 
 
-def _selection_body(issue: dict) -> str:
-    """Cache only ranking input, never admission or merge eligibility."""
-    path = FACTORY / "issue-bodies" / f"{issue['number']}.json"
+def _selection_body(issue: dict, *, config=None, reader=None) -> str:
+    """Cache revision-keyed bodies for ranking and historical attribution, never live eligibility."""
+    factory = FACTORY if config is None else config.factory
+    repo = REPO if config is None else config.repo
+    read = gh_json if reader is None else reader
+    path = factory / "issue-bodies" / f"{issue['number']}.json"
     updated = issue.get("updatedAt")
     try:
         cached = json.loads(path.read_text())
     except (OSError, ValueError):
         cached = None
-    if (updated and isinstance(cached, dict) and cached.get("repo") == REPO
+    if (updated and isinstance(cached, dict) and cached.get("repo") == repo
             and cached.get("updatedAt") == updated and isinstance(cached.get("body"), str)):
         return cached["body"]
-    fresh = gh_json(["issue", "view", str(issue["number"]), "--repo", REPO,
-                     "--json", "body,updatedAt"])
+    fresh = read(["issue", "view", str(issue["number"]), "--repo", repo,
+                  "--json", "body,updatedAt"])
     body = fresh.get("body") or ""
     if fresh.get("updatedAt"):
         # Pin the returned revision, not the list revision: the issue may change between reads.
@@ -351,7 +354,7 @@ def _selection_body(issue: dict) -> str:
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
             temporary = Path(output.name)
             try:
-                json.dump({"repo": REPO, "updatedAt": fresh["updatedAt"], "body": body}, output)
+                json.dump({"repo": repo, "updatedAt": fresh["updatedAt"], "body": body}, output)
                 output.close()
                 temporary.replace(path)
             finally:
@@ -932,6 +935,10 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
 def frontier() -> list[dict]:
     """Open `ready-for-agent` issues; an ineligible one carries `held` naming why, never ranked."""
     issues = listed_issues(LABEL_AGENT)
+    snapshot = _ISSUE_DISCOVERY.get()
+    refresh = snapshot is not None and snapshot.get("frontier_read", False)
+    if snapshot is not None:
+        snapshot["frontier_read"] = True
     for issue in issues:
         n = issue["number"]
         if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
@@ -941,6 +948,11 @@ def frontier() -> list[dict]:
         elif issue["assignees"] and not (cfg.host_name and claims):
             issue["held"] = "assigned"
         else:
+            if refresh:
+                # Discovery is frozen, but ranking/blocker revisions must not be.
+                revision = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "updatedAt"])
+                issue["updatedAt"] = revision.get("updatedAt")
+                issue.pop("body", None)
             if "body" not in issue:
                 issue["body"] = _selection_body(issue)
             if blockers := open_blockers(n, issue.get("body", "")):
@@ -5686,6 +5698,11 @@ def process_ticket(
                 log(f"#{n}: skipped (state changed since frontier query)")
                 execution.outcome = "not_admitted"
                 execution.reason = "state_changed"
+                return
+            if (not forced and fresh.get("body") != issue.get("body")
+                    and (blockers := open_blockers(n, fresh.get("body", "")))):
+                log(f"#{n}: skipped (blocked by {', '.join(f'#{b}' for b in blockers)})")
+                execution.outcome, execution.reason = "not_admitted", "blocked"
                 return
             if cfg.host_name and (interrupted := interrupted_host_claim(n, claims)):
                 # Admission reads can race a heartbeat or another host's replacement.

@@ -253,7 +253,7 @@ class PassIssueListingTest(unittest.TestCase):
                 refreshed = threading.Event()
                 calls, picked = [], []
 
-                def github(args):
+                def github(args, calls=calls, listed=listed, refreshed=refreshed, remote=remote):
                     calls.append(args)
                     if args[:2] == ["issue", "list"]:
                         return [dict(row) for row in listed]
@@ -263,7 +263,8 @@ class PassIssueListingTest(unittest.TestCase):
                         refreshed.set()
                     return dict(remote[n])
 
-                def work(issue, budget_min, dry_run):
+                def work(issue, budget_min, dry_run, picked=picked, sibling=sibling,
+                         remote=remote, added=added, refreshed=refreshed):
                     n = issue["number"]
                     picked.append(n)
                     issue["_factory_admitted"].set()
@@ -300,3 +301,9 @@ class PassIssueListingTest(unittest.TestCase):
             dispatch.process_ticket(ranked, 1, False)
         blockers.assert_called_once_with(7, "Blocked by: #99")
         mutations.assert_not_called()
+
+    def test_standalone_discovery_refuses_saturation_too(self):
+        with patch.object(dispatch, "_ISSUE_LIST_LIMIT", 3), \
+                patch.object(dispatch, "gh_json", return_value=[{"number": n} for n in range(3)]), \
+                self.assertRaisesRegex(RuntimeError, "saturated"):
+            dispatch.listed_issues("ready-for-agent")

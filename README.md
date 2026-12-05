@@ -1110,10 +1110,13 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    scheduling from an incomplete queue. Bodies needed for ranking and body
    blockers are fetched per issue only after assignment, initiative and host
    holds are excluded. `.factory/issue-bodies/<number>.json` retains the body
-   with its repository and returned `updatedAt`; an unchanged list revision
-   reuses it, while a changed revision or invalid cache triggers a fresh read.
-   This cache is ranking input only: blocker state, picked-ticket admission,
-   PR head, labels, checks and mergeability are still read live.
+   with its repository and returned `updatedAt`; an unchanged revision reuses
+   it, while a changed revision or invalid cache triggers a fresh read.
+   Refill reads current per-ticket revisions before reusing ranking bodies;
+   admission rechecks blockers if the body changed after ranking. Historical
+   escape attribution uses the same cache: a cold scan loads each bug body
+   once, while unchanged warm scans need no body reads. PR head, labels, checks
+   and mergeability are still read live.
    Initial picks share one frontier snapshot, re-ranked in memory before each
    pick. While any pipeline remains running, freed capacity is refilled from
    cached discovery rows. Eligibility refreshes on pipeline completion,
