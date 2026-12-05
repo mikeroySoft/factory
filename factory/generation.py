@@ -112,9 +112,11 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
         return None
     args = (release or {}).get("action", {}).get("args") or {}
     intent = args.get("intent", "resume")
+    if intent not in INTENTS:
+        intent = "resume"
     return {
         "generation": now.number + 1,
-        "intent": intent if intent in INTENTS else "resume",
+        "intent": intent,
         "source": "requeue_agent" if release else "label",
         "actor": release.get("actor") if release else None,
         "decision": release.get("proposal_id") if release else None,

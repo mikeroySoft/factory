@@ -505,7 +505,7 @@ class VerifyEvidenceTest(unittest.TestCase):
         fixture.git(self.root, "checkout", "--detach", head)
         evidence = self.evidence(head)
         self.install([evidence[0], evidence[2], evidence[3]])
-        verdict = "".join(["APPR", "OVE"])
+        verdict = "".join(["APPR", "OVE"])  # noqa: FLY002 - exercise a non-interned verdict
         self.assertIsNot(verdict, evidence[2]["verdict"])
         with self.patched(), mock.patch.object(
             dispatch, "run_gate", return_value=(True, "gate passed"),
