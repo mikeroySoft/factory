@@ -12,7 +12,6 @@ from unittest import mock
 from factory import dispatch, lifecycle
 from factory.config import Config
 
-
 APPROVE_OUTPUT = '```json\n{"verdict":"APPROVE","findings":[]}\n```\nVERDICT: APPROVE'
 REVISE_OUTPUT = (
     '```json\n{"verdict":"REVISE","findings":[{"severity":"important",'

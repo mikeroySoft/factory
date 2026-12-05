@@ -977,10 +977,11 @@ def review_intake_pass(dry_run: bool) -> None:
                            ticket=int(url.rstrip("/").rsplit("/", 1)[-1]),
                            code=EscalationCode.REVIEW_INTAKE, reason=reason, packet=str(packet), round=1)
                 continue
-            if any(e.get("event") == "review-result" and e.get("head") == head
-                   for e in history):
+            head_result = next((e for e in reversed(history)
+                                if e.get("event") == "review-result" and e.get("head") == head), None)
+            if head_result is not None and head_result.get("verdict") != ReviewVerdict.ERROR:
                 continue
-            already_admitted = any(
+            already_admitted = head_result is None and any(
                 e.get("event") == "review-intake" and e.get("head") == head
                 for e in history
             )
@@ -1032,7 +1033,7 @@ def review_readiness(n: int, head: str, history: list[dict]) -> None:
     elif review.get("verdict") == ReviewVerdict.APPROVE:
         state = "ci_pending"
         if valid and any(row["bucket"] == "fail" for row in rows):
-            state = EscalationCode.CI_FAILED
+            state = "ci_failed"
         elif confirmed and valid and checks.returncode == 0 and all(
             row["bucket"] == "pass" for row in rows
         ):
@@ -1111,7 +1112,7 @@ def review_external_pr(n: int, base: str, head: str, branch: str = "", author: s
                 for line in lines[:-1] if line.strip())
             or (verdict == ReviewVerdict.REVISE and not any(line.strip() for line in lines[:-1]))
         )
-        if proc.returncode != 0 or not parsed or legacy_invalid or parser_reason:
+        if not parsed or legacy_invalid or parser_reason:
             execution.outcome = LifecycleOutcome.UNKNOWN
             execution.reason = f"review_exit:{proc.returncode}" if proc.returncode else parser_reason or "unparsed_verdict"
             record("review-result", pr=n, head=head, branch=branch,
@@ -2927,7 +2928,6 @@ def run_reviewer(
                 actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt, env=clean).stdout.strip()
             accepted = (
                 proc is not None
-                and proc.returncode == 0
                 and parsed
                 and parser_reason is None
                 and actual_head == expected_head
@@ -2950,7 +2950,7 @@ def run_reviewer(
             if actual_head != expected_head:
                 failure_reason = "state_changed"
                 break
-            if proc is not None and proc.returncode == 0 and parsed and parser_reason:
+            if proc is not None and parsed and parser_reason:
                 findings += f"\n\nFactory rejected reviewer evidence: {parser_reason}."
                 return {
                     "verdict": ReviewVerdict.ERROR,

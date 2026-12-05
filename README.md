@@ -509,6 +509,9 @@ product review can request changes. `ERROR` cannot approve or trigger product
 rework. In learning replays, `ERROR` in either arm makes the evaluation
 `not_tested`, retaining the diagnostic rather than scoring unavailable evidence.
 GitHub-facing accepted change requests retain `REQUEST_CHANGES`.
+Validated review verdicts remain usable after a nonzero reviewer exit; invalid
+evidence still produces `ERROR`. Review intake retries `ERROR` at an unchanged
+head within the existing review-round limit, rather than caching it as a review.
 
 Journal reads and writes use the event `TypedDict`s in `factory.lifecycle`,
 including paired High-risk review verdicts, manager comment receipts and pending/resumed FIX decisions.

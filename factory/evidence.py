@@ -1444,9 +1444,6 @@ def audit_membership(cfg: config.Config, result: dict) -> dict:
             continue
         try:
             row = lifecycle.parse_event(row)
-        except lifecycle.UnknownEventKindError:
-            corrupted = True
-            continue
         except (TypeError, ValueError):
             corrupted = True
             continue
