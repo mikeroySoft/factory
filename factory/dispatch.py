@@ -687,7 +687,11 @@ def claim_escalation(n: int, claims: list[dict]) -> tuple[dict | None, bool]:
     rows = lifecycle.read_events(EVENTS)
     execution = next((row.get("execution_id") for row in reversed(rows)
                       if row.get("claim_nonce") == elected["nonce"]), None)
+    # A guarded release must lift admission's hold before admission can journal its generation.
     owner = False
+    match generation.owner_requeue(rows, n):
+        case {"source": "requeue_agent"}:
+            owner = True
     binding = None
     for row in reversed(rows):
         if row.get("ticket") != n:
@@ -724,7 +728,8 @@ def repair_claim_requeue(n: int, claims: list[dict]) -> None:
         log(f"#{n}: requeue marker pending ({exc})")
         return
     elected["requeue"] = context
-    comment_receipt(n, "escalation", posted.get("html_url", ""), round=escalation.get("round"))
+    comment_receipt(n, "escalation", posted.get("html_url", ""),
+                    round=escalation.get("round"), repair=True)
 
 
 def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
@@ -6086,7 +6091,9 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
                 match row:
                     case {"event": "comment", "ticket": n, "kind": kind}:
                         receipts.add((n, kind, row.get("round")))
-                    case {"event": "escalate", "ticket": n} if n not in pending:
+                    case {"event": "escalate", "ticket": n} if (
+                        n not in pending and row.get("reason") != "manager_failed"
+                    ):
                         pending[n] = (n, "escalation", row.get("round")) not in receipts
             for n in sorted(n for n, unresolved in pending.items() if unresolved):
                 try:

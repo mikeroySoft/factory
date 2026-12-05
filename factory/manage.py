@@ -278,6 +278,7 @@ def human_activity(n: int, escalation: dict, events: list[dict]) -> bool:
     machine = {e["comment"] for e in events if e.get("event") == "comment"}
     escalation_comments = {e["comment"] for e in events if e.get("event") == "comment"
                            and e.get("kind") == "escalation" and e.get("round") == escalation.get("round")
+                           and not e.get("repair")
                            and e.get("at", "") >= escalation["at"]}
     marker = next((i for i, item in enumerate(items) if item.get("event") == "commented"
                    and item.get("id") in escalation_comments and item.get("created_at", "") >= escalation["at"]), None)
