@@ -400,6 +400,80 @@ class GitHubRateLimits(unittest.TestCase):
                 ])
 
 
+class IssueViewThrottle(unittest.TestCase):
+    setUp = GitHubRateLimits.setUp
+    sleep = GitHubRateLimits.sleep
+    fail = GitHubRateLimits.fail
+    rows = GitHubRateLimits.rows
+    receipt = GitHubRateLimits.receipt
+
+    def test_primary_issue_view_resumes_pipeline_without_dispatcher_error(self):
+        for after_claim in (False, True):
+            with self.subTest(after_claim=after_claim):
+                self.events.unlink(missing_ok=True)
+                self.sleeps.clear()
+                self.now = 100.0
+                dispatch._GITHUB_WAIT_SECONDS.set(0.0)
+                error = ("GraphQL: API rate limit already exceeded for user ID 339795455\n"
+                         f"Authorization: Bearer {TOKEN}")
+                self.fail("unused" if after_claim else "issue view", error)
+                wt = self.root / ".factory/wt-7"
+                wt.mkdir(parents=True, exist_ok=True)
+                real_run = dispatch.run
+
+                def commands(cmd, real_run=real_run, **kwargs):
+                    if cmd[0] == "gh":
+                        return real_run(cmd, **kwargs)
+                    return subprocess.CompletedProcess(cmd, 0, "head\n", "")
+
+                def worktree(*args, after_claim=after_claim, error=error, wt=wt, **kwargs):
+                    if after_claim:
+                        self.fail("issue view", error)
+                        self.assertEqual(dispatch.gh_json([
+                            "issue", "view", "7", "--repo", dispatch.REPO,
+                            "--json", "title,body,comments",
+                        ])["number"], 7)
+                    return wt
+
+                issue = {"number": 7, "title": "ticket",
+                         "labels": [{"name": "ready-for-agent"}]}
+                worker = mock.Mock(return_value=(True, "PASS", None, "head"))
+                with mock.patch.object(dispatch.runner, "preflight", return_value=None), \
+                        mock.patch.multiple(
+                            dispatch, run=mock.Mock(side_effect=commands),
+                            observe_owner_requeue=mock.Mock(),
+                            record_worker_selection=mock.Mock(return_value="default"),
+                            record_claim_decision=mock.Mock(), admit_plan=mock.Mock(return_value=None),
+                            ensure_worktree=mock.Mock(side_effect=worktree),
+                            agent_lease=mock.Mock(return_value=None),
+                            sync_staged=mock.Mock(return_value=None),
+                            refresh_requeue_context=mock.Mock(return_value=""),
+                            pending_risk_requeue_head=mock.Mock(return_value=None),
+                            worker_round=worker,
+                            push_and_pr=mock.Mock(return_value=True), record_risk=mock.Mock(),
+                            pr_gate_and_review=mock.Mock(return_value=("APPROVE", "ok", False)),
+                            approve_pr=mock.DEFAULT, escalate=mock.DEFAULT,
+                        ) as patched:
+                    dispatch.process_ticket(issue, 1, False)
+                patched["escalate"].assert_not_called()
+                patched["approve_pr"].assert_called_once_with(7, "head")
+                worker.assert_called_once()
+                self.assertEqual(worker.call_args.args[5:7], (1, self.now + 60))
+                self.assertEqual(self.sleeps, [60])
+                row = self.receipt()
+                self.assertEqual((row["ticket"], row["resource"], row["remaining"],
+                                  row["reset"], row["retry_after"]),
+                                 (7, "graphql", None, None, None))
+                self.assertIn("already exceeded", row["error"])
+                claims = [r for r in self.rows() if r.get("event") == "claimed"]
+                self.assertEqual([r["generation"] for r in claims], [0])
+                calls = json.loads(self.state.read_text())["calls"]
+                views = [call for call in calls if call[:2] == ["issue", "view"]]
+                self.assertEqual(len(views), 2)
+                self.assertEqual(views[0], views[1])
+                self.assertEqual(calls.count(["api", "rate_limit"]), 1)
+
+
 class FirstWorkerThrottleDeadline(unittest.TestCase):
     setUp = GitHubRateLimits.setUp
     sleep = GitHubRateLimits.sleep
