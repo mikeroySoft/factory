@@ -296,6 +296,9 @@ def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
 
 
 _ISSUE_DISCOVERY = contextvars.ContextVar("issue_discovery", default=None)
+# gh paginates the unfiltered repository connection in pages of 100 until exhausted.
+# Use a portable maximum, not search (whose results stop at 1,000), and reject saturation.
+_ISSUE_LIST_LIMIT = 2**31 - 1
 
 
 @contextmanager
@@ -310,14 +313,50 @@ def issue_discovery_pass():
 
 def listed_issues(label: str) -> list[dict]:
     snapshot = _ISSUE_DISCOVERY.get()
-    args = ["issue", "list", "--repo", REPO, "--state", "open", "--limit", "1000",
-            "--json", "number,title,labels,assignees,createdAt"]
+    limit = _ISSUE_LIST_LIMIT if snapshot is not None else 1000
+    args = ["issue", "list", "--repo", REPO, "--state", "open", "--limit", str(limit),
+            "--json", "number,title,labels,assignees,createdAt,updatedAt"]
     if snapshot is None:
-        return gh_json([*args, "--label", label])
-    if "issues" not in snapshot:
-        snapshot["issues"] = gh_json(args)
-    return [dict(issue) for issue in snapshot["issues"]
+        issues = gh_json([*args, "--label", label])
+    elif "issues" in snapshot:
+        issues = snapshot["issues"]
+    else:
+        issues = gh_json(args)
+    if len(issues) >= limit:
+        raise RuntimeError(f"issue discovery saturated its {limit}-issue limit; refusing incomplete selection")
+    if snapshot is None:
+        return issues
+    snapshot["issues"] = issues
+    return [dict(issue) for issue in issues
             if any(item["name"] == label for item in issue["labels"])]
+
+
+def _selection_body(issue: dict) -> str:
+    """Cache only ranking input, never admission or merge eligibility."""
+    path = FACTORY / "issue-bodies" / f"{issue['number']}.json"
+    updated = issue.get("updatedAt")
+    try:
+        cached = json.loads(path.read_text())
+    except (OSError, ValueError):
+        cached = None
+    if (updated and isinstance(cached, dict) and cached.get("repo") == REPO
+            and cached.get("updatedAt") == updated and isinstance(cached.get("body"), str)):
+        return cached["body"]
+    fresh = gh_json(["issue", "view", str(issue["number"]), "--repo", REPO,
+                     "--json", "body,updatedAt"])
+    body = fresh.get("body") or ""
+    if fresh.get("updatedAt"):
+        # Pin the returned revision, not the list revision: the issue may change between reads.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                json.dump({"repo": REPO, "updatedAt": fresh["updatedAt"], "body": body}, output)
+                output.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return body
 
 
 # Held around every ticket pipeline's `git fetch` and `git push`: concurrent tickets share the
@@ -903,7 +942,7 @@ def frontier() -> list[dict]:
             issue["held"] = "assigned"
         else:
             if "body" not in issue:
-                issue.update(gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "body"]))
+                issue["body"] = _selection_body(issue)
             if blockers := open_blockers(n, issue.get("body", "")):
                 issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
             else:

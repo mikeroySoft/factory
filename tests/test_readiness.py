@@ -242,3 +242,12 @@ class ReadinessTest(unittest.TestCase):
                 ))
                 self.assertNotIn("would merge", output.getvalue())
                 self.assertIn("not merging", output.getvalue())
+
+    def test_discovery_scope_does_not_cache_exact_head_or_required_checks(self):
+        with dispatch.issue_discovery_pass():
+            self.assertEqual({row["bucket"] for row in dispatch.pr_checks(573, self.HEAD)}, {"pass"})
+            self.checks[0]["conclusion"] = "failure"
+            self.assert_pending()
+            self.checks[0]["conclusion"] = "success"
+            self.pr["head"]["sha"] = "b" * 40
+            self.assert_pending()
