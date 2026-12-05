@@ -35,7 +35,7 @@ import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from urllib.parse import quote
 
@@ -679,6 +679,64 @@ def interrupted_host_claim(n: int, claims: list[dict]) -> dict | None:
     return elected
 
 
+def claim_escalation(n: int, claims: list[dict]) -> tuple[dict | None, bool]:
+    """Match the local election, never another host or execution."""
+    elected = elected_host_claim(claims)
+    if not elected or elected["host"] != cfg.host_name:
+        return None, False
+    rows = lifecycle.read_events(EVENTS)
+    execution = next((row.get("execution_id") for row in reversed(rows)
+                      if row.get("claim_nonce") == elected["nonce"]), None)
+    # A guarded release must lift admission's hold before admission can journal its generation.
+    owner = False
+    match generation.owner_requeue(rows, n):
+        case {"source": "requeue_agent"}:
+            owner = True
+    binding = None
+    for row in reversed(rows):
+        if row.get("ticket") != n:
+            continue
+        match row:
+            case {"event": "generation", "cause": "owner_requeue", "source": "requeue_agent"}:
+                owner = True
+            case {"event": "escalation-claim", "claim_nonce": nonce}:
+                binding = nonce
+            case {"event": "escalate"}:
+                if elected["nonce"] in (row.get("claim_nonce"), binding) or (
+                    execution and row.get("execution_id") == execution
+                ):
+                    return row, owner
+                binding = None
+    return None, False
+
+
+def repair_claim_requeue(n: int, claims: list[dict]) -> None:
+    """Keep failed marker POSTs pending; only a published marker releases a hold."""
+    escalation, _ = claim_escalation(n, claims)
+    elected = elected_host_claim(claims)
+    if escalation is None or "requeue" in elected:
+        return
+    # Election evidence can predate the latest failure; retire the current sweep round.
+    round_number = next(
+        row.get("round") for row in reversed(lifecycle.read_events(EVENTS))
+        if row.get("ticket") == n and row.get("event") == "escalate"
+    )
+    context = (
+        f"Factory dispatcher escalating: {escalation['reason']}.\n\n"
+        f"Escalation packet: `{escalation.get('packet', '')}`"
+    )
+    body = f"Factory requeue: nonce={elected['nonce']}\n{context}"
+    try:
+        posted = gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
+                          "-f", f"body={body}"])
+    except (OSError, subprocess.CalledProcessError) as exc:
+        log(f"#{n}: requeue marker pending ({exc})")
+        return
+    elected["requeue"] = context
+    comment_receipt(n, "escalation", posted.get("html_url", ""),
+                    round=round_number, repair=True)
+
+
 def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
     if live := live_host_claims(claims):
         return f"host claim ({live[0]['host']})"
@@ -690,8 +748,9 @@ def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
     if claims:
         if any(row["login"].casefold() != host_claim_login() for row in issue.get("assignees", [])):
             return "assigned"
-        # Only a later election can supersede the expired owner's transition.
-        if "requeue" not in elected_host_claim(claims) and gh_json(
+        # A guarded owner requeue supersedes only this host's journaled dead election.
+        _, superseded = claim_escalation(n, claims)
+        if "requeue" not in elected_host_claim(claims) and not superseded and gh_json(
             ["pr", "list", "--repo", REPO, "--state", "open",
              "--head", f"agent/{n}", "--json", "number"]
         ) and interrupted_host_claim(n, claims) is None:
@@ -865,7 +924,7 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
         delete_host_claim(n, owned)
 
 
-def frontier() -> list[dict]:
+def frontier(*, repair_markers: bool = True) -> list[dict]:
     """Open `ready-for-agent` issues; an ineligible one carries `held` naming why, never ranked."""
     issues = gh_json(
         [
@@ -885,17 +944,22 @@ def frontier() -> list[dict]:
     )
     for issue in issues:
         n = issue["number"]
+        held = None
         if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
-            issue["held"] = "initiative record"
-        elif cfg.host_name and (held := host_claim_hold(n, issue, claims := host_claims(n))):
-            issue["held"] = held
-        elif issue["assignees"] and not (cfg.host_name and claims):
-            issue["held"] = "assigned"
-        elif blockers := open_blockers(n, issue.get("body", "")):
-            issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
+            held = "initiative record"
         else:
-            continue
-        log(f"#{n}: skipped ({issue['held']})")
+            claims = host_claims(n) if cfg.host_name else []
+            if repair_markers and cfg.host_name:
+                repair_claim_requeue(n, claims)
+            held = host_claim_hold(n, issue, claims) if cfg.host_name else None
+            if held is None:
+                if issue["assignees"] and not claims:
+                    held = "assigned"
+                elif blockers := open_blockers(n, issue.get("body", "")):
+                    held = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
+        if held is not None:
+            issue["held"] = held
+            log(f"#{n}: skipped ({held})")
     return issues
 
 
@@ -2544,14 +2608,19 @@ def escalate(
         if refreshed_head is not None
         else {}
     )
+    local = _HOST_CLAIMS.get(n)
     record(
         "escalate", ticket=n, code=code, reason=reason,
         log=str(log_path) if log_path else None, packet=str(packet), round=round_number,
-        **evidence,
+        claim_nonce=local.comment["nonce"] if local else None, **evidence,
     )
     _ESCALATED.add(n)
     claims = host_claims(n) if cfg.host_name else []
     elected = elected_host_claim(claims)
+    if elected:
+        # Bind the durable escalation after the fallible read, without moving its
+        # ordering relative to an owner generation that raced that read.
+        record("escalation-claim", ticket=n, claim_nonce=elected["nonce"])
     unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
     body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
     if elected:
@@ -6020,6 +6089,22 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     from factory import schedule
 
     with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True) as execution:
+        if cfg.host_name and not dry_run:
+            pending = {}
+            receipts = set()
+            for row in reversed(lifecycle.read_events(EVENTS)):
+                match row:
+                    case {"event": "comment", "ticket": n, "kind": kind}:
+                        receipts.add((n, kind, row.get("round")))
+                    case {"event": "escalate", "ticket": n} if (
+                        n not in pending and row.get("reason") != "manager_failed"
+                    ):
+                        pending[n] = (n, "escalation", row.get("round")) not in receipts
+            for n in sorted(n for n, unresolved in pending.items() if unresolved):
+                try:
+                    repair_claim_requeue(n, host_claims(n))
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    log(f"#{n}: requeue marker read pending ({exc})")
         active = active_tickets()
         capacity = MAX_ACTIVE - len(active)
         log(f"active tickets: {len(active)}, capacity: {max(capacity, 0)}")
@@ -6037,7 +6122,8 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         session = fairness_session()
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
-        frontier_rows = frontier()
+        read_frontier = partial(frontier, repair_markers=not dry_run) if cfg.host_name else frontier
+        frontier_rows = read_frontier()
     previous_active = set(active)
     refresh_after = time.monotonic() + 60 * WATCH_POLL  # five minutes at the normal worker poll
     picked = set()  # a skipped or dry-run pick can still be in the frontier
@@ -6063,7 +6149,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             if remaining <= 0:
                 return
             if refresh or released or time.monotonic() >= refresh_after:
-                frontier_rows = frontier()
+                frontier_rows = read_frontier()
                 refresh_after = time.monotonic() + 60 * WATCH_POLL
                 experiments = schedule.active_experiments(lifecycle.read_events(EVENTS), occupied)
             rows = [issue for issue in frontier_rows if issue["number"] not in picked

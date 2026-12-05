@@ -54,6 +54,7 @@ def terminal(cfg, events: list[dict], escalation: dict) -> str | None:
         if not Path(escalation["packet"]).is_file():
             return "the escalation packet is missing on the runner, so the manager cannot run"
         if not any(e.get("event") == "comment" and e.get("kind") == "escalation" and e.get("at", "") >= escalation["at"]
+                   and not e.get("repair")
                    for e in events):
             # Without its own comment receipt the factory cannot tell its escalation comment from a human's.
             return "the escalation comment was not journaled, so takeover detection cannot clear the manager to run"
