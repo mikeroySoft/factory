@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -181,5 +182,132 @@ class OperatorPRTest(unittest.TestCase):
         dispatch.merge_pass_locked(False)
         self.assertEqual(self.merges(), [])
         self.pr["labels"].append({"name": "factory-add-only-override"})
+        dispatch.merge_pass_locked(False)
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_fork_never_runs_credentialed_operator_gate(self):
+        self.pr["isCrossRepository"] = True
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "test-dispatch-token",
+                                         "OTHER_CREDENTIAL": "test-secret"}):
+            dispatch.merge_pass_locked(False)
+        dispatch.run_gate.assert_not_called()
+        self.assertFalse(any(cmd[:3] == ["git", "worktree", "add"] for cmd in self.commands))
+        self.assertEqual(self.merges(), [])
+
+    def test_fork_detected_on_refresh_never_runs_operator_gate(self):
+        original = self.provider
+
+        def provider(args, **kwargs):
+            result = original(args, **kwargs)
+            if args[:2] == ["pr", "view"]:
+                result["isCrossRepository"] = True
+            return result
+
+        dispatch.gh_json.side_effect = provider
+        dispatch.merge_pass_locked(False)
+        dispatch.run_gate.assert_not_called()
+        self.assertEqual(self.merges(), [])
+
+    def test_failed_gate_is_not_retried_until_new_head(self):
+        self.gate_ok = False
+        dispatch.merge_pass_locked(False)
+        dispatch.run_gate.assert_called_once()
+        dispatch.merge_pass_locked(False)
+        dispatch.run_gate.assert_called_once()
+        self.assertEqual(self.merges(), [])
+        failures = [e for e in lifecycle.read_events(dispatch.EVENTS)
+                    if e.get("event") == "operator-gate"]
+        self.assertEqual([(e["head"], e["gate"]) for e in failures], [(self.head, "FAIL")])
+        self.head = "d" * 40
+        self.pr["headRefOid"] = self.head
+        dispatch.record("review-result", pr=989, head=self.head, verdict="APPROVE", reason=None)
+        self.gate_ok = True
+        self.approve()
+        dispatch.merge_pass_locked(False)
+        self.assertEqual(dispatch.run_gate.call_count, 3)
+        self.assertEqual(len(self.merges()), 1)
+        self.assertIn(self.head, self.merges()[0])
+
+    def test_failed_pr_tier_is_not_retried(self):
+        dispatch.run_gate.side_effect = [(True, "attempt pass"), (False, "PR failure")]
+        dispatch.merge_pass_locked(False)
+        dispatch.merge_pass_locked(False)
+        self.assertEqual(dispatch.run_gate.call_count, 2)
+        self.assertEqual(self.merges(), [])
+
+    def test_operator_review_budget_is_per_head(self):
+        self.pr["reviewRequests"] = []
+        for index in range(dispatch.cfg.review_rounds + 1):
+            old = str(index) * 40
+            dispatch.record("review-intake", pr=989, head=old)
+            dispatch.record("review-result", pr=989, head=old, verdict="REQUEST_CHANGES")
+        dispatch.record("escalate", pr=989, head="0" * 40, code="review_intake")
+        self.pr["headRefOid"] = "d" * 40
+        dispatch.review_intake_pass(False)
+        dispatch.review_external_pr.assert_called_once()
+        self.assertEqual(dispatch.review_external_pr.call_args.args[2], "d" * 40)
+        self.assertFalse(any(cmd[:3] == ["gh", "issue", "create"] for cmd in self.commands))
+
+    def test_operator_same_head_review_cap_still_blocks(self):
+        self.pr["reviewRequests"] = []
+        self.pr["headRefOid"] = "d" * 40
+        for _ in range(dispatch.cfg.review_rounds + 1):
+            dispatch.record("review-intake", pr=989, head=self.pr["headRefOid"])
+
+        def command(args, **kwargs):
+            if args[:3] == ["gh", "issue", "create"]:
+                self.commands.append(args)
+                return subprocess.CompletedProcess(args, 0, "https://github.com/acme/widgets/issues/99\n", "")
+            return self.command(args, **kwargs)
+
+        dispatch.run.side_effect = command
+        dispatch.review_intake_pass(False)
+        dispatch.review_intake_pass(False)
+        dispatch.review_external_pr.assert_not_called()
+        self.assertEqual(sum(cmd[:3] == ["gh", "issue", "create"] for cmd in self.commands), 1)
+
+    def test_skipped_ci_does_not_block_passing_head(self):
+        self.approve()
+        dispatch.pr_checks.return_value = [{"name": "ci", "bucket": "pass"},
+                                          {"name": "optional", "bucket": "skipping"}]
+        dispatch.merge_pass_locked(False)
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_skipped_ci_alone_or_with_bad_checks_does_not_land(self):
+        self.approve()
+        for bucket in ("skipping", "fail", "pending", "cancel", "infra", "unknown"):
+            with self.subTest(bucket=bucket):
+                dispatch.pr_checks.return_value = [{"name": "ci", "bucket": bucket},
+                                                  {"name": "optional", "bucket": "skipping"}]
+                dispatch.merge_pass_locked(False)
+                self.assertEqual(self.merges(), [])
+
+    def test_operator_config_requires_exact_head_eval_keep(self):
+        dispatch.cfg.eval_schedule = True
+        self.pr["files"] = [{"path": ".factory.toml"}]
+        self.pr["labels"].append({"name": "factory-protected-override"})
+        self.approve()
+        dispatch.merge_pass_locked(False)
+        self.assertEqual(self.merges(), [])
+        dispatch.record("eval-summary", candidate="d" * 40, status="completed", verdict="keep")
+        dispatch.merge_pass_locked(False)
+        self.assertEqual(self.merges(), [])
+        dispatch.record("eval-summary", candidate=self.head, status="completed", verdict="keep")
+        dispatch.merge_pass_locked(False)
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_operator_eval_revert_blocks_prior_keep(self):
+        dispatch.cfg.eval_schedule = True
+        self.pr["files"] = [{"path": "factory/dispatch.py"}]
+        self.approve()
+        dispatch.record("eval-summary", candidate=self.head, status="completed", verdict="keep")
+        dispatch.record("eval-summary", candidate=self.head, status="completed", verdict="revert")
+        dispatch.merge_pass_locked(False)
+        self.assertEqual(self.merges(), [])
+
+    def test_operator_unrelated_change_needs_no_eval(self):
+        dispatch.cfg.eval_schedule = True
+        self.pr["files"] = [{"path": "notes.txt"}]
+        self.approve()
         dispatch.merge_pass_locked(False)
         self.assertEqual(len(self.merges()), 1)
