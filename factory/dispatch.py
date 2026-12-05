@@ -3309,6 +3309,12 @@ def pr_gate_and_review(
                     ], cwd=wt).stdout.strip()
                     actual = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
                     if not attempt_ok or actual != candidate or status:
+                        record(
+                            "gate-fixup", ticket=n, head=candidate, previous_head=head,
+                            gate="PASS" if attempt_ok else "FAIL", actual_head=actual,
+                            clean=not status, pr_gate="PASS" if ok else "FAIL",
+                            pr_report=pr_report,
+                        )
                         return "REVISE", f"{attempt_report}\n{pr_report}", True
                     record(
                         "gate-fixup", ticket=n, head=candidate, previous_head=head,
@@ -3353,6 +3359,7 @@ def pr_gate_and_review(
                     verdict, proof_scope = "FAIL", None
             proof_status = verdict
             ok = ok and proof_status != "FAIL"
+            pr_runs[head] = ok, pr_report
             if proof_scope:
                 proof_fields.update(mutation_base=base_commit, mutation_scope=proof_scope)
         report = f"{report}\n{pr_report}"
@@ -5871,6 +5878,20 @@ def process_ticket(
                 _record_rework(n, gate_head, findings, deferred=False)
                 rounds_used += 1
                 execution.review_round = bounce + 1
+                bounced_pr_run = pr_runs.get(gate_head)
+                if bounced_pr_run is None:
+                    fixup_run = next((
+                        row for row in reversed(generation.current(lifecycle.read_events(EVENTS), n).rows)
+                        if row.get("event") == "gate-fixup"
+                        and gate_head in {row.get("head"), row.get("actual_head")}
+                        and row.get("pr_gate") in {"PASS", "FAIL"}
+                    ), None)
+                    if fixup_run is not None:
+                        bounced_pr_run = fixup_run["pr_gate"] == "PASS", fixup_run["pr_report"]
+                last_pr_result = (
+                    ("PASS" if bounced_pr_run[0] else "FAIL")
+                    if bounced_pr_run is not None else "FAIL" if pr_failed else "not run"
+                )
                 extra = (
                     f"## PR-tier gate report, round {bounce} (failed)\n\n{findings}"
                     if pr_failed else
@@ -5878,6 +5899,11 @@ def process_ticket(
                     f"Address required fixes only; optional suggestions are not requirements.\n\n"
                     f"{findings}"
                 )
+                if bounced_pr_run is not None and not pr_failed:
+                    extra += (
+                        f"\n\n## PR-tier gate report, round {bounce} ({last_pr_result})\n\n"
+                        f"{bounced_pr_run[1]}"
+                    )
                 retry_decision = _latest_decision_id(n, {"gate"} if pr_failed else {"review"})
                 if retry_decision:
                     record_worker_selection(n, labels, cause=retry_decision, relation="retries")
@@ -5902,9 +5928,33 @@ def process_ticket(
                 if not ok:
                     stuck = report.startswith("worker stuck")
                     failed = "idle_timeout fired (worker stuck)" if stuck else "gate failed"
+                    rows = generation.current(lifecycle.read_events(EVENTS), n).rows
+                    current_attempt = next((
+                        row for row in reversed(rows) if row.get("event") == "attempt"
+                    ), {})
+                    budget_cut = (
+                        current_attempt.get("log") == str(logfile)
+                        and current_attempt.get("gate") is None
+                        and current_attempt.get("timeout") == "budget_min"
+                    )
+                    if budget_cut:
+                        last_attempt_gate = next((
+                            row["gate"] for row in reversed(rows)
+                            if row.get("event") in {"attempt", "gate-fixup"}
+                            and row.get("gate") in {"PASS", "FAIL"}
+                        ), "unknown")
+                        escalate(
+                            n,
+                            f"worker killed by budget_min before gate after review bounce {bounce}; "
+                            f"budget_exceeded; last attempt-gate result: {last_attempt_gate}; "
+                            f"last PR-tier result: {last_pr_result}; "
+                            f"worktree kept at {wt}",
+                            logfile, extra=extra, code="budget",
+                        )
+                        return
                     escalate(
                         n, f"{failed} after review bounce {bounce}; worktree kept at {wt}", logfile,
-                        code="worker_stuck" if stuck else "gate_failed",
+                        extra=extra, code="worker_stuck" if stuck else "gate_failed",
                     )
                     return
                 lease = push_agent(wt, n, lease)
