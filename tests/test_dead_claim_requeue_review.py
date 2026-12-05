@@ -111,3 +111,51 @@ class DeadClaimReviewTest(TestCase):
         module.cfg.manager = ["manager"]
         module.FACTORY.joinpath("packet.md").write_text("escalation evidence\n")
         self.assertIsNotNone(handoff.terminal(module.cfg, rows, escalation))
+
+    def test_repair_receipt_uses_latest_escalation_round(self):
+        module, _ = self.prepare()
+        module.comment_receipt(7, "escalation",
+                               "https://github.com/local/claims/issues/7#issuecomment-99", round=1)
+        # The newer failure has no nonce binding; recovery still needs the older election evidence.
+        module.record("escalate", ticket=7, reason="new failure", round=2,
+                      execution_id="new-execution")
+        original = module.gh_json
+
+        def with_url(args):
+            result = original(args)
+            if "POST" in args:
+                result["html_url"] = (
+                    f"https://github.com/local/claims/issues/7#issuecomment-{result['id']}"
+                )
+            return result
+
+        with mock.patch.object(module, "gh_json", side_effect=with_url), mock.patch.object(
+            module, "host_claims", wraps=module.host_claims
+        ) as reads, mock.patch.object(
+            module, "active_tickets", return_value=list(range(module.MAX_ACTIVE))
+        ):
+            module.ticket_pass(1, False)
+            module.ticket_pass(1, False)
+        receipts = [row for row in module.lifecycle.read_events(module.EVENTS)
+                    if row.get("event") == "comment" and row.get("repair")]
+        self.assertEqual([row["round"] for row in receipts], [2])
+        reads.assert_called_once_with(7)
+
+    def test_real_pass_frontier_retries_marker_after_sweep_post_failure(self):
+        module, nonce = self.prepare()
+        original = module.gh_json
+        attempts = []
+
+        def limited_marker(args):
+            if any(arg.startswith("body=Factory requeue:") for arg in args):
+                attempts.append(args)
+                if len(attempts) == 1:
+                    raise subprocess.CalledProcessError(1, args, stderr="rate limit")
+            return original(args)
+
+        with mock.patch.object(module, "gh_json", side_effect=limited_marker):
+            module.ticket_pass(1, False)
+        self.assertEqual(self.launched, ["tank"])
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(any(row["body"].startswith(f"Factory requeue: nonce={nonce}")
+                            for row in self.github.comments))
