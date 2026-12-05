@@ -1329,7 +1329,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    |---|---|---|
    | Low | `docs/**`; Markdown except `AGENTS.md`/`REVIEW.md`; additions-only `tests/**`; `.factory-lessons.md`; note files under `experiments/**`; additions guarded by a newly added default-off flag | Skip `when = "pr"` checks and run one review. A `REVISE` switches the PR to the Medium loop. |
    | Medium | Every path not matched by Low or High | Normal pr-tier checks and bounded review loop. |
-   | High | `.github/**`; `factory/release.py`, `promotion.py`, `onboard.py`, `templates/ci.yml`; `factory/dispatch.py`, `gate.py`, `manage.py`, `decisions.py`, `config.py`, `risk.py`; `.factory.toml`; `factory-bands.toml` | Normal gate and primary review, a second reviewer on a model distinct from both the primary reviewer and worker, and blocking mutation checks on changed `factory/*.py` lines. |
+   | High | `.github/**`; `factory/release.py`, `promotion.py`, `onboard.py`, `templates/ci.yml`; `factory/dispatch.py`, `gate.py`, `manage.py`, `decisions.py`, `config.py`, `risk.py`, `mutation_scope.py`; `scripts/mutation.py`; `mutation-equivalents.json`; `.factory.toml`; `factory-bands.toml` | Normal gate and primary review, a second reviewer on a model distinct from both the primary reviewer and worker, and blocking mutation checks on changed `factory/*.py` lines. |
 
    Default-off code qualifies as Low only for wholly added Python module-level
    guards and new literal-false flag declarations, with no unguarded executable

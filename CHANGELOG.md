@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
+
 ## 0.4.15 — 2026-12-04
 
 - PR-tier mutation proof runs every changed-line mutant, limiting only unchanged-line fill to the 200-candidate sample target. Reports disclose the full changed-line total, refuse incomplete coverage, and retain each timeout-scored mutant's file, line and operator in the completion record and gate report (#1074).
