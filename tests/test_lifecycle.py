@@ -222,12 +222,14 @@ with lifecycle.scope(Path('/unused/events.jsonl'), 'gate'):
         with self.assertRaises(FileNotFoundError), lifecycle.scope(self.path, "gate"):
             raise FileNotFoundError("configured executable missing")
         with lifecycle.scope(self.path, "gate") as execution:
-            execution.outcome = "check_failed"
+            execution.outcome = "completed"
+            execution.reason = "check_failed"
         with self.assertRaises(ValueError), lifecycle.scope(self.path, "review"):
             raise ValueError("unclassified")
         states = lifecycle.observe(self.path)
         self.assertEqual([state["state"] for state in states], ["failed", "completed", "unknown"])
-        self.assertEqual([state["outcome"] for state in states], ["mechanism_failure", "check_failed", "unknown"])
+        self.assertEqual([state["outcome"] for state in states], ["mechanism_failure", "completed", "unknown"])
+        self.assertEqual(states[1]["reason"], "check_failed")
 
     def test_failure_diagnosis_belongs_only_to_exit_with_decoded_event_kinds(self) -> None:
         execution = lifecycle.Execution(self.path, "manage")

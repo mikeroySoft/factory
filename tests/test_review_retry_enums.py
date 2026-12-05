@@ -160,9 +160,19 @@ class ReviewRetryEnumsTest(unittest.TestCase):
             else:
                 self.fail(f"Unexpected command: {command}")
             return subprocess.CompletedProcess(command, 0, output, "")
+        nit_output = "```json\n" + json.dumps({
+            "verdict": "APPROVE",
+            "findings": [
+                {"severity": "nit", "pass": "bug", "path": "src/a.py", "line": 1,
+                 "summary": f"Optional improvement {index}"}
+                for index in range(8)
+            ],
+        }) + "\n```\nVERDICT: APPROVE"
 
         with mock.patch.object(dispatch, "run", side_effect=git_result):
-            for output, expected in ((APPROVE_OUTPUT, "APPROVE"), (REVISE_OUTPUT, "REVISE")):
+            for output, expected in (
+                (APPROVE_OUTPUT, "APPROVE"), (REVISE_OUTPUT, "REVISE"), (nit_output, "APPROVE"),
+            ):
                 for returncode in (1, 137):
                     with self.subTest(verdict=expected, returncode=returncode):
                         self.reviewer.reset_mock()
@@ -179,6 +189,11 @@ class ReviewRetryEnumsTest(unittest.TestCase):
                         self.assertEqual(result["returncode"], returncode)
                         self.assertIsNone(result["rejection_reason"])
                         self.assertEqual(self.reviewer.call_count, 1)
+                        self.assertNotIn("CLI failed", result["findings"])
+                        if output == nit_output:
+                            self.assertIn("3 additional nit findings omitted", result["findings"])
+                            self.assertIn("Optional improvement 4", result["findings"])
+                            self.assertNotIn("Optional improvement 5", result["findings"])
 
 
 if __name__ == "__main__":
