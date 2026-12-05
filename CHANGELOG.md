@@ -22,6 +22,8 @@
 - Tools-enabled reviewer calibration sends prompts through stdin instead of argv, avoiding E2BIG on large diffs (#940).
 - Mutation-integrity dispatch fixtures use deterministically ordered Git replacement OIDs instead of relying on commit-hash retries, with repeated high- and low-prefix ancestry regressions (#939).
 - Normalize host paths in the #572 portability evidence, retain only factory/launcher engine hashes, and reconcile the scrubbed log digest and report. Regressions guard experiment path privacy and evidence integrity (#728).
+- Budget-killed review bounces now escalate as `budget` even after a failed PR-tier proof, retain that report in the handoff, and name the last attempt-gate and PR-tier results separately (#949).
+- Review-bounce budget reasons use the pre-bounce head's recorded PR-tier outcome, including reviewer-routed failures and checks that did not run, rather than inferring PASS from review routing (#949).
 - Dashboard port checks no longer treat an IPv6-only `::` wildcard listener as an IPv4 collision on macOS or consult unavailable `ss` for that holder. IPv4 and dual-stack collisions remain rejected (#726).
 - Doctor reports unsupported Darwin observer ABIs as FAIL; watch emits a deduplicated runtime signal with the detected ABI, so an OS update cannot silently disable process observation. Supported Darwin and non-Darwin hosts emit no ABI failure (#736).
 - Runner root reaping now inspects non-Linux process file paths without recursive `lsof +D`; bounded lsof/ps timeouts, failures and warnings retain roots conservatively. Live child paths protect unlocked roots after owner exit (#738).
