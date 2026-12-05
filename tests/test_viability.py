@@ -398,6 +398,32 @@ class ViabilityTest(unittest.TestCase):
         self.assertFalse(any("--add-label" in mutation["args"] for mutation in edits))
         self.assertEqual(state["model_runs"], 5)
 
+    def test_shared_discovery_assesses_only_opted_in_issues_and_prs(self) -> None:
+        self.add("issue", 20, "Issue direction", "Useful [S1]\nVERDICT: BUILD")
+        self.add("pr", 10, "PR direction", "Useful [S1]\nVERDICT: BUILD")
+        unrelated = self.add("issue", 30, "Issue with PR label", "Unused [S1]\nVERDICT: BUILD")
+        unrelated["labels"] = [{"name": "needs-review"}]
+        self.save()
+        read = dispatch.gh_json
+
+        def github(args):
+            if args[:2] == ["issue", "list"]:
+                fields = args[args.index("--json") + 1].split(",")
+                return [{key: row[key] for key in fields if key in row}
+                        for row in self.load()["issues"]]
+            return read(args)
+
+        with patch.object(dispatch, "gh_json", side_effect=github), dispatch.issue_discovery_pass():
+            manage.viability_pass()
+
+        state = self.load()
+        self.assertEqual(state["model_order"], ["PR direction", "Issue direction"])
+        self.assertEqual(self.labels("issue", 20), {"needs-triage"})
+        self.assertEqual(self.labels("issue", 30), {"needs-review"})
+        self.assertEqual(self.labels("pr", 10), {"needs-review"})
+        self.assertEqual([(row["kind"], row["number"], row["action"]) for row in state["mutations"]],
+                         [("pr", 10, "comment"), ("issue", 20, "comment"), ("issue", 20, "edit")])
+
 
 if __name__ == "__main__":
     unittest.main()

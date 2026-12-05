@@ -250,3 +250,6 @@ class BindingCli(unittest.TestCase):
         self.assertEqual(drift['status'], 'unchanged')
         self.assertEqual(drift['changed_sections'], [])
         self.assertEqual(drift['observed']['sha256'], baseline['sha256'])
+
+# An unlabelled issue list now supplies the shared pass discovery snapshot.
+GH = GH.replace("if flag('--label') in", "if flag('--label') is None or flag('--label') in")

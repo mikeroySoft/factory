@@ -295,6 +295,73 @@ def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
     return json.loads(out)
 
 
+_ISSUE_DISCOVERY = contextvars.ContextVar("issue_discovery", default=None)
+# gh paginates the unfiltered repository connection in pages of 100 until exhausted.
+# Use the native integer maximum, not search (whose results stop at 1,000), and reject saturation.
+_ISSUE_LIST_LIMIT = sys.maxsize
+
+
+@contextmanager
+def issue_discovery_pass():
+    """Share only issue discovery within a pass, never live issue or PR reads."""
+    token = _ISSUE_DISCOVERY.set({})
+    try:
+        yield
+    finally:
+        _ISSUE_DISCOVERY.reset(token)
+
+
+def listed_issues(label: str) -> list[dict]:
+    snapshot = _ISSUE_DISCOVERY.get()
+    limit = _ISSUE_LIST_LIMIT
+    args = ["issue", "list", "--repo", REPO, "--state", "open", "--limit", str(limit),
+            "--json", "number,title,labels,assignees,createdAt,updatedAt"]
+    if snapshot is None:
+        issues = gh_json([*args, "--label", label])
+    elif "issues" in snapshot:
+        issues = snapshot["issues"]
+    else:
+        issues = gh_json(args)
+    if len(issues) >= limit:
+        raise RuntimeError(f"issue discovery saturated its {limit}-issue limit; refusing incomplete selection")
+    if snapshot is None:
+        return issues
+    snapshot["issues"] = issues
+    return [dict(issue) for issue in issues
+            if any(item["name"] == label for item in issue["labels"])]
+
+
+def _selection_body(issue: dict, *, config=None, reader=None) -> str:
+    """Cache revision-keyed bodies for ranking and historical attribution, never live eligibility."""
+    factory = FACTORY if config is None else config.factory
+    repo = REPO if config is None else config.repo
+    read = gh_json if reader is None else reader
+    path = factory / "issue-bodies" / f"{issue['number']}.json"
+    updated = issue.get("updatedAt")
+    try:
+        cached = json.loads(path.read_text())
+    except (OSError, ValueError):
+        cached = None
+    if (updated and isinstance(cached, dict) and cached.get("repo") == repo
+            and cached.get("updatedAt") == updated and isinstance(cached.get("body"), str)):
+        return cached["body"]
+    fresh = read(["issue", "view", str(issue["number"]), "--repo", repo,
+                  "--json", "body,updatedAt"])
+    body = fresh.get("body") or ""
+    if fresh.get("updatedAt"):
+        # Pin the returned revision, not the list revision: the issue may change between reads.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                json.dump({"repo": repo, "updatedAt": fresh["updatedAt"], "body": body}, output)
+                output.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return body
+
+
 # Held around every ticket pipeline's `git fetch` and `git push`: concurrent tickets share the
 # repo's remote-tracking refs (refs/remotes/origin/*), both commands update them, and git fails
 # on a held ref lock instead of waiting (#579).
@@ -867,22 +934,11 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
 
 def frontier() -> list[dict]:
     """Open `ready-for-agent` issues; an ineligible one carries `held` naming why, never ranked."""
-    issues = gh_json(
-        [
-            "issue",
-            "list",
-            "--repo",
-            REPO,
-            "--state",
-            "open",
-            "--label",
-            LABEL_AGENT,
-            "--limit",
-            "1000",
-            "--json",
-            "number,title,body,labels,assignees,createdAt",
-        ]
-    )
+    issues = listed_issues(LABEL_AGENT)
+    snapshot = _ISSUE_DISCOVERY.get()
+    refresh = snapshot is not None and snapshot.get("frontier_read", False)
+    if snapshot is not None:
+        snapshot["frontier_read"] = True
     for issue in issues:
         n = issue["number"]
         if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
@@ -891,10 +947,18 @@ def frontier() -> list[dict]:
             issue["held"] = held
         elif issue["assignees"] and not (cfg.host_name and claims):
             issue["held"] = "assigned"
-        elif blockers := open_blockers(n, issue.get("body", "")):
-            issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
         else:
-            continue
+            if refresh:
+                # Discovery is frozen, but ranking/blocker revisions must not be.
+                revision = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "updatedAt"])
+                issue["updatedAt"] = revision.get("updatedAt")
+                issue.pop("body", None)
+            if "body" not in issue:
+                issue["body"] = _selection_body(issue)
+            if blockers := open_blockers(n, issue.get("body", "")):
+                issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
+            else:
+                continue
         log(f"#{n}: skipped ({issue['held']})")
     return issues
 
@@ -5678,6 +5742,11 @@ def process_ticket(
                 log(f"#{n}: skipped (worker executable not on PATH: {missing}); retry next pass")
                 execution.wait("worker_unavailable", mode="retry_next_pass", executable=missing)
                 return
+            if (not forced and fresh.get("body") != issue.get("body")
+                    and (blockers := open_blockers(n, fresh.get("body", "")))):
+                log(f"#{n}: skipped (blocked by {', '.join(f'#{b}' for b in blockers)})")
+                execution.outcome, execution.reason = "not_admitted", "blocked"
+                return
             if forced and admission_id is None:
                 admission_id = record_direct_admission({**fresh, "number": n})
             worker_key = record_worker_selection(n, labels, cause=admission_id)
@@ -6227,7 +6296,7 @@ def main(argv: list[str]) -> int:
     with nullcontext() if args.dry_run else lifecycle.scope(
         EVENTS, "dispatcher", dispatcher=True, lazy=True,
         engine_version=__version__, engine_commit=installed,
-    ):
+    ), issue_discovery_pass():
         if (preflight := github_preflight(args.dry_run)) is not None:
             return preflight
         if stale:

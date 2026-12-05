@@ -1103,14 +1103,28 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    engine version/commit; a transition to or from an observable timer also resets it.
    Journals predating session tracking are not reused. Each `scheduling` row
    records its `fairness_session`. Triage briefs, manager recommendations and
-   experiment results never set priority. Initial picks share one frontier
-   snapshot, re-ranked in memory before each pick. While any pipeline remains
-   running, freed capacity is refilled from cached rows. The frontier refreshes
-   on pipeline completion, ticket-lock release, or every five minutes with spare
-   capacity, including tickets that became eligible mid-pass. Multiple picks
-   share each refreshed snapshot. A ticket is picked at most once per pass;
-   every picked issue is still read fresh before claiming. Each pick with spare
-   capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
+   experiment results never set priority. Manager, handoff and scheduling share
+   one body-free open-issue scan per dispatcher pass. `gh issue list` follows
+   repository cursors to completion (not the search API's 1,000-result ceiling);
+   reaching the platform's native integer maximum fails the pass instead of
+   scheduling from an incomplete queue. Bodies needed for ranking and body
+   blockers are fetched per issue only after assignment, initiative and host
+   holds are excluded. `.factory/issue-bodies/<number>.json` retains the body
+   with its repository and returned `updatedAt`; an unchanged revision reuses
+   it, while a changed revision or invalid cache triggers a fresh read.
+   Refill reads current per-ticket revisions before reusing ranking bodies;
+   admission rechecks blockers if the body changed after ranking. Historical
+   escape attribution uses the same cache: a cold scan loads each bug body
+   once, while unchanged warm scans need no body reads. PR head, labels, checks
+   and mergeability are still read live.
+   Initial picks share one frontier snapshot, re-ranked in memory before each
+   pick. While any pipeline remains running, freed capacity is refilled from
+   cached discovery rows. Eligibility refreshes on pipeline completion,
+   ticket-lock release, or every five minutes with spare capacity; new issues
+   and discovery-label changes are observed on the next dispatcher pass.
+   Multiple picks share each refreshed frontier. A ticket is picked at most
+   once per pass; every picked issue is still read fresh before claiming.
+   Each pick with spare capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
    names the Plan baseline sha256 it was ranked against.

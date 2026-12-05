@@ -16,7 +16,7 @@ from pathlib import Path
 from statistics import pstdev
 from typing import Any
 
-from factory import config, feedback, lifecycle, onboard, risk
+from factory import config, dispatch, feedback, lifecycle, onboard, risk
 from factory.config import LABEL_AGENT, LABEL_HUMAN, USAGE_FIELDS, Config
 
 cfg: Config
@@ -44,7 +44,7 @@ def configure(c: Config) -> None:
 def gh(*args: str) -> Any:
     """Run gh and decode its JSON output."""
     completed = subprocess.run(
-        ["gh", *args, *([] if args[0] == "api" else ["--repo", REPOSITORY])],
+        ["gh", *args, *([] if args[0] == "api" or "--repo" in args else ["--repo", REPOSITORY])],
         text=True,
         capture_output=True,
         check=False,
@@ -901,7 +901,7 @@ def escapes() -> list[dict[str, Any]]:
     """Candidate escaped defects: closed `bug` issues whose fix changed lines an earlier agent ticket wrote.
     SZZ-style and noisy: refactors yield false candidates, add-only fixes yield none."""
     bugs = gh("issue", "list", "--state", "closed", "--label", "bug", "--limit", "1000",
-              "--json", "number,title,body,closedAt")
+              "--json", "number,title,closedAt,updatedAt")
     if not bugs:
         return []
     commits = agent_commits()
@@ -917,7 +917,10 @@ def escapes() -> list[dict[str, Any]]:
                            "--json", "mergeCommit,closingIssuesReferences")
             fixes = [pr["mergeCommit"]["oid"] for pr in pulls if pr.get("mergeCommit")
                      and any(ref["number"] == number for ref in pr["closingIssuesReferences"])]
-        declared = sorted({int(n) for n in REGRESSED_BY.findall(bug.get("body") or "")})
+        # Cold caches require every historical body: even unlinked bugs can declare regressions.
+        body = (bug["body"] if "body" in bug else
+                dispatch._selection_body(bug, config=cfg, reader=lambda args: gh(*args)))
+        declared = sorted({int(n) for n in REGRESSED_BY.findall(body or "")})
         candidates: dict[int, dict] = {}
         skipped: list[str] = []
         if declared:

@@ -688,9 +688,12 @@ def viability_pass(dry_run: bool = False) -> None:
     if not cfg.manager:
         return
     # A shared issue-number lock also serializes PRs, which share GitHub's namespace.
-    for kind, label in (("pr", LABEL_REVIEW), ("issue", LABEL_VIABILITY)):
-        issues = dispatch.gh_json([kind, "list", "--repo", cfg.repo, "--state", "open", "--label", label,
-                                   "--json", "number,title,body,labels", "--limit", "1000"])
+    for kind, label, issues in (
+        ("pr", LABEL_REVIEW, dispatch.gh_json(
+            ["pr", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_REVIEW,
+             "--json", "number,labels", "--limit", "1000"])),
+        ("issue", LABEL_VIABILITY, dispatch.listed_issues(LABEL_VIABILITY)),
+    ):
         for candidate in issues:
             labels = {item["name"] for item in candidate.get("labels", [])}
             if label not in labels or labels & VIABILITY_BLOCKED:
@@ -1137,8 +1140,7 @@ def manage_pass(dry_run: bool = False) -> None:
 
 def escalation_pass(dry_run: bool = False) -> None:
     cfg = dispatch.cfg
-    issues = dispatch.gh_json(["issue", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_HUMAN,
-                               "--json", "number,title,body,labels", "--limit", "1000"])
+    issues = dispatch.listed_issues(LABEL_HUMAN)
     for issue in issues:
         n = issue["number"]
         lock_path = cfg.factory / "locks" / f"{n}.lock"
@@ -1181,6 +1183,9 @@ def escalation_pass(dry_run: bool = False) -> None:
                     dispatch.log(f"#{n}: would " + ("resume the pending manager FIX" if pending else
                                                      f"manage escalation round {round_number}"))
                     continue
+                if "body" not in issue:
+                    issue.update(dispatch.gh_json(["issue", "view", str(n), "--repo", cfg.repo,
+                                                   "--json", "body"]))
                 if pending is not None:
                     execution.commit()
                     try:
