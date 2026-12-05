@@ -195,3 +195,41 @@ class PassIssueListingTest(unittest.TestCase):
         self.assertEqual(len([call for call in calls if call[1:3] == ["issue", "list"]]), 2)
         self.assertEqual(len([call for call in calls if call[1:3] == ["issue", "view"]]), 1)
         self.assertTrue(any(call[1:3] == ["pr", "list"] for call in calls))
+
+    def test_saturation_rejects_exact_and_overfull_noninterned_limits(self):
+        for count in (257, 258):
+            with (
+                self.subTest(count=count),
+                patch.object(dispatch, "_ISSUE_LIST_LIMIT", 257),
+                patch.object(dispatch, "gh_json", return_value=[{"number": n, "labels": []}
+                                                              for n in range(count)]),
+                dispatch.issue_discovery_pass(),
+                self.assertRaisesRegex(RuntimeError, "saturated"),
+            ):
+                dispatch.listed_issues("ready-for-agent")
+
+    def test_cache_rejects_older_newer_foreign_and_nontext_entries(self):
+        issue = {"number": 7, "updatedAt": "middle"}
+        path = dispatch.FACTORY / "issue-bodies" / "7.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        matching = {"repo": dispatch.REPO, "updatedAt": "middle", "body": "cached"}
+        invalid = [
+            matching | {"repo": "aaa/project"},
+            matching | {"repo": "zzz/project"},
+            matching | {"updatedAt": "aaa"},
+            matching | {"updatedAt": "zzz"},
+            *(matching | {"body": body} for body in (None, 1, [], {})),
+        ]
+        with patch.object(dispatch, "gh_json", return_value={"body": "fresh", "updatedAt": "middle"}) as read:
+            for count, entry in enumerate(invalid, 1):
+                with self.subTest(entry=entry):
+                    path.write_text(json.dumps(entry))
+                    self.assertEqual(dispatch._selection_body(issue), "fresh")
+                    self.assertEqual(read.call_count, count)
+
+    def test_empty_body_is_versioned_and_reused(self):
+        issue = {"number": 7, "updatedAt": "revision"}
+        with patch.object(dispatch, "gh_json", return_value={"body": "", "updatedAt": "revision"}) as read:
+            self.assertEqual(dispatch._selection_body(issue), "")
+            self.assertEqual(dispatch._selection_body(issue), "")
+        read.assert_called_once()

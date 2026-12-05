@@ -1106,8 +1106,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    experiment results never set priority. Manager, handoff and scheduling share
    one body-free open-issue scan per dispatcher pass. `gh issue list` follows
    repository cursors to completion (not the search API's 1,000-result ceiling);
-   reaching its portable maximum of 2,147,483,647 issues fails the pass instead
-   of scheduling from an incomplete queue. Bodies needed for ranking and body
+   reaching the platform's native integer maximum fails the pass instead of
+   scheduling from an incomplete queue. Bodies needed for ranking and body
    blockers are fetched per issue only after assignment, initiative and host
    holds are excluded. `.factory/issue-bodies/<number>.json` retains the body
    with its repository and returned `updatedAt`; an unchanged list revision

@@ -297,8 +297,8 @@ def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
 
 _ISSUE_DISCOVERY = contextvars.ContextVar("issue_discovery", default=None)
 # gh paginates the unfiltered repository connection in pages of 100 until exhausted.
-# Use a portable maximum, not search (whose results stop at 1,000), and reject saturation.
-_ISSUE_LIST_LIMIT = 2**31 - 1
+# Use the native integer maximum, not search (whose results stop at 1,000), and reject saturation.
+_ISSUE_LIST_LIMIT = sys.maxsize
 
 
 @contextmanager
