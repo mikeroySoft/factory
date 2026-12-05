@@ -2921,7 +2921,7 @@ def run_reviewer(
                     raw_findings, nit_cap
                 )
                 if parsed:
-                    if proc.returncode == 0:
+                    if proc.returncode == 0 or parser_reason is None:
                         findings = normalized
                     outside_diff_findings = _outside_diff_findings(diff, raw_findings)
                 returncode = proc.returncode
