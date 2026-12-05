@@ -225,6 +225,21 @@ def gate(cwd: Path, *args: str) -> tuple[int, str, str]:
 
 
 class ConfigTest(unittest.TestCase):
+    def test_repository_config_loads_in_local_origin_clone(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            repo = make_repo(root, (ROOT / config.CONFIG_NAME).read_text())
+            clone = root / "copy"
+            git(root, "clone", "-q", str(repo), str(clone))
+            self.assertEqual(git(clone, "remote", "get-url", "origin"), str(repo))
+            with mock.patch.object(config, "host_config", return_value={}), \
+                    mock.patch.object(config, "remote_slug", wraps=config.remote_slug) as remote_slug:
+                loaded = config.load(clone, worktree=True)
+            self.assertEqual(loaded.repo, "mikeroySoft/factory")
+            remote_slug.assert_not_called()
+
     def test_worker_inherited_execution_uses_loaded_journal_settings(self) -> None:
         from unittest import mock
 
@@ -589,11 +604,14 @@ class HostConfigTest(unittest.TestCase):
                 "raise RuntimeError('checkout package executed')\n"
             )
             commands = []
+            unit = None
             for line in generated.stdout.splitlines():
+                if line.startswith("# "):
+                    unit = line.removeprefix("# ")
                 if not line.startswith("ExecStart="):
                     continue
                 command = shlex.split(line.removeprefix("ExecStart=").removeprefix("-"))
-                commands.append(command[command.index("factory") + 1])
+                commands.append((unit, command[4:]))
                 self.assertEqual(command[:4], [str(selected), "-P", "-m", "factory"])
                 with self.subTest(command=command):
                     result = subprocess.run(
@@ -602,7 +620,14 @@ class HostConfigTest(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertFalse(marker.exists(), "service imported the checkout package")
-            self.assertEqual(commands, ["triage", "dispatch", "dashboard"])
+            self.assertEqual(commands, [
+                ("factory-widgets.service", ["triage"]),
+                ("factory-widgets.service", ["dispatch"]),
+                ("factory-widgets-land.service", ["dispatch", "--land-only"]),
+                ("factory-widgets-dashboard.service", [
+                    "dashboard", "--host", "127.0.0.1", "--port", "8765", "--no-open",
+                ]),
+            ])
             self.assertRegex(generated.stdout, r"\nExecStopPost=-.* -P -m factory watch\n")
 
             installed = run("install", "--no-dashboard")
@@ -764,9 +789,15 @@ class HostConfigTest(unittest.TestCase):
             self.assertEqual(launchers, [
                 f'ExecStart=-"{escaped}" -P -m factory triage',
                 f'ExecStart="{escaped}" -P -m factory dispatch',
+                f'ExecStart="{escaped}" -P -m factory dispatch --land-only',
                 (f'ExecStart="{escaped}" -P -m factory dashboard'
                  ' --host 127.0.0.1 --port 8765 --no-open'),
             ])
+            landing = rendered.stdout.split("# factory-widgets-land.service\n", 1)[1].split("\n# ", 1)[0]
+            self.assertEqual(
+                [line for line in landing.splitlines() if line.startswith("ExecStart=")],
+                [f'ExecStart="{escaped}" -P -m factory dispatch --land-only'],
+            )
             self.assertIn(f'ExecStopPost=-"{escaped}" -P -m factory watch\n', rendered.stdout)
             accepted = run("install", "--no-dashboard")
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
@@ -5328,6 +5359,17 @@ rules = [
             self.assertEqual(rows[f"{config.BANDS_NAME} committed"]["status"], "PASS")
             self.assertEqual(rows["watch control bands"]["status"], "WARN")
             self.assertIn("insufficient baseline", rows["watch control bands"]["detail"])
+
+
+
+def setUpModule() -> None:
+    from unittest.mock import patch
+
+    abi = patch("factory.darwin_observer.abi_facts",
+                return_value=("darwin", "arm64", 8, "little", (27, 2)))
+    abi.start()
+    unittest.addModuleCleanup(abi.stop)
+
 
 if __name__ == "__main__":
     unittest.main()

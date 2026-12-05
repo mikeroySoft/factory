@@ -255,6 +255,7 @@ class LearnEvaluationTest(unittest.TestCase):
                 "import json,os\n"
                 "from pathlib import Path\n"
                 "prompt=__import__('sys').argv[-1]\n"
+                "prompt=Path(prompt[1:]).read_text() if prompt.startswith('@') else prompt\n"
                 "with Path(os.environ['REVIEW_PROMPTS']).open('a') as f: f.write(prompt+'\\0')\n"
                 "value=Path('snapshot/solution.txt').read_text().strip()\n"
                 "revised='```json\\n{\"verdict\":\"REVISE\",\"findings\":[{\"severity\":\"important\","
