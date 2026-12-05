@@ -2737,7 +2737,7 @@ class DispatchTest(unittest.TestCase):
             ("VERDICT: MAYBE", 0, None),
             ("VERDICT: APPROVE\nVERDICT: REVISE", 0, None),
             ("VERDICT: APPROVE\ntrailing text", 0, None),
-            ("VERDICT: APPROVE", 1, "APPROVE"),
+            ("VERDICT: APPROVE", 1, None),
             ("VERDICT: REVISE", 0, None),
             ("Uncited finding\nVERDICT: REVISE", 0, None),
             ("- src/widget.py:12: Cited.\nUncited finding\nVERDICT: APPROVE", 0, None),
