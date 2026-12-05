@@ -311,3 +311,34 @@ class OperatorPRTest(unittest.TestCase):
         self.approve()
         dispatch.merge_pass_locked(False)
         self.assertEqual(len(self.merges()), 1)
+
+    def test_unknown_fork_status_never_runs_operator_gate(self):
+        self.pr.pop("isCrossRepository")
+        dispatch.merge_pass_locked(False)
+        dispatch.run_gate.assert_not_called()
+        self.assertEqual(self.merges(), [])
+
+    def test_new_head_does_not_exhaust_old_review_rounds(self):
+        self.pr["reviewRequests"] = []
+        for _ in range(dispatch.cfg.review_rounds + 1):
+            dispatch.record("review-intake", pr=989, head=self.head)
+        self.pr["headRefOid"] = "d" * 40
+        dispatch.review_intake_pass(False)
+        dispatch.review_external_pr.assert_called_once()
+        self.assertEqual(dispatch.review_external_pr.call_args.args[2], "d" * 40)
+
+    def test_operator_eval_missing_file_evidence_refuses_merge(self):
+        dispatch.cfg.eval_schedule = True
+        self.pr.pop("files")
+        self.approve()
+        dispatch.merge_pass_locked(False)
+        self.assertEqual(self.merges(), [])
+
+    def test_passing_ci_does_not_hide_blocking_checks(self):
+        self.approve()
+        for bucket in ("fail", "pending", "cancel", "infra", "unknown"):
+            with self.subTest(bucket=bucket):
+                dispatch.pr_checks.return_value = [{"name": "ci", "bucket": "pass"},
+                                                  {"name": "other", "bucket": bucket}]
+                dispatch.merge_pass_locked(False)
+                self.assertEqual(self.merges(), [])

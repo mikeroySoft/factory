@@ -968,7 +968,14 @@ def review_intake_pass(dry_run: bool) -> None:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-            history = [e for e in lifecycle.read_events(EVENTS) if e.get("pr") == n]
+            branch = pr.get("headRefName") or ""
+            operator = (
+                any(label["name"] == LABEL_REVIEW for label in pr["labels"])
+                and bool(branch) and not re.fullmatch(r"agent/\d+", branch)
+                and not LESSONS_BRANCH.match(branch)
+            )
+            history = [e for e in lifecycle.read_events(EVENTS) if e.get("pr") == n
+                       and (not operator or e.get("head") == head)]
             if not dry_run:
                 review_readiness(n, head, history)
             if any(e.get("event") == "review-result" and e.get("verdict") == "APPROVE"
@@ -4871,7 +4878,7 @@ def merge_operator_pr(pr: dict, dry_run: bool) -> bool:
     if (
         pr["isDraft"] or pr.get("baseRefName") != cfg.main
         or pr.get("reviewDecision") == "CHANGES_REQUESTED" or "factory-held" in labels
-        or not head or LABEL_REVIEW not in labels
+        or not head or LABEL_REVIEW not in labels or pr.get("isCrossRepository")
     ):
         return False
     events = lifecycle.read_events(EVENTS)
@@ -4882,7 +4889,7 @@ def merge_operator_pr(pr: dict, dry_run: bool) -> bool:
     if dry_run:
         log(f"PR #{n}: would gate and evaluate operator landing at {head}")
         return False
-    fields = "number,state,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,isCrossRepository,labels,reviewDecision,title"
+    fields = "number,state,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,isCrossRepository,labels,reviewDecision,title,files"
 
     def current() -> dict | None:
         fresh = gh_json(["pr", "view", str(n), "--repo", REPO, "--json", fields])
@@ -4891,6 +4898,7 @@ def merge_operator_pr(pr: dict, dry_run: bool) -> bool:
             fresh.get("state") != "OPEN" or fresh.get("headRefName") != branch
             or fresh.get("headRefOid") != head or fresh.get("baseRefName") != cfg.main
             or fresh.get("isDraft") or "factory-held" in fresh_labels
+            or fresh.get("isCrossRepository") is not False
             or LABEL_REVIEW not in fresh_labels
             or fresh.get("reviewDecision") == "CHANGES_REQUESTED"
             or (fresh_labels & {LABEL_PROTECTED_OVERRIDE, LABEL_ADD_ONLY_OVERRIDE})
@@ -4908,6 +4916,10 @@ def merge_operator_pr(pr: dict, dry_run: bool) -> bool:
         return False
     prior_gate = next((e for e in reversed(events) if e.get("event") == "operator-gate"
                        and e.get("pr") == n and e.get("head") == head), {})
+    if (prior_gate.get("gate") == "FAIL" and prior_gate.get("base") == base
+            and prior_gate.get("overrides") == sorted(
+                labels & {LABEL_PROTECTED_OVERRIDE, LABEL_ADD_ONLY_OVERRIDE})):
+        return False
     ok = prior_gate.get("base") == base and operator_head_evidence(events, n, head, labels)
     if not ok:
         run(["git", "fetch", "origin", cfg.main, f"refs/pull/{n}/head"], cwd=ROOT)
@@ -4938,7 +4950,8 @@ def merge_operator_pr(pr: dict, dry_run: bool) -> bool:
     if not ok or current() is None:
         return False
     checks = pr_checks(n, head)
-    if not checks or any(c["bucket"] != "pass" for c in checks):
+    if (not any(c["bucket"] == "pass" for c in checks)
+            or any(c["bucket"] not in ("pass", "skipping") for c in checks)):
         return False
     if gh_json(["api", f"repos/{REPO}/compare/{cfg.main}...{head}"])["behind_by"]:
         return False
@@ -4947,6 +4960,18 @@ def merge_operator_pr(pr: dict, dry_run: bool) -> bool:
         return False
     if not operator_head_evidence(lifecycle.read_events(EVENTS), n, head, labels):
         return False
+    if cfg.eval_schedule:
+        from factory import eval as eval_suite
+
+        changed_paths = [
+            item["path"] for item in fresh.get("files", [])
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        ]
+        if "files" not in fresh or not eval_suite.merge_allowed(
+            changed_paths, head, lifecycle.read_events(EVENTS),
+        ):
+            log(f"PR #{n}: worker eval keep claim missing for {head}; not merging")
+            return False
     approved = any(
         e.get("event") == "approved" and e.get("pr") == n
         and e.get("ticket") is None and e.get("head") == head
@@ -4979,7 +5004,7 @@ def merge_pass_locked(dry_run: bool) -> None:
             "--state",
             "open",
             "--json",
-            "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
+            "number,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,labels,reviewDecision",
         ]
     )
     from factory.learn import promote_pass
