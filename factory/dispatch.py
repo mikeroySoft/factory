@@ -5699,11 +5699,6 @@ def process_ticket(
                 execution.outcome = "not_admitted"
                 execution.reason = "state_changed"
                 return
-            if (not forced and fresh.get("body") != issue.get("body")
-                    and (blockers := open_blockers(n, fresh.get("body", "")))):
-                log(f"#{n}: skipped (blocked by {', '.join(f'#{b}' for b in blockers)})")
-                execution.outcome, execution.reason = "not_admitted", "blocked"
-                return
             if cfg.host_name and (interrupted := interrupted_host_claim(n, claims)):
                 # Admission reads can race a heartbeat or another host's replacement.
                 current = host_claims(n)
@@ -5746,6 +5741,11 @@ def process_ticket(
                 # fails the launch. Not claimed, so the next pass retries once it is back.
                 log(f"#{n}: skipped (worker executable not on PATH: {missing}); retry next pass")
                 execution.wait("worker_unavailable", mode="retry_next_pass", executable=missing)
+                return
+            if (not forced and fresh.get("body") != issue.get("body")
+                    and (blockers := open_blockers(n, fresh.get("body", "")))):
+                log(f"#{n}: skipped (blocked by {', '.join(f'#{b}' for b in blockers)})")
+                execution.outcome, execution.reason = "not_admitted", "blocked"
                 return
             if forced and admission_id is None:
                 admission_id = record_direct_admission({**fresh, "number": n})

@@ -296,6 +296,7 @@ class PassIssueListingTest(unittest.TestCase):
         fresh = {**ranked, "state": "OPEN", "comments": [], "body": "Blocked by: #99"}
         with patch.object(dispatch, "gh_json", return_value=fresh), \
                 patch.object(dispatch.runner, "preflight", return_value=None), \
+                patch.object(dispatch, "worker_missing", return_value=None), \
                 patch.object(dispatch, "open_blockers", return_value=[99]) as blockers, \
                 patch.object(dispatch, "run") as mutations:
             dispatch.process_ticket(ranked, 1, False)
