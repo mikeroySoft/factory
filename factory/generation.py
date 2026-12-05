@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-INTENTS = ("resume", "fresh")
+INTENTS = ("resume", "fresh", "verify")
 # `manage.apply` relabels the ticket ready-for-agent after these decisions; their `manage`
 # row is journaled before the edit.
 RELEASING_DECISIONS = frozenset({"RETRY", "REWRITE", "AUTHORIZE", "ROUTE"})
@@ -44,6 +44,17 @@ class Generation:
     def awaiting_attempt(self) -> bool:
         """An owner requeue with no worker attempt yet: everything observed so far predates it."""
         return self.number > 0 and not any(row.get("event") == "attempt" for row in self.rows)
+
+    @property
+    def verify_requested(self) -> bool:
+        """A verify generation or an applied verify request not yet consumed by one."""
+        if self.intent == "verify":
+            return True
+        intent = next((
+            row["action"]["args"].get("intent", "resume")
+            for row in reversed(self.rows) if _owner_decision(row)
+        ), None)
+        return intent == "verify"
 
 
 def current(events: list[dict], n: int) -> Generation:
@@ -101,11 +112,14 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
         return None
     args = (release or {}).get("action", {}).get("args") or {}
     intent = args.get("intent", "resume")
+    if intent not in INTENTS:
+        intent = "resume"
     return {
         "generation": now.number + 1,
-        "intent": intent if intent in INTENTS else "resume",
+        "intent": intent,
         "source": "requeue_agent" if release else "label",
         "actor": release.get("actor") if release else None,
         "decision": release.get("proposal_id") if release else None,
         "escalation_at": rows[escalation].get("at"),
+        **({"head": args["head"], "worker_ran": False} if intent == "verify" else {}),
     }

@@ -6,6 +6,8 @@ journaling and receipts come from one path.
 """
 from __future__ import annotations
 
+import re
+
 from factory import decisions, dispatch, generation
 from factory.config import (
     LABEL_AGENT,
@@ -46,7 +48,8 @@ def _validate(schema: dict, args: object) -> dict:
         else:
             ok = (isinstance(value, str) and "\x00" not in value
                   and len(value) <= spec.get("maxLength", len(value))
-                  and value in spec.get("enum", (value,)))
+                  and value in spec.get("enum", (value,))
+                  and ("pattern" not in spec or re.fullmatch(spec["pattern"], value) is not None))
         if not ok:
             raise DecisionError(f"{key} is invalid", "invalid_args")
     return dict(args)
@@ -87,9 +90,13 @@ ACTIONS = {
         "description": (
             f"Move an open {LABEL_HUMAN} issue back to {LABEL_AGENT} and unassign the actor; refuses upstream-sync "
             "issues. Opens a new generation with fresh round budgets. intent `resume` (default) continues the kept "
-            "branch; `fresh` recuts agent/<n> from main, keeping the old heads as evidence refs."
+            "branch; `fresh` recuts agent/<n> from main, keeping the old heads as evidence refs; "
+            "`verify` reruns gates without a worker on the existing open PR, requiring its full `head`."
         ),
-        "schema": _schema(optional={"intent": {"type": "string", "enum": list(generation.INTENTS)}}),
+        "schema": _schema(optional={
+            "intent": {"type": "string", "enum": list(generation.INTENTS)},
+            "head": {"type": "string", "pattern": "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"},
+        }),
         "check": _requeue_check,
         "compile": lambda args: _request(args, add=[LABEL_AGENT], remove=[LABEL_HUMAN], unassign=True),
     },
@@ -125,6 +132,10 @@ def prepare(cfg: Config, name: object, args: object, *, caller: str) -> dict:
     if action is None:
         raise DecisionError(f"unknown action; expected one of {sorted(ACTIONS)}", "unknown_action")
     args = _validate(action["schema"], args)
+    if name == "requeue_agent" and args.get("intent") == "verify" and "head" not in args:
+        raise DecisionError("verify intent requires the full PR head", "invalid_args")
+    if name == "requeue_agent" and args.get("intent") == "verify":
+        args["head"] = args["head"].lower()
     return decisions.prepare(
         cfg, action["compile"](args), caller=caller, action={"name": name, "args": args}, guard=action["check"],
     )

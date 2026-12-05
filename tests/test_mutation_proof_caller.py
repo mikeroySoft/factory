@@ -392,5 +392,63 @@ class ProofCallerCases(ProofCallerTest):
         self.assertEqual(result["risk"], [])
         self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
 
+    def test_verify_requires_complete_mutation_proof_at_every_risk_tier(self) -> None:
+        for tier in ("Low", "Medium", "High"):
+            for step in (witness.INCOMPLETE_EXIT0, witness.MISSING_PROOF_EXIT0,
+                         produced(status="incomplete", reason="deadline", ran=1, killed=1, not_started=2)):
+                with self.subTest(tier=tier, step=step):
+                    self.configure(tier=tier)
+                    self.scripts.append([step])
+                    gate_index = len(self.gate_cmds)
+                    verdict, _, _ = dispatch.pr_gate_and_review(
+                        self.root, witness.N, "attempt report", self.head, {}, verify=True, fixups=False,
+                    )
+                    self.assertNotEqual(verdict, "APPROVE")
+                    self.assertEqual(self.gate_exits[-1], 1)
+                    self.assertIn("--mutation-proof", self.gate_cmds[gate_index])
+                    self.assertIn("--blocking", self.children[-1].args)
+
+    def test_verify_accepts_complete_bound_proof_and_two_reviews_at_every_risk_tier(self) -> None:
+        for tier in ("Low", "Medium", "High"):
+            with self.subTest(tier=tier):
+                self.configure(tier=tier)
+                self.scripts.append([COMPLETE])
+                review_index = len(self.review_reports)
+                gate_index = len(self.gate_cmds)
+                verdict, _, failed = dispatch.pr_gate_and_review(
+                    self.root, witness.N, "attempt report", self.head, {}, verify=True, fixups=False,
+                )
+                self.assertEqual((verdict, failed), ("APPROVE", False))
+                self.assertEqual(len(self.review_reports) - review_index, 2)
+                self.assertIn("--mutation-proof", self.gate_cmds[gate_index])
+                self.assertIn(f"head={self.head}", self.review_reports[-1])
+
+    def test_verify_second_reviewer_rejection_blocks_at_every_risk_tier(self) -> None:
+        for tier in ("Low", "Medium", "High"):
+            for primary, second in (("APPROVE", "REVISE"), ("REVISE", "APPROVE"), ("REVISE", "REVISE")):
+                with self.subTest(tier=tier, primary=primary, second=second):
+                    self.configure(tier=tier)
+                    self.scripts.append([COMPLETE])
+                    roles = []
+
+                    def review(wt, n, report, head, *, role="primary", reviewer=None,
+                               roles=roles, primary=primary, second=second):
+                        roles.append(role)
+                        self._review(wt, n, report, head, role=role, reviewer=reviewer)
+                        verdict = primary if role == "primary" else second
+                        target = (dispatch._PENDING_REVIEWS if role == "primary"
+                                  else dispatch._PENDING_SECOND_REVIEWS)
+                        target[n]["verdict"] = verdict
+                        return verdict, "required fix"
+
+                    with mock.patch.object(dispatch, "review", side_effect=review):
+                        verdict, _, failed = dispatch.pr_gate_and_review(
+                            self.root, witness.N, "attempt report", self.head, {},
+                            verify=True, fixups=False,
+                        )
+                    self.assertEqual((verdict, failed), ("REVISE", False))
+                    self.assertEqual(roles, ["primary", "second"])
+                    self.assertIn("--blocking", self.children[-1].args)
+
 
 del ProofCallerTest  # harness base only; its inherited witness cases are disabled above

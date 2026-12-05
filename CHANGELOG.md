@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `requeue_agent` accepts `intent: "verify"` with a required exact PR `head`: dispatcher gate, complete PR-tier mutation, two fresh reviews and exact-head CI, without another worker attempt or repair commit. Prepare, apply and dispatch refuse head drift; lifecycle evidence records the worker-free generation (#1002).
 ## 0.4.15 — 2026-12-04
 
 - PR-tier mutation proof runs every changed-line mutant, limiting only unchanged-line fill to the 200-candidate sample target. Reports disclose the full changed-line total, refuse incomplete coverage, and retain each timeout-scored mutant's file, line and operator in the completion record and gate report (#1074).
