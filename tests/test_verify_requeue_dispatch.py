@@ -498,3 +498,65 @@ class VerifyEvidenceTest(unittest.TestCase):
         [ci] = self.events("verify-ci")
         self.assertIs(ci["passed"], True)
         self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+
+    def test_noninterned_approve_reaches_ci_and_real_approval(self):
+        head = self.requeue()
+        fixture.git(self.root, "fetch", "origin", "agent/9")
+        fixture.git(self.root, "checkout", "--detach", head)
+        evidence = self.evidence(head)
+        self.install([evidence[0], evidence[2], evidence[3]])
+        verdict = "".join(["APPR", "OVE"])
+        self.assertIsNot(verdict, evidence[2]["verdict"])
+        with self.patched(), mock.patch.object(
+            dispatch, "run_gate", return_value=(True, "gate passed"),
+        ), mock.patch.object(
+            dispatch, "pr_gate_and_review", return_value=(verdict, "findings", False),
+        ), mock.patch.object(
+            dispatch, "pr_checks", return_value=[{"name": "ci", "bucket": "pass"}],
+        ) as ci:
+            dispatch.verify_ticket(9, self.root, set(), self.github.issue(), head)
+        self.assertEqual(self.events("escalate"), [])
+        [row] = self.events("verify-ci")
+        self.assertEqual((row["head"], row["passed"]), (head, True))
+        ci.assert_called_once_with(102, head)
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+
+    def test_verify_process_does_not_select_or_run_a_worker(self):
+        head = self.requeue()
+        with self.patched(), mock.patch.object(
+            dispatch, "run_gate", return_value=(False, "gate failed"),
+        ), mock.patch.object(
+            dispatch, "record_worker_selection", wraps=dispatch.record_worker_selection,
+        ) as selection, mock.patch.object(dispatch, "worker_round") as worker:
+            self.process()
+        selection.assert_not_called()
+        worker.assert_not_called()
+        self.assertEqual([
+            row for row in self.events("decision") if row.get("stage") == "worker_select"
+        ], [])
+        [gate] = self.events("verify-gate")
+        self.assertEqual((gate["head"], gate["gate"]), (head, "FAIL"))
+
+    def test_ordinary_process_selects_configured_worker_once(self):
+        self.github.assignees = []
+        self.github.pr_labels = set()
+        labels = set(self.github.issue_labels)
+        with self.patched(), mock.patch.object(
+            dispatch, "record_worker_selection", wraps=dispatch.record_worker_selection,
+        ) as selection, mock.patch.object(
+            dispatch, "worker_round",
+            return_value=(False, "gate failed", None, self.github.head()),
+        ) as worker, mock.patch.object(dispatch, "MAX_ATTEMPTS", 1):
+            self.process()
+        selection.assert_called_once()
+        worker.assert_called_once()
+        [decision] = [
+            row for row in self.events("decision") if row.get("stage") == "worker_select"
+        ]
+        self.assertEqual(decision["chosen"], self.cfg.worker_key(labels))
+        self.assertEqual(self.events("escalate")[-1]["code"], "gate_failed")
+
+    def test_risk_tiers_keep_the_public_severity_order(self):
+        from factory import risk
+
+        self.assertEqual(risk.TIERS, ("Low", "Medium", "High"))

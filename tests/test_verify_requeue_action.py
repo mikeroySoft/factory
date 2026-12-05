@@ -148,6 +148,36 @@ class VerifyRequeueActionTest(unittest.TestCase):
         })[0], "precondition_failed")
         self.assertEqual(self.mutations, [])
 
+    def test_sibling_verify_actions_do_not_read_pr_heads(self) -> None:
+        from unittest.mock import patch
+
+        for name in ("zzz", "aaa"):
+            with self.subTest(name=name), patch.object(decisions, "_read_json") as read_json:
+                decisions._verify_requeue_head(
+                    self.cfg, {"name": name, "args": {"number": 7, "intent": "verify", "head": HEAD}}, 123,
+                )
+                read_json.assert_not_called()
+
+    def test_sibling_verify_actions_preserve_args_without_requeue_head_rules(self) -> None:
+        from unittest.mock import patch
+
+        from factory import actions
+
+        for name in ("zzz", "aaa"):
+            for head in (None, HEAD.upper()):
+                with self.subTest(name=name, head=head):
+                    args = {"number": 7, "intent": "verify"}
+                    if head is not None:
+                        args["head"] = head
+                    with (
+                        patch.dict(actions.ACTIONS, {name: dict(actions.ACTIONS["requeue_agent"])}),
+                        patch.object(decisions, "prepare", return_value={"proposal_id": "sibling"}) as prepare,
+                    ):
+                        result = actions.prepare(self.cfg, name, args, caller="dashboard")
+                    self.assertEqual(result, {"proposal_id": "sibling"})
+                    prepare.assert_called_once()
+                    self.assertEqual(prepare.call_args.kwargs["action"], {"name": name, "args": args})
+
 
 class VerifyGenerationTest(unittest.TestCase):
     def test_verify_generation_retains_the_requested_head_for_every_applied_status(self) -> None:
@@ -170,6 +200,23 @@ class VerifyGenerationTest(unittest.TestCase):
                     "action": {"name": "requeue_agent", "args": {"number": 7, "intent": intent}},
                 }
                 opened = generation.owner_requeue([ESCALATED, decision], 7)
+                self.assertNotIn("head", opened)
+                self.assertNotIn("worker_ran", opened)
+
+    def test_unknown_and_null_intents_resume_without_verification_fields(self) -> None:
+        for args in (
+            {"number": 7, "intent": "zzz"},
+            {"number": 7, "intent": "zzz", "head": HEAD},
+            {"number": 7, "intent": None},
+        ):
+            with self.subTest(args=args):
+                decision = {
+                    "event": "human-decision", "ticket": 7, "status": "success",
+                    "action": {"name": "requeue_agent", "args": args},
+                }
+                opened = generation.owner_requeue([ESCALATED, decision], 7)
+                self.assertIsNotNone(opened)
+                self.assertEqual(opened["intent"], "resume")
                 self.assertNotIn("head", opened)
                 self.assertNotIn("worker_ran", opened)
 
@@ -199,6 +246,14 @@ for (const value of ["", "a".repeat(39), "a".repeat(41), "b".repeat(65),
 """
         result = subprocess.run([node, "-e", script, pattern], capture_output=True, text=True, timeout=5, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_only_requeue_agent_schema_accepts_intent(self) -> None:
+        from factory import actions
+
+        self.assertEqual(
+            {name for name, action in actions.ACTIONS.items() if "intent" in action["schema"]["properties"]},
+            {"requeue_agent"},
+        )
 
 
 if __name__ == "__main__":
