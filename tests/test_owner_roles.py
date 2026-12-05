@@ -182,3 +182,13 @@ class OwnerRolesTest(unittest.TestCase):
             self.assertRaisesRegex(config.ConfigError, "expected only fallback and roles"),
         ):
             config.load(self.cli.repo, worktree=True)
+
+    def test_bold_inline_factory_pm_handoff_routes_declared_owner(self):
+        self.cli.state["issue"]["body"] = "**Decision owner**: Factory PM"
+        self.cli.manage()
+        body = self.cli.requests()[0]["body"]
+        self.assertIn(f"@{BOT} — you own this decision (decision_owner)", body)
+        self.assertNotIn("unassigned", body)
+        event = self.cli.events("handoff")[0]
+        self.assertEqual(event["target"], f"@{BOT}")
+        self.assertEqual(event["route"]["status"], "selected")
