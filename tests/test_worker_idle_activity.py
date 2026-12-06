@@ -96,8 +96,10 @@ class WorkerIdleActivityTest(unittest.TestCase):
 
     def test_finished_child_does_not_keep_hung_parent_alive(self):
         code, fired = self.worker(
-            "import subprocess, sys, time\n"
-            "subprocess.run([sys.executable, '-c', 'import time; time.sleep(0.6)'], check=True)\n"
+            "import pathlib, sys, time\n"
+            "from factory import gate, lifecycle\n"
+            "with lifecycle.scope(pathlib.Path('.factory/events.jsonl'), 'gate-check'):\n"
+            "    gate.timed([sys.executable, '-c', 'import time; time.sleep(0.6)'], timeout=2)\n"
             "open('.factory/check-finished', 'w').write('done')\n"
             "time.sleep(60)\n"
         )
@@ -120,6 +122,50 @@ class WorkerIdleActivityTest(unittest.TestCase):
         script = self.gate_script()
         code, fired = self.worker(script, deadline=time.monotonic() + 0.5)
         self.assertEqual((code, fired), (-signal.SIGTERM, "budget_min"))
+
+    def test_idle_tool_child_does_not_hide_hung_worker(self):
+        code, fired = self.worker(
+            "import subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "time.sleep(60)\n"
+        )
+        self.assertEqual((code, fired), (-signal.SIGTERM, "idle_timeout"))
+
+    def test_child_cpu_progress_keeps_worker_alive(self):
+        dispatch.cfg.idle_timeout = 0.025  # ps CPU counters have whole-second precision on Linux.
+        child = "import time; end = time.monotonic() + 2.5\nwhile time.monotonic() < end: pass"
+        code, fired = self.worker(
+            "import subprocess, sys\n"
+            f"subprocess.run([sys.executable, '-c', {child!r}], check=True)\n"
+        )
+        self.assertEqual((code, fired), (0, None))
+
+    def test_expired_or_wrong_identity_check_cannot_hide_hang(self):
+        for invalid in ("expired", "wrong_identity"):
+            with self.subTest(invalid=invalid):
+                code, fired = self.worker(
+                    "import json, pathlib, subprocess, sys, time\n"
+                    "from factory import lifecycle\n"
+                    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    "identity = lifecycle._identity(p.pid)\n"
+                    + ("identity['start_ticks'] += 1\n" if invalid == "wrong_identity" else "")
+                    + "where = pathlib.Path('.factory/active-checks'); where.mkdir(exist_ok=True)\n"
+                    + f"deadline = time.monotonic() + {60 if invalid == 'wrong_identity' else -1}\n"
+                    + "(where / (str(p.pid) + '.json')).write_text("
+                    "json.dumps({'process': identity, 'deadline': deadline}))\n"
+                    "time.sleep(60)\n"
+                )
+                self.assertEqual((code, fired), (-signal.SIGTERM, "idle_timeout"))
+
+    def test_same_size_gate_report_writes_keep_worker_alive(self):
+        code, fired = self.worker(
+            "import pathlib, time\n"
+            "p = pathlib.Path('.factory/gate-report-7.md')\n"
+            "for i in range(12):\n"
+            "    p.write_text('progress')\n"
+            "    time.sleep(0.075)\n"
+        )
+        self.assertEqual((code, fired), (0, None))
 
 
 if __name__ == "__main__":

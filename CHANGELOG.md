@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
+- Worker idle detection now counts transcript and ignored gate-report writes, descendant progress, and live gate checks within their existing budgets instead of killing silent workers busy in gates. Genuinely hung workers still time out; check and ticket budgets are unchanged (#1143).
 
 ## 0.4.15 — 2026-12-04
 
