@@ -32,7 +32,7 @@ import threading
 import time
 import tomllib
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -484,6 +484,7 @@ def _run_reviewer(
     *,
     env_overrides: dict[str, str] | None = None,
     timeout: float | None = None,
+    prompt: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Launch outside any checkout, optionally with a read-only revision snapshot."""
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -493,6 +494,8 @@ def _run_reviewer(
             without_github({**clean, "TMPDIR": tmp}) as env:
         review_dir = Path(tmp)
         try:
+            if prompt is not None:
+                (review_dir / "review-prompt.md").write_text(prompt, encoding="utf-8")
             if source is not None:
                 snapshot = review_dir / "snapshot"
                 snapshot.mkdir()
@@ -1226,14 +1229,15 @@ def review_external_pr(n: int, base: str, head: str, branch: str = "", author: s
                 f"{policy_prompt}\n"
                 f"--- BEGIN UNTRUSTED DIFF ---\n{diff}\n--- END UNTRUSTED DIFF ---"
             )
-            # ponytail: cap inline prompts below Linux's 128 KiB argv limit; use files for larger diffs.
-            if len(prompt.encode()) > 120 * 1024:
+            omp = os.path.basename(cfg.reviewer[0]) == "omp"
+            # Non-OMP reviewers still receive inline prompts.
+            if not omp and len(prompt.encode()) > 120 * 1024:
                 execution.outcome = "unknown"
                 execution.reason = "prompt_too_large"
                 log(f"PR #{n}: diff too large to review at {head}")
                 return
-            command, structured = _review_command(prompt)
-            proc = _run_reviewer(command)
+            command, structured = _review_command("@review-prompt.md" if omp else prompt)
+            proc = _run_reviewer(command, **({"prompt": prompt} if omp else {}))
         except (OSError, subprocess.CalledProcessError) as exc:
             execution.outcome = "unknown"
             execution.reason = f"{type(exc).__name__}: {exc}"
@@ -3056,7 +3060,8 @@ def run_reviewer(
     attempts = 0
     structured = False
     if before == expected_head:
-        command, structured = _review_command(prompt, reviewer)
+        omp = os.path.basename((reviewer or cfg.reviewer)[0]) == "omp"
+        command, structured = _review_command("@review-prompt.md" if omp else prompt, reviewer)
         for attempts in range(1, 4):
             proc = None
             launch_error = None
@@ -3068,7 +3073,7 @@ def run_reviewer(
                     cwd=wt,
                     env=clean,
                 ).stdout
-                kwargs = {}
+                kwargs = {"prompt": prompt} if omp else {}
                 if env is not None:
                     kwargs["env_overrides"] = env
                 if deadline is not None:
@@ -4978,10 +4983,16 @@ def merge_pass_locked(dry_run: bool) -> None:
             REPO,
             "--state",
             "open",
+            "--limit",
+            "1000",
             "--json",
             "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
         ]
     )
+    if len(prs) > 999:
+        log("WARN merge: open PR listing reached --limit 1000; older PRs may be omitted")
+        if not dry_run:
+            record("listing-saturated", listing="merge", limit=1000)
     from factory.learn import promote_pass
 
     try:
@@ -6124,12 +6135,13 @@ def fairness_session() -> dict:
 
 
 def ticket_pass(budget_min: int, dry_run: bool) -> None:
-    """Claim up to capacity frontier tickets in accepted-priority order and work them concurrently.
+    """Work frontier tickets concurrently, refilling free slots while siblings run.
 
-    The frontier is fetched once per pass and re-ranked in memory before each pick;
-    each admission decision records the baseline it was ranked against. The picked
-    issue is still re-read before claiming. The fairness streak comes from this timer/engine
-    session's journal, the experiment slot from all claims; both advance by this pass's own picks.
+    Initial picks share one frontier snapshot; refill refreshes it on completion, lock
+    release or a coarse deadline. Each admission records its ranking baseline and
+    still re-reads the picked issue before claiming.
+    The fairness streak comes from this timer/engine session's journal; the experiment
+    slot counts active claims. Neither capacity nor ticket admission is bypassed.
     Picks are ranked and claimed one at a time, in order; each pipeline runs in its own thread.
     Once all finish, every pipeline exception is logged and the pass raises its own, else the first pick's.
     An interrupt (Ctrl-C) stops every in-flight pipeline first, as it stopped the one before #579.
@@ -6155,8 +6167,11 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
         frontier_rows = frontier()
+    previous_active = set(active)
+    refresh_after = time.monotonic() + 60 * WATCH_POLL  # five minutes at the normal worker poll
     picked = set()  # a skipped or dry-run pick can still be in the frontier
     pipelines = []
+    pending = set()
 
     def work(issue: dict) -> bool | None:
         try:
@@ -6164,39 +6179,69 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         finally:
             issue["_factory_admitted"].set()  # a skipped, refused or crashed pick releases the next one too
 
-    pool = ThreadPoolExecutor(max_workers=capacity)
+    def admit(refresh: bool = False):
+        nonlocal frontier_rows, streak, experiments, previous_active, refresh_after
+        with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
+            active = active_tickets()
+            released = previous_active.difference(active)
+            previous_active = set(active)
+            # External locks and unfinished local pipelines each reserve one slot.
+            running = {n for n, future in pipelines if not future.done()}
+            occupied = set(active) | running
+            remaining = MAX_ACTIVE - len(occupied)
+            if remaining <= 0:
+                return
+            if refresh or released or time.monotonic() >= refresh_after:
+                frontier_rows = frontier()
+                refresh_after = time.monotonic() + 60 * WATCH_POLL
+                experiments = schedule.active_experiments(lifecycle.read_events(EVENTS), occupied)
+            rows = [issue for issue in frontier_rows if issue["number"] not in picked
+                    and issue["number"] not in active]
+            if all(issue.get("held") for issue in rows):
+                if not picked:
+                    log("frontier empty, nothing to do")
+                return
+            decided = schedule.plan(
+                rows, remaining, repo=REPO, streak=streak, experiments=experiments, parents=parents,
+            )
+            if picked and not decided["selected"]:
+                return
+            for row in decided["explained"]:
+                log(f"#{row['ticket']}: {row['decision']} ({row['reason']})")
+            admission = None
+            if not dry_run:
+                for payload in decided["decisions"][:1]:
+                    record("decision", **payload)
+                    admission = payload["decision_id"]
+                record("scheduling", capacity=remaining, active=active, explained=decided["explained"],
+                       fairness_session=session)
+        if not decided["selected"]:
+            return
+        issue = decided["selected"][0]
+        picked.add(issue["number"])
+        streak, experiments = schedule.advance(streak, experiments, decided["explained"][0])
+        # A fresh context copy per ticket: its scope parents to the dispatcher's, which
+        # record("scheduling") has committed, so no thread flushes a shared lazy buffer.
+        # The next pick is ranked only once this one is claimed (or gone).
+        admitted = threading.Event()
+        ticket = {**issue, "_factory_admission_id": admission, "_factory_admitted": admitted}
+        future = pool.submit(contextvars.copy_context().run, work, ticket)
+        pipelines.append((issue["number"], future))
+        pending.add(future)
+        admitted.wait()
+        return future
+
+    pool = ThreadPoolExecutor(max_workers=MAX_ACTIVE)
     try:
-        for remaining in range(capacity, 0, -1):
-            with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
-                rows = [issue for issue in frontier_rows if issue["number"] not in picked]
-                if all(issue.get("held") for issue in rows):
-                    if not picked:
-                        log("frontier empty, nothing to do")
-                    break
-                decided = schedule.plan(
-                    rows, remaining, repo=REPO, streak=streak, experiments=experiments, parents=parents,
-                )
-                for row in decided["explained"]:
-                    log(f"#{row['ticket']}: {row['decision']} ({row['reason']})")
-                admission = None
-                if not dry_run:
-                    for payload in decided["decisions"][:1]:
-                        record("decision", **payload)
-                        admission = payload["decision_id"]
-                    record("scheduling", capacity=remaining, active=active, explained=decided["explained"],
-                           fairness_session=session)
-            if not decided["selected"]:
+        for _ in range(capacity):
+            if not admit():
                 break
-            issue = decided["selected"][0]
-            picked.add(issue["number"])
-            streak, experiments = schedule.advance(streak, experiments, decided["explained"][0])
-            # A fresh context copy per ticket: its scope parents to the dispatcher's, which
-            # record("scheduling") has committed, so no thread flushes a shared lazy buffer.
-            # The next pick is ranked only once this one is claimed (or gone).
-            admitted = threading.Event()
-            ticket = {**issue, "_factory_admission_id": admission, "_factory_admitted": admitted}
-            pipelines.append((issue["number"], pool.submit(contextvars.copy_context().run, work, ticket)))
-            admitted.wait()
+        while pending and not dry_run:
+            completed, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
+            if pending:
+                refresh = bool(completed)
+                while admit(refresh=refresh):
+                    refresh = False
         pool.shutdown()  # wait for every pipeline here, where a Ctrl-C is handled below
     except BaseException as error:
         # Ctrl-C reaches only this thread: stop the claimed pipelines too (each within WATCH_POLL).
@@ -6272,7 +6317,12 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="AI-factory dispatcher (one pass, stateless)"
     )
-    parser.add_argument("--ticket", type=int, help="process exactly this open issue")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ticket", type=int, help="process exactly this open issue")
+    mode.add_argument(
+        "--land-only", action="store_true",
+        help="run only upstream sync, merge and refresh; do not launch ticket work",
+    )
     parser.add_argument(
         "--budget-min",
         type=int,
@@ -6294,7 +6344,7 @@ def main(argv: list[str]) -> int:
                 execution.emit("result", paths=dirty)
             return 1
     configure(config.load())  # from the tree now pinned at origin/<main>
-    if not args.dry_run:
+    if not args.dry_run and not args.land_only:
         _sweep_stale_factory_tempdirs()
     if args.budget_min is None:
         args.budget_min = cfg.budget_min
@@ -6314,6 +6364,24 @@ def main(argv: list[str]) -> int:
             if not args.dry_run:
                 record("engine-stale", installed_commit=installed, target_commit=target,
                        yield_for_update=cfg.engine_yield_for_update)
+
+        def release_step(open_pr: bool) -> None:
+            if not cfg.release_auto or args.dry_run:
+                return
+            if cfg.host_name is not None and cfg.release_host is not None and cfg.host_name != cfg.release_host:
+                log(f"release: skipped, release host is {cfg.release_host}")
+                return
+            try:
+                from factory import release
+
+                log(f"release: {release.run(cfg, open_pr=open_pr)}")
+            except Exception as exc:  # noqa: BLE001 - release failure never fails the dispatcher pass
+                log(f"release: failed ({type(exc).__name__}: {exc})")
+
+        if args.land_only:
+            release_step(open_pr=False)
+            land_pass(args.dry_run)
+            return 0
         if not args.dry_run:
             from factory import results
 
@@ -6341,19 +6409,6 @@ def main(argv: list[str]) -> int:
             if not args.dry_run and result == 0:
                 lifecycle.record_stage_success(EVENTS, "dispatch")
             return result
-
-        def release_step(open_pr: bool) -> None:
-            if not cfg.release_auto or args.dry_run:
-                return
-            if cfg.host_name is not None and cfg.release_host is not None and cfg.host_name != cfg.release_host:
-                log(f"release: skipped, release host is {cfg.release_host}")
-                return
-            try:
-                from factory import release
-
-                log(f"release: {release.run(cfg, open_pr=open_pr)}")
-            except Exception as exc:  # noqa: BLE001 - release failure never fails the dispatcher pass
-                log(f"release: failed ({type(exc).__name__}: {exc})")
 
         # A release PR merges before this pass lands a ticket (every ticket edits CHANGELOG.md,
         # which GitHub cannot union-merge), and a new one opens only after landing.
