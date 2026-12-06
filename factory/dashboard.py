@@ -907,13 +907,14 @@ def review_queue(prs: list[dict], rows: list[dict], login: str) -> list[dict]:
         escalation = next((e for e in reversed(events) if e.get("event") == "escalate"), {})
         checks = readiness.get("checks") or []
         buckets = {check["bucket"] for check in checks}
-        ci = ("fail" if buckets & {"fail", "cancel"} else
-              "pass" if buckets == {"pass"} else "pending" if buckets else "unknown")
+        ci = ("fail" if buckets & {"fail", "cancel"} else "infra" if "infra" in buckets else
+              "pass" if "pass" in buckets and not buckets - {"pass", "skipping", "advisory", "skipped-infra"}
+              else "pending" if buckets else "unknown")
         state = "review_pending"
         if current.get("verdict") == "REQUEST_CHANGES":
             state = "changes_requested"
         elif current.get("verdict") == "APPROVE":
-            state = "ci_failed" if ci == "fail" else "ci_pending"
+            state = "ci_failed" if ci == "fail" else "ci_runner" if ci == "infra" else "ci_pending"
             if ci == "pass" and readiness.get("state") == "ready":
                 state = "ready"
         if escalation:

@@ -1027,16 +1027,12 @@ def review_intake_pass(dry_run: bool) -> None:
 
 def review_readiness(n: int, head: str, history: list[dict]) -> None:
     """Record advisory readiness, never merge authorization, for a confirmed head."""
-    checks = run([
-        "gh", "pr", "checks", str(n), "--repo", REPO,
-        "--required", "--json", "name,bucket,link",
-    ], check=False)
+    rows = _ci_checks(n, head, allow_behind=False)
     fresh = run([
         "gh", "pr", "view", str(n), "--repo", REPO, "--json", "headRefOid",
     ], check=False)
-    rows, confirmed = [], False
+    confirmed = False
     try:
-        rows = json.loads(checks.stdout)
         current = json.loads(fresh.stdout)
         if fresh.returncode == 0 and isinstance(current, dict) and current.get("headRefOid"):
             confirmed = current["headRefOid"] == head
@@ -1045,7 +1041,8 @@ def review_readiness(n: int, head: str, history: list[dict]) -> None:
         pass
     valid = isinstance(rows, list) and bool(rows) and all(
         isinstance(row, dict) and isinstance(row.get("name"), str)
-        and row.get("bucket") in ("pass", "fail", "pending", "skipping", "cancel")
+        and row.get("bucket") in ("pass", "fail", "pending", "skipping", "cancel",
+                                  "infra", "advisory", "skipped-infra")
         for row in rows
     )
     if valid:
@@ -1060,12 +1057,12 @@ def review_readiness(n: int, head: str, history: list[dict]) -> None:
         state = "ci_pending"
         if valid and any(row["bucket"] == "fail" for row in rows):
             state = "ci_failed"
-        elif confirmed and valid and checks.returncode == 0 and all(
-            row["bucket"] == "pass" for row in rows
+        elif valid and any(row["bucket"] == "infra" for row in rows):
+            state = "ci_runner"
+        elif confirmed and valid and any(row["bucket"] == "pass" for row in rows) and all(
+            row["bucket"] in ("pass", "skipping", "advisory", "skipped-infra") for row in rows
         ):
-            rows += _required_ci(n, head)
-            if all(row["bucket"] == "pass" for row in rows):
-                state = "ready"
+            state = "ready"
     record("review-readiness", pr=n, head=head, state=state,
            review_head=review.get("head"), checks=rows if valid else [])
 
@@ -1674,6 +1671,16 @@ def record_merge_decision(
         for check in checks[:14]
     ]
     cause = _latest_decision_id(n, {"manager", "review", "gate"})
+    # Complete evidence is an artifact so an arbitrarily large check rollup cannot lose the decision.
+    from factory.decisions import _SECRET
+
+    decision_id = str(uuid.uuid4())
+    artifact = FACTORY / "merge-checks" / f"{decision_id}.json"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    data = _SECRET.sub("[credential withheld]", json.dumps(checks, ensure_ascii=False)).encode()
+    artifact.write_bytes(data)
+    inputs.insert(2, {"kind": "ci_checks", "ref": artifact.relative_to(ROOT).as_posix(),
+                      "summary": f"{len(checks)} checks; SHA-256 {hashlib.sha256(data).hexdigest()}"})
     payload = trace.decision(
         ticket=n,
         stage="merge",
@@ -1688,6 +1695,7 @@ def record_merge_decision(
         causes=[{"decision_id": cause, "relation": "follows"}] if cause else [],
         cost=None,
         actor=_decision_actor("deterministic", "dispatch.merge_pass_locked"),
+        decision_id=decision_id,
     )
     record("decision", **payload)
     return payload["decision_id"]
@@ -4185,29 +4193,132 @@ def _required_ci(pr: int, expected: str | None = None, *, allow_behind: bool = F
 
 
 def pr_checks(pr: int, head: str) -> list[dict]:
+    return _ci_checks(pr, head, allow_behind=True)
+
+
+def _ci_checks(pr: int, head: str, *, allow_behind: bool) -> list[dict]:
     """Display CI plus ruleset checks bound to the caller's head; missing evidence blocks merging.
 
     Behind-main and conflicting heads remain eligible for the callers' existing
     refresh path, never a merge; other policy vetoes and unknown states fail closed.
     """
-    proc = run(
-        ["gh", "pr", "checks", str(pr), "--repo", REPO, "--json", "name,bucket,link,completedAt"],
-        check=False,
-    )
+    command = ["gh", "pr", "checks", str(pr), "--repo", REPO,
+               "--json", "name,bucket,link,completedAt"]
+    proc = run([*command, "--required"], check=False)
+    required = True
+    # gh reports an absent required-check policy separately from an unreadable policy.
+    if proc.returncode == 1 and "no required checks reported" in (proc.stderr or ""):
+        required = False
+        proc = run(command, check=False)
     try:
         rows = json.loads(proc.stdout)
-        if not isinstance(rows, list) or not all(
-            isinstance(row, dict) and row.get("bucket") in
-            ("pass", "fail", "pending", "skipping", "cancel") for row in rows
-        ):
-            return []
+        if proc.returncode not in (0, 1, 8) or not isinstance(rows, list) or not all(
+            isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]
+            and row.get("bucket") in ("pass", "fail", "pending", "skipping", "cancel")
+            and (row.get("link") is None or isinstance(row["link"], str))
+            for row in rows
+        ) or (proc.returncode == 1 and not any(
+            row["bucket"] in ("fail", "cancel") for row in rows
+        )):
+            return [{"name": "CI evidence unavailable", "bucket": "pending"}]
     except (ValueError, TypeError):
-        return []
-    if not any(row["bucket"] == "pass" for row in rows) or any(
-        row["bucket"] not in ("pass", "skipping") for row in rows
+        return [{"name": "CI evidence unavailable", "bucket": "pending"}]
+    selected = []
+    inventory: dict = {}
+    for row in rows:
+        row = {**row, "required": required}
+        if not required and any(fnmatch.fnmatchcase(row["name"], pattern)
+                                for pattern in cfg.merge_advisory_checks):
+            row = {**row, "original_bucket": row["bucket"], "bucket": "advisory"}
+        elif row["bucket"] in ("pending", "cancel"):
+            evidence = _unrunnable_job(row, head, inventory)
+            if evidence:
+                row = {**row, **evidence, "original_bucket": row["bucket"],
+                       "bucket": "infra" if required else "skipped-infra"}
+        selected.append(row)
+    if not any(row["bucket"] == "pass" for row in selected) or any(
+        row["bucket"] not in ("pass", "skipping", "advisory", "skipped-infra") for row in selected
     ):
-        return rows
-    return rows + _required_ci(pr, expected=head, allow_behind=True)
+        return selected
+    return selected + _required_ci(pr, expected=head, allow_behind=allow_behind)
+
+
+def _ci_api(endpoint: str, *, pages: bool = False):
+    proc = run(["gh", "api", endpoint,
+                *(["--paginate", "--slurp"] if pages else [])], check=False)
+    if proc.returncode:
+        raise ValueError("CI infrastructure evidence unavailable")
+    return json.loads(proc.stdout)
+
+
+def _runner_inventory() -> list[dict]:
+    """Repository runners plus organization groups available to this repository."""
+    runners = _ci_listing(f"repos/{REPO}/actions/runners?per_page=100", "runners")
+    repo = _ci_api(f"repos/{REPO}")
+    if repo["owner"]["type"] == "Organization":
+        org = REPO.split("/")[0]
+        # GitHub applies group repository visibility, including inherited enterprise groups.
+        groups = _ci_listing(
+            f"orgs/{org}/actions/runner-groups?per_page=100&visible_to_repository={quote(cfg.name, safe='')}",
+            "runner_groups",
+        )
+        for group in groups:
+            runners.extend(_ci_listing(
+                f"orgs/{org}/actions/runner-groups/{group['id']}/runners?per_page=100", "runners",
+            ))
+    elif repo["owner"]["type"] != "User":
+        raise ValueError("unknown repository owner")
+    return runners
+
+
+def _ci_listing(endpoint: str, key: str) -> list[dict]:
+    pages = _ci_api(endpoint, pages=True)
+    if not isinstance(pages, list) or not pages or not all(
+        isinstance(page, dict) and isinstance(page.get(key), list)
+        and type(page.get("total_count")) is int and page["total_count"] >= 0 for page in pages
+    ):
+        raise ValueError("incomplete CI infrastructure inventory")
+    rows = [row for page in pages for row in page[key]]
+    if any(page["total_count"] != len(rows) for page in pages):
+        raise ValueError("incomplete CI infrastructure inventory")
+    return rows
+
+
+def _unrunnable_job(check: dict, head: str, inventory: dict) -> dict | None:
+    """Skip only old, never-assigned self-hosted jobs with a complete negative inventory."""
+    match = re.search(r"/actions/runs/(\d+)/job/(\d+)", check.get("link") or "")
+    if not match:
+        return None
+    try:
+        job = _ci_api(f"repos/{REPO}/actions/jobs/{match[2]}")
+        if job["head_sha"] != head or (job["status"], job.get("conclusion")) not in {
+            ("queued", None), ("completed", "cancelled"),
+        }:
+            return None
+        if job.get("runner_id") or job.get("runner_name") or any(
+            step.get("conclusion") != "skipped" for step in job["steps"]
+        ):
+            return None
+        labels = {label.casefold() for label in job["labels"]}
+        if "self-hosted" not in labels:
+            return None
+        created = datetime.fromisoformat(job["created_at"])
+        age = (datetime.now(UTC) - created).total_seconds()
+        if age <= cfg.merge_queued_check_timeout_seconds:
+            return None
+        if "runners" not in inventory:
+            inventory["runners"] = None
+            inventory["runners"] = _runner_inventory()
+        runners = inventory["runners"]
+        if runners is None:
+            return None
+        if any(labels <= {label["name"].casefold() for label in runner["labels"]}
+               for runner in runners):
+            return None
+        return {"run": int(match[1]), "job": int(match[2]), "labels": sorted(labels),
+                "queued_seconds": age, "reason": "no matching registered runner"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
 
 
 def _infra_cancel(check: dict) -> dict | None:
@@ -4322,7 +4433,7 @@ def runner_unavailable(n: int, pr: int, starved: list[dict], dry_run: bool) -> b
     """
     runs = ", ".join(sorted({str(c["run"]) for c in starved}))
     reason = (f"PR #{pr}: CI runner unavailable ({', '.join(c['name'] for c in starved)}) "
-              f"in run {runs}; `{FACTORY_APPROVED}` kept")
+              f"in run {runs}; blocks merge; `{FACTORY_APPROVED}` kept")
     if any(e.get("event") == "escalate" and e.get("ticket") == n and e.get("reason") == reason
            for e in lifecycle.read_events(EVENTS)):
         return False
@@ -4974,14 +5085,18 @@ def merge_pass_locked(dry_run: bool) -> None:
                 )
                 continue
             starved = [c for c in checks if c["bucket"] == "infra"]
-            if starved and runner_unavailable(n, pr_num, starved, dry_run):
-                if not dry_run:
+            if starved:
+                escalated = runner_unavailable(n, pr_num, starved, dry_run)
+                if escalated and not dry_run:
                     record_merge_decision(
-                        n, pr_num, "ci-infra", "CI runner infrastructure is unavailable",
+                        n, pr_num, "ci-infra", "CI runner infrastructure is unavailable; blocks merge",
                         listed_head, listed_head, checks,
                     )
+                if execution:
+                    execution.outcome, execution.reason = "not_eligible", "ci_runner"
+                    execution.wait("ci_runner", mode="eligibility", pr=pr_num)
                 continue
-            if buckets.get("pending") or starved:
+            if buckets.get("pending"):
                 log(f"PR #{pr_num}: CI pending {buckets}; waiting")
                 if execution:
                     execution.outcome, execution.reason = "not_eligible", "ci_pending"
@@ -5157,13 +5272,16 @@ def merge_pass_locked(dry_run: bool) -> None:
                     None, code="ci_failed",
                 )
                 continue
-            if latest_starved and runner_unavailable(n, pr_num, latest_starved, False):
-                record_merge_decision(
-                    n, pr_num, "ci-infra", "CI runner infrastructure became unavailable",
-                    head, head, latest_checks,
-                )
+            if latest_starved:
+                if runner_unavailable(n, pr_num, latest_starved, False):
+                    record_merge_decision(
+                        n, pr_num, "ci-infra", "CI runner infrastructure became unavailable; blocks merge",
+                        head, head, latest_checks,
+                    )
+                execution.outcome, execution.reason = "not_eligible", "ci_runner"
+                execution.wait("ci_runner", mode="eligibility", pr=pr_num)
                 continue
-            if any(c["bucket"] in ("pending", "infra") for c in latest_checks):
+            if any(c["bucket"] == "pending" for c in latest_checks):
                 execution.outcome, execution.reason = "not_eligible", "ci_pending"
                 execution.wait("ci_pending", mode="eligibility", pr=pr_num)
                 continue
