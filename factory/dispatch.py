@@ -3281,7 +3281,7 @@ def pr_gate_and_review(
     duration = mutation_duration if proof else None
     proof_fields = {"mutation_proof": config.MUTATION_PROOF} if proof else {}
     proof_status = "FAIL"  # until a gate proof header bound to this head and base says otherwise
-    if (policy_tier != "Low" or blocking) and any(check.when == "pr" for check in cfg.checks):
+    if (policy_tier in {"Medium", "High"} or blocking) and any(check.when == "pr" for check in cfg.checks):
         # A cached run without a proof header (report-only, or pre-opt-in), or one bound to
         # another base or head, never stands in for one; nor for an explicit duration.
         if head not in pr_runs or duration is not None or (
@@ -3416,21 +3416,25 @@ def pr_gate_and_review(
         changed_factory_code = any(
             path.startswith("factory/") and path.endswith(".py")
             for line in changed.splitlines()
-            for path in line.split("\t")[1:]
+            for path in line.split("\t")
         )
         mutation = proof_status if proof else _mutation_status(pr_report)
-        if not proof and mutation == "MISSING" and not changed_factory_code:
-            mutation = "SKIP"
+        match mutation:
+            case "MISSING" if not changed_factory_code:
+                mutation = "SKIP"
     if policy_tier != "High":
         if blocking:
             record(
                 "risk-check", ticket=n, head=head, mutation=mutation,
                 pr_gate="PASS" if ok else "FAIL", **proof_fields,
             )
-            if mutation == "MISSING":
-                return None, f"mutation check missing\n\n{pr_report}", False
-            if mutation not in {"PASS", "SKIP"}:
-                return "REVISE", pr_report, True
+            match mutation:
+                case "MISSING":
+                    return None, f"mutation check missing\n\n{pr_report}", False
+                case "PASS" | "SKIP":
+                    pass
+                case _:
+                    return "REVISE", pr_report, True
         return primary, primary_findings, False
 
     primary_model = primary_row.get("model")
@@ -4001,8 +4005,10 @@ def _head_evidence_matches(
         and primary.get("verdict") == "APPROVE"
         and primary.get("actual_head") == head
     )
-    policy_tier = "Medium" if tier == "Low" and n in _LOW_FALLBACK else tier
-    if _blocking_mutation(policy_tier) and not (
+    blocking = _blocking_mutation(tier) or (
+        n in _LOW_FALLBACK and _blocking_mutation("Medium")
+    )
+    if blocking and not (
         mutation in {"PASS", "SKIP"} and pr_gate == "PASS"
         and (mutation_proof == config.MUTATION_PROOF or not _mutation_proof_opted())
     ):
