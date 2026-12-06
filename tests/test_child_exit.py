@@ -15,6 +15,8 @@ FAKE_OMP = """#!{python}
 import json, os, sys
 from pathlib import Path
 Path(os.environ["REVIEW_ARGV"]).write_text(json.dumps(sys.argv[1:]))
+if sys.argv[-1] == "@review-prompt.md":
+    Path(os.environ["REVIEW_ARGV"] + ".prompt").write_text(Path("review-prompt.md").read_text())
 text = '```json\\n{{"verdict":"APPROVE","findings":[]}}\\n```\\nVERDICT: APPROVE'
 print(json.dumps({{"type":"message_end","message":{{"role":"assistant","content":text}}}}))
 """
@@ -65,7 +67,8 @@ class ChildExitTest(unittest.TestCase):
                             )
                         self.assertTrue(result["accepted"], result)
                         argv = json.loads(capture.read_text())
-                        self.assertEqual(argv[-1], prompt)
+                        self.assertEqual(argv[-1], "@review-prompt.md")
+                        self.assertEqual(Path(str(capture) + ".prompt").read_text(), prompt)
                         exit_row = next(
                             row for row in reversed(lifecycle.read_events(events))
                             if row.get("kind") == "child_exit"
@@ -73,7 +76,7 @@ class ChildExitTest(unittest.TestCase):
                         )
                         self.assertEqual(exit_row["returncode"], 0)
                         self.assertEqual(exit_row["command"][:-1], ["omp", *argv[:-1]])
-                        self.assertEqual(exit_row["command"][-1], "[REDACTED]")
+                        self.assertEqual(exit_row["command"][-1], "@review-prompt.md")
                         self.assertNotIn(prompt, events.read_text())
                         self.assertNotIn(password, events.read_text())
 
@@ -103,16 +106,21 @@ class ChildExitTest(unittest.TestCase):
             ):
                 dispatch.review_external_pr(17, "base", "head")
             argv = json.loads(capture.read_text())
-            self.assertIn(diff, argv[-1])
+            self.assertEqual(argv[-1], "@review-prompt.md")
+            prompt = Path(str(capture) + ".prompt").read_text()
+            self.assertEqual(
+                prompt.split("--- BEGIN UNTRUSTED DIFF ---\n", 1)[1],
+                diff + "\n--- END UNTRUSTED DIFF ---",
+            )
             [exit_row] = [
                 row for row in lifecycle.read_events(cfg.factory / "events.jsonl")
                 if row.get("kind") == "child_exit"
             ]
             self.assertEqual(exit_row["returncode"], 0)
             self.assertEqual(exit_row["command"][:-1], ["omp", *argv[:-1]])
-            self.assertEqual(exit_row["command"][-1], "[REDACTED]")
+            self.assertEqual(exit_row["command"][-1], "@review-prompt.md")
             journal = (cfg.factory / "events.jsonl").read_text()
-            self.assertNotIn(argv[-1], journal)
+            self.assertNotIn(prompt, journal)
             self.assertNotIn(password, journal)
 
     def test_dispatch_child_failure_records_redacted_command_and_returncode(self):
@@ -185,3 +193,126 @@ class ChildExitTest(unittest.TestCase):
             self.assertEqual(exit_row["command"][-1], "body=[REDACTED]")
             self.assertNotIn("private-context", events.read_text())
             self.assertNotIn("Worker handoff details", events.read_text())
+
+    def test_custom_ticket_reviewers_redact_positional_and_embedded_prompts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True,
+            )
+            (repo / "README").write_text("base\n")
+            subprocess.run(["git", "-C", str(repo), "add", "README"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+            head = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            subprocess.run(
+                ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", head], check=True,
+            )
+            executable = self.fake_omp(root).rename(root / "custom-reviewer")
+            cfg = Config(root=repo, repo="local/safety")
+            cfg.reviewer = [str(executable), "{prompt}"]
+            cfg.second_reviewer = [str(executable), "--packet={prompt}"]
+            cfg.reviewer_json_mode = True
+            events = root / "events.jsonl"
+            with mock.patch.object(dispatch, "cfg", cfg, create=True):
+                for role, reviewer, prefix in (
+                    ("primary", None, ""), ("second", cfg.second_reviewer, "--packet="),
+                ):
+                    with self.subTest(role=role):
+                        capture = root / f"{role}.json"
+                        private = f"{role}-private-review-context"
+                        prompt = f"Review this packet.\nInternal deployment details: {private}"
+                        with lifecycle.scope(events, "review", ticket=7):
+                            result = dispatch.run_reviewer(
+                                repo, prompt, head, reviewer=reviewer,
+                                env={"REVIEW_ARGV": str(capture)},
+                            )
+                        self.assertTrue(result["accepted"], result)
+                        argv = json.loads(capture.read_text())
+                        self.assertEqual(argv[-1], prefix + prompt)
+                        exit_row = next(
+                            row for row in reversed(lifecycle.read_events(events))
+                            if row.get("kind") == "child_exit"
+                            and row.get("command", [None])[0] == str(executable)
+                        )
+                        self.assertEqual(exit_row["returncode"], 0)
+                        self.assertEqual(
+                            exit_row["command"],
+                            [str(executable), *argv[:-1], prefix + "[REDACTED]"],
+                        )
+                        self.assertNotIn(private, events.read_text())
+
+    def test_custom_external_reviewer_redacts_full_positional_diff_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = self.fake_omp(root).rename(root / "custom-reviewer")
+            cfg = Config(root=root, repo="local/safety")
+            cfg.reviewer = [str(executable), "{prompt}"]
+            cfg.reviewer_json_mode = True
+            cfg.factory.mkdir()
+            capture = root / "external.json"
+            private = "private-deployment-instructions"
+            diff = f"diff --git a/config.yml b/config.yml\n+deployment: {private}"
+            real_run = dispatch.run
+
+            def run(command, **kwargs):
+                if command[0] == "gh":
+                    output = diff if any("/compare/" in arg for arg in command) else ""
+                    return subprocess.CompletedProcess(command, 0, output, "")
+                return real_run(command, **kwargs)
+
+            with mock.patch.multiple(
+                dispatch, create=True, cfg=cfg, ROOT=root, EVENTS=cfg.factory / "events.jsonl",
+                REPO=cfg.repo, run=run,
+            ), mock.patch.dict(os.environ, {"REVIEW_ARGV": str(capture)}):
+                dispatch.review_external_pr(17, "base", "head")
+            argv = json.loads(capture.read_text())
+            self.assertIn(diff, argv[-1])
+            [exit_row] = [
+                row for row in lifecycle.read_events(cfg.factory / "events.jsonl")
+                if row.get("kind") == "child_exit"
+            ]
+            self.assertEqual(exit_row["returncode"], 0)
+            self.assertEqual(
+                exit_row["command"], [str(executable), *argv[:-1], "[REDACTED]"],
+            )
+            self.assertNotIn(private, (cfg.factory / "events.jsonl").read_text())
+
+    def test_explicit_prompt_redaction_survives_failed_and_timed_out_children(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt = "Review this packet.\nPrivate deployment details without credential syntax."
+            for outcome, script, timeout in (
+                ("failed", "raise SystemExit(19)", None),
+                ("timeout", "import time; time.sleep(30)", 0.05),
+            ):
+                with self.subTest(outcome=outcome):
+                    events = root / f"{outcome}.jsonl"
+                    command = [sys.executable, "-c", script, prompt, f"packet={prompt}"]
+                    original_command = list(command)
+                    with lifecycle.scope(events, "review", ticket=7):
+                        if timeout is None:
+                            result = dispatch.run(command, check=False, redact_value=prompt)
+                            self.assertEqual(result.returncode, 19)
+                        else:
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                dispatch.run(command, timeout=timeout, redact_value=prompt)
+                    [exit_row] = [
+                        row for row in lifecycle.read_events(events)
+                        if row.get("kind") == "child_exit"
+                    ]
+                    self.assertEqual(
+                        exit_row["command"], [*command[:3], "[REDACTED]", "packet=[REDACTED]"],
+                    )
+                    if timeout is None:
+                        self.assertEqual(exit_row["returncode"], 19)
+                    else:
+                        self.assertLess(exit_row["returncode"], 0)
+                    self.assertEqual(command, original_command)
+                    self.assertNotIn("Private deployment details", events.read_text())

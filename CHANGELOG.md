@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Dispatcher queue transitions confirm a replacement before removing only queue labels present on the issue. Owned ticket exits post reason comments after claim release or SHA-bound approval retention; escalation writes retry with rate-limit backoff and persistent failures record `github-write-failed` and raise a mechanism error instead of silently completing. Child exits now include redacted argv (including positional reviewer prompts and inline GitHub API comment bodies) and actual return codes across dispatch, workers, gates and triage (#567).
-  Mutation-proof waits also post their reason; merge receipt failures no longer skip worktree cleanup.
+  Mutation-proof waits also post their reason; merge receipt failures no longer skip worktree cleanup. Assignment is released only after all queue-label edits succeed, preventing redispatch after a partial transition.
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 
 ## 0.4.15 — 2026-12-04

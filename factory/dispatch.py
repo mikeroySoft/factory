@@ -394,7 +394,6 @@ def _run_reviewer(
     prompt: str | None = None,
     env_overrides: dict[str, str] | None = None,
     timeout: float | None = None,
-    prompt: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Launch outside any checkout, optionally with a read-only revision snapshot."""
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -930,10 +929,7 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
     # A successful add response confirms the replacement before any old queue is removed.
     operations = [list(pair) for pair in additions + removals]
     if assignee:
-        if additions:
-            operations[0] = [*operations[0], *assignee] if assignee_last else [*assignee, *operations[0]]
-        else:
-            operations.insert(0, assignee)
+        operations.append(assignee)
     for args in operations:
         command = ["gh", "issue", "edit", str(n), "--repo", REPO, *args]
         if check:
@@ -3034,13 +3030,13 @@ def run_reviewer(
                     cwd=wt,
                     env=clean,
                 ).stdout
-                kwargs = {"prompt": prompt} if omp else {}
+                kwargs = {"prompt": prompt}
                 if env is not None:
                     kwargs["env_overrides"] = env
                 if deadline is not None:
                     kwargs["timeout"] = max(0.001, deadline - time.monotonic())
                 proc = _run_reviewer(
-                    command, wt, expected_head, diff, prompt=prompt, **kwargs,
+                    command, wt, expected_head, diff, **kwargs,
                 )
             except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 launch_error = f"{type(exc).__name__}: {exc}"
