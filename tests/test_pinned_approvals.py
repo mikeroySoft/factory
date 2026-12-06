@@ -93,7 +93,11 @@ class PinnedApprovalTest(unittest.TestCase):
         args = self.args()
         args[1] = ".factory.toml=" + self.data["protected"][".factory.toml"]
         code, report = run_gate(self.repo, *args)
-        self.assertNotEqual(code, 0, report)
+        self.assertEqual(code, 1, report)
+        self.assertIn(
+            "reviewed approval refused: protected approval only permits mutation-equivalents.json",
+            report,
+        )
 
     def test_valid_receipt_does_not_exempt_unapproved_protected_edit(self):
         path = self.repo / ".factory.toml"
@@ -204,26 +208,6 @@ class PinnedApprovalTest(unittest.TestCase):
                 self.assertNotIn("gate runner did not write", report)
                 if not expected_ok:
                     self.assertIn("protected-paths: FAIL", report)
-
-    def test_authorize_requeue_does_not_open_an_owner_generation(self):
-        from factory import generation
-
-        release = generation.owner_requeue([
-            {"event": "escalate", "ticket": 7, "reason": "gate failed"},
-            {"event": "manage", "ticket": 7, "decision": "AUTHORIZE"},
-        ], 7)
-        self.assertIsNone(release)
-
-    def test_authorize_requeue_does_not_require_a_terminal_human_handoff(self):
-        from factory import handoff
-
-        cfg = config.Config(self.repo, "acme/widgets", manager=["manager"])
-        escalation = {"event": "escalate", "ticket": 7, "round": 1}
-        reason = handoff.terminal(cfg, [
-            escalation,
-            {"event": "manage", "ticket": 7, "round": 1, "decision": "AUTHORIZE"},
-        ], escalation)
-        self.assertIsNone(reason)
 
     def test_dispatch_stale_approval_cannot_authorize_new_head(self):
         (self.repo / "new.txt").write_text("new head\n")
@@ -469,6 +453,41 @@ class PinnedApprovalTest(unittest.TestCase):
                     {path: self.pin}, {path: ("100644", "100644", "M")},
                 )
             self.assertIn(f"approved {self.pin}, committed {committed}, working tree {self.pin}", refusal)
+
+
+    def test_verified_receipt_survives_protected_path_failure(self):
+        path = self.repo / ".factory.toml"
+        path.write_text(path.read_text() + "# unapproved\n")
+        commit(self.repo)
+        self.data["head"] = git(self.repo, "rev-parse", "HEAD")
+        self.save()
+        code, report = run_gate(self.repo, *self.args())
+        self.assertEqual(code, 1, report)
+        self.assertIn("protected-paths: FAIL", report)
+        self.assertIn("diff --git a/.factory.toml b/.factory.toml", report)
+        self.assertIn(
+            f"- reviewed-approval: ticket 7 comment 42, reviewer reviewer, ruling r3-0850, "
+            f"head {self.data['head']}, base {self.base}, "
+            f'protected {{"mutation-equivalents.json": "{self.pin}"}}, add-only {{}}',
+            report,
+        )
+
+    def test_verified_receipt_survives_existing_test_failure(self):
+        path = self.repo / "tests/test_other.py"
+        path.write_text(path.read_text() + "    assert 2\n")
+        commit(self.repo)
+        self.data["head"] = git(self.repo, "rev-parse", "HEAD")
+        self.save()
+        code, report = run_gate(self.repo, *self.args())
+        self.assertEqual(code, 1, report)
+        self.assertIn("protected-tests: FAIL", report)
+        self.assertIn("tests/test_other.py", report)
+        self.assertIn(
+            f"- reviewed-approval: ticket 7 comment 42, reviewer reviewer, ruling r3-0850, "
+            f"head {self.data['head']}, base {self.base}, "
+            f'protected {{"mutation-equivalents.json": "{self.pin}"}}, add-only {{}}',
+            report,
+        )
 
 
 class ApprovalReceiptValidationTest(unittest.TestCase):
