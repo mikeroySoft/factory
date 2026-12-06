@@ -134,13 +134,13 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
         decisions[comment["id"]] = decision
     pending = released = None
     for event in timeline:
-        if event.get("event") == "commented" and event.get("id") in decisions:
-            pending = decisions[event["id"]]
-        if event.get("event") == "labeled":
-            label = (event.get("label") or {}).get("name")
-            if label == "ready-for-human":
+        match event.get("event"), (event.get("label") or {}).get("name"):
+            case "commented", _:
+                if event.get("id") in decisions:
+                    pending = decisions[event["id"]]
+            case "labeled", "ready-for-human":
                 pending = released = None
-            elif label == "ready-for-agent":
+            case "labeled", "ready-for-agent":
                 released = pending if pending and (
                     event.get("actor") or {}
                 ).get("login") == pending["actor"] else None

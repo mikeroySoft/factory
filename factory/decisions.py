@@ -838,7 +838,7 @@ def prepare(
             steps.append({**_command_step(
                 "requeue_intent",
                 ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body",
-                 generation.SHARED_PREFIX + json.dumps(shared, sort_keys=True)],
+                 generation.SHARED_PREFIX + json.dumps(shared)],
             ), "request": index})
         steps.extend({**step, "request": index} for step in planned)
         effects.append({"request": index, **_effect(request, actor, target)})
