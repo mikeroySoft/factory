@@ -128,7 +128,7 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
         if (
             decision["repository"] != repo or decision["ticket"] != n
             or decision["actor"] != actor or decision["intent"] not in INTENTS
-            or re.fullmatch(r"[0-9a-f]{32}", decision["decision"]) is None
+            or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
         ):
             raise ValueError("invalid shared requeue decision")
         decisions[comment["id"]] = decision

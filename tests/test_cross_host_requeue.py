@@ -45,16 +45,17 @@ class CrossHostRequeueTest(unittest.TestCase):
 
         self.transport = transport
         with mock.patch.object(decisions, "_run", side_effect=transport):
-            preview = actions.prepare(owner, "requeue_agent", {"number": 9, "intent": intent}, caller="mcp")
+            preview = actions.prepare(owner, json.loads('"requeue_agent"'),
+                                      {"number": 9, "intent": intent}, caller="mcp")
             result = decisions.apply(owner, preview["proposal_id"], preview["confirmation"])
         self.assertEqual(result["status"], "success")
         self.preview = preview
 
     def provider(self, args):
         if args[0] == "api" and any(arg.endswith("/comments") for arg in args):
-            return [self.comments]
+            return json.loads(json.dumps([self.comments]))
         if args[0] == "api" and any(arg.endswith("/timeline") for arg in args):
-            return [self.timeline]
+            return json.loads(json.dumps([self.timeline]))
         return self.github.gh_json(args)
 
     def process(self):

@@ -4389,7 +4389,7 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
             shared = None
             if any((row.get("body") or "").startswith(generation.SHARED_PREFIX) for row in comments):
                 shared = generation.shared_requeue(comments, shared_rows("timeline"), REPO, n)
-            if shared is not None:
+            if shared:
                 events = lifecycle.read_events(EVENTS)
                 if any(row.get("event") == "generation" and row.get("ticket") == n
                        and row.get("decision") == shared["decision"] for row in events):
