@@ -22,7 +22,7 @@ import urllib.request
 from decimal import Decimal
 from pathlib import Path
 
-from factory import __version__, claims, config, lifecycle, platform_identity
+from factory import __version__, claims, config, drain, lifecycle, platform_identity
 from factory.config import BANDS_NAME, CONFIG_NAME, LABELS, ConfigError
 
 TEMPLATES = Path(__file__).with_name("templates")
@@ -1140,6 +1140,8 @@ def install_launchd(cfg: config.Config, wanted: dict[str, str], host: str, dashb
 def pass_main(argv: list[str]) -> int:
     """A shell-free oneshot: triage is best effort; watch sees dispatch's result."""
     argparse.ArgumentParser(prog="factory pass", description=pass_main.__doc__).parse_args(argv)
+    if drain.main([]):
+        return 0
     exe = [sys.executable, "-P", "-m", "factory"]
     status = 1
     child = None

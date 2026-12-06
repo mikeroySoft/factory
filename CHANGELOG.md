@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `factory install` selects native launchd agents on macOS, preserving Linux systemd output. Plists carry the installing PATH, split pass/dashboard identities, stable `factory-<repo>` labels, per-agent logs, and optional dashboard/probe/weekly-eval schedules. Installation retries unloaded agents after bootstrap failure or manual bootout; changed/dropped agents tolerate missing-service bootout without hiding other failures. The shell-free `factory pass` runs watch with the pass result even when its wrapper receives SIGTERM, stopping the phase's process group and waiting for detached-worker cleanup before watch (#582).
+- `factory install` selects native launchd agents on macOS, preserving current Linux systemd output and paused-unit behavior. Plists carry the installing PATH, split pass/dashboard identities, stable `factory-<repo>` labels, per-agent logs, and optional dashboard/probe/weekly-eval schedules. Installation retries unloaded agents after bootstrap failure or manual bootout; changed/dropped agents tolerate missing-service bootout without hiding other failures. The shell-free `factory pass` checks District drain once before admission and skips all phases without failure when drained; admitted passes run watch with the pass result even when the wrapper receives SIGTERM, stopping the phase's process group and waiting for detached-worker cleanup before watch (#582).
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 
 ## 0.4.15 — 2026-12-04

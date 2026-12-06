@@ -87,7 +87,8 @@ bootstrap. Changed agents are booted out before rewriting and bootstrapping.
 Disabled optional agents are booted out before deleting their plists. Bootout's
 missing-service error is harmless; other errors stop installation without rewriting
 or deleting that plist. A hand-made agent with a different label is not adopted or removed.
-`factory install` enables and starts new units. On reinstall it snapshots each
+
+On Linux, `factory install` enables and starts new units. On reinstall it snapshots each
 unit's enabled/active state before rewriting files and running `daemon-reload`.
 Existing stopped or disabled timers and dashboard services stay paused, even
 when their unit files change; enabled, active units retain the usual restart
@@ -138,7 +139,9 @@ before triage. Exit 0 admits the whole pass; exit 1 skips it without failing the
 unit. `watch` ignores the resulting `SERVICE_RESULT=exec-condition`; a skip adds
 no lifecycle failure or failure-metric sample. Dashboard, triage-probe and eval
 units are not gated. Timers fire normally: the drain feature never changes their
-state. Hand-run `triage`, `dispatch` and `gate` remain ungated.
+state. On macOS, `factory pass` calls the same admission check once before any
+phase; a drain skip exits 0 without running triage, dispatch or watch, so it adds
+no watch failure. Hand-run `triage`, `dispatch` and `gate` remain ungated.
 
 District atomically writes (same-directory temporary file + rename) and removes
 `${XDG_STATE_HOME:-$HOME/.local/state}/district/drain`, one UTF-8 JSON object per
@@ -174,8 +177,8 @@ flag blocks only until the mtime cap; `district doctor` diagnoses stale/malforme
 flags and `district drain --clear` removes them. `FACTORY_NOW` injects RFC 3339 UTC
 wall time for deterministic `drain-check` regression tests; leave it unset in service.
 
-For hand-maintained launchd plists, begin the pass's shell script with this guard
-(Factory's installer here only renders systemd units):
+For hand-maintained launchd plists that do not use `factory pass`, begin the
+pass's shell script with this guard:
 
 ```sh
 factory drain-check || { echo "=== skipped: district drain"; exit 0; }
