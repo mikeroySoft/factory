@@ -28,6 +28,12 @@ REGRESSED_BY = re.compile(r"^[ \t]*Regressed-by:[ \t]*#(\d+)\b", re.MULTILINE)
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? ")
 WORKERS = 8  # concurrent per-ticket gh reads
 NOT_REPORTED = "n/a (not reported)"
+MISSING_WORKER_MODEL = "(missing worker_model)"
+NO_WORKER_CLAIM = "(no claim or worker evidence)"
+POST_FIX_CAVEAT = (
+    "FIX decisions in the window; outcomes are followed through the journal. "
+    "Baseline: 6/35 merged (17%); observational, not controlled: case mix and no-claim FIXes may differ."
+)
 
 
 def configure(c: Config) -> None:
@@ -430,6 +436,118 @@ def _ticket_work_metrics(rows: list[dict], journal_rows: list[dict]) -> dict[str
         *({"event": "merged", "ticket": row["ticket"], "work_type": row.get("work_type")}
           for row in rows if row.get("state") == "merged"),
     ])
+
+
+def post_fix_metrics(rows: list[dict], start: datetime, end: datetime) -> dict[str, Any]:
+    """Outcomes of manage-FIX cohorts started in the inclusive UTC window.
+
+    Each FIX starts a cohort. A later FIX leaves an unresolved earlier cohort pending;
+    the first subsequent merged/escalate or terminal FIX failure decision resolves it.
+    Already-human FIX failures use a decision receipt without repeating escalation.
+    Attribution starts with the first claimed ``worker_model``. The first worker llm-usage or attempt
+    identifies actual execution (including launch fallback), and also covers manager
+    FIX rounds that call worker_round without a claim. Later retries do not change
+    it or fill in missing historical models. Missing models and cohorts with no
+    claim/execution stay separate. Outcomes after ``end`` are followed through the
+    journal, while FIX decisions outside the window never enter the cohort.
+    """
+    active: dict[int, dict[str, object]] = {}
+    outcomes: list[tuple[str, str]] = []
+
+    def finish(cohort: dict[str, object], outcome: str) -> None:
+        model = cohort["model"]
+        key = model if isinstance(model, str) else (
+            MISSING_WORKER_MODEL if cohort["claimed"] or cohort["executed"] else NO_WORKER_CLAIM
+        )
+        outcomes.append((key, outcome))
+
+    ordered = sorted(
+        (at, index, row)
+        for index, row in enumerate(rows)
+        if (at := _timestamp(row.get("at"))) is not None
+    )
+    for at, _, row in ordered:
+        ticket = row.get("ticket")
+        if not isinstance(ticket, int) or isinstance(ticket, bool):
+            continue
+        event = row.get("event")
+        if event == "manage" and row.get("decision") == "FIX":
+            if cohort := active.pop(ticket, None):
+                finish(cohort, "pending")
+            if start <= at <= end:
+                active[ticket] = {"model": None, "claimed": False, "executed": False}
+            continue
+        cohort = active.get(ticket)
+        if cohort is None:
+            continue
+        if event in {"merged", "escalate"} or (
+            event == "decision" and row.get("stage") == "manager" and row.get("chosen") == "FIX_FAILED"
+        ):
+            finish(active.pop(ticket), "merged" if event == "merged" else "re_escalated")
+            continue
+        model = row.get("worker_model")
+        if event == "claimed" and not cohort["claimed"] and not cohort["executed"]:
+            cohort["claimed"] = True
+            if isinstance(model, str) and model:
+                cohort["model"] = model
+        elif (
+            not cohort["executed"]
+            and (event == "attempt" or event == "llm-usage" and row.get("stage") == "worker")
+        ):
+            if isinstance(model, str) and model:
+                cohort["model"] = model
+            cohort["executed"] = True
+
+    for cohort in active.values():
+        finish(cohort, "pending")
+
+    by_model: dict[str, dict[str, int | float | None]] = {}
+    for model, outcome in outcomes:
+        counts = by_model.setdefault(
+            model, {"merged": 0, "re_escalated": 0, "pending": 0},
+        )
+        counts[outcome] += 1
+    for counts in by_model.values():
+        resolved = counts["merged"] + counts["re_escalated"]
+        counts["resolved"] = resolved
+        counts["merge_rate"] = counts["merged"] / resolved if resolved else None
+    merged = sum(counts["merged"] for counts in by_model.values())
+    re_escalated = sum(counts["re_escalated"] for counts in by_model.values())
+    pending = sum(counts["pending"] for counts in by_model.values())
+    resolved = merged + re_escalated
+    return {
+        "window": {"start": _stamp(start), "end": _stamp(end)},
+        "cohorts": len(outcomes),
+        "merged": merged,
+        "re_escalated": re_escalated,
+        "pending": pending,
+        "resolved": resolved,
+        "merge_rate": merged / resolved if resolved else None,
+        "by_worker_model": dict(sorted(by_model.items())),
+        "baseline": {"merged": 6, "resolved": 35, "merge_rate": 6 / 35},
+        "caveat": POST_FIX_CAVEAT,
+    }
+
+
+def print_post_fix(rows: dict[str, Any]) -> None:
+    print("\nPost-FIX outcomes by worker model")
+    print("worker_model                         merged  re-escalated  pending  merge rate")
+    for model, counts in rows["by_worker_model"].items():
+        rate = counts["merge_rate"]
+        print(
+            f"{model:<36}  {counts['merged']:>6}  {counts['re_escalated']:>12}  "
+            f"{counts['pending']:>7}  {rate if rate is not None else 'n/a'}"
+        )
+    rate = rows["merge_rate"]
+    print(
+        f"Overall: {rows['merged']} merged, {rows['re_escalated']} re-escalated, "
+        f"{rows['pending']} pending; resolved merge rate "
+        f"{rate if rate is not None else 'n/a'} ({rows['merged']}/{rows['resolved']})"
+    )
+    print("Scope: FIX decisions in window; outcomes followed through journal end.")
+    print(POST_FIX_CAVEAT)
+
+
 SKILL_AFTER_CALLS = 10
 
 
@@ -1235,11 +1353,90 @@ def resolve(repo: str | None) -> Config:
     return local
 
 
+def self_work_metrics(snapshots: dict[str, list[dict]], prices: dict[str, dict],
+                      start: datetime, end: datetime, factory_tickets: set[int] | None) -> dict:
+    """Shares of observed attempts and worker spend; watch receipts can live in any repo."""
+    repositories = {}
+    watch_tickets = {
+        row["issue"] for rows in snapshots.values() for row in window_rows(rows, start, end)
+        if row.get("event") == "watch" and not row.get("commented") and not row.get("closed")
+        and row.get("repo") == "mikeroySoft/factory" and type(row.get("issue")) is int
+    }
+    for repo, history in sorted(snapshots.items()):
+        rows = window_rows(history, start, end)
+        usage = [row for row in rows if row.get("event") == "llm-usage"
+                 and row.get("stage") == "worker"]
+        costs = [priced(row, prices) for row in usage]
+        repositories[repo] = {
+            "kind": "factory" if repo.casefold() == "mikeroysoft/factory" else "product",
+            "attempts": sum(row.get("event") == "attempt" for row in rows),
+            "known_spend": sum(cost for cost in costs if cost is not None),
+            "unpriced_usage": costs.count(None),
+        }
+    attempts = sum(row["attempts"] for row in repositories.values())
+    spend = sum(row["known_spend"] for row in repositories.values())
+    for row in repositories.values():
+        row["attempt_share"] = row["attempts"] / attempts if attempts else None
+        row["known_spend_share"] = row["known_spend"] / spend if spend else None
+    return {
+        "window": {"start": _stamp(start), "end": _stamp(end)},
+        "repositories": repositories,
+        "factory_tickets_filed": len(factory_tickets) if factory_tickets is not None else None,
+        "factory_watch_filed": len(watch_tickets),
+        "factory_watch_filed_share": (
+            len(watch_tickets & factory_tickets) / len(factory_tickets) if factory_tickets else None
+        ),
+    }
+
+
+def self_work_report(current: Config, start: datetime, end: datetime) -> dict:
+    roots = {current.repo: current}
+    missing = []
+    for slug, table in config.host_config().get("repo", {}).items():
+        if slug == current.repo or not isinstance(table, dict) or not table.get("path"):
+            continue
+        try:
+            other = config.load(Path(table["path"]))
+            if other.repo != slug:
+                missing.append(slug)
+                continue
+            roots[slug] = other
+        except (config.ConfigError, OSError):
+            missing.append(slug)
+    snapshots = {}
+    for slug, root in roots.items():
+        journal = root.factory / "events.jsonl"
+        if journal.is_file():
+            snapshots[slug] = lifecycle.read_events(journal)
+        else:
+            missing.append(slug)
+    # Attempts and usage cannot tell how many tickets were created: read the
+    # creation cohort separately, never substitute attempted tickets for filings.
+    tickets = None
+    try:
+        completed = subprocess.run(
+            ["gh", "issue", "list", "--repo", "mikeroySoft/factory", "--state", "all",
+             "--search", f"created:{_stamp(start)}..{_stamp(end)}",
+             "--limit", "10000", "--json", "number"],
+            text=True, capture_output=True, check=False, timeout=10,
+        )
+        created = json.loads(completed.stdout) if completed.returncode == 0 else None
+        if isinstance(created, list) and len(created) < 10000:
+            tickets = {row["number"] for row in created}
+    except (subprocess.SubprocessError, ValueError, OSError):
+        pass
+    result = self_work_metrics(snapshots, current.prices, start, end, tickets)
+    result["missing_repositories"] = sorted(missing)
+    return result
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="factory stats", description=__doc__)
     parser.add_argument("--json", action="store_true", help="print metric rows as JSON")
     parser.add_argument("--week", action="store_true",
                         help="trailing seven-day journal metrics plus one bounded stuck-ticket read")
+    parser.add_argument("--self-work", action="store_true",
+                        help="weekly fleet attempt/spend shares and Factory watch filing share")
     parser.add_argument("--by-worker", action="store_true",
                         help="split gate pass rate, attempts, reported token usage and known cost by claim label")
     parser.add_argument("--by-brief", action="store_true", help="split first-gate pass rate by tickets with/without a brief")
@@ -1255,24 +1452,43 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--promotions", action="store_true",
                         help="merged lessons/curate PRs with their before/after score means and keep/revert decision")
     args = parser.parse_args(argv)
+    if args.self_work and not args.week:
+        parser.error("--self-work requires --week")
     configure(resolve(args.repo))
     journal = cfg.factory / "events.jsonl"
+    if args.self_work:
+        now = _now()
+        result = self_work_report(cfg, now - timedelta(days=7), now)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Window: {result['window']['start']} to {result['window']['end']}")
+            for repo, row in result["repositories"].items():
+                print(f"{repo} ({row['kind']}): {row['attempts']} attempts; "
+                      f"attempt share={row['attempt_share']}; known worker spend=${row['known_spend']:.4f}; "
+                      f"spend share={row['known_spend_share']}; unpriced usage={row['unpriced_usage']}")
+            print(f"Factory watch filings: {result['factory_watch_filed']}; "
+                  f"all Factory filings={result['factory_tickets_filed']}; "
+                  f"share={result['factory_watch_filed_share']}")
+            print(f"Missing repositories: {result['missing_repositories']}")
+        return 0
     if not args.escapes and not journal.is_file():
         raise SystemExit(f"factory stats: no journal at {journal}; this is not the dispatcher's root. "
                          f'Set [repo."{cfg.repo}"].path in {config.host_config_path()} or pass --repo owner/name')
     if args.week:
         now = _now()
         start = now - timedelta(days=7)
-        all_rows = lifecycle.read_events(journal)
-        journal_rows = window_rows(all_rows, start, now)
+        all_journal_rows = lifecycle.read_events(journal)
+        journal_rows = window_rows(all_journal_rows, start, now)
         rows = weekly_metrics(
             journal_rows, start, now,
             cfg.llm_model if config.local_endpoint(cfg.llm_url) else None,
         )
         rows["work_types"] = work_type_metrics(journal_rows)
-        rows["gate_cost"] = gate_cost_metrics(all_rows, start, now)
+        rows["gate_cost"] = gate_cost_metrics(all_journal_rows, start, now)
         rows.setdefault("skills", skill_metrics(journal_rows))
         rows.setdefault("skill_coverage", skill_coverage(journal_rows))
+        rows["post_fix"] = post_fix_metrics(all_journal_rows, start, now)
         rows["stuck_over_days"] = stuck_over_days(now)
         if args.json:
             print(json.dumps(rows, indent=2))
@@ -1291,6 +1507,7 @@ def main(argv: list[str]) -> int:
             print_work_types(rows["work_types"])
             print_gate_cost(rows["gate_cost"])
             print_skills(rows["skills"], rows["skill_coverage"])
+            print_post_fix(rows["post_fix"])
         return 0
     if args.stages:
         passes = lifecycle.last_successful_passes(journal)
