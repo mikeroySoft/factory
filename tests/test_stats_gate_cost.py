@@ -329,6 +329,46 @@ class GateCostAggregationTest(unittest.TestCase):
                     self.assertIsNone(group["rerun_wall_time_seconds"])
                     self.assertIsNone(group["rerun_wall_time_share"])
 
+    def test_legacy_gate_receipts_keep_partial_totals_unknown(self) -> None:
+        for event, ticket in [("gate-rerun", 66), ("gate", 66), ("gate", None)]:
+            with self.subTest(event=event, ticket=ticket):
+                rows = [
+                    {"event": event, "ticket": ticket, "head": "same",
+                     "host": "tank", "gate": "PASS", "at": stamp(-2)},
+                    {"event": "lifecycle", "gate_event": "gate-run", "run_id": "modern",
+                     "ticket": ticket, "attempt": 2, "head": "same",
+                     "host": "tank", "tier": "attempt", "rerun": False,
+                     "duration_seconds": 7, "at": stamp(-1)},
+                ]
+                result = stats.gate_cost_metrics(rows)
+                key = str(ticket) if ticket is not None else "unknown"
+                for group in (result["by_ticket"][key], result["by_host"]["tank"]):
+                    self.assertEqual(group["total_count"], 2)
+                    self.assertEqual(group["known_total_wall_time_seconds"], 7)
+                    self.assertEqual(group["missing_duration_count"], 1)
+                    self.assertIsNone(group["total_wall_time_seconds"])
+                    self.assertIsNone(group["rerun_count"])
+                    self.assertIsNone(group["rerun_wall_time_seconds"])
+                    self.assertEqual(group["by_tier"]["unknown"]["total_count"], 1)
+
+    def test_linked_gate_summaries_do_not_duplicate_lifecycle_runs(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "modern",
+             "ticket": 67, "host": "tank", "tier": "pr", "rerun": False,
+             "duration_seconds": 7, "at": stamp(-4)},
+            {"event": "gate-rerun", "ticket": 67, "host": "tank", "gate": "PASS",
+             "execution_id": "modern", "at": stamp(-3)},
+            {"event": "lifecycle", "stage": "gate", "kind": "exit",
+             "execution_id": "legacy", "ticket": 68, "host": "old", "at": stamp(-2)},
+            {"event": "gate", "ticket": 68, "host": "old", "gate": "FAIL",
+             "execution_id": "legacy", "at": stamp(-1)},
+        ]
+        result = stats.gate_cost_metrics(rows)
+        self.assertEqual(result["by_ticket"]["67"]["total_count"], 1)
+        self.assertEqual(result["by_ticket"]["67"]["total_wall_time_seconds"], 7)
+        self.assertEqual(result["by_ticket"]["68"]["total_count"], 1)
+        self.assertIsNone(result["by_ticket"]["68"]["total_wall_time_seconds"])
+
     def test_noise_and_late_starts_cannot_replace_completed_gate_cost(self) -> None:
         rows = [
             {"event": "lifecycle", "gate_event": "gate-zombie", "run_id": "repeat",
