@@ -202,7 +202,13 @@ class RefreshConflictTest(unittest.TestCase):
         self.assertEqual(self.github.issue()["state"], "OPEN")
         self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
         wt = dispatch.ensure_worktree(9)
-        with self.patched(), \
+
+        def query(args):
+            if args[0] == "api" and any("/timeline" in arg for arg in args):
+                return [[]]
+            return self.github.gh_json(args)
+
+        with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=query), \
                 mock.patch.object(dispatch, "run_gate", return_value=(True, "fresh gate ok")) as gate, \
                 mock.patch.object(dispatch, "review", wraps=dispatch.review) as review:
             dispatch.merge_pass_locked(False)
@@ -212,7 +218,9 @@ class RefreshConflictTest(unittest.TestCase):
             self.assertIn(config.LABEL_AGENT, self.github.issue_labels)
             self.assertEqual(self.github.assignees, [])
             self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
-            self.assertFalse(any(cmd[1:3] == ["issue", "comment"] for cmd in self.github.calls))
+            notes = [cmd for cmd in self.github.calls if cmd[1:3] == ["issue", "comment"]]
+            self.assertEqual(len(notes), 1)
+            self.assertIn("resolved the escalation without a human: requeued", notes[0][-1])
             [requeue] = self.events("conflict-requeue")
             self.assertEqual((requeue["head"], requeue["files"], requeue["round"]),
                              (self.approved_head, ["shared.txt"], 1))
