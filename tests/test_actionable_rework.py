@@ -82,7 +82,9 @@ class ActionableReworkTest(unittest.TestCase):
                 ["gh", "issue", "edit", "7", "--repo", "acme/widgets",
                  "--add-assignee", "@me"],
                 ["gh", "issue", "edit", "7", "--repo", "acme/widgets",
-                 "--add-label", "ready-for-agent", "--remove-assignee", "@me"],
+                 "--add-label", "ready-for-agent"],
+                ["gh", "issue", "edit", "7", "--repo", "acme/widgets",
+                 "--remove-assignee", "@me"],
             ],
         )
         self.assertEqual(

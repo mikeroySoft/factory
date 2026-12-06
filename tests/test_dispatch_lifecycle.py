@@ -1165,9 +1165,11 @@ class LeaseRefusedCLI(unittest.TestCase):
         self.assertEqual(edits[0][-2:], ["--add-assignee", "@me"])
         self.assertEqual(edits[1:], [
             ["issue", "edit", "7", "--repo", "local/smoke",
-             "--remove-assignee", "@me", "--add-label", "ready-for-human"],
+             "--add-label", "ready-for-human"],
             ["issue", "edit", "7", "--repo", "local/smoke",
              "--remove-label", "ready-for-agent"],
+            ["issue", "edit", "7", "--repo", "local/smoke",
+             "--remove-assignee", "@me"],
         ])
         comments = self.gh_calls("issue", "comment")
         self.assertEqual(len(comments), 1)

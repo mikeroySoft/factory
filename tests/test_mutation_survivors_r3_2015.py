@@ -41,8 +41,9 @@ class UnclaimPartitionTest(Base):
             dispatch.unclaim(7, "--add-assignee", "bob", add_label, "triaged", check=True)
         gh_json.assert_not_called()
         self.assertEqual([c.args[1] for c in write.call_args_list], [
-            edit("--remove-assignee", "@me", "--add-label", "triaged"),
+            edit("--add-label", "triaged"),
             edit("--add-assignee", "bob"),
+            edit("--remove-assignee", "@me"),
         ])
 
 
@@ -127,9 +128,9 @@ class LifecycleAnnotationsTest(unittest.TestCase):
 
 
 class RefreshRequeueAssigneeOrderTest(unittest.TestCase):
-    """Every refresh requeue adds the agent label and unassigns in one write, before removals."""
+    """Every refresh requeue finishes queue edits before releasing assignment."""
 
-    def test_requeue_unassigns_with_the_agent_label_add(self):
+    def test_requeue_unassigns_after_the_queue_transition(self):
         from tests import test_refresh_conflict as refresh
 
         for exit_path in ("conflict", "gate", "risk"):
@@ -165,9 +166,10 @@ class RefreshRequeueAssigneeOrderTest(unittest.TestCase):
                     stack.enter_context(mock.patch.object(dispatch, "risk_for_head", return_value=("Low", [])))
                 dispatch.refresh_pr_branch(9, 102, False)
                 self.assertEqual(edits, [
-                    ["--add-label", "ready-for-agent", "--remove-assignee", "@me"],
+                    ["--add-label", "ready-for-agent"],
                     ["--remove-label", "factory-held"],
                     ["--remove-label", "ready-for-human"],
+                    ["--remove-assignee", "@me"],
                 ])
 
 

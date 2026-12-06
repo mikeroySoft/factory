@@ -15,7 +15,7 @@ class ChildDoneSignatureTest(unittest.TestCase):
 
 
 class RefreshGateRequeueWritePathTest(unittest.TestCase):
-    """The gate-failed-twice requeue sends every label edit through github_write, unassign first."""
+    """The gate-failed-twice requeue checks every edit and unassigns last."""
 
     def test_gate_requeue_edits_go_through_github_write(self):
         from tests import test_refresh_conflict as refresh
@@ -38,9 +38,10 @@ class RefreshGateRequeueWritePathTest(unittest.TestCase):
                 mock.patch.object(dispatch, "run_gate", side_effect=[(False, "first"), (False, "second")]):
             self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
         self.assertEqual(edits, [
-            ["--add-label", "ready-for-agent", "--remove-assignee", "@me"],
+            ["--add-label", "ready-for-agent"],
             ["--remove-label", "factory-held"],
             ["--remove-label", "ready-for-human"],
+            ["--remove-assignee", "@me"],
         ])
         self.assertEqual(len(harness.events("gate-requeue")), 1)
 

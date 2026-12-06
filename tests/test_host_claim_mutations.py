@@ -92,10 +92,13 @@ class HostClaimMutationTest(unittest.TestCase):
         edits = [args for _, args in self.github.calls if args[:3] == ["gh", "issue", "edit"]]
         self.assertEqual(edits, [[
             "gh", "issue", "edit", "7", "--repo", "local/claims",
-            "--add-label", "ready-for-agent", "--remove-assignee", "@me",
+            "--add-label", "ready-for-agent",
         ], [
             "gh", "issue", "edit", "7", "--repo", "local/claims",
             "--remove-label", "ready-for-human",
+        ], [
+            "gh", "issue", "edit", "7", "--repo", "local/claims",
+            "--remove-assignee", "@me",
         ]])
         self.assertEqual(self.github.issue["labels"], [{"name": "ready-for-agent"}])
         self.assertEqual(self.github.issue["assignees"], [])
