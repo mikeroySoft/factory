@@ -1,0 +1,95 @@
+"""Prose that names code must stay true: the checks that replace hand-kept doc rules.
+
+Each test pins a statement a document makes to the code that owns it, so the
+statement cannot drift and no instruction has to tell anyone to keep it in sync.
+A document that stops making the statement stops being checked.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+import unittest
+from pathlib import Path
+
+from factory import chat, cli, config, runtime_events
+
+ROOT = Path(__file__).resolve().parents[1]
+README = (ROOT / "README.md").read_text()
+# Text an agent is told to read, or is handed: paths these name must exist.
+AGENT_DOCS = ["AGENTS.md", config.LESSONS_NAME, "docs/decisions.md", "docs/eval-promotion-contract.md",
+              *(p.relative_to(ROOT).as_posix() for p in ROOT.glob("skills/*/SKILL.md"))]
+REPO_PATH = re.compile(r"`((?:factory|tests|docs|experiments|skills|console|scripts|\.github)/[\w./-]+)`")
+
+
+def backticked(sentence: str) -> set[str]:
+    return set(re.findall(r"`([^`\s]+)`", sentence))
+
+
+class ReadmeTest(unittest.TestCase):
+    def test_names_only_real_commands(self) -> None:
+        named = set(re.findall(r"`factory ([a-z][a-z-]*)`", README))
+        self.assertEqual(sorted(named - set(cli.COMMANDS)), [])
+
+    def test_command_table_lists_every_command(self) -> None:
+        table = README.partition("\n## Commands\n")[2].partition("\n## ")[0]
+        cells = re.findall(r"^\| (`factory [^`]*`(?: / `[^`]*`)*) \|", table, re.MULTILINE)
+        if cells:
+            named: set[str] = set()
+            for cell in cells:
+                for piece in re.findall(r"`([^`]+)`", cell):
+                    if piece.startswith("factory "):
+                        named.add(piece.split()[1])
+                    elif re.fullmatch(r"[a-z][a-z-]*", piece):
+                        named.add(piece)
+            self.assertEqual(sorted(set(cli.COMMANDS) - named), [])
+
+    def test_label_list_is_the_label_registry(self) -> None:
+        match = re.search(r"Labels \(([^)]*)\)\s+and the `agent/<n>` branch scheme", README)
+        if match:
+            self.assertEqual(backticked(match.group(1)), set(config.LABELS))
+
+    def test_supported_kinds_are_the_runtime_kinds(self) -> None:
+        match = re.search(r"Supported kinds are ([^.]*)\.", README)
+        if match:
+            self.assertEqual(backticked(match.group(1)), runtime_events.KINDS)
+
+
+class AgentDocsTest(unittest.TestCase):
+    def test_every_named_repo_path_exists(self) -> None:
+        missing = [f"{doc}: {path}" for doc in AGENT_DOCS if (ROOT / doc).exists()
+                   for path in REPO_PATH.findall((ROOT / doc).read_text())
+                   if not (ROOT / path.rstrip("/.")).exists()]
+        self.assertEqual(missing, [])
+
+
+class ParityTest(unittest.TestCase):
+    def test_github_issue_template_is_the_shipped_template(self) -> None:
+        self.assertEqual((ROOT / ".github/ISSUE_TEMPLATE/agent_task.md").read_bytes(),
+                         (ROOT / "factory/templates/agent_task.md").read_bytes())
+
+    def test_console_pins_the_runtime_and_tools_chat_launches(self) -> None:
+        package = json.loads((ROOT / "console/app/package.json").read_text())
+        self.assertEqual(package["dependencies"]["@earendil-works/pi-coding-agent"], chat.VERSION)
+        source = (ROOT / "console/app/extension.ts").read_text()
+        tools = re.search(r"^const TOOLS = (\[[^\]]*\]);", source, re.MULTILINE)
+        self.assertEqual(",".join(json.loads(tools.group(1))), chat.TOOLS)
+
+    def test_review_is_reached_only_through_the_pr_gate(self) -> None:
+        # A change to pre-review gate behaviour then covers every path that reviews,
+        # the manager's FIX round included, without anyone remembering to.
+        direct = []
+        for name in ("dispatch", "manage"):
+            tree = ast.parse((ROOT / "factory" / f"{name}.py").read_text())
+            for function in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+                for call in (n for n in ast.walk(function) if isinstance(n, ast.Call)):
+                    target = call.func
+                    called = target.id if isinstance(target, ast.Name) else getattr(target, "attr", "")
+                    if called == "review":
+                        direct.append(f"{name}.{function.name}")
+        self.assertEqual(sorted(set(direct)), ["dispatch.pr_gate_and_review", "dispatch.refresh_pr_branch"])
+
+
+if __name__ == "__main__":
+    unittest.main()
