@@ -1,6 +1,7 @@
 """Producer policy through the isolated real gate/proof and reviewer harnesses."""
 from __future__ import annotations
 
+import json
 import unittest
 from unittest import mock
 
@@ -108,3 +109,34 @@ class MergeHeadProducerTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "REVISE")
         self.assertTrue(dispatch._PENDING_RISK[witness.N]["disagreement"])
         self.assertNotIn("mutation_n", self.risk_row())
+
+    def test_equal_deserialized_verdicts_are_not_model_disagreement(self) -> None:
+        self.h.configure()
+        primary, second = json.loads('["APPROVE", "APPROVE"]')
+        self.assertIsNot(primary, second)
+        self.reviews((primary, second))
+        result = self.h.invoke([witness.COMPLETE_PASS])
+        self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
+        self.assertFalse(dispatch._PENDING_RISK[witness.N]["disagreement"])
+
+    def test_passing_mutation_allows_actionable_review_rework(self) -> None:
+        self.h.configure()
+        self.reviews(("REVISE", "APPROVE"))
+        result = self.h.invoke([witness.COMPLETE_PASS])
+        self.assertEqual(result["verdict"], "REVISE")
+        state = dispatch._PENDING_RISK[witness.N]
+        self.assertTrue(state["actionable"])
+        self.assertEqual(dispatch.risk_disagreement_transition(
+            "previous-head", state, self.h.head,
+        ), (None, False))
+
+    def test_passing_mutation_does_not_make_rejected_review_actionable(self) -> None:
+        self.h.configure()
+        self.reviews(("APPROVE", "REJECT"))
+        result = self.h.invoke([witness.COMPLETE_PASS])
+        self.assertEqual(result["verdict"], "REJECT")
+        state = dispatch._PENDING_RISK[witness.N]
+        self.assertFalse(state["actionable"])
+        self.assertEqual(dispatch.risk_disagreement_transition(
+            "previous-head", state, self.h.head,
+        ), (self.h.head, True))

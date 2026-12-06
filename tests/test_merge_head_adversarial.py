@@ -299,3 +299,24 @@ class MergeHeadAdversarialTest(unittest.TestCase):
                     self.assertTrue(h.merged())
                 else:
                     h.assert_refused("mutation: SKIP")
+
+    def test_missing_gate_refuses_without_comparing_unknown_to_boolean(self):
+        with isolated() as h:
+            h.evidence()
+            rows = lifecycle.read_events(dispatch.EVENTS)
+            dispatch.EVENTS.unlink()
+            for row in rows:
+                if row.get("event") not in {"attempt", "refreshed"}:
+                    lifecycle.append(dispatch.EVENTS, row)
+            self.assertFalse(dispatch.approve_pr(889, requirements.HEAD))
+            h.assert_refused("attempt gate is missing or failed")
+
+    def test_multiple_invalid_models_report_one_provenance_failure(self):
+        with isolated() as h:
+            h.evidence()
+            for role in ("primary", "second"):
+                append_row("review", role=role, accepted=True, verdict="APPROVE",
+                           actual_head=requirements.HEAD, model="")
+            self.assertFalse(dispatch.approve_pr(889, requirements.HEAD))
+            h.assert_refused("distinct primary, second, and worker models")
+            self.assertEqual(h.refusal().count("High requires distinct"), 1)
