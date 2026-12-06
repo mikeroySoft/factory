@@ -167,3 +167,20 @@ class FocusedGateTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertIsNone(kind('lint', command))
+
+    def test_head_movement_keeps_all_invocation_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, start = self.make_repo(directory)
+            move = 'git -c commit.gpgsign=false commit --allow-empty -qm changed'
+            commands = [move] + [f'printf "{count} passed\\n"' for count in range(1, 6)]
+            args = [arg for command in commands for arg in ('--focused-command', command)]
+            code, output, report = gate(repo, *args)
+            self.assertEqual(code, 0, output + report)
+            end = git(repo, 'rev-parse', 'HEAD')
+            lines = self.focused(report)
+            for command in commands:
+                [line] = [line for line in lines if f'command={json.dumps(command)} ' in line]
+                for text in ('gate-run', 'PASS', 'exit=0', 'STALE', end):
+                    self.assertIn(text, line)
+            self.assertIn(start, lines[0])
+            self.assertIn('5 passed', lines[-1])
