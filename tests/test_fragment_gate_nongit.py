@@ -46,3 +46,48 @@ class NonGitFragmentGateTest(unittest.TestCase):
             self.assertEqual(code, 0, report)
             self.assertIn("Head SHA: unavailable", report)
             self.assertNotIn("changelog-fragments", report)
+
+    def test_runtime_decoded_unavailable_head_does_not_register_fragment_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git(root, "init", "-q", "-b", "main")
+            (root / ".factory.toml").write_text('[repo]\nslug = "acme/widgets"\n')
+            original_timed = gate.timed
+
+            def input_command(command, *args, **kwargs):
+                if command == ["git", "rev-parse", "--verify", "-q", "HEAD"]:
+                    result = original_timed(
+                        [sys.executable, "-c", 'print("unavailable")'], *args, **kwargs,
+                    )
+                    value = result.stdout.strip()
+                    self.assertEqual(value, "unavailable")
+                    self.assertIsNot(value, "unavailable")
+                    return result
+                return original_timed(command, *args, **kwargs)
+
+            with contextlib.chdir(root), \
+                    mock.patch.object(config, "repo_root", return_value=root), \
+                    mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(root / "xdg")}), \
+                    mock.patch.object(gate, "timed", side_effect=input_command), \
+                    mock.patch.object(gate, "toolchain", return_value={"rocm": "n/a", "kernel": "test", "amdgpu": "n/a"}):
+                result = gate.main(["--skip", "conflict-markers,leak-scan"])
+
+            report = (root / ".factory/gate-report.md").read_text()
+            self.assertEqual(result, 0, report)
+            self.assertIn("Head SHA: unavailable", report)
+            self.assertNotIn("changelog-fragments", report)
+
+    def test_config_rejects_fragment_check_name_at_every_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git(root, "init", "-q", "-b", "main")
+            for tier in config.CHECK_TIERS:
+                with self.subTest(tier=tier):
+                    (root / ".factory.toml").write_text(
+                        '[repo]\nslug = "acme/widgets"\n[[gate.check]]\n'
+                        'name = "changelog-fragments"\nrun = ["true"]\n'
+                        f'when = "{tier}"\n'
+                    )
+                    with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(root / "xdg")}), \
+                            self.assertRaisesRegex(config.ConfigError, "changelog-fragments"):
+                        config.load(root)

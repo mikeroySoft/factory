@@ -391,7 +391,9 @@ class GateFragmentTest(unittest.TestCase):
         commit(root, "worker")
         git(root, "switch", "-q", "main")
         (root / "CHANGELOG.md").write_text(
-            (root / "CHANGELOG.md").read_text().replace("- old\n", "- upstream\n")
+            (root / "CHANGELOG.md").read_text().replace(
+                "## Unreleased\n\n", "## Unreleased\n\n- Upstream-only legacy note.\n",
+            )
         )
         commit(root, "upstream")
         git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
