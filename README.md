@@ -453,6 +453,9 @@ Completed runs belong to the window containing their end; unfinished starts
 remain missing measurements. A host observed only in non-gate rows has missing
 gate cost, not zero. Legacy rows, missing durations/flags, and incomplete runs
 remain unknown; reported subtotals are not presented as complete totals.
+For duplicate run IDs, receipt fields merge in journal order; a late start never
+overwrites a completion. Legacy lifecycle runs use the latest exit, or the first
+enter when no exit was retained. Tier groups without selected runs are omitted.
 JSON week output adds `work_types.{total,counts,percentages}` and
 `gate_cost.{by_ticket,by_host}`. Gate totals expose `total_wall_time_seconds`,
 `rerun_count`, `rerun_wall_time_seconds`, count-based `rerun_share`, and
