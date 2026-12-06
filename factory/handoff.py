@@ -2,7 +2,8 @@
 
 A request is published only once automatic manager recovery is terminal for the latest
 escalation (manager `HUMAN`, transport failure, rounds exhausted, or no manager). Its
-identity is `<ticket>/<round>`; intent is journaled before the comment, the comment id
+identity is `<ticket>/<round>` (`<ticket>/g<generation>/<round>` after an owner requeue,
+since rounds restart per generation); intent is journaled before the comment, the comment id
 after. Uncertain publication is reconciled from GitHub before any retry, and a failed
 reconciliation posts nothing. Owners come from the read-only `factory plan route`
 producer; a `**Decision owner**` edit by a human wins and is never written back.
@@ -16,7 +17,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from subprocess import CalledProcessError
 
-from factory import dispatch, lifecycle
+from factory import dispatch, generation, lifecycle
 from factory.config import LABEL_AGENT, LABEL_HUMAN
 
 MARK = "factory-handoff"
@@ -61,15 +62,29 @@ def terminal(cfg, events: list[dict], escalation: dict) -> str | None:
         return "the manager could not run, so there is no automatic diagnosis; the cause is unknown until a human looks"
     if any(e.get("decision") == "HUMAN" for e in decided):
         return "the manager asked for a human decision"
+    since = events[events.index(escalation):] if escalation in events else events
+    if pending_fix(since, round=r, pr=None) is not None:
+        return None  # a FIX waiting for a healthy worker resumes on its own (#662)
+    resumes = [e for e in since if e.get("event") == "manage-resume" and e.get("round") == r and not e.get("pr")]
+    # Once a resume took the FIX up, only the latest resume's own run decides: the deciding pass
+    # and any earlier resume that re-pended are superseded, however they ended.
+    judged = [resumes[-1]] if resumes else decided
     failed = next((e for e in events if e.get("event") == "lifecycle" and e.get("kind") == "exit"
-                   and e.get("outcome") == "mechanism_failure"
-                   and e.get("execution_id") in {d.get("execution_id") for d in decided}), None)
+                   and e.get("outcome") in ({"mechanism_failure", "interrupted", "unknown"} if resumes else {"mechanism_failure"})
+                   and e.get("execution_id") in {d.get("execution_id") for d in judged}), None)
     if failed:
         return f"the manager's {decided[-1].get('decision')} decision could not be applied to GitHub and is never replayed"
     return None  # handed back to automation; a later failure is a new escalation generation
 
 
-def observe(cfg, n: int, escalation: dict) -> dict | None:
+def pending_fix(rows: list[dict], **decided: object) -> dict | None:
+    """The `manage-pending` FIX of the decision matching `decided` that no resume took up yet."""
+    marks = [row for row in rows if row.get("event") in {"manage-pending", "manage-resume"}
+             and all(row.get(key) == value for key, value in decided.items())]
+    return marks[-1] if marks and marks[-1]["event"] == "manage-pending" else None
+
+
+def observe(cfg, n: int, escalation: dict, *, missing_pr: bool = False) -> dict | None:
     """Read-only routing plus the PR link; None when the ticket cannot be read (no owner is guessed)."""
     from factory import plan
     from factory.evidence import EvidenceError
@@ -77,17 +92,26 @@ def observe(cfg, n: int, escalation: dict) -> dict | None:
     code = escalation.get("code") or ("ci_failed" if "CI failed" in (escalation.get("reason") or "") else "")
     reason = "ci" if code == "ci_failed" else "implementation"
     pr, paths = None, []
+    absent = False
     try:
-        pr = dispatch.gh_json(["pr", "view", f"agent/{n}", "--repo", cfg.repo, "--json", "url,files"])
-        paths = [f["path"] for f in pr.get("files") or [] if isinstance(f, dict) and f.get("path")][:plan.PATHS]
-    except (CalledProcessError, ValueError, AttributeError):
+        if missing_pr:
+            prs = dispatch.gh_json(["pr", "list", "--repo", cfg.repo, "--head", f"agent/{n}",
+                                    "--state", "all", "--json", "number"])
+        if not missing_pr or prs:
+            pr = dispatch.gh_json(["pr", "view", f"agent/{n}", "--repo", cfg.repo, "--json", "url,files"])
+        paths = [f["path"] for f in (pr or {}).get("files") or [] if isinstance(f, dict) and f.get("path")][:plan.PATHS]
+        absent = pr is None
+    except CalledProcessError as exc:
+        absent = "no pull requests found for branch" in (exc.stderr or "")
+        pr = None
+    except (ValueError, AttributeError):
         pr = None
     result = {"ok": True, "sources": [], "errors": []}
     try:
         plan.Reader(cfg, result).route(n, reason, paths)
     except EvidenceError:
         return None
-    return {"route": result["route"], "pr_url": (pr or {}).get("url")}
+    return {"route": result["route"], "pr_url": (pr or {}).get("url"), "missing_pr": absent}
 
 
 def mentions(route: dict) -> list[str]:
@@ -141,8 +165,8 @@ def compose(n: int, request: str, token: str, escalation: dict, why: str, observ
         "",
         "**Routing**",
         *routing,
-        ("To claim or reassign this decision, set a `**Decision owner**` section (a GitHub login) in the issue body; "
-         "the next pass reflects it and never overwrites it."),
+        public("To claim or reassign this decision, set a `**Decision owner**` section (`@login`, `@org/team` or a host-configured bot role) in the issue body; "
+               "the next pass reflects it and never overwrites it."),
         "",
         f"<!-- {token} -->",
     ])
@@ -173,7 +197,8 @@ def handoff_pass(dry_run: bool = False) -> None:
                     continue
                 execution.resource("acquired", lock_path, scope="repository")
             try:
-                events = [e for e in lifecycle.read_events(dispatch.EVENTS) if e.get("ticket") == n]
+                ticket_generation = generation.current(lifecycle.read_events(dispatch.EVENTS), n)
+                events = ticket_generation.rows
                 escalation = next((e for e in reversed(events) if e.get("event") == "escalate"
                                    and e.get("reason") != "manager_failed"), None)
                 if not escalation or escalation.get("upstream") or not escalation.get("packet"):
@@ -187,7 +212,8 @@ def handoff_pass(dry_run: bool = False) -> None:
                     dispatch.log(f"#{n}: refused (initiative records never receive handoff requests)")
                     continue
                 r = escalation.get("round", 0)
-                request = f"{n}/{r}"
+                # Rounds restart in each owner-requeue generation; legacy generation 0 keeps `<n>/<round>`.
+                request = f"{n}/g{ticket_generation.number}/{r}" if ticket_generation.number else f"{n}/{r}"
                 receipts = [e for e in events if e.get("event") == "comment" and e.get("kind") == "handoff" and e.get("request") == request]
                 intents = [e for e in events if e.get("event") == "handoff" and e.get("request") == request]
                 pending = [i for i in intents if not any(p.get("token") == i["token"] for p in receipts)]
@@ -209,10 +235,14 @@ def handoff_pass(dry_run: bool = False) -> None:
                             receipts.append({"token": intent["token"], "target": intent["target"]})
                 # ponytail: ~2 GETs per parked terminal ticket per pass to notice owner changes;
                 # add an issue-updatedAt short-circuit if rate limits ever bite.
-                observed = observe(cfg, n, escalation)
+                missing_pr = any(e.get("event") == "handoff-pr-missing" and e.get("request") == request
+                                 for e in events)
+                observed = observe(cfg, n, escalation, missing_pr=missing_pr)
                 if observed is None:
                     dispatch.log(f"#{n}: handoff request {request} deferred; the ticket could not be read for routing")
                     continue
+                if observed.get("missing_pr") and not missing_pr and not dry_run:
+                    dispatch.record("handoff-pr-missing", ticket=n, request=request)
                 route = observed["route"]
                 current = target(route)
                 previous = receipts[-1]["target"] if receipts else None

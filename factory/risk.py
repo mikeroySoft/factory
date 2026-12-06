@@ -19,6 +19,7 @@ HIGH_RULES = (
     ("high:approval, gate, and dispatch control", (
         "factory/dispatch.py", "factory/gate.py", "factory/manage.py",
         "factory/decisions.py", "factory/config.py",
+        "scripts/mutation.py", "factory/mutation_scope.py", "mutation-equivalents.json",
     )),
     ("high:risk policy", ("factory/risk.py",)),
     ("high:factory configuration", (".factory.toml", "factory-bands.toml")),
@@ -136,11 +137,15 @@ def classify(
     opinion: Callable[[str, list[str]], str | None] | None = None,
     cwd: Path | None = None,
 ) -> tuple[str, list[str]]:
-    """Return ``(tier, matched_rules)`` for ``base..head``.
+    """Return ``(tier, matched_rules)`` for branch-owned changes in ``base...head``.
 
     Path rules decide first. An optional model opinion may raise that result but
     cannot lower it; model failures leave the deterministic result unchanged.
     """
+    base = subprocess.run(
+        ["git", "merge-base", base, head], cwd=cwd,
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
     changes = _changes(base, head, cwd)
     high = [rule for _, path in changes if (rule := high_rule(path))]
     if high:

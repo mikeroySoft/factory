@@ -1,0 +1,162 @@
+{
+  "at": "2026-11-06T07:36:47.814504+00:00",
+  "launchctl_factory": {
+    "command": "launchctl list | grep factory",
+    "launchctl_exit": 0,
+    "rows": [
+      "-\t1\tcom.mikeroysoft.factory-benito-app"
+    ],
+    "stderr": ""
+  },
+  "protected_files": {
+    "<home>/.config/factory/config.toml": {
+      "resolved": "<home>/.config/factory/config.toml",
+      "sha256": "3cc8174837f4cac898ebe20176e1277853fb3c891f8ac478b2594cfecbd2d069",
+      "mode": "0o644",
+      "mtime_ns": 1793841055242532152
+    },
+    "<home>/.local/bin/factory": {
+      "resolved": "<home>/.local/share/uv/tools/factory/bin/factory",
+      "sha256": "c587c0468a20393de3386766172a0157d95236c1ebd26cb62a7a78eb75e1b7b4",
+      "mode": "0o755",
+      "mtime_ns": 1793841029467351689
+    },
+    "<home>/Library/LaunchAgents/com.mikeroysoft.factory-benito-app.plist.orig-before-uvtool": {
+      "resolved": "<home>/Library/LaunchAgents/com.mikeroysoft.factory-benito-app.plist.orig-before-uvtool",
+      "sha256": "2bbc0064bd48667cb55f7b2922e4c74610ce97d56b1c7459be371ee9aeeece70",
+      "mode": "0o644",
+      "mtime_ns": 1793488722692351981
+    },
+    "<home>/Library/LaunchAgents/com.mikeroysoft.factory-benito-app.plist": {
+      "resolved": "<home>/Library/LaunchAgents/com.mikeroysoft.factory-benito-app.plist",
+      "sha256": "5c82efdc8503c4d717b2569e33fb285d6fdf5be679c014c51dde5a528ff90a94",
+      "mode": "0o644",
+      "mtime_ns": 1793927161163549567
+    }
+  },
+  "engine_files": {
+    "bin/factory": "c587c0468a20393de3386766172a0157d95236c1ebd26cb62a7a78eb75e1b7b4",
+    "lib/python3.12/site-packages/factory/MOTION-LICENSE.txt": "b59360941ad56b0c31ca78339371b1c08273294743bf1f015e3595c6197ad7fc",
+    "lib/python3.12/site-packages/factory/__init__.py": "8b0e4ae363447671d99880b7b252d16ce8c3e80a2715330122016d72141e8421",
+    "lib/python3.12/site-packages/factory/__main__.py": "dd38a3ef7b7e4f0bec26ebde8907f3a4c3dfd2a53f738512563881b5f08e8c6f",
+    "lib/python3.12/site-packages/factory/actions.py": "f0bb80833e551e46237206c1fb804f74efbc440f11fb5636cf4743387c4e06c9",
+    "lib/python3.12/site-packages/factory/binding.py": "9c139bedf40fb63a19429b8406a37e49326ea815be9ec179f05cf591c1e054b8",
+    "lib/python3.12/site-packages/factory/brief.py": "c5cb2195a6a753930287d8007089f44b566ad317b4b0ecf185bbf807ad5e3351",
+    "lib/python3.12/site-packages/factory/briefing.py": "6e05bd989f633bb1a152c01e4252d46f056a3564b1321fae05c94a092c058f0c",
+    "lib/python3.12/site-packages/factory/chat.py": "1c1b9950c7e0c5c59cce454ddc406ee9e9fbb94e693ac229fb2bf9c24b4e4cba",
+    "lib/python3.12/site-packages/factory/cli.py": "1e48e087e9a507029beb182e5d21a0e1393df03e50d40014c1de18b4d7e07f42",
+    "lib/python3.12/site-packages/factory/codebase.py": "8b1dd1c1cc6a792605dd2d5a6bb13dbe7c0b7c83c27134a712a0e5d75573d68f",
+    "lib/python3.12/site-packages/factory/config.py": "e8c2f61a3f2d7369b81a7bd3720e222d9d4faee9d3b9d144d6807e61426a07ed",
+    "lib/python3.12/site-packages/factory/dashboard.html": "6edc41f04440490b34298566f4b0f687a2823909bd6962af833e309bc0ddb56e",
+    "lib/python3.12/site-packages/factory/dashboard.py": "df50dacf73eb8e30e6186c8c2df269a8760bc328f0006c8a59a83c5e525b2c0c",
+    "lib/python3.12/site-packages/factory/decisions.py": "39788f7ea2266812d6485e9d346f94f5364564e19a14a9d70538d22df8d681b8",
+    "lib/python3.12/site-packages/factory/dispatch.py": "27725a98184bcdec1276c3f9d6f41f87667e68fad3b2cc09f89183575cd5cb73",
+    "lib/python3.12/site-packages/factory/eval-suite.json": "2b3d06dca84edac0640757b7a27473f8d762b0e8534e22169c8520571ea8c9ed",
+    "lib/python3.12/site-packages/factory/eval.py": "c75cbc035d7850ec1355320427d4b3c250014d0a5392acb7d9414f15254fdb94",
+    "lib/python3.12/site-packages/factory/evidence.py": "89a2c799448906a7ffc067e3d3a47f100b347b78c3ced2306d9b6b0b45526fd1",
+    "lib/python3.12/site-packages/factory/feedback.py": "f403285dbca468fccc2834d1ea92587b8c8c60dfa6ea62934408bc394279c4f9",
+    "lib/python3.12/site-packages/factory/flow.py": "1a87d69b8a76aac3236710a03f78c721cd764e6c45c406c26fdf3cbd271701b6",
+    "lib/python3.12/site-packages/factory/fonts/Newsreader-OFL.txt": "fdfad38143ec470553cae82a1e45320bdd1b9ec70415d37bd0171051d8a4ded8",
+    "lib/python3.12/site-packages/factory/fonts/Newsreader.ttf": "8a08d13f8a6c0d51be379a60af84f945f65369a67e509ee3c3bdcc421254d7c1",
+    "lib/python3.12/site-packages/factory/gate.py": "10201801e390bef7bc1f0aecaf897ab133e2d16e540d5c2b5ea4ff582702b10a",
+    "lib/python3.12/site-packages/factory/handoff.py": "0379723d925319a91af030783d62d58b910416941c9be8781d8bddd65852b174",
+    "lib/python3.12/site-packages/factory/learn.py": "7fa1f235bca2290e809173ec0ff603492292e0d7738537ab5614a3fe5ae8cea8",
+    "lib/python3.12/site-packages/factory/lifecycle.py": "f66b4b26a53775c83f13cf5542b89756b514046b73d627a244a26146ddd71800",
+    "lib/python3.12/site-packages/factory/manage.py": "d8bdd28d726dc2c4486bfec5ef9571d2396836f1ee1179080e0ca85590b45bd4",
+    "lib/python3.12/site-packages/factory/mcp.py": "96ee60b5dc9afa9074703bc8fb8133e75b7d9cf63b77610bb8a9503f2d3538ae",
+    "lib/python3.12/site-packages/factory/motion.js": "631dbfc6984d0078a6edbc9885a87d5d941ad9d7534740237c9679140c0dfdc5",
+    "lib/python3.12/site-packages/factory/onboard.py": "0a796d37058772d74293d9df5af9668a399d4e9b3ae50dc540c97e0f3db92f8d",
+    "lib/python3.12/site-packages/factory/outcomes.py": "a52c9720d12886ae345545b8ec8f3d2eb003d9c635ceb17b277bf100e117996f",
+    "lib/python3.12/site-packages/factory/plan.py": "9d1924cdd645240136fa8f66aaa8ca905bf5a1445307d8677d00839d81fd4e9d",
+    "lib/python3.12/site-packages/factory/promotion.py": "102d3fec180da8dc28d47d384f4c14b009e367347a0c572a9cfedad8a558ed68",
+    "lib/python3.12/site-packages/factory/release.py": "a64cdf1fd99d1121b7df059f1474bdfdd2bebd5d49b553fc2f231c06fa31ec67",
+    "lib/python3.12/site-packages/factory/results.py": "9d0e4cbb87369f2036d0621ea4376854668a8bf7fe8887eabfbb7b5e14011250",
+    "lib/python3.12/site-packages/factory/risk.py": "7a920d22467e9d702f9ddeaee21ff9456e170043314fd407e18c2ded9ff52ee0",
+    "lib/python3.12/site-packages/factory/roadmap.py": "ec659f7be64fa58accb6c34ec398240899d9201bd1d2bad94c26b1fddea2b71e",
+    "lib/python3.12/site-packages/factory/runtime_events.py": "0f1c31faa900fd693baa62a3bada72adc5be94d7f339a36e0c1fb2526c6b5d69",
+    "lib/python3.12/site-packages/factory/runtime_local.py": "c9f98b81126d84bdcb44ace70ea0511f32d85f10f26ccae8afe2a143cffa332a",
+    "lib/python3.12/site-packages/factory/schedule.py": "444408c44bdabd2ca185ecba1ab716987e59c53c95ddcf8e0ae7a994740aeee8",
+    "lib/python3.12/site-packages/factory/score.py": "da8d5704d377403033f3d2b6a67b1fb83c108ecdad35e656700194cc99d0b2c2",
+    "lib/python3.12/site-packages/factory/settings.py": "ee541ab8d3e25c742e8845f9101e6e987fb466bfc2a8f4b79777a35bebbfdd11",
+    "lib/python3.12/site-packages/factory/stats.py": "d531500ac9bc250ad84fba88f70164f24b04e1cde0b4b1d34d5cfc1f5e70ecbb",
+    "lib/python3.12/site-packages/factory/templates/agent_task.md": "879a71d1270da526387f4eeb1c2ce2b460e6ca2246850be5fccc6c59e082593f",
+    "lib/python3.12/site-packages/factory/templates/ci.yml": "d79fb9fe32aec2c6b1060aa42e857b44697a458d9c3f66a6de7613b9b085e952",
+    "lib/python3.12/site-packages/factory/templates/factory-bands.toml": "9019d2c9df9caf725a837e43a5c5ddf40de3259e11ba99e2d649ff675f38ceff",
+    "lib/python3.12/site-packages/factory/templates/factory.toml": "20b8cf8c58951328de11789ae0d1568f4f4e49a7b5265aabaee56bcab960b71d",
+    "lib/python3.12/site-packages/factory/templates/initiative.md": "677fa359b601d6a4700bbd109c4757256dbbe94ca73d405367c9b058cc97dd85",
+    "lib/python3.12/site-packages/factory/themes.css": "54b53ba1af58f8c9558b0f5143eead3c3330ffb0430a5dae50fdaafdb41b8c76",
+    "lib/python3.12/site-packages/factory/ticket-flow.md": "aeee6f152772fccf3685637b1965687b8d63ed6e26585719058a78882321aa2c",
+    "lib/python3.12/site-packages/factory/trace.py": "8e62f3e4817550598e43d26b8c578de21649e1a2b7489e74c500676a2983ba51",
+    "lib/python3.12/site-packages/factory/triage.py": "0bf6f22c37a4acc90eef4844b5cb1dc9297a17e30b9394cb79f4166c62990947",
+    "lib/python3.12/site-packages/factory/watch.py": "832ffd07c19db8ec78145fa616aed127409b5ed82dc038a670be6cca9bcca38b",
+    "lib/python3.12/site-packages/factory/workspace-api.js": "287fde6a034e335b234b5a899a8e08820824f9a62a8f4cad5e1135f8843c5108",
+    "lib/python3.12/site-packages/factory/workspace-codebase.css": "21774947794a76761ff1bc30f8895b7a8932970741ab7d13ebe029b6db6b0895",
+    "lib/python3.12/site-packages/factory/workspace-codebase.js": "dc86eaf0e23f0cc203674bb89cbf4afb14ce16f78632b7d83f4c92d85b84634c",
+    "lib/python3.12/site-packages/factory/workspace-decisions.js": "fa10d3d3ebc725a0a3a58b02299a63c376138ec5e64238507870ca8d2e0f0145",
+    "lib/python3.12/site-packages/factory/workspace-settings.js": "92c89f3174d1a7acf617824bd9472fdf0993b35f2cf4535729bdf197c8084f5f",
+    "lib/python3.12/site-packages/factory/workspace-tools.js": "f5222fd1aea407a2f93a9f6fb2c3ff3122c67b447d8e8e86d90d8020b3623077",
+    "lib/python3.12/site-packages/factory/workspace-trace.js": "ee22646f10abfff83f2f8de247200ff59f5a99a7786f08857689c9708be70689",
+    "lib/python3.12/site-packages/factory/workspace.css": "6de8beb954b83f58942aeaacc6436080722aa5a3751d3c9b087e2cae3bf46713",
+    "lib/python3.12/site-packages/factory/workspace.js": "5a4937711f5a723d058b756c54df4c45657fee582f3856db88e547defaa543f2",
+    "lib/python3.12/site-packages/factory/workspace.py": "a374c5f0f478f1197b682baa9313793049a9fac699f95c5d2ac09a68f87d325a",
+    "lib/python3.12/site-packages/factory-0.4.7.dist-info/INSTALLER": "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9",
+    "lib/python3.12/site-packages/factory-0.4.7.dist-info/METADATA": "7d8cd9ce89e4e7a20f8c30ba004784670e7a30c4f53ad4d345ba3dcec8d60dd7",
+    "lib/python3.12/site-packages/factory-0.4.7.dist-info/RECORD": "111003723d340183432922c0b31302ce449d812b2994a2cfe20a30612004f8f2",
+    "lib/python3.12/site-packages/factory-0.4.7.dist-info/REQUESTED": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "lib/python3.12/site-packages/factory-0.4.7.dist-info/WHEEL": "da266b2640c891e0e1d24f528a428ca85b913feb9aea66f822bd40b04478044c",
+    "lib/python3.12/site-packages/factory-0.4.7.dist-info/direct_url.json": "4bab7d5c2129fb5866f760c50efae81702ab3a139f8b1cad69f10861da90f7b1",
+    "lib/python3.12/site-packages/factory-0.4.7.dist-info/entry_points.txt": "2a6551bfd23df1846a09af7b8c2084b32712e850c7070a01fea9594ae2163972",
+    "lib/python3.12/site-packages/factory-0.4.7.dist-info/licenses/LICENSE": "65e27d0502e87f0864c63e24c9f5cc546785e4310cefc9340d9a9b838985293b",
+    "lib/python3.12/site-packages/factory-0.4.7.dist-info/uv_build.json": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  },
+  "engine_provenance": {
+    "<home>/.local/share/uv/tools/factory/lib/python3.12/site-packages/factory-0.4.7.dist-info/direct_url.json": {
+      "url": "https://github.com/mikeroySoft/factory",
+      "vcs_info": {
+        "vcs": "git",
+        "commit_id": "1ccadb38845d44ce4961659c32ef33530a34f507",
+        "requested_revision": "1ccadb38845d44ce4961659c32ef33530a34f507"
+      }
+    }
+  },
+  "legacy_engine_shas": {},
+  "benito_head": {
+    "command": [
+      "git",
+      "-C",
+      "<home>/factories/benito-app",
+      "rev-parse",
+      "HEAD"
+    ],
+    "exit": 0,
+    "stdout": "1442a3c40d3db506939d24b334e71cb9496b853c\n",
+    "stderr": ""
+  },
+  "benito_status": {
+    "command": [
+      "git",
+      "-C",
+      "<home>/factories/benito-app",
+      "status",
+      "--porcelain=v1",
+      "--untracked-files=all"
+    ],
+    "exit": 0,
+    "stdout": "?? .factory/events.jsonl\n?? .factory/locks/merge.lock\n?? .factory/stage-success.json\n",
+    "stderr": ""
+  },
+  "benito_diff": {
+    "command": [
+      "git",
+      "-C",
+      "<home>/factories/benito-app",
+      "diff",
+      "--no-ext-diff",
+      "HEAD",
+      "--stat"
+    ],
+    "exit": 0,
+    "stdout": "",
+    "stderr": ""
+  }
+}

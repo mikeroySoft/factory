@@ -24,15 +24,25 @@
 # Regex with one capture group: dollars spent, read from the worker log after
 # each attempt and summed into .factory/events.jsonl and the dashboard.
 # cost_pattern = 'Total cost:\s*\$([0-9.]+)'      # Claude Code
+
+[engine]
+# Emit engine-stale using District's recorded host target, not a separate ref/CI lookup.
+# When enabled, finish land/review intake, then exit without claims, manager or learning work.
+# Set [defaults.engine].yield_for_update in the host file to govern EVERY repo sharing the engine;
+# that host policy takes precedence over this repository setting (including false).
+# yield_for_update = false
+
 [workers]
 # argv templates. {prompt} = path to the ticket prompt file, {cwd} = worktree.
 # OMP file prompts require `@{prompt}`; bare `{prompt}` passes the path as text.
 # The key is a ticket label; `default` is required. First matching label wins.
-# default = ["omp", "-p", "--model", "openai-codex/gpt-5.6-sol", "--cwd", "{cwd}", "@{prompt}"]
-# chore   = ["droid", "exec", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
+# Every profile must pin --model; doctor FAILs implicit models, including non-OMP.
+# default = ["omp", "-p", "--model", "openai-codex/gpt-6.1-sol", "--cwd", "{cwd}", "@{prompt}"]
+# chore   = ["droid", "exec", "--model", "gpt-6-sol", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
+# High-risk review requires explicit --model provenance from the launched worker attempt.
 # Other agents work the same way, e.g.
-# default = ["claude", "-p", "--dangerously-skip-permissions", "{prompt}"]  # reads the path as text: use a wrapper
-# default = ["codex", "exec", "--full-auto", "-C", "{cwd}", "@{prompt}"]
+# default = ["claude", "-p", "--model", "claude-opus-5-5", "--dangerously-skip-permissions", "{prompt}"]  # reads the path as text: use a wrapper
+# default = ["codex", "exec", "--model", "gpt-6.1-sol", "--full-auto", "-C", "{cwd}", "@{prompt}"]
 #
 # A worker may also be a table with `command` argv, an optional `when`, and
 # `transcript = "omp-session"` when its differently named binary accepts OMP's
@@ -40,8 +50,13 @@
 # `when = { label = "name" }` directly selects this profile for that ticket label.
 # Optional `env = { NAME = "value" }` applies only to that worker and expands
 # command placeholders; `version = "..."` records a pinned worker release in
-# claim, usage, attempt, and lifecycle evidence. Commands containing a binary
-# named `omp` default to transcript mode. Array and table forms can coexist; do
+# claim, usage, attempt, and lifecycle evidence. Optional `probe = [...]`
+# ({root}, {repo}, {home}) is a health/auth check run before each pass; a nonzero
+# exit keeps the profile from launching and its tickets fall back to `default`.
+# Only a passing probe proves a login: without one the manager cannot choose the
+# profile, and a login failure seen at launch stands until a launch works.
+# Commands containing a binary named `omp` default to transcript mode.
+# Array and table forms can coexist; do
 # not define a label twice. The manager lists configured profiles and their rules;
 # ROUTE and FIX cannot invent profiles or write host config. FIX uses
 # {"worker": "ci-fix", "guidance": "..."}.
@@ -52,11 +67,11 @@
 #
 # [workers.ci-fix]
 # when = "CI is red: read the failing job log, fix the cause or declare a flake with evidence."
-# command = ["omp", "-p", "--cwd", "{cwd}", "Read the ticket prompt at {prompt}. Read the failing CI job log. Fix the cause, or declare a flake in the handoff with concrete log and run evidence. Do not claim a flake without evidence."]
+# command = ["omp", "-p", "--model", "openai-codex/gpt-6.1-sol", "--cwd", "{cwd}", "Read the ticket prompt at {prompt}. Read the failing CI job log. Fix the cause, or declare a flake in the handoff with concrete log and run evidence. Do not claim a flake without evidence."]
 #
 # [workers.conflict]
 # when = "A rebase conflicts: resolve the rebase, keep both intents, make no semantic changes."
-# command = ["omp", "-p", "--cwd", "{cwd}", "Read the ticket prompt at {prompt}. Resolve the rebase conflicts, preserving both sides' intents with no semantic changes. If the rebase was aborted, restart it against the configured main before resolving. If the intents cannot be preserved without semantic changes, stop and explain in the handoff."]
+# command = ["omp", "-p", "--model", "openai-codex/gpt-6.1-sol", "--cwd", "{cwd}", "Read the ticket prompt at {prompt}. Resolve the rebase conflicts, preserving both sides' intents with no semantic changes. If the rebase was aborted, restart it against the configured main before resolving. If the intents cannot be preserved without semantic changes, stop and explain in the handoff."]
 #
 # Usage: each attempt journals one `llm-usage` event (stage "worker"); unreported
 # fields are null. A table worker may read them from structured output: dotted
@@ -65,6 +80,9 @@
 # Claude Code `--output-format json` (paths checked on 2.1.292; it names the
 # model only as a `modelUsage` key, so no `model` path):
 # usage = { match = { type = "result" }, cost = "total_cost_usd", completion_tokens = "usage.output_tokens", cached_tokens = "usage.cache_read_input_tokens", prompt_tokens = ["usage.input_tokens", "usage.cache_read_input_tokens", "usage.cache_creation_input_tokens"] }
+# `worker_model` on claimed/attempt/llm-usage comes only from pinned argv.
+# `usage.model` is a runtime cross-check, never an admission model source.
+# A different reported model journals worker-model-mismatch without rewriting identity.
 # Host config `[defaults.prices."<model>"]` (prompt, completion, optional cached;
 # USD per million tokens) prices events that report tokens but no cost.
 
@@ -124,6 +142,9 @@
 [gate]
 # timeout = 1200                      # seconds per check; a wedged check FAILs
 # lock = "/tmp/factory.lock"          # host-wide lock held by `exclusive` checks
+# fixups = [["cargo", "xtask", "manifest"]]  # opt-in mechanical repair before gate escalation
+# Commands run once in order, without a shell; stop on failure. Changed files are
+# committed and re-gated. Default []: no commands run. Uses the check timeout.
 # Review policy is read from the base ref, so a PR cannot change its own review rules.
 protected_paths = ["REVIEW.md"]
 
@@ -161,6 +182,9 @@ exclusive = false
 # url = "http://127.0.0.1:11434/v1/chat/completions"
 # model = "qwen3:30b"
 # timeout = 60         # seconds per model request; raise for slow local models
+# max_tokens = 2048    # positive output-token limit sent on every request
+# chat_template_kwargs = { enable_thinking = false }  # optional, passed through unchanged
+# Requests to the same URL queue across repositories/processes on this host user.
 # service = "my-model.service"  # opt in to a two-minute liveness timer installed by `factory install`
 
 [journal]

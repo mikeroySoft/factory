@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import importlib
 import inspect
 import io
 import itertools
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -19,6 +22,7 @@ from unittest import mock
 
 from factory import config, dispatch, gate, manage, onboard
 from scripts import mutation
+from tests import test_refresh_conflict as refresh_suite
 
 HEAD = "a" * 40
 NEW_HEAD = "b" * 40
@@ -41,6 +45,122 @@ def high_events(*, head: str = HEAD, second: bool = True, mutation: str = "PASS"
             "model": "primary/model" if not distinct else "second/model",
         })
     return rows
+
+
+def journal_state(directory: Path) -> tuple[int, str] | None:
+    path = directory / ".factory" / "events.jsonl"
+    if not path.exists():
+        return None
+    data = path.read_bytes()
+    return len(data), hashlib.sha256(data).hexdigest()
+
+
+# Every binding `dispatch.configure` writes (factory/dispatch.py:80-101): 11 rebound globals,
+# 7 containers it clears in place, and the functools.cache it clears.
+_UNSET = object()
+DISPATCH_REBOUND = (
+    "cfg", "ROOT", "REPO", "UPSTREAM", "UPSTREAM_REPO", "FACTORY", "LOGS",
+    "SYNC_LOG", "EVENTS", "MAX_ACTIVE", "MAX_ATTEMPTS",
+)
+DISPATCH_CLEARED = (
+    "_PENDING_REVIEWS", "_PENDING_SECOND_REVIEWS", "_PENDING_RISK", "_LOW_FALLBACK",
+    "UNAVAILABLE_WORKERS", "VERIFIED_WORKERS", "_ESCALATED",
+)
+DISPATCH_CACHED = "host_claim_login"
+DISPATCH_NAMES = (*DISPATCH_REBOUND, *DISPATCH_CLEARED, DISPATCH_CACHED)
+# Points where isolate_journal can be made to fail, in order; each precedes one mutation.
+ISOLATION_STEPS = (
+    "tempdir", *(f"fresh:{name}" for name in DISPATCH_CLEARED), f"fresh:{DISPATCH_CACHED}",
+    "chdir", "done",
+)
+
+
+def dispatch_bindings() -> dict[str, object]:
+    """Each binding configure() touches, by identity; `_UNSET` when the attribute is absent."""
+    return {name: getattr(dispatch, name, _UNSET) for name in DISPATCH_NAMES}
+
+
+def container_contents(bindings: dict[str, object]) -> dict[str, object]:
+    return {name: type(bindings[name])(bindings[name]) for name in DISPATCH_CLEARED}
+
+
+# What each restore operation in restore_dispatch can raise; anything else is a bug and
+# propagates at once. ValueError (NUL in path) is excluded: cwd always comes from os.getcwd().
+RESTORE_ERRORS = (
+    # os.chdir(cwd): the saved cwd was removed (FileNotFoundError), replaced by a file
+    # (NotADirectoryError) or lost its search permission (PermissionError).
+    OSError,
+    # setattr/delattr on the module: a read-only descriptor (property without setter or
+    # deleter) or, for delattr, a name that vanished between hasattr() and delattr().
+    AttributeError,
+)
+
+
+def restore_dispatch(
+    bindings: dict[str, object], cwd: str, target: types.ModuleType = dispatch,
+) -> None:
+    """Put back cwd and the exact original objects. Nothing original is cleared or refilled."""
+    errors: list[Exception] = []
+
+    def attempt(action, *args) -> None:
+        try:
+            action(*args)
+        except RESTORE_ERRORS as exc:  # keep restoring; the first error is raised below
+            errors.append(exc)
+
+    attempt(os.chdir, cwd)
+    for name, value in bindings.items():
+        if value is not _UNSET:
+            attempt(setattr, target, name, value)
+        elif hasattr(target, name):
+            attempt(delattr, target, name)
+    if errors:
+        raise errors[0]
+
+
+def _no_fault(step: str) -> None:
+    return None
+
+
+def isolate_journal(
+    test: unittest.TestCase, fault: typing.Callable[[str], None] = _no_fault,
+) -> tuple[Path, dict[Path, tuple[int, str] | None]]:
+    """Run one test whose Config(Path(".")) dispatch writes events in a private cwd.
+
+    configure() only ever sees fresh containers and a fresh host_claim_login cache, so the
+    originals are never cleared. Cleanups are LIFO: temp.cleanup is registered first, so the
+    restore (cwd and every original binding) runs before the directory is removed. Each
+    cleanup is registered before the mutation it undoes, so a partial setup is undone too.
+    """
+    cwd = os.getcwd()
+    checkouts = {Path(cwd).resolve(), Path(__file__).resolve().parents[1]}
+    before = {checkout: journal_state(checkout) for checkout in checkouts}
+    originals = dispatch_bindings()
+    fault("tempdir")
+    temp = tempfile.TemporaryDirectory()
+    test.addCleanup(temp.cleanup)
+    test.addCleanup(restore_dispatch, originals, cwd)
+    for name in DISPATCH_CLEARED:
+        fault(f"fresh:{name}")
+        setattr(dispatch, name, type(originals[name])())
+    fault(f"fresh:{DISPATCH_CACHED}")
+    setattr(dispatch, DISPATCH_CACHED, functools.cache(originals[DISPATCH_CACHED].__wrapped__))
+    root = Path(temp.name).resolve()
+    fault("chdir")
+    os.chdir(root)
+    fault("done")
+    return root, before
+
+
+def assert_journal_isolated(
+    test: unittest.TestCase, root: Path, before: dict[Path, tuple[int, str] | None],
+) -> None:
+    for checkout, state in before.items():
+        test.assertEqual(journal_state(checkout), state, checkout)
+    test.assertTrue(dispatch.EVENTS.resolve().is_relative_to(root), dispatch.EVENTS)
+    written = journal_state(root)
+    test.assertIsNotNone(written)
+    test.assertGreater(written[0], 0)
 
 
 class HighEvidenceTest(unittest.TestCase):
@@ -72,6 +192,7 @@ class HighEvidenceTest(unittest.TestCase):
         ))
 
     def test_merge_stage_removes_approval_when_high_path_has_no_risk_row(self) -> None:
+        journal_root, journal_before = isolate_journal(self)
         cfg = config.Config(Path("."), "acme/widgets")
         dispatch.configure(cfg)
         events = [
@@ -115,6 +236,7 @@ class HighEvidenceTest(unittest.TestCase):
             [call.args[0] for call in run.call_args_list],
         )
         self.assertEqual(escalate.call_args.kwargs["code"], "approval_missing")
+        assert_journal_isolated(self, journal_root, journal_before)
 
 
 class ReviewPolicyTest(unittest.TestCase):
@@ -193,6 +315,7 @@ class ReviewPolicyTest(unittest.TestCase):
         self.assertIn("second reviewer: REVISE", context)
 
     def test_high_without_changed_factory_code_records_mutation_skip(self) -> None:
+        journal_root, journal_before = isolate_journal(self)
         cfg = config.Config(Path("."), "acme/widgets")
         dispatch.configure(cfg)
 
@@ -212,6 +335,7 @@ class ReviewPolicyTest(unittest.TestCase):
 
         self.assertEqual(verdict, "APPROVE")
         self.assertEqual(dispatch._PENDING_RISK[7]["mutation"], "SKIP")
+        assert_journal_isolated(self, journal_root, journal_before)
 
     def test_mutation_blocking_fails_and_lists_changed_line_survivor(self) -> None:
         class TestOutcome(Enum):
@@ -316,6 +440,7 @@ class ReviewPolicyTest(unittest.TestCase):
         self.assertIn("second finding", packet)
 
     def test_disagree_cases_and_agreement_are_distinct(self) -> None:
+        journal_root, journal_before = isolate_journal(self)
         cfg = config.Config(Path("."), "acme/widgets")
         cfg.checks = [config.Check("mutation", ["mutation"], when="pr")]
         dispatch.configure(cfg)
@@ -351,8 +476,10 @@ class ReviewPolicyTest(unittest.TestCase):
                     result = dispatch.pr_gate_and_review(Path("."), 7, "attempt", HEAD, {})
                 self.assertEqual(result[0], expected)
                 self.assertEqual(dispatch._PENDING_RISK[7]["disagreement"], disagreement)
+        assert_journal_isolated(self, journal_root, journal_before)
 
     def test_json_parsed_high_review_verdicts_drive_result_and_actionability(self) -> None:
+        journal_root, journal_before = isolate_journal(self)
         cfg = config.Config(Path("."), "acme/widgets")
         cfg.checks = [config.Check("mutation", ["mutation"], when="pr")]
         finding = {
@@ -409,6 +536,7 @@ class ReviewPolicyTest(unittest.TestCase):
 
                 self.assertEqual(result[0], expected)
                 self.assertIs(dispatch._PENDING_RISK[7]["actionable"], actionable)
+        assert_journal_isolated(self, journal_root, journal_before)
 
 
 class ConfigTest(unittest.TestCase):
@@ -804,6 +932,531 @@ class MutationExecutionTest(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(mutation.run_tests("factory/example.py"), 1)
         self.assertEqual(executed, [])
+
+
+class JournalIsolationRestoreTest(unittest.TestCase):
+    """isolate_journal restores cwd and every binding configure() touches before the tempdir goes."""
+
+    ISOLATED = (
+        (HighEvidenceTest, "test_merge_stage_removes_approval_when_high_path_has_no_risk_row"),
+        (ReviewPolicyTest, "test_high_without_changed_factory_code_records_mutation_skip"),
+        (ReviewPolicyTest, "test_disagree_cases_and_agreement_are_distinct"),
+        (ReviewPolicyTest, "test_json_parsed_high_review_verdicts_drive_result_and_actionability"),
+    )
+
+    def setUp(self) -> None:
+        # The proofs use stand-in "originals": the real containers and cache are only rebound,
+        # never cleared, seeded or mutated, and that is checked last.
+        real, cwd = dispatch_bindings(), os.getcwd()
+        real_contents = container_contents(real)
+        real_cache = real[DISPATCH_CACHED].cache_info()
+        self.addCleanup(self.assert_untouched, real, real_contents, real_cache, cwd)
+        self.addCleanup(restore_dispatch, real, cwd)
+        for name in DISPATCH_CLEARED:
+            setattr(dispatch, name, type(real[name])())
+        setattr(dispatch, DISPATCH_CACHED, functools.cache(real[DISPATCH_CACHED].__wrapped__))
+
+    def assert_untouched(self, bindings, contents, cache, cwd) -> None:
+        for name in DISPATCH_NAMES:
+            self.assertIs(getattr(dispatch, name, _UNSET), bindings[name], name)
+        self.assertEqual(container_contents(bindings), contents)
+        self.assertEqual(bindings[DISPATCH_CACHED].cache_info(), cache)
+        self.assertEqual(os.getcwd(), cwd)
+
+    def seed_sentinels(self) -> None:
+        dispatch.configure(config.Config(Path("sentinel-root"), "sentinel/repo"))
+        dispatch._PENDING_REVIEWS[99] = {"verdict": "sentinel"}
+        dispatch._PENDING_SECOND_REVIEWS[99] = {"verdict": "sentinel-second"}
+        dispatch._PENDING_RISK[99] = {"head": "sentinel"}
+        dispatch._LOW_FALLBACK.add(99)
+        dispatch.UNAVAILABLE_WORKERS["sentinel"] = "down"
+        dispatch.VERIFIED_WORKERS.add("sentinel")
+        dispatch._ESCALATED.add(99)
+        with mock.patch.object(dispatch, "gh_json", return_value={"login": "Sentinel"}):
+            self.assertEqual(dispatch.host_claim_login(), "sentinel")
+        self.assertEqual(dispatch.host_claim_login.cache_info().currsize, 1)
+
+    def unset_bindings(self) -> None:
+        for name in DISPATCH_REBOUND:
+            if hasattr(dispatch, name):
+                delattr(dispatch, name)
+
+    def expect(self) -> dict[str, object]:
+        bindings = dispatch_bindings()
+        return {
+            "bindings": bindings, "contents": container_contents(bindings),
+            "cache": bindings[DISPATCH_CACHED].cache_info(), "cwd": os.getcwd(),
+        }
+
+    def recording_tempdir(self, expected: dict[str, object]):
+        """A TemporaryDirectory whose cleanup records what was already restored when it ran."""
+        created: list[Path] = []
+        observed: list[dict[str, object]] = []
+
+        class RecordingTemporaryDirectory(tempfile.TemporaryDirectory):
+            def __init__(inner, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                created.append(Path(inner.name))
+
+            def cleanup(inner) -> None:
+                bindings = expected["bindings"]
+                observed.append({
+                    "dir_present": Path(inner.name).is_dir(),
+                    "cwd_restored": os.getcwd() == expected["cwd"],
+                    "bindings_restored": [
+                        name for name in DISPATCH_NAMES
+                        if getattr(dispatch, name, _UNSET) is not bindings[name]
+                    ] == [],
+                    "contents_unchanged": container_contents(bindings) == expected["contents"],
+                    "cache_unchanged": bindings[DISPATCH_CACHED].cache_info() == expected["cache"],
+                    "journal": journal_state(Path(inner.name)),
+                })
+                super().cleanup()
+
+        return RecordingTemporaryDirectory, created, observed
+
+    def run_case(self, case: unittest.TestCase, expected: dict[str, object]):
+        recording, created, observed = self.recording_tempdir(expected)
+        result = unittest.TestResult()
+        with mock.patch.object(tempfile, "TemporaryDirectory", recording):
+            case.run(result)
+        self.assertEqual(result.testsRun, 1)
+        return result, created, observed
+
+    def assert_restored_first(self, created: list[Path], observed: list[dict[str, object]]) -> None:
+        self.assertEqual(len(created), 1)
+        self.assertEqual(len(observed), 1)
+        restored = {key: value for key, value in observed[0].items() if key != "journal"}
+        self.assertEqual(restored, dict.fromkeys(restored, True))
+        self.assertFalse(created[0].exists())
+
+    def assert_restored(self, expected: dict[str, object], seeded: bool) -> None:
+        bindings = expected["bindings"]
+        for name in DISPATCH_NAMES:
+            self.assertIs(getattr(dispatch, name, _UNSET), bindings[name], name)
+        for name in DISPATCH_REBOUND:
+            self.assertEqual(hasattr(dispatch, name), bindings[name] is not _UNSET, name)
+        self.assertEqual(container_contents(bindings), expected["contents"])
+        self.assertEqual(bindings[DISPATCH_CACHED].cache_info(), expected["cache"])
+        self.assertEqual(os.getcwd(), expected["cwd"])
+        if seeded:
+            self.assertEqual(expected["contents"]["_PENDING_RISK"], {99: {"head": "sentinel"}})
+            with mock.patch.object(dispatch, "gh_json", side_effect=AssertionError("cache lost")):
+                self.assertEqual(dispatch.host_claim_login(), "sentinel")
+
+    def prepared(self):
+        for prepare in (self.seed_sentinels, self.unset_bindings):
+            with self.subTest(prepare=prepare.__name__):
+                prepare()
+                yield prepare == self.seed_sentinels
+
+    def test_success_restores_before_tempdir_cleanup(self) -> None:
+        for seeded in self.prepared():
+            for cls, name in self.ISOLATED:
+                with self.subTest(test=name):
+                    expected = self.expect()
+                    result, created, observed = self.run_case(cls(name), expected)
+                    self.assertEqual((result.errors, result.failures), ([], []))
+                    self.assert_restored_first(created, observed)
+                    self.assertIsNotNone(observed[0]["journal"])
+                    self.assert_restored(expected, seeded)
+
+    def test_setup_failure_at_each_step_restores_before_tempdir_cleanup(self) -> None:
+        for seeded in self.prepared():
+            for step in ISOLATION_STEPS:
+                with self.subTest(step=step):
+                    expected = self.expect()
+
+                    def fault(current: str, step: str = step) -> None:
+                        if current == step:
+                            raise OSError(f"setup failed at {step}")
+
+                    class Case(unittest.TestCase):
+                        def test_isolated(inner) -> None:
+                            isolate_journal(inner, fault)
+                            inner.fail("setup should have failed")
+
+                    result, created, observed = self.run_case(Case("test_isolated"), expected)
+                    self.assertEqual(result.failures, [])
+                    self.assertEqual(len(result.errors), 1)
+                    self.assertIn(f"setup failed at {step}", result.errors[0][1])
+                    if step == "tempdir":
+                        self.assertEqual((created, observed), ([], []))
+                    else:
+                        self.assert_restored_first(created, observed)
+                    self.assert_restored(expected, seeded)
+
+    def test_assertion_failure_in_body_restores_before_tempdir_cleanup(self) -> None:
+        for seeded in self.prepared():
+            expected = self.expect()
+
+            class Case(unittest.TestCase):
+                def test_isolated(inner) -> None:
+                    isolate_journal(inner)
+                    dispatch.configure(config.Config(Path("."), "acme/widgets"))
+                    dispatch._PENDING_RISK[7] = {"head": HEAD}
+                    dispatch._ESCALATED.add(7)
+                    dispatch.VERIFIED_WORKERS.add("body")
+                    with mock.patch.object(dispatch, "gh_json", return_value={"login": "Body"}):
+                        dispatch.host_claim_login()
+                    dispatch.record("risk", ticket=7, head=HEAD, tier="Low", matched_rules=[])
+                    inner.assertEqual("test body", "failed")
+
+            result, created, observed = self.run_case(Case("test_isolated"), expected)
+            self.assertEqual(result.errors, [])
+            self.assertEqual(len(result.failures), 1)
+            self.assertIn("'test body' != 'failed'", result.failures[0][1])
+            self.assert_restored_first(created, observed)
+            self.assertIsNotNone(observed[0]["journal"])
+            self.assert_restored(expected, seeded)
+
+
+class _RestoreTarget(types.ModuleType):
+    """A module whose `frozen` and `sealed` bindings are read-only properties: setattr/delattr
+    on either really fail."""
+
+    @property
+    def frozen(self) -> str:
+        return "frozen"
+
+    @property
+    def sealed(self) -> str:
+        return "sealed"
+
+
+class _ExplodingTarget(_RestoreTarget):
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "boom":
+            raise RuntimeError("unexpected restore failure")
+        super().__setattr__(name, value)
+
+
+class RestoreFailureTest(unittest.TestCase):
+    """Each restore operation fails for real; every other restoration still runs, and the
+    first error is re-raised. The failing binding sits between bindings set before and
+    after it, so a loop that stops at the first error leaves later ones unrestored."""
+
+    def setUp(self) -> None:
+        home = os.getcwd()
+        dirs = [tempfile.TemporaryDirectory() for _ in range(3)]
+        for directory in dirs:
+            self.addCleanup(directory.cleanup)
+        self.addCleanup(os.chdir, home)
+        saved, elsewhere, scratch = (Path(d.name).resolve() for d in dirs)
+        self.saved, self.elsewhere = str(saved), str(elsewhere)
+        self.removed = str(scratch / "removed")
+        self.not_a_dir = scratch / "file"
+        self.not_a_dir.write_text("not a directory")
+        os.chdir(self.elsewhere)
+
+    def target(self, cls: type[_RestoreTarget] = _RestoreTarget) -> _RestoreTarget:
+        module = cls("restore_target")
+        for name in ("before", "after_set", "after_del"):
+            setattr(module, name, "stale")
+        return module
+
+    @staticmethod
+    def bindings(failing: dict[str, object]) -> dict[str, object]:
+        return {"before": "orig-before", **failing, "after_set": "orig-after", "after_del": _UNSET}
+
+    def assert_rest_restored(self, target: _RestoreTarget, cwd: str) -> None:
+        self.assertEqual(target.before, "orig-before")
+        self.assertEqual(target.after_set, "orig-after")
+        self.assertFalse(hasattr(target, "after_del"))
+        self.assertEqual(os.getcwd(), cwd)
+
+    def test_each_failing_restore_op_still_runs_the_rest_and_reraises(self) -> None:
+        cases = (
+            ("chdir-missing", {}, self.removed, FileNotFoundError, self.removed),
+            ("chdir-not-a-dir", {}, str(self.not_a_dir), NotADirectoryError, str(self.not_a_dir)),
+            ("setattr-readonly", {"frozen": "x"}, self.saved, AttributeError, "has no setter"),
+            ("delattr-readonly", {"frozen": _UNSET}, self.saved, AttributeError, "has no deleter"),
+        )
+        for op, failing, cwd, error, detail in cases:
+            with self.subTest(op=op):
+                os.chdir(self.elsewhere)
+                target = self.target()
+                with self.assertRaises(error) as raised:
+                    restore_dispatch(self.bindings(failing), cwd, target)
+                self.assertIs(type(raised.exception), error)
+                self.assertIn(detail, str(raised.exception))
+                expected_cwd = self.elsewhere if op.startswith("chdir") else self.saved
+                self.assert_rest_restored(target, expected_cwd)
+
+    def test_first_error_wins_when_several_ops_fail(self) -> None:
+        target = self.target()
+        # chdir fails (FileNotFoundError), setattr on `frozen` and delattr on `sealed` both
+        # fail (AttributeError); the chdir error is first and must be the one raised.
+        bindings = self.bindings({"frozen": "x", "sealed": _UNSET})
+        with self.assertRaises(FileNotFoundError) as raised:
+            restore_dispatch(bindings, self.removed, target)
+        self.assertIs(type(raised.exception), FileNotFoundError)
+        self.assertEqual(raised.exception.filename, self.removed)
+        self.assertEqual(target.frozen, "frozen")
+        self.assertEqual(target.sealed, "sealed")
+        self.assert_rest_restored(target, self.elsewhere)
+
+    def test_error_outside_the_restore_boundary_propagates_immediately(self) -> None:
+        target = self.target(_ExplodingTarget)
+        with self.assertRaisesRegex(RuntimeError, "unexpected restore failure"):
+            restore_dispatch(self.bindings({"boom": 1}), self.saved, target)
+        self.assertEqual(target.before, "orig-before")
+        self.assertEqual(target.after_set, "stale")
+
+
+class WorkerModelProvenanceTest(unittest.TestCase):
+    """Use real attempts, claims, review publication and a retained agent PR."""
+
+    setUp = refresh_suite.RefreshConflictTest.setUp
+    patched, events = refresh_suite.RefreshConflictTest.patched, refresh_suite.RefreshConflictTest.events
+
+    def prepare(self) -> None:
+        self.cfg.workers = config.Config(self.root, "acme/widgets").workers
+        self.cfg.reviewer = ["reviewer", "--model", "primary/model"]
+        self.cfg.second_reviewer = ["reviewer", "--model", "second/model"]
+        self.cfg.checks = [config.Check("mutation", ["mutation"], when="pr")]
+        self.github.issue_labels = {config.LABEL_AGENT, config.LABEL_CHORE}
+        self.github.assignees = []
+        self.github.pr_labels = set()
+        self.prompts = []
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(self.patched())
+        stack.enter_context(mock.patch.object(dispatch, "run_worker", side_effect=self.work))
+        stack.enter_context(mock.patch.object(dispatch, "run_gate", return_value=(True, "- mutation: PASS\n")))
+        stack.enter_context(mock.patch.object(dispatch.risk, "classify", return_value=("High", ["high:dispatch"])))
+        self.reviewer = stack.enter_context(mock.patch.object(dispatch, "run_reviewer", side_effect=self.review))
+
+    def work(self, argv, wt, logfile, handoff, *_args, **_kwargs):
+        spec = self.cfg.worker_spec(config.LABEL_CHORE, wt / ".factory-prompt.md", wt)
+        self.assertEqual(argv, spec.argv)
+        subprocess.run(
+            [sys.executable, str(self.tmp / "resolver.py"), str(self.prompt_seen)],
+            cwd=wt, check=True, capture_output=True,
+        )
+        change = wt / "work.txt"
+        change.write_text(change.read_text() + "change\n" if change.exists() else "change\n")
+        logfile.write_text("worker completed\n")
+        handoff.parent.mkdir(exist_ok=True)
+        handoff.write_text("## Changed\n- Work complete.\n## Unverified\nNone.\n")
+        return 0, None
+
+    def review(self, _wt, prompt, head, *, reviewer=None, **_kwargs):
+        self.prompts.append(prompt)
+        model = config.command_model(reviewer or self.cfg.reviewer)
+        return {
+            "verdict": "APPROVE", "findings": "VERDICT: APPROVE", "usage": {"model": model},
+            "accepted": True, "parsed": True, "reason": "APPROVE", "returncode": 0,
+            "actual_head": head, "attempts": 1, "counts": {"important": 0, "nit": 0, "pre-existing": 0},
+            "outside_diff_findings": 0, "rejection_reason": None,
+        }
+
+    def test_builtin_chore_model_survives_requeue_and_post_decision_claim(self) -> None:
+        self.prepare()
+        for mode in ("existing-pr", "factory-requeue", "owner-decision"):
+            with self.subTest(mode=mode):
+                if mode == "factory-requeue":
+                    dispatch.record("risk-requeue", ticket=9, pr=102, head=self.github.head(),
+                                    round=1, packet="Rework retained PR")
+                elif mode == "owner-decision":
+                    dispatch.escalate(9, "previous attempt failed", None, code="gate_failed")
+                    dispatch.record("manage", ticket=9, decision="HUMAN", round=1)
+                self.github.issue_labels = {config.LABEL_AGENT, config.LABEL_CHORE}
+                self.github.assignees = []
+                self.github.pr_labels = set()
+                dispatch.configure(self.cfg)
+                dispatch.process_ticket(self.github.issue(), 30, False, forced=True)
+                attempt = self.events("attempt")[-1]
+                model = attempt["worker_model"]
+                self.assertTrue(model, "configured launch must record an explicit worker model")
+                self.assertNotEqual(model, "unknown")
+                head = self.github.head()
+                self.assertEqual(attempt["head"], head)
+                check = self.events("risk-check")[-1]
+                self.assertEqual(check["models"], ["primary/model", "second/model", model])
+                self.assertTrue(dispatch._head_evidence_matches(
+                    dispatch.lifecycle.read_events(dispatch.EVENTS), 9, head,
+                ))
+                self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+                for prompt in self.prompts[-2:]:
+                    self.assertIn(f"worker={model}", prompt)
+                self.assertIn(f"worker={model}", (dispatch.FACTORY / "review-9.md").read_text())
+        self.assertEqual(len(self.events("claimed")), 3)
+        self.assertEqual(self.events("generation")[-1]["generation"], 1)
+
+    def test_missing_worker_provenance_escalates_before_reviewer_launch(self) -> None:
+        self.prepare()
+        self.cfg.workers[config.LABEL_CHORE] = ["implicit-worker", "{prompt}"]
+        dispatch.process_ticket(self.github.issue(), 30, False, forced=True)
+        self.reviewer.assert_not_called()
+        self.assertEqual(self.events("escalate")[-1]["code"], "missing_worker_provenance")
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertIn("worker_model", (dispatch.FACTORY / "review-9.md").read_text())
+
+    def test_configured_worker_identity_is_not_replaced_by_later_configuration(self) -> None:
+        self.prepare()
+        self.cfg.workers[config.LABEL_CHORE] = ["worker", "--model", "configured/model", "{prompt}"]
+        dispatch.process_ticket(self.github.issue(), 30, False, forced=True)
+        self.cfg.workers[config.LABEL_CHORE] = ["worker", "--model", "different/model"]
+        head = self.github.head()
+        verdict, findings, _ = dispatch.pr_gate_and_review(
+            dispatch.FACTORY / "wt-9", 9, "- mutation: PASS", head, {},
+        )
+        self.assertEqual(verdict, "APPROVE")
+        self.assertIn("worker=configured/model", findings)
+        self.assertNotIn("different/model", findings)
+
+    def test_missing_provenance_manager_fix_publishes_and_escalates(self) -> None:
+        self.prepare()
+        self.cfg.workers[config.LABEL_CHORE] = ["implicit-worker", "{prompt}"]
+        dispatch.ensure_worktree(9)
+        packet = self.tmp / "packet.md"
+        packet.write_text("Fix retained PR")
+        manage.apply(9, self.github.issue(), "FIX", "",
+                     {"worker": config.LABEL_CHORE, "guidance": "Fix it"}, packet)
+        self.reviewer.assert_not_called()
+        self.assertEqual(self.events("escalate")[-1]["code"], "missing_worker_provenance")
+        self.assertIn("worker_model", (dispatch.FACTORY / "review-9.md").read_text())
+
+    def test_missing_provenance_refresh_publishes_and_escalates(self) -> None:
+        self.prepare()
+        # First resolve the retained PR's conflict, then move main without conflict.
+        self.cfg.workers[config.LABEL_CHORE] = ["implicit-worker", "{prompt}"]
+        dispatch.process_ticket(self.github.issue(), 30, False, forced=True)
+        (self.origin / "later.txt").write_text("main moved\n")
+        refresh_suite.git(self.origin, "add", "later.txt")
+        refresh_suite.git(self.origin, "commit", "-qm", "move main")
+        self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
+        self.reviewer.assert_not_called()
+        self.assertEqual(self.events("escalate")[-1]["code"], "missing_worker_provenance")
+        self.assertIn("worker_model", (dispatch.FACTORY / "review-9.md").read_text())
+
+    def test_missing_provenance_after_review_bounce_does_not_reuse_old_model(self) -> None:
+        self.prepare()
+
+        def revise_then_drop_model(*args, **kwargs):
+            result = self.review(*args, **kwargs)
+            result.update(verdict="REVISE", findings="VERDICT: REVISE",
+                          counts={"important": 1, "nit": 0, "pre-existing": 0})
+            if config.command_model(kwargs.get("reviewer") or self.cfg.reviewer) == "second/model":
+                self.cfg.workers[config.LABEL_CHORE] = ["implicit-worker", "{prompt}"]
+            return result
+
+        self.reviewer.side_effect = revise_then_drop_model
+        dispatch.process_ticket(self.github.issue(), 30, False, forced=True)
+        self.assertEqual(self.reviewer.call_count, 2)
+        self.assertEqual(len(self.events("attempt")), 2)
+        self.assertIsNone(self.events("attempt")[-1]["worker_model"])
+        self.assertEqual(self.events("escalate")[-1]["code"], "missing_worker_provenance")
+        self.assertIn("worker_model", (dispatch.FACTORY / "review-9.md").read_text())
+
+    def test_unknown_exact_attempt_cannot_borrow_another_heads_model(self) -> None:
+        self.prepare()
+        for model in (None, "", "unknown", " UNKNOWN "):
+            with self.subTest(model=model):
+                rows = high_events()
+                rows[1]["worker_model"] = model
+                rows.append({"event": "attempt", "ticket": 7, "head": NEW_HEAD,
+                             "worker_model": "other/model"})
+                self.assertFalse(dispatch._head_evidence_matches(rows, 7, HEAD))
+                with mock.patch.object(dispatch.lifecycle, "read_events", return_value=rows):
+                    self.assertIsNone(dispatch._worker_model_for_head(7, HEAD))
+        rows = high_events()
+        rows[1]["head"] = NEW_HEAD  # refresh keeps the original worker's identity
+        rows.append({"event": "refreshed", "ticket": 7, "gate_head": HEAD,
+                     "actual_head": HEAD, "gate": "PASS"})
+        rows.append({"event": "claimed", "ticket": 7})
+        self.assertTrue(dispatch._head_evidence_matches(rows, 7, HEAD))
+
+
+class WorkerProvenanceBoundaryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        bindings, cwd = dispatch_bindings(), os.getcwd()
+        self.addCleanup(restore_dispatch, bindings, cwd)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        cfg = config.Config(self.root, "acme/widgets")
+        cfg.reviewer = ["reviewer", "--model", "primary/model"]
+        cfg.second_reviewer = ["reviewer", "--model", "second/model"]
+        cfg.checks = [config.Check("mutation", ["mutation"], when="pr")]
+        dispatch.configure(cfg)
+        self.reports = []
+
+    def review(self, _wt, n, report, head, *, role="primary", **_kwargs):
+        self.reports.append(report)
+        pending = dispatch._PENDING_SECOND_REVIEWS if role == "second" else dispatch._PENDING_REVIEWS
+        pending[n] = {"verdict": "APPROVE", "model": f"{role}/model"}
+        return "APPROVE", f"{role} accepted {head}"
+
+    def test_review_and_merge_prefer_exact_head_over_newer_lexically_lower_head(self) -> None:
+        head = "c" * 40
+        rows = high_events(head=head)
+        rows.append({"event": "attempt", "ticket": 7, "head": "b" * 40,
+                     "worker_model": "later/model"})
+        for row in rows:
+            dispatch.record(row["event"], **{key: value for key, value in row.items() if key != "event"})
+        self.assertEqual(dispatch._worker_model_for_head(7, head), "worker/model")
+        self.assertTrue(dispatch._head_evidence_matches(dispatch.lifecycle.read_events(dispatch.EVENTS), 7, head))
+        with mock.patch.object(dispatch, "run_gate", return_value=(True, "- mutation: PASS\n")), \
+                mock.patch.object(dispatch, "review", side_effect=self.review), \
+                mock.patch.object(dispatch, "run", return_value=mock.Mock(stdout="M\tfactory/dispatch.py\n")):
+            verdict, findings, failed = dispatch.pr_gate_and_review(self.root, 7, "attempt", head, {})
+        provenance = "High-risk model provenance: worker=worker/model, primary=primary/model, second=second/model."
+        self.assertEqual((verdict, failed), ("APPROVE", False))
+        self.assertIn(provenance, findings)
+        self.assertTrue(dispatch._PENDING_RISK[7]["packet"].startswith(provenance + "\n\n"))
+        self.assertEqual(len(self.reports), 2)
+        for report in self.reports:
+            self.assertIn("worker=worker/model, primary=primary/model, second=second/model", report)
+            self.assertNotIn("later/model", report)
+
+    def test_refreshed_head_uses_latest_ticket_attempt_without_cross_ticket_or_claim_fallback(self) -> None:
+        rows = [
+            {"event": "attempt", "ticket": 7, "head": HEAD, "worker_model": "old/model"},
+            {"event": "attempt", "ticket": 7, "head": NEW_HEAD, "worker_model": "latest/model"},
+            {"event": "claimed", "ticket": 7},
+            {"event": "attempt", "ticket": 8, "head": "d" * 40, "worker_model": "foreign/model"},
+        ]
+        for model in ("latest/model", None, "unknown"):
+            with self.subTest(model=model):
+                rows[1]["worker_model"] = model
+                expected = "latest/model" if model == "latest/model" else None
+                self.assertEqual(dispatch._worker_model_for_head(7, "c" * 40, rows), expected)
+        self.assertIsNone(dispatch._worker_model_for_head(9, HEAD, rows))
+
+    def test_non_high_review_does_not_require_or_read_worker_provenance(self) -> None:
+        for tier in ("Low", "Medium"):
+            with self.subTest(tier=tier), \
+                    mock.patch.object(dispatch, "risk_for_head", return_value=(tier, [])), \
+                    mock.patch.object(dispatch, "run_gate", return_value=(True, "- mutation: PASS\n")), \
+                    mock.patch.object(dispatch, "_worker_model_for_head", side_effect=AssertionError("High only")), \
+                    mock.patch.object(dispatch, "review", return_value=("APPROVE", "accepted")) as reviewer:
+                self.assertEqual(
+                    dispatch.pr_gate_and_review(self.root, 7, "attempt", HEAD, {}),
+                    ("APPROVE", "accepted", False),
+                )
+                reviewer.assert_called_once()
+                self.assertNotIn(7, dispatch._PENDING_RISK)
+
+    def test_missing_identity_preserves_actual_pr_gate_status_and_suppresses_both_reviewers(self) -> None:
+        for ok in (True, False):
+            with self.subTest(ok=ok), \
+                    mock.patch.object(dispatch, "risk_for_head", return_value=("High", ["high:dispatch"])), \
+                    mock.patch.object(dispatch, "run_gate", return_value=(ok, f"- mutation: {'PASS' if ok else 'FAIL'}\n")), \
+                    mock.patch.object(dispatch, "review") as reviewer:
+                verdict, findings, failed = dispatch.pr_gate_and_review(self.root, 7, "attempt", HEAD, {})
+                self.assertEqual((verdict, failed), (None, False))
+                self.assertIn("missing_worker_provenance:", findings)
+                self.assertIn("worker_model from the worker attempt", findings)
+                self.assertEqual(dispatch._PENDING_RISK[7], {
+                    "head": HEAD, "failure_code": "missing_worker_provenance", "packet": findings,
+                })
+                check = dispatch.lifecycle.read_events(dispatch.EVENTS)[-1]
+                self.assertEqual(check["reason"], "missing_worker_provenance")
+                self.assertIsNone(check["worker_model"])
+                self.assertEqual(check["pr_gate"], "PASS" if ok else "FAIL")
+                reviewer.assert_not_called()
 
 
 if __name__ == "__main__":

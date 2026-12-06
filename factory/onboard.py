@@ -22,7 +22,7 @@ import urllib.request
 from decimal import Decimal
 from pathlib import Path
 
-from factory import __version__, config, lifecycle
+from factory import __version__, claims, config, lifecycle, platform_identity
 from factory.config import BANDS_NAME, CONFIG_NAME, LABELS, ConfigError
 
 TEMPLATES = Path(__file__).with_name("templates")
@@ -46,9 +46,9 @@ def sh(
 
 
 def gh_login(env: dict[str, str]) -> str:
-    """`gh api user` login under `env`; empty when gh cannot authenticate."""
-    proc = subprocess.run(["gh", "api", "user", "--jq", ".login"], env=env, capture_output=True, text=True, check=False)
-    return proc.stdout.strip() if proc.returncode == 0 else ""
+    """`gh api user` login under `env`; raise if the lookup fails."""
+    proc = subprocess.run(["gh", "api", "user", "--jq", ".login"], env=env, capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
 
 
 def _ssh_key_material(root: Path, configured: str) -> str | None:
@@ -222,9 +222,10 @@ def init(argv: list[str]) -> int:
 
 
 def committed_host_keys(raw: dict) -> list[str]:
-    """Host-owned tables/keys present in a repo file: the District adopt signal."""
+    """Host-owned tables, nested keys, and scalars present in a repo file."""
     out = [t for t in sorted(config.HOST_TABLES) if raw.get(t)]
     out += [f"{t}.{k}" for t, keys in config.HOST_KEYS.items() for k in keys if k in raw.get(t, {})]
+    out += [key for key in config.HOST_SCALARS if key in raw]
     return out
 
 
@@ -283,10 +284,14 @@ def relocation_fix(cfg: config.Config, *, reveal: bool) -> dict:
     hosted = config.host_filter(cfg.raw_repo)
     tables = sorted(t for t in config.HOST_TABLES if t in hosted)
     tables += [t for t in config.HOST_KEYS if t in hosted]
-    fix = {"kind": "relocate", "tables": [
+    entries = [
         {"table": f"[repo.{json.dumps(cfg.repo)}.{table}]", "keys": key_paths(hosted[table], table)}
         for table in tables
-    ]}
+    ]
+    scalars = [key for key in config.HOST_SCALARS if key in hosted]
+    if scalars:
+        entries.insert(0, {"table": f"[repo.{json.dumps(cfg.repo)}]", "keys": scalars})
+    fix = {"kind": "relocate", "tables": entries}
     if reveal:
         fix["toml"] = tomlkit.dumps({"repo": {cfg.repo: hosted}})
     return fix
@@ -358,6 +363,24 @@ def _listener_conflicts(local: str, target: str) -> bool:
     return listener.is_unspecified or requested.is_unspecified or listener == requested
 
 
+def _wildcard_held(port: int) -> bool:
+    """Whether a wildcard listener covers IPv4 `port`; raises OSError when it cannot tell."""
+    covers_ipv4 = True  # IPv4 is probed first; a dual-stack holder also collides there.
+    for family, address in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            try:
+                probe.bind((address, port))
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                return covers_ipv4
+        covers_ipv4 = False
+    return False
+
+
 def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[bool, str]:
     unit = f"{cfg.unit}-dashboard.service"
     try:
@@ -370,7 +393,9 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
         try:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(target)
-            collision = False
+            # BSD SO_REUSEADDR lets this specific bind succeed beside a listening
+            # wildcard (`0.0.0.0`, dual-stack `::`) that still serves the address.
+            collision = platform_identity.darwin() and _wildcard_held(port)
         except OSError as exc:
             if exc.errno != errno.EADDRINUSE:
                 return False, dashboard_port_error(cfg, host, port, f"cannot be bound: {exc.strerror or exc}")
@@ -386,13 +411,18 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
             if owner.returncode == 0 and listeners.returncode == 0 and pid and holders == {pid[1]}:
                 return True, f"owned by {cfg.unit}-dashboard (pid {pid[1]})"
             return False, dashboard_port_error(cfg, host, port, "is in use (not owned by this launchd dashboard)")
+        # Darwin has no `ss`. The target bind and absence of an IPv4 wildcard
+        # collision are positive evidence that nothing serves the IPv4 host:port.
+        # (A `0.0.0.0` host collides with its own held probe and stays closed.)
+        if not collision and platform_identity.darwin():
+            return True, f"available on {host}"
 
         # Keep a free probe held through `ss`; the later install-to-service bind
         # remains inherently racy. A collision that vanishes here fails closed.
         try:
             listeners = sh(["ss", "-ltnp", f"sport = :{port}"])
         except OSError as exc:
-            return False, dashboard_port_error(cfg, host, port, f"could not be checked (ss: {exc})")
+            return False, dashboard_port_error(cfg, host, port, _ss_failure(exc))
         if listeners.returncode != 0:
             detail = listeners.stderr.strip() or str(listeners.returncode)
             return False, dashboard_port_error(cfg, host, port, f"could not be checked (ss: {detail})")
@@ -485,6 +515,12 @@ def doctor(argv: list[str]) -> int:
         if args.json and fix is not None:
             rows[-1]["fix"] = fix
 
+    from factory import darwin_observer
+
+    abi_problem = darwin_observer.abi_problem()
+    if abi_problem:
+        report(False, "Darwin observer ABI", abi_problem)
+
     present = (cfg.root / CONFIG_NAME).exists()
     report(present, f"{CONFIG_NAME} present", "" if present else "run `factory init`")
     tracked = sh(["git", "ls-files", "--error-unmatch", CONFIG_NAME], cwd=cfg.root).returncode == 0
@@ -517,6 +553,7 @@ def doctor(argv: list[str]) -> int:
     unset = unset_repo_keys(cfg.raw_repo)
     if unset:
         report(None, "defaults in effect", ", ".join(unset), info=True)
+    report(None, "dispatch.max_active", str(cfg.max_active), info=True)
     report_stage_success(cfg, report)
     if cfg.watch_bands:
         from factory import watch
@@ -532,6 +569,23 @@ def doctor(argv: list[str]) -> int:
             fix=template_fix(cfg.root, tmpl) if args.json and tmpl == ISSUE_TEMPLATE and ours != shipped else None,
         )
     host = config.host_config()
+    effective_host_sections = (
+        host.get("defaults", {}),
+        host.get("repo", {}).get(cfg.repo, {}),
+    )
+    if cfg.host_name is not None:
+        report(True, "host_name", cfg.host_name, info=True)
+    if cfg.triage_host is not None:
+        report(True, "triage_host", cfg.triage_host, info=True)
+    if cfg.land_host is not None:
+        report(True, "land_host", cfg.land_host, info=True)
+    if cfg.release_host is not None:
+        report(True, "release_host", cfg.release_host, info=True)
+    if cfg.host_name is not None or any(
+        isinstance(section, dict) and "claim_ttl" in section
+        for section in effective_host_sections
+    ):
+        report(True, "claim_ttl", cfg.claim_ttl, info=True)
     if host:
         sections = [("defaults", host.get("defaults", {}))] + [(f'repo."{s}"', t) for s, t in host.get("repo", {}).items()]
         foreign = [f"{name}.{k}" for name, sec in sections if isinstance(sec, dict) for k in foreign_host_keys(sec, defaults=name == "defaults")]
@@ -542,17 +596,37 @@ def doctor(argv: list[str]) -> int:
     if drift := config.engine_drift(cfg):
         report(None, "installed engine", drift)
 
-
     for tool in ("git", "gh"):
         report(shutil.which(tool) is not None, f"{tool} on PATH")
     auth = sh(["gh", "auth", "status"])
     report(auth.returncode == 0, "gh authenticated", "" if auth.returncode == 0 else (auth.stderr.strip().splitlines() or ["?"])[-1])
+    dispatcher_environment = {
+        **os.environ,
+        **cfg.install["env"],
+        **cfg.install.get("dispatch_env", {}),
+    }
+    def github_json(argv: list[str]) -> object:
+        result = sh(["gh", *argv], env=dispatcher_environment)
+        result.check_returncode()
+        return json.loads(result.stdout)
+
+    try:
+        host_problem = claims.repository_host_problem(cfg.repo, cfg.host_name, github_json)
+    except claims.HostSetupError as exc:
+        host_problem = str(exc)
+    report(host_problem is None, "host claims", host_problem or "repository host claims match dispatcher setup")
     if signing := ssh_signing_key_status(cfg):
         registered, detail = signing
         report(registered, "SSH signing key registered", detail)
     if dispatch_env := cfg.install.get("dispatch_env"):
-        dispatcher = gh_login({**os.environ, **cfg.install["env"], **dispatch_env})
-        dashboard = gh_login(config.dashboard_env(cfg))
+        try:
+            dispatcher = gh_login({**os.environ, **cfg.install["env"], **dispatch_env})
+        except subprocess.CalledProcessError:
+            dispatcher = ""
+        try:
+            dashboard = gh_login(config.dashboard_env(cfg))
+        except subprocess.CalledProcessError:
+            dashboard = ""
         same = dispatcher.casefold() == dashboard.casefold()
         report(
             bool(dispatcher and dashboard) and not same, "GitHub identities",
@@ -605,6 +679,13 @@ def doctor(argv: list[str]) -> int:
 
     for label, argv_t in cfg.workers.items():
         report(which(argv_t[0]) is not None, f"worker `{label}`: {argv_t[0]}", on_path)
+        model = cfg.worker_model(label)
+        report(model is not None, f"worker `{label}` model",
+               model or "model is not explicit; pin --model in the worker command")
+        probe = cfg.worker_probe.get(label)
+        report(True if probe else None, f"worker `{label}` login check", f"probe: {probe[0]}" if probe else (
+            f"no `[workers.{label}] probe`: its login is unverified until a launch fails, "
+            "and the manager cannot choose it"))
     if cfg.worker_wrap:
         report(which(cfg.worker_wrap[0]) is not None, f"worker wrap: {cfg.worker_wrap[0]}", on_path)
     report(which(cfg.reviewer[0]) is not None, f"reviewer: {cfg.reviewer[0]}", on_path)
@@ -649,24 +730,30 @@ def doctor(argv: list[str]) -> int:
         f"{cfg.llm_url} ({detail})" if alive else f"{cfg.llm_url} ({detail}); `factory triage` will not run",
     )
 
-    if sys.platform == "darwin":
-        loaded = sh(["launchctl", "print", f"gui/{os.getuid()}/{cfg.unit}"]).returncode == 0
-        report(True if loaded else None, f"launchd agent {cfg.unit}", "loaded" if loaded else "not installed (factory install)")
+    def timer_state(unit: str) -> str | None:
+        if shutil.which("systemctl") is None:
+            return None
+        try:
+            return sh(["systemctl", "--user", "is-active", unit]).stdout.strip()
+        except OSError:
+            return None
+
+    timer = timer_state(f"{cfg.unit}.timer")
+    if timer is None:
+        report(None, f"systemd timer {cfg.unit}.timer", "n/a (launchd)", info=True)
     else:
-        timer = sh(["systemctl", "--user", "is-active", f"{cfg.unit}.timer"]).stdout.strip()
         report(True if timer == "active" else None, f"systemd timer {cfg.unit}.timer", timer or "not installed (factory install)")
     if cfg.triage_service:
-        if sys.platform == "darwin":
-            probe_timer = f"{cfg.unit}-triage-probe"
-            active = "loaded" if sh(["launchctl", "print", f"gui/{os.getuid()}/{probe_timer}"]).returncode == 0 else ""
+        probe_timer = f"{cfg.unit}-triage-probe.timer"
+        active = timer_state(probe_timer)
+        if active is None:
+            report(None, "triage liveness probe", "n/a (launchd)", info=True)
         else:
-            probe_timer = f"{cfg.unit}-triage-probe.timer"
-            active = sh(["systemctl", "--user", "is-active", probe_timer]).stdout.strip()
-        report(
-            True if active in ("active", "loaded") else None,
-            "triage liveness probe",
-            f"{probe_timer} {active}" if active else "not installed (factory install)",
-        )
+            report(
+                True if active == "active" else None,
+                "triage liveness probe",
+                f"{probe_timer} {active}" if active else "not installed (factory install)",
+            )
     else:
         report(
             None,
@@ -714,7 +801,7 @@ result = {
     "platlib": sysconfig.get_path("platlib"),
 }
 try:
-    for name in ("factory", "factory.cli", "factory.triage", "factory.dispatch", "factory.dashboard"):
+    for name in ("factory", "factory.cli", "factory.drain", "factory.triage", "factory.dispatch", "factory.dashboard"):
         spec = importlib.util.find_spec(name)
         result["origins"][name] = spec.origin if spec else None
         module = importlib.import_module(name)
@@ -722,7 +809,7 @@ try:
     import factory
     result["version"] = getattr(factory, "__version__", "unknown")
     from factory.cli import COMMANDS
-    commands = ["triage", "triage-probe", "dispatch", "dashboard"]
+    commands = ["drain-check", "triage", "triage-probe", "dispatch", "dashboard"]
     if sys.platform == "darwin":
         commands.extend(["pass", "watch"])
     for command in commands:
@@ -839,7 +926,7 @@ def interpreter_probe(cfg: config.Config) -> tuple[bool, str]:
     identity = f"Factory {version} at {location}" if location else "Factory not importable"
     details = ", ".join(
         f"{name}={origins.get(name)}"
-        for name in ("factory", "factory.cli", "factory.triage", "factory.dispatch", "factory.dashboard")
+        for name in ("factory", "factory.cli", "factory.drain", "factory.triage", "factory.dispatch", "factory.dashboard")
     )
     details += f", purelib={result.get('purelib')}, platlib={result.get('platlib')}"
     identity += f" ({details})"
@@ -848,10 +935,16 @@ def interpreter_probe(cfg: config.Config) -> tuple[bool, str]:
         if not origin:
             continue
         # Check both spellings: resolving alone hides lexical checkout imports,
-        # while lexical checks alone miss symlinks back into the checkout.
-        for resolve in (False, True):
+        # while lexical checks alone miss symlinks back into the checkout. A
+        # directory alias in the origin's spelling (PYTHONPATH, __path__, /var on
+        # Darwin) must not hide a symlinked checkout file, so also resolve each
+        # directory prefix while keeping the rest of the origin lexical.
+        lexical = Path(os.path.abspath(origin))
+        spellings = [(lexical, False), (Path(origin).resolve(), True)] + [
+            (parent.resolve() / lexical.relative_to(parent), True) for parent in lexical.parents
+        ]
+        for loaded, resolve in spellings:
             root = cfg.root.resolve() if resolve else Path(os.path.abspath(cfg.root))
-            loaded = Path(origin).resolve() if resolve else Path(os.path.abspath(origin))
             package_roots = [
                 path.resolve() if resolve else Path(os.path.abspath(path)) for path in installed
             ]
@@ -886,7 +979,7 @@ def units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
     # At boot the user manager's PATH is the systemd default (no ~/.local/bin),
     # so gh/omp/codex vanish; carry the installing shell's PATH into the units.
     # [install].env (host config) adds one line each: policy such as UV_EXCLUDE_NEWER.
-    # [install].dispatch_env goes only into the triage+dispatcher unit: its GitHub identity.
+    # [install].dispatch_env goes into ticket and landing units: their GitHub identity.
     env = f"Environment=PATH={os.environ['PATH']}\n"
     env += "".join(systemd_environment(k, v) for k, v in cfg.install["env"].items())
     dispatch_env = env + "".join(systemd_environment(k, v) for k, v in cfg.install.get("dispatch_env", {}).items())
@@ -895,6 +988,7 @@ def units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
             f"[Unit]\nDescription=factory triage + dispatcher for {cfg.repo} (one pass)\n\n"
             # `-` prefix: an offline triage model must not stop the dispatch pass.
             f"[Service]\nType=oneshot\nWorkingDirectory={cfg.root}\n{dispatch_env}"
+            f"ExecCondition={exe} drain-check\n"
             f"ExecStart=-{exe} triage\nExecStart={exe} dispatch\n"
             # Post-pass monitor, after success or failure: systemd hands it $SERVICE_RESULT,
             # so a crashed pass files itself. `-`: the monitor never fails the unit.
@@ -904,6 +998,17 @@ def units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
             f"[Unit]\nDescription=Run the factory pass for {cfg.repo} every {every}\n\n"
             f"[Timer]\nOnBootSec=5min\nOnUnitActiveSec={every}\nRandomizedDelaySec=90\n\n"
             f"[Install]\nWantedBy=timers.target\n"
+        ),
+        f"{cfg.unit}-land.service": (
+            f"[Unit]\nDescription=factory landing for {cfg.repo} (one pass)\n\n"
+            f"[Service]\nType=oneshot\nWorkingDirectory={cfg.root}\n{dispatch_env}"
+            f"ExecCondition={exe} drain-check\n"
+            f"ExecStart={exe} dispatch --land-only\n"
+        ),
+        f"{cfg.unit}-land.timer": (
+            f"[Unit]\nDescription=Land approved factory PRs for {cfg.repo} every 2 minutes\n\n"
+            "[Timer]\nOnBootSec=2min\nOnUnitInactiveSec=2min\n\n"
+            "[Install]\nWantedBy=timers.target\n"
         ),
         f"{cfg.unit}-dashboard.service": (
             f"[Unit]\nDescription=factory dashboard for {cfg.repo}\nAfter=network.target\n\n"
@@ -1082,6 +1187,14 @@ def pass_main(argv: list[str]) -> int:
     return 128 - status if status < 0 else status
 
 
+def _ss_failure(exc: OSError) -> str:
+    """Reason for a dashboard-port row when `ss` could not run (defined below the doctor rows so their line numbers stay put)."""
+    if isinstance(exc, FileNotFoundError) and platform_identity.darwin():
+        # The bind already proved something holds the port; macOS has no `ss` to name it.
+        return "is in use by an unknown process (`ss` is not available on this platform)"
+    return f"could not be checked (ss: {exc})"
+
+
 def systemctl(*args: str) -> None:
     proc = sh(["systemctl", "--user", *args])
     if proc.returncode != 0:
@@ -1092,7 +1205,8 @@ def install(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="factory install",
         description="Install systemd user units on Linux or launchd LaunchAgents on macOS: "
-        "a pass timer and optional dashboard. macOS labels are factory-<repo> with optional "
+        "dispatcher and landing timers on Linux, a pass agent on macOS, and optional dashboard. "
+        "macOS labels are factory-<repo> with optional "
         "-dashboard, -triage-probe, -eval suffixes, in ~/Library/LaunchAgents/<label>.plist "
         "and domain gui/<uid>. Defaults come from host [install]; python selects the service "
         "interpreter. --print only renders and does not validate the interpreter.",
@@ -1106,6 +1220,10 @@ def install(argv: list[str]) -> int:
         help="dashboard bind address; 0.0.0.0 exposes /api/act (mutates GitHub with your gh credentials) to the LAN",
     )
     parser.add_argument("--print", action="store_true", help="print the units instead of installing them")
+    parser.add_argument(
+        "--enable", action="store_true",
+        help="enable and start installed units even if previously stopped or disabled",
+    )
     cfg = config.load()
     parser.set_defaults(**{k: cfg.install[k] for k in ("every", "dashboard", "host")})
     args = parser.parse_args(argv)
@@ -1139,6 +1257,20 @@ def install(argv: list[str]) -> int:
             return 1
 
     udir = unit_dir()
+    prior = {}
+    for name in wanted:
+        enabled = sh(["systemctl", "--user", "is-enabled", name])
+        enabled_state = enabled.stdout.strip()
+        if enabled.returncode != 0 and not enabled_state:
+            # Older systemd reports missing units only on stderr.
+            loaded = sh(["systemctl", "--user", "show", "--property=LoadState", "--value", name])
+            if loaded.returncode != 0 or loaded.stdout.strip() != "not-found":
+                detail = loaded.stderr.strip() or enabled.stderr.strip() or "unit not confirmed missing"
+                raise ConfigError(f"cannot determine prior state of {name}: {detail}")
+            enabled_state = "not-found"
+        active = sh(["systemctl", "--user", "is-active", name])
+        existed = (udir / name).exists() or enabled_state != "not-found"
+        prior[name] = (existed, enabled.returncode == 0, active.returncode == 0)
     udir.mkdir(parents=True, exist_ok=True)
     changed = set()  # existing units whose content differs: these get restarted
     for name, body in wanted.items():
@@ -1168,34 +1300,24 @@ def install(argv: list[str]) -> int:
                 (udir / name).unlink()
                 print(f"removed {udir / name}")
     systemctl("daemon-reload")
-    timer = f"{cfg.unit}.timer"
-    systemctl("enable", "--now", timer)
-    if timer in changed:
-        systemctl("restart", timer)
-    print(f"{'restarted' if timer in changed else 'started'} {timer}")
+    activation = [f"{cfg.unit}.timer", f"{cfg.unit}-land.timer"]
     if cfg.triage_service:
-        systemctl("enable", "--now", probe_timer)
-        if probe_timer in changed:
-            systemctl("restart", probe_timer)
-        print(f"{'restarted' if probe_timer in changed else 'started'} {probe_timer}")
+        activation.append(probe_timer)
     if cfg.eval_schedule:
-        systemctl("enable", "--now", eval_timer)
-        if eval_timer in changed:
-            systemctl("restart", eval_timer)
-        print(f"{'restarted' if eval_timer in changed else 'started'} {eval_timer}")
+        activation.append(eval_timer)
     if args.dashboard:
-        systemctl("enable", "--now", dash_unit)
-        if dash_unit in changed:
-            systemctl("restart", dash_unit)
-        print(f"{'restarted' if dash_unit in changed else 'started'} {dash_unit}")
+        activation.append(dash_unit)
+    for name in activation:
+        existed, enabled, active = prior[name]
+        if existed and not args.enable and not (enabled and active):
+            print(f"left paused {name}; resume with: systemctl --user enable --now {name} "
+                  "(or rerun factory install --enable)")
+            continue
+        systemctl("enable", "--now", name)
+        if name in changed:
+            systemctl("restart", name)
+        print(f"{'restarted' if name in changed else 'started'} {name}")
     if sh(["loginctl", "show-user", "--property=Linger", "--value", Path.home().name]).stdout.strip() != "yes":
         print("hint: `loginctl enable-linger` keeps user timers running after logout and at boot")
-    enabled = [f"{cfg.unit}.timer"]
-    if cfg.triage_service:
-        enabled.append(probe_timer)
-    if cfg.eval_schedule:
-        enabled.append(eval_timer)
-    if args.dashboard:
-        enabled.append(dash_unit)
-    print(f"stop with: systemctl --user disable --now {' '.join(enabled)}")
+    print(f"stop with: systemctl --user disable --now {' '.join(activation)}")
     return 0

@@ -64,11 +64,24 @@ _SECRET = re.compile(
 )
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 _FILE_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_LOCK_FLAGS = os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_LOCK_OPEN_ATTEMPTS = 3
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
-# Linux no-replace rename publishes one link atomically; link/unlink has a crash window.
-_RENAME_NOREPLACE = ctypes.CDLL(None, use_errno=True).renameat2
-_RENAME_NOREPLACE.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-_RENAME_NOREPLACE.restype = ctypes.c_int
+
+
+def _rename_noreplace(libc):
+    for name, flag in (("renameat2", 1), ("renameatx_np", 0x4)):
+        rename = getattr(libc, name, None)
+        if rename is not None:
+            rename.argtypes = [
+                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+            ]
+            rename.restype = ctypes.c_int
+            return rename, flag
+    return None, None
+
+
+_RENAME_NOREPLACE, _NOREPLACE_FLAG = _rename_noreplace(ctypes.CDLL(None, use_errno=True))
 
 
 class DecisionError(ValueError):
@@ -178,10 +191,29 @@ def _read_artifact(directory: int, name: str, *, missing: bool = False) -> dict 
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.geteuid()
-            or info.st_nlink != 1
             or info.st_mode & 0o222
             or info.st_size > READ_CAP
         ):
+            raise DecisionError("decision artifact is unsafe", "unsafe_storage")
+        if info.st_nlink == 2:
+            prefix = f".tmp-{name}-"
+            try:
+                for temporary in os.listdir(directory):
+                    if not temporary.startswith(prefix) or _ID.fullmatch(temporary[len(prefix):]) is None:
+                        continue
+                    try:
+                        sibling = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+                        if (sibling.st_dev, sibling.st_ino) == (info.st_dev, info.st_ino):
+                            os.unlink(temporary, dir_fd=directory)
+                            os.fsync(directory)
+                            break
+                    except FileNotFoundError:
+                        # The publisher or another reader may already have cleaned it.
+                        pass
+            except OSError as exc:
+                raise DecisionError("decision artifact could not be recovered", "storage_unavailable") from exc
+            info = os.fstat(fd)
+        if info.st_nlink != 1:
             raise DecisionError("decision artifact is unsafe", "unsafe_storage")
         data = bytearray()
         while len(data) <= READ_CAP:
@@ -229,14 +261,29 @@ def _store_artifact(directory: int, name: str, value: dict) -> None:
         finally:
             os.close(fd)
         try:
-            if _RENAME_NOREPLACE(directory, os.fsencode(temporary), directory, os.fsencode(name), 1):
+            if _RENAME_NOREPLACE is None:
+                # A crash can leave two links; readers recover the matching temporary.
+                os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+                try:
+                    os.unlink(temporary, dir_fd=directory)
+                except OSError:
+                    # Publication succeeded; finally retries cleanup, then readers recover.
+                    pass
+                else:
+                    temporary = ""
+            elif _RENAME_NOREPLACE(
+                directory, os.fsencode(temporary), directory, os.fsencode(name), _NOREPLACE_FLAG,
+            ):
                 error = ctypes.get_errno()
                 raise OSError(error, os.strerror(error), name)
+            else:
+                temporary = ""
         except FileExistsError as exc:
-            raise DecisionError("immutable decision artifact already exists", "conflict") from exc
+            # Only the fallback is idempotent for an identical, safely read artifact.
+            if _RENAME_NOREPLACE is not None or _json(_read_artifact(directory, name)) != payload:
+                raise DecisionError("immutable decision artifact already exists", "conflict") from exc
         except OSError as exc:
             raise DecisionError("decision artifact could not be published", "storage_unavailable") from exc
-        temporary = ""
         try:
             os.fsync(directory)
         except OSError as exc:
@@ -605,7 +652,7 @@ def _approval_policy(cfg: Config, target: dict) -> None:
         or not isinstance(head, str)
         or _SHA.fullmatch(head) is None
         or target.get("state") != "OPEN"
-        or target.get("draft")
+        or target.get("draft") or "factory-held" in target.get("labels", [])
         or target.get("base") != cfg.main
         or target.get("review_decision") == "CHANGES_REQUESTED"
     ):
@@ -766,8 +813,8 @@ def prepare(
             target_by_key[key] = target, raw
             targets.append(target)
         target, raw = target_by_key[key]
-        if guard is not None:
-            guard(target)
+        _prepare_action_request(
+            cfg, request, target, action=action, guard=guard, deadline=deadline)
         if kind == "pr":
             ticket = target.get("ticket") or number
             locks.add(("ticket", ticket))
@@ -847,12 +894,21 @@ def _load_proposal(directory: int, proposal_id: str) -> dict:
 
 def _lock_file(directory: int, name: str) -> int:
     try:
-        fd = os.open(
-            name,
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-            dir_fd=directory,
-        )
+        for _ in range(_LOCK_OPEN_ATTEMPTS):
+            try:
+                # Not plain O_CREAT: on Darwin the loser of two concurrent O_CREAT opens
+                # of one new name was observed to get ENOENT; with O_EXCL it gets EEXIST.
+                fd = os.open(name, _LOCK_FLAGS | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+                break
+            except FileExistsError:
+                pass
+            try:
+                fd = os.open(name, _LOCK_FLAGS, dir_fd=directory)
+                break
+            except FileNotFoundError as exc:
+                vanished = exc  # Removed after EEXIST: create it again, a bounded number of times.
+        else:
+            raise vanished
     except OSError as exc:
         raise DecisionError("decision lock is unavailable", "storage_unavailable") from exc
     info = os.fstat(fd)
@@ -865,6 +921,55 @@ def _lock_file(directory: int, name: str) -> int:
         os.close(fd)
         raise DecisionError("decision lock is unsafe", "unsafe_storage")
     return fd
+
+
+def _prepare_action_request(cfg, request, target, action, guard, deadline):
+    if guard is not None:
+        guard(target)
+    if not action or action.get("name") not in {"requeue_agent"} or any(
+        label.startswith("host:") for label in target["labels"]
+    ):
+        return
+    # Shared provider history, not the MCP host's potentially older local journal.
+    # Project before capture and cap each page, not the ticket's complete history.
+    events = []
+    page = 1
+    while True:
+        rows = _read_json(cfg, [
+            "gh", "api", "--hostname", "github.com", "--method", "GET",
+            f"repos/{cfg.repo}/issues/{request['number']}/events",
+            "-f", "per_page=100", "-f", f"page={page}",
+            "--jq", ('if type == "array" and all(.[]; type == "object") '
+                     'then map({event, label: {name: .label.name}}) '
+                     'else error("invalid issue events") end'),
+        ], deadline)
+        if not isinstance(rows, list):
+            raise DecisionError("provider returned invalid issue events", "provider_unavailable")
+        if not rows:
+            break
+        events.extend(rows)
+        page += 1
+    pins = set()
+    for row in reversed(events):
+        if not isinstance(row, dict):
+            raise DecisionError("provider returned invalid issue event", "provider_unavailable")
+        kind = row.get("event")
+        if kind not in {"labeled", "unlabeled"}:
+            continue
+        label = row.get("label")
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            raise DecisionError("provider returned invalid label event", "provider_unavailable")
+        name = label["name"]
+        if (kind, name) == ("labeled", LABEL_HUMAN):
+            # Named requeue alone may restore provider-observed host labels after
+            # generic request normalization; the exact additions stay in the preview.
+            request["add"].extend(sorted(pins))
+            return
+        if name.startswith("host:"):
+            {
+                "labeled": pins.discard,
+                "unlabeled": pins.add,
+            }.get(kind)(name)
 
 
 @contextmanager
@@ -1030,16 +1135,16 @@ def _approve(cfg: Config, step: dict, deadline: float) -> dict:
         fresh = _pr_target(cfg, target["number"], deadline)[0]
     except DecisionError as exc:
         raise _AmbiguousCommand("approval result could not be revalidated") from exc
-    if (
-        fresh.get("head") != target.get("head")
-        or fresh.get("base") != target.get("base")
-        or fresh.get("state") != "OPEN"
-        or fresh.get("draft")
-        or fresh.get("review_decision") == "CHANGES_REQUESTED"
-        or LABEL_APPROVED not in fresh.get("labels", [])
-    ):
+    try:
+        _approval_policy(cfg, fresh)
+        if (
+            fresh.get("head") != target.get("head")
+            or LABEL_APPROVED not in fresh.get("labels", [])
+        ):
+            raise DecisionError("PR changed while approval was applied", "stale_target")
+    except (DecisionError, OSError) as exc:
         _withdraw_approval(cfg, target, deadline)
-        raise _FailedStep("PR changed while approval was applied; approval label withdrawn")
+        raise _FailedStep("approval revalidation failed; approval label withdrawn") from exc
     try:
         lifecycle.append(cfg.factory / "events.jsonl", {
             "at": _format_time(_now()),
@@ -1050,7 +1155,7 @@ def _approve(cfg: Config, step: dict, deadline: float) -> dict:
             "gate_head": target["head"],
             "review_head": target["head"],
             "actor": step.get("actor"),
-            "source": "human-decision",
+            "source": {"mcp": "mcp"}.get(step.get("caller"), "human-decision"),
         })
     except OSError as exc:
         try:
@@ -1175,7 +1280,7 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                 for step in document["steps"]:
                     try:
                         if step.get("kind") == "approve":
-                            step = {**step, "actor": actor}
+                            step = {**step, "actor": actor, "caller": preview.get("caller")}
                             step_results.append(_approve(cfg, step, deadline))
                         elif step.get("kind") == "command":
                             step_results.append(_mutation(cfg, step, deadline))
