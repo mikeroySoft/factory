@@ -260,6 +260,29 @@ class GateTimingTest(unittest.TestCase):
         self.assertEqual([(row["ticket"], row["rerun"]) for row in starts],
                          [(81, None), (82, None), (83, None)])
 
+    def test_upstream_gate_is_attributed_after_ticket_creation_without_a_phantom_run(self) -> None:
+        from factory import dispatch, stats
+
+        self.git("checkout", "-q", "--detach")
+        head = self.git("rev-parse", "HEAD")
+        with mock.patch.object(dispatch, "EVENTS", self.events, create=True), \
+                mock.patch.object(gate, "execute", return_value=0):
+            with lifecycle.scope(self.events, "upstream-sync"):
+                self.assertEqual(gate.main([]), 0)
+                dispatch.record("attempt", ticket=91, attempt=0, head=head, gate="PASS")
+                self.assertEqual(gate.main(["--ticket", "91", "--tier", "pr"]), 0)
+
+        rows = lifecycle.read_events(self.events)
+        costs = stats.gate_cost_metrics(rows)["by_ticket"]
+        self.assertEqual(set(costs), {"91"})
+        self.assertEqual(costs["91"]["total_count"], 2)
+        self.assertEqual(costs["91"]["missing_duration_count"], 0)
+        self.assertIsNotNone(costs["91"]["total_wall_time_seconds"])
+        self.assertIsNone(costs["91"]["rerun_count"])
+        starts = [row for row in self.timing_rows() if row["gate_event"] == "gate-start"]
+        self.assertEqual([(row["ticket"], row["rerun"]) for row in starts],
+                         [(None, None), (91, False)])
+
     def test_non_agent_branch_leaves_ticket_and_rerun_unknown(self) -> None:
         self.git("checkout", "-q", "-b", "agent/41-extra")
         with mock.patch.object(gate, "execute", return_value=0):
