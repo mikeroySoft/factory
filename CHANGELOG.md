@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- CI now runs a pinned standard-mode pyright ratchet: new errors in touched files fail, and committed diagnostic allowances can only shrink. Manual checking and baseline reduction use `scripts/pyright_ratchet.py`; gate policy activation remains a separate human-authorized change (#542 Part 1).
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 
 ## 0.4.15 — 2026-12-04
