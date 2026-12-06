@@ -495,6 +495,243 @@ class GateCostAggregationTest(unittest.TestCase):
             self.assertEqual(row["work_type_count"], 2)
             self.assertEqual(row["work_type_percentage"], 100.0)
 
+    def test_invalid_merge_identities_do_not_hide_later_receipts_or_rounding(self) -> None:
+        rows = json.loads(json.dumps([
+            {"event": "merged", "ticket": 1, "pr": 11, "work_type": "speed"},
+            {"event": "manage", "ticket": 99, "pr": 11},
+            {"event": "merged", "work_type": "polish"},
+            {"event": "merged", "ticket": "2", "pr": False, "work_type": "polish"},
+            {"event": "merged", "ticket": True, "pr": "12", "work_type": "polish"},
+            {"event": "merged", "pr": 11},
+            {"event": "merged", "ticket": 2, "pr": 12, "work_type": "bug"},
+            {"event": "merged", "ticket": 3, "work_type": "speed"},
+        ]))
+
+        result = stats.work_type_metrics(rows)
+        self.assertEqual(result["total"], 3)
+        self.assertEqual(result["counts"], {
+            "speed": 2, "bug": 1, "polish": 0, "unclassified": 0, "unknown": 0,
+        })
+        self.assertEqual(result["percentages"], {
+            "speed": 66.7, "bug": 33.3, "polish": 0.0,
+            "unclassified": 0.0, "unknown": 0.0,
+        })
+
+    def test_invalid_run_ids_and_late_starts_do_not_hide_later_runs(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": run_id,
+             "ticket": 70, "duration_seconds": 99, "rerun": True}
+            for run_id in ("", 17, None, True)
+        ]
+        rows.extend([
+            {"event": "merged", "gate_event": "gate-run", "run_id": "not-lifecycle",
+             "ticket": 70, "duration_seconds": 99, "rerun": True},
+            {"event": "gate", "stage": "gate", "kind": "exit",
+             "execution_id": "not-lifecycle", "ticket": 70},
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "finished",
+             "ticket": 70, "duration_seconds": 7, "rerun": False},
+            {"event": "lifecycle", "gate_event": "gate-start", "run_id": "finished",
+             "ticket": 70, "duration_seconds": None, "rerun": True},
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "later",
+             "ticket": 70, "duration_seconds": 2, "rerun": True},
+        ])
+
+        result = stats.gate_cost_metrics(json.loads(json.dumps(rows)))["by_ticket"]["70"]
+        self.assertEqual(result["total_count"], 2)
+        self.assertEqual(result["total_wall_time_seconds"], 9)
+        self.assertEqual(result["rerun_count"], 1)
+        self.assertEqual(result["rerun_wall_time_seconds"], 2)
+
+    def test_deduplicated_journal_rows_do_not_truncate_later_gate_history(self) -> None:
+        rows = json.loads(json.dumps([
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "modern",
+             "ticket": 71, "attempt": 1, "head": "same", "host": "measured",
+             "tier": "attempt", "duration_seconds": 7, "rerun": False},
+            {"event": "lifecycle", "stage": "gate", "kind": "exit",
+             "execution_id": "modern", "ticket": 71, "attempt": 1, "host": "shadow"},
+            {"event": "lifecycle", "stage": "gate", "kind": "exit",
+             "execution_id": "legacy", "ticket": 71, "attempt": 2, "host": "legacy"},
+            {"event": "attempt", "ticket": 71, "attempt": 1, "head": "same",
+             "gate": "PASS", "host": "shadow"},
+            {"event": "attempt", "ticket": 71, "attempt": 2, "gate": "PASS", "host": "shadow"},
+            {"event": "attempt", "ticket": 71, "attempt": 2, "gate": "PASS", "host": "duplicate"},
+            {"event": "attempt", "ticket": 71, "attempt": 3, "gate": "FAIL", "host": "later"},
+            {"event": "attempt", "ticket": 71, "attempt": 3, "gate": "PASS", "host": "duplicate"},
+            {"event": "attempt", "ticket": 71, "attempt": 4, "gate": "PASS", "host": "last"},
+        ]))
+
+        result = stats.gate_cost_metrics(rows)
+        ticket = result["by_ticket"]["71"]
+        self.assertEqual(ticket["total_count"], 4)
+        self.assertEqual(ticket["known_total_wall_time_seconds"], 7)
+        self.assertEqual(ticket["missing_duration_count"], 3)
+        self.assertIsNone(ticket["total_wall_time_seconds"])
+        self.assertEqual(ticket["by_tier"]["attempt"]["total_count"], 3)
+        self.assertEqual(ticket["by_tier"]["unknown"]["total_count"], 1)
+        for host in ("measured", "legacy", "later", "last"):
+            self.assertEqual(result["by_host"][host]["total_count"], 1)
+        for host in ("shadow", "duplicate"):
+            self.assertEqual(result["by_host"][host]["total_count"], 0)
+
+    def test_other_tiers_and_empty_heads_cannot_hide_legacy_attempts(self) -> None:
+        for tier, head in [("pr", "same"), ("release", "same"), ("attempt", "")]:
+            with self.subTest(tier=tier, head=head):
+                rows = json.loads(json.dumps([
+                    {"event": "lifecycle", "gate_event": "gate-run", "run_id": "modern",
+                     "ticket": 72, "attempt": 1, "head": head, "host": "tank",
+                     "tier": tier, "duration_seconds": 7, "rerun": False},
+                    {"event": "attempt", "ticket": 72, "attempt": 1, "head": head,
+                     "gate": "PASS", "host": "tank"},
+                ]))
+
+                result = stats.gate_cost_metrics(rows)["by_ticket"]["72"]
+                self.assertEqual(result["total_count"], 2)
+                self.assertEqual(result["known_total_wall_time_seconds"], 7)
+                self.assertEqual(result["missing_duration_count"], 1)
+                self.assertIsNone(result["total_wall_time_seconds"])
+                self.assertIsNone(result["rerun_count"])
+
+    def test_partial_legacy_lifecycle_identity_does_not_claim_an_attempt(self) -> None:
+        for identity in ({"ticket": 73}, {"attempt": 1}):
+            with self.subTest(identity=identity):
+                rows = [
+                    {"event": "lifecycle", "stage": "gate", "kind": "exit",
+                     "execution_id": "partial", "host": "old", **identity},
+                    {"event": "attempt", "ticket": 73, "attempt": 1,
+                     "gate": "PASS", "host": "later"},
+                ]
+
+                result = stats.gate_cost_metrics(rows)
+                self.assertEqual(result["by_host"]["old"]["total_count"], 1)
+                self.assertEqual(result["by_host"]["later"]["total_count"], 1)
+                self.assertEqual(result["by_ticket"]["73"]["total_count"],
+                                 2 if "ticket" in identity else 1)
+                if "ticket" not in identity:
+                    self.assertEqual(result["by_ticket"]["unknown"]["total_count"], 1)
+                self.assertIsNone(result["by_ticket"]["73"]["total_wall_time_seconds"])
+
+    def test_many_reruns_keep_their_complete_measured_wall_time(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": f"rerun-{index}",
+             "ticket": 74, "host": "tank", "tier": "pr", "rerun": index > 0,
+             "duration_seconds": 2 if index > 0 else 1}
+            for index in range(258)
+        ]
+
+        result = stats.gate_cost_metrics(rows)
+        for group in (result["by_ticket"]["74"], result["by_host"]["tank"]):
+            self.assertEqual(group["total_count"], 258)
+            self.assertEqual(group["rerun_count"], 257)
+            self.assertEqual(group["total_wall_time_seconds"], 515)
+            self.assertEqual(group["rerun_wall_time_seconds"], 514)
+            self.assertAlmostEqual(group["rerun_share"], 257 / 258)
+            self.assertAlmostEqual(group["rerun_wall_time_share"], 514 / 515)
+
+    def test_missing_rerun_duration_is_not_reported_as_complete_rerun_cost(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": f"partial-{index}",
+             "ticket": 75, "host": "tank", "tier": "attempt",
+             "rerun": rerun, "duration_seconds": duration}
+            for index, (rerun, duration) in enumerate([(False, 5), (True, 2), (True, None)])
+        ]
+
+        result = stats.gate_cost_metrics(rows)["by_ticket"]["75"]
+        self.assertEqual(result["rerun_count"], 2)
+        self.assertEqual(result["missing_rerun_count"], 0)
+        self.assertEqual(result["known_total_wall_time_seconds"], 7)
+        self.assertEqual(result["missing_duration_count"], 1)
+        self.assertIsNone(result["total_wall_time_seconds"])
+        self.assertEqual(result["known_rerun_wall_time_seconds"], 2)
+        self.assertIsNone(result["rerun_wall_time_seconds"])
+        self.assertAlmostEqual(result["rerun_share"], 2 / 3)
+        self.assertIsNone(result["rerun_wall_time_share"])
+
+    def test_ticket_host_cells_separate_other_tickets_unknown_and_idle_hosts(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "two",
+             "ticket": 2, "host": "alpha", "tier": "attempt",
+             "duration_seconds": 3, "rerun": False},
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "ten-pr",
+             "ticket": 10, "host": "beta", "tier": "pr",
+             "duration_seconds": 5, "rerun": True},
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "ten-attempt",
+             "ticket": 10, "host": "alpha", "tier": "attempt",
+             "duration_seconds": 7, "rerun": True},
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "unassigned",
+             "duration_seconds": 11, "rerun": False},
+            {"event": "manage", "ticket": 99, "host": "idle"},
+        ]
+
+        result = stats.gate_cost_metrics(rows)
+        expected = {
+            "2": {"alpha": (3, False)},
+            "10": {"alpha": (7, True), "beta": (5, True)},
+            "unknown": {"unknown": (11, False)},
+            "99": {},
+        }
+        self.assertEqual(set(result["by_ticket"]), set(expected))
+        self.assertEqual(set(result["by_host"]), {"alpha", "beta", "unknown", "idle"})
+        for ticket, hosts in expected.items():
+            group = result["by_ticket"][ticket]
+            self.assertEqual(group["total_count"], len(hosts))
+            self.assertEqual(group["total_wall_time_seconds"],
+                             sum(duration for duration, _ in hosts.values()) if hosts else None)
+            self.assertEqual(set(group["by_host"]), set(result["by_host"]))
+            for host, cell in group["by_host"].items():
+                with self.subTest(ticket=ticket, host=host):
+                    measurement = hosts.get(host)
+                    self.assertEqual(cell["total_count"], int(measurement is not None))
+                    self.assertEqual(cell["total_wall_time_seconds"],
+                                     measurement[0] if measurement else None)
+                    self.assertEqual(cell["rerun_count"],
+                                     int(measurement[1]) if measurement else None)
+                    self.assertEqual(cell["rerun_wall_time_seconds"],
+                                     measurement[0] if measurement and measurement[1]
+                                     else 0 if measurement else None)
+        self.assertEqual(result["by_host"]["alpha"]["total_wall_time_seconds"], 10)
+        self.assertEqual(result["by_host"]["alpha"]["rerun_wall_time_seconds"], 7)
+        self.assertEqual(result["by_host"]["beta"]["total_wall_time_seconds"], 5)
+        self.assertEqual(result["by_host"]["unknown"]["total_wall_time_seconds"], 11)
+        self.assertIsNone(result["by_host"]["idle"]["total_wall_time_seconds"])
+
+    def test_mixed_ticket_states_enrich_only_merged_work_denominator(self) -> None:
+        rows = json.loads(json.dumps([
+            {"ticket": 80, "state": "closed"},
+            {"ticket": 81, "state": "open"},
+            {"ticket": 82, "state": "merged"},
+            {"ticket": 83, "state": "merged"},
+            {"ticket": 84, "state": "merged"},
+        ]))
+        journal = [
+            {"event": "merged", "ticket": 82, "work_type": "speed", "work_type_source": "pr"},
+            {"event": "merged", "ticket": 83, "work_type": "bug", "work_type_source": 17},
+            {"event": "merged", "ticket": 84, "work_type": "speed", "work_type_source": "ticket:84"},
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "measured",
+             "ticket": 82, "host": "tank", "tier": "attempt",
+             "duration_seconds": 7, "rerun": False},
+            {"event": "manage", "host": "idle"},
+        ]
+
+        stats.enrich_ticket_rows(rows, journal)
+        for row in rows[:2]:
+            self.assertIsNone(row["work_type_count"])
+            self.assertIsNone(row["work_type_percentage"])
+            self.assertEqual(row["gate_cost"]["total_count"], 0)
+            self.assertIsNone(row["gate_cost"]["total_wall_time_seconds"])
+            self.assertEqual(set(row["gate_cost"]["by_host"]), {"tank", "idle"})
+            self.assertTrue(all(cell["total_count"] == 0
+                                for cell in row["gate_cost"]["by_host"].values()))
+        for row, work_type, count, percentage in [
+            (rows[2], "speed", 2, 66.7), (rows[3], "bug", 1, 33.3),
+            (rows[4], "speed", 2, 66.7),
+        ]:
+            self.assertEqual(row["work_type"], work_type)
+            self.assertEqual(row["work_type_count"], count)
+            self.assertEqual(row["work_type_percentage"], percentage)
+        self.assertEqual(rows[2]["work_type_source"], "pr")
+        self.assertIsNone(rows[3]["work_type_source"])
+        self.assertEqual(rows[2]["gate_cost"]["total_wall_time_seconds"], 7)
+
 
 class StatsCliOutputTest(unittest.TestCase):
     def setUp(self) -> None:

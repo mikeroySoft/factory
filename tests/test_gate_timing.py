@@ -291,6 +291,88 @@ class GateTimingTest(unittest.TestCase):
         self.assert_pair(start, end)
         self.assertEqual((start["ticket"], start["rerun"]), (None, None))
 
+    def test_git_exit_status_controls_branch_and_head_even_with_stdout(self) -> None:
+        real_run = subprocess.run
+        head = self.git("rev-parse", "HEAD")
+        for returncode in (1, -15, -9, 0):
+            with self.subTest(returncode=returncode):
+                self.events.unlink(missing_ok=True)
+
+                def run(command, *args, returncode=returncode, **kwargs):
+                    if command == ["git", "symbolic-ref", "--quiet", "--short", "HEAD"]:
+                        return subprocess.CompletedProcess(command, returncode, "agent/900\n", "")
+                    if command == ["git", "rev-parse", "--verify", "HEAD"]:
+                        return subprocess.CompletedProcess(command, returncode, head + "\n", "")
+                    return real_run(command, *args, **kwargs)
+
+                with mock.patch.object(gate.subprocess, "run", side_effect=run), \
+                        mock.patch.object(gate, "execute", return_value=0):
+                    self.assertEqual(gate.main([]), 0)
+                start, end = self.timing_rows()
+                self.assert_pair(start, end)
+                self.assertEqual(
+                    (start["ticket"], start["head"], start["rerun"]),
+                    (900, head, False) if returncode == 0 else (None, None, None),
+                )
+
+    def test_recorded_history_is_independent_at_each_tier(self) -> None:
+        with mock.patch.object(gate, "execute", return_value=0):
+            for previous_tier in ("attempt", "pr", "release", None, "legacy"):
+                for tier in ("attempt", "pr", "release"):
+                    with self.subTest(previous_tier=previous_tier, tier=tier):
+                        self.events.unlink(missing_ok=True)
+                        lifecycle.append(self.events, {
+                            "event": "lifecycle", "kind": "result",
+                            "gate_event": "gate-run", "run_id": "previous-gate",
+                            "execution_id": "previous-gate", "ticket": 41,
+                            "tier": previous_tier,
+                        })
+                        self.assertEqual(gate.main(["--tier", tier]), 0)
+                        start, end = self.timing_rows()[-2:]
+                        self.assert_pair(start, end)
+                        expected = (None if previous_tier in (None, "legacy")
+                                    else previous_tier == tier)
+                        self.assertIs(start["rerun"], expected)
+
+    def test_gate_shaped_noise_and_other_tickets_do_not_create_history(self) -> None:
+        for event, stage, ticket in [
+            ("lifecycle", "worker", 41),
+            ("lifecycle", "gate", 42),
+            ("notification", "gate", 41),
+            ("attempt", "gate", 41),
+        ]:
+            lifecycle.append(self.events, {
+                "event": event, "kind": "enter", "stage": stage,
+                "ticket": ticket, "execution_id": f"{event}-{stage}-{ticket}",
+            })
+        for event in ("notification", "attempt"):
+            lifecycle.append(self.events, {
+                "event": event, "kind": "result", "ticket": 41,
+                "gate_event": "gate-run", "run_id": f"noise-{event}", "tier": "attempt",
+            })
+        with mock.patch.object(gate, "execute", return_value=0):
+            self.assertEqual(gate.main([]), 0)
+            self.assertEqual(gate.main([]), 0)
+        starts = [row for row in self.timing_rows() if row["gate_event"] == "gate-start"]
+        self.assertEqual([row["rerun"] for row in starts], [False, True])
+
+    def test_zero_short_and_multi_tick_gate_elapsed_times_are_not_rounded(self) -> None:
+        for elapsed in (0.0, 0.25, 3.25):
+            with self.subTest(elapsed=elapsed):
+                self.events.unlink(missing_ok=True)
+                clock = mock.Mock(return_value=2.0)
+
+                def execute(*_args, clock=clock, elapsed=elapsed):
+                    clock.return_value += elapsed
+                    return 0
+
+                with mock.patch("time.monotonic", clock), \
+                        mock.patch.object(gate, "execute", side_effect=execute):
+                    self.assertEqual(gate.main([]), 0)
+                start, end = self.timing_rows()
+                self.assert_pair(start, end)
+                self.assertEqual(end["duration_seconds"], elapsed)
+
 
 if __name__ == "__main__":
     unittest.main()
