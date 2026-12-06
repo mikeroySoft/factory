@@ -1299,9 +1299,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    `APPROVE` skips PRs when either the PR or its issue carries `factory-held`,
    draft or not, without adding `factory-approved` or recording approval.
    Merge also refuses held heads, including a hold observed immediately before
-   landing, and withdraws stale approval. Release the hold through the supported
-   hold-lift action; approval still requires the exact remote commit that passed
-   the gate and review.
+   landing, and withdraws stale approval. Release a hold by removing `factory-held`
+   from whichever issue or PR carries it (`gh issue edit <issue> --remove-label factory-held`
+   and `gh pr edit <pr> --remove-label factory-held`). Approval still requires the
+   exact remote commit that passed the gate and review.
    A hold observed in the post-label check withdraws the label without recording
    approval. Successful label operations and gate/review commits are recorded
    in `.factory/events.jsonl`.

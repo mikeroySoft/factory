@@ -3350,10 +3350,11 @@ def pr_gate_and_review(
             ok = ok and proof_status != "FAIL"
             if proof_scope:
                 proof_fields.update(mutation_base=base_commit, mutation_scope=proof_scope)
-                if proof_status == "SKIP":
-                    # Only the gate-validated, bound zero-line scope is vacuous.
-                    proof_status = "VACUOUS"
-                    proof_fields["mutation_n"] = 0
+                match proof_status:
+                    case "SKIP":
+                        # Only the gate-validated, bound zero-line scope is vacuous.
+                        proof_status = "VACUOUS"
+                        proof_fields["mutation_n"] = 0
         proof_fields["pr_checks"] = dict(re.findall(
             r"(?m)^- ([^\n]+): (PASS|FAIL|SKIP)", pr_report.split("```", 1)[0],
         ))
@@ -3441,10 +3442,10 @@ def pr_gate_and_review(
         head, rules, primary, primary_findings, second, second_findings,
         mutation, pr_report or "mutation check missing", changed,
     )
-    disagreement = (
-        primary != second
-        or (primary == second == "APPROVE" and mutation not in {"PASS", "VACUOUS"})
-    )
+    disagreement = primary != second
+    match primary:
+        case "APPROVE":
+            disagreement = disagreement or mutation not in {"PASS", "VACUOUS"}
     actionable = (
         all(verdict in {"APPROVE", "REVISE"} for verdict in (primary, second))
         and all(
@@ -3942,7 +3943,7 @@ FACTORY_APPROVED = LABEL_APPROVED
 
 def _head_evidence_failure(
     events: list[dict], n: int, head: str, *, changed_paths: list[str] | None = None,
-    held: bool = False,
+    held: bool,
 ) -> str | None:
     """One exact-head admission policy for approval and every merge recheck."""
     failures = ["factory-held: per-SHA review and hold release required"] if held else []
@@ -3971,44 +3972,57 @@ def _head_evidence_failure(
             risk_check = event
     if gate is not True:
         failures.append("attempt gate is missing or failed")
-    roles = ("primary", "second") if tier == "High" else ("primary",)
-    count = sum(
-        row.get("accepted") is True and row.get("verdict") == "APPROVE"
-        and row.get("actual_head") == head
+    match tier:
+        case "High":
+            roles = ("primary", "second")
+        case _:
+            roles = ("primary",)
+    missing = sum(
+        not (
+            row.get("accepted") is True and row.get("verdict") == "APPROVE"
+            and row.get("actual_head") == head
+        )
         for role in roles for row in [reviews.get(role) or {}]
     )
-    if count != len(roles):
-        failures.append(f"reviews: {count} of {len(roles)} required at exact head {head}")
-    if tier == "High":
-        checks = risk_check.get("pr_checks") or {}
-        for check in getattr(globals().get("cfg"), "checks", []):
-            if (
-                check.when == "pr" and check.proof != config.MUTATION_PROOF
-                and check.name != "mutation" and checks.get(check.name) != "PASS"
-            ):
-                failures.append(f"{check.name}: {checks.get(check.name) or 'MISSING'}")
-        if risk_check.get("pr_gate") != "PASS":
-            failures.append(f"PR tier: {risk_check.get('pr_gate') or 'MISSING'}")
-        scope, base = risk_check.get("mutation_scope"), risk_check.get("mutation_base")
-        bound = (
-            risk_check.get("mutation_proof") == config.MUTATION_PROOF
-            and isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope) is not None
-            and isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base) is not None
-        )
-        mutation = risk_check.get("mutation")
-        vacuous = (
-            mutation == "VACUOUS" and bound
-            and type(risk_check.get("mutation_n")) is int and risk_check["mutation_n"] == 0
-        )
-        if not (mutation == "PASS" and (bound or not _mutation_proof_opted()) or vacuous):
-            failures.append(f"mutation: {mutation or 'MISSING'} (PASS or bound N=0 proof required)")
-        models = (
-            (reviews.get("primary") or {}).get("model"),
-            (reviews.get("second") or {}).get("model"),
-            _worker_model_for_head(n, head, events),
-        )
-        if not all(isinstance(model, str) and model for model in models) or len(set(models)) != 3:
-            failures.append("High requires distinct primary, second, and worker models")
+    if missing:
+        failures.append(f"reviews: {len(roles) - missing} of {len(roles)} required at exact head {head}")
+    match tier:
+        case "High":
+            checks = risk_check.get("pr_checks") or {}
+            for check in getattr(globals().get("cfg"), "checks", []):
+                if (
+                    check.when == "pr" and check.proof != config.MUTATION_PROOF
+                    and check.name != "mutation" and checks.get(check.name) != "PASS"
+                ):
+                    failures.append(f"{check.name}: {checks.get(check.name) or 'MISSING'}")
+            if risk_check.get("pr_gate") != "PASS":
+                failures.append(f"PR tier: {risk_check.get('pr_gate') or 'MISSING'}")
+            scope, base = risk_check.get("mutation_scope"), risk_check.get("mutation_base")
+            bound = (
+                risk_check.get("mutation_proof") == config.MUTATION_PROOF
+                and isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope) is not None
+                and isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base) is not None
+            )
+            mutation = risk_check.get("mutation")
+            mutation_n = risk_check.get("mutation_n")
+            vacuous = (
+                mutation == "VACUOUS" and bound
+                and isinstance(mutation_n, int) and not isinstance(mutation_n, bool)
+                and mutation_n == 0
+            )
+            if not (mutation == "PASS" and (bound or not _mutation_proof_opted()) or vacuous):
+                failures.append(f"mutation: {mutation or 'MISSING'} (PASS or bound N=0 proof required)")
+            models = (
+                (reviews.get("primary") or {}).get("model"),
+                (reviews.get("second") or {}).get("model"),
+                _worker_model_for_head(n, head, events),
+            )
+            seen_models = set()
+            for model in models:
+                if not isinstance(model, str) or not model or model in seen_models:
+                    failures.append("High requires distinct primary, second, and worker models")
+                    break
+                seen_models.add(model)
     return "; ".join(failures) or None
 
 
@@ -5146,13 +5160,17 @@ def merge_pass_locked(dry_run: bool) -> None:
                      "--remove-label", FACTORY_APPROVED],
                     check=False,
                 )
+                refusal = (
+                    f"factory-held blocks merge at {head}" if held
+                    else f"missing approval evidence bound to {head}"
+                )
                 escalate(
                     n,
-                    f"PR #{pr_num}: missing approval evidence bound to {head}; "
-                    f"`{FACTORY_APPROVED}` label removed",
-                    None, code="approval_missing",
+                    f"PR #{pr_num}: {refusal}; `{FACTORY_APPROVED}` label removed",
+                    None, code="approval_drift" if held else "approval_missing",
                 )
-                execution.outcome, execution.reason = "project_escalation", "state_changed"
+                execution.outcome = "project_escalation"
+                execution.reason = "factory_held" if held else "state_changed"
                 continue
             latest_checks = triage_cancelled(pr_num, pr_checks(pr_num, head), False, n, head)
             latest_failed = [c["name"] for c in latest_checks if c["bucket"] == "fail"]
@@ -5229,7 +5247,8 @@ def merge_pass_locked(dry_run: bool) -> None:
                     ["gh", "pr", "edit", str(pr_num), "--repo", REPO,
                      "--remove-label", FACTORY_APPROVED], check=False,
                 )
-                execution.outcome, execution.reason = "not_eligible", "state_changed"
+                execution.outcome = "not_eligible"
+                execution.reason = "factory_held" if held else "state_changed"
                 continue
             method = "--merge" if carries_upstream else "--squash"
             body = f"Closes #{n}\n\n{signoff()}" if cfg.signoff else f"Closes #{n}"
