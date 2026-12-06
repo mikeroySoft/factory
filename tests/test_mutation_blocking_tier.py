@@ -204,3 +204,152 @@ class BlockingTierCaller(proof_caller.ProofCallerCases.__bases__[0]):
                         mock.patch.object(dispatch, "gh_json") as gh:
                     self.assertFalse(dispatch.approve_pr(witness.N, self.head))
                 gh.assert_not_called()
+
+    def revise_low_head(self):
+        def revise(wt, n, report, head):
+            dispatch.record(
+                "review", ticket=n, head=head, actual_head=head, role="primary",
+                verdict="REVISE", accepted=True, parsed=True, model="primary/model",
+            )
+            return "REVISE", "Required revision."
+
+        with mock.patch.object(dispatch, "review", side_effect=revise):
+            self.assertEqual(self.invoke()["verdict"], "REVISE")
+
+    def test_restart_keeps_low_fallback_missing_evidence_blocked(self):
+        self.configure(tier="Low", proof=None)
+        self.cfg.mutation_blocking_tier = "Medium"
+        self.cfg.checks = []
+        self.revise_low_head()
+        self.assertIsNone(self.invoke()["verdict"])
+        # The latest accepted review is APPROVE, but mutation evidence is missing.
+        dispatch.configure(self.cfg)
+        events = lifecycle.read_events(dispatch.EVENTS)
+        self.assertFalse(dispatch._head_evidence_matches(events, witness.N, self.head))
+        with mock.patch.object(dispatch, "gh_json") as gh:
+            self.assertFalse(dispatch.approve_pr(witness.N, self.head))
+        gh.assert_not_called()
+
+    def test_restart_runs_low_fallback_blocking_proof_on_next_head(self):
+        self.configure(tier="Low")
+        self.cfg.mutation_blocking_tier = "Medium"
+        self.revise_low_head()
+        # A subsequent Low revision inherits the loop, not the previous head's proof.
+        from tests.test_mutation_scope import commit
+        self.head = commit(self.root, {"factory/example.py": "value = 3\n"}, "Low revision")
+        self.record_ticket("Low")
+        dispatch.configure(self.cfg)
+        result = self.invoke([complete])
+        self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
+        self.assertEqual(len(self.gate_cmds), 1)
+        self.assertIn("--blocking-mutation", self.gate_cmds[-1])
+        self.assertIn("--mutation-proof", self.gate_cmds[-1])
+        self.assertEqual(dispatch._PENDING_SECOND_REVIEWS, {})
+
+    def test_owner_generation_does_not_inherit_old_low_fallback_after_restart(self):
+        self.configure(tier="Low")
+        self.cfg.mutation_blocking_tier = "Medium"
+        self.revise_low_head()
+        dispatch.record("generation", ticket=witness.N, generation=1, intent="fresh")
+        dispatch.configure(self.cfg)
+        result = self.invoke()
+        self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
+        self.assertEqual(self.gate_cmds, [])
+
+
+class BlockingTierRefresh(unittest.TestCase):
+    def setUp(self):
+        from tests import test_refresh_conflict as refresh_suite
+        witness.MutationCallerWitness._isolate_globals(self)
+        refresh_suite.RefreshGateFailureTest.setUp(self)
+        self.review_reports = []
+        self.cfg.reviewer = ["reviewer", "--model", "primary/model"]
+        self.cfg.second_reviewer = ["reviewer", "--model", "second/model"]
+        self.cfg.checks = [config.Check("mutation", ["mutation"], when="pr", proof=config.MUTATION_PROOF)]
+
+    def _review(self, _wt, prompt, head, *, reviewer=None, **_kwargs):
+        self.review_reports.append(prompt)
+        return {
+            "verdict": "APPROVE", "findings": "VERDICT: APPROVE",
+            "usage": {"model": config.command_model(reviewer or self.cfg.reviewer)},
+            "accepted": True, "parsed": True, "reason": "APPROVE", "returncode": 0,
+            "actual_head": head, "attempts": 1, "counts": {"important": 0, "nit": 0, "pre-existing": 0},
+            "outside_diff_findings": 0, "rejection_reason": None,
+        }
+
+    def refresh(self, tier, threshold, *, mutation_status="PASS", fallback=False):
+        from tests import test_refresh_conflict as refresh_suite
+        self.cfg.mutation_blocking_tier = threshold
+        if fallback:
+            dispatch.record("risk", ticket=9, head=self.approved_head, tier="Low", matched_rules=["low:fixture"])
+            dispatch.record(
+                "review", ticket=9, head=self.approved_head, actual_head=self.approved_head,
+                role="primary", verdict="REVISE", accepted=True,
+            )
+        dispatch.configure(self.cfg)
+
+        def gate(wt, n, **kwargs):
+            if kwargs.get("tier") != "pr":
+                return True, "attempt PASS"
+            head = refresh_suite.git(wt, "rev-parse", "HEAD")
+            base = refresh_suite.git(wt, "rev-parse", "origin/main")
+            report = (
+                "# Gate report (pr tier)\n\n"
+                f"Mutation proof: mutation {mutation_status} base={base} head={head} scope={'a' * 64}\n\n"
+                f"## Host toolchain\n\n- mutation: {mutation_status}\n"
+            )
+            return mutation_status != "FAIL", report
+
+        with refresh_suite.RefreshGateFailureTest.patched(self), \
+                mock.patch.object(dispatch.risk, "classify", return_value=(tier, [f"{tier.lower()}:fixture"])), \
+                mock.patch.object(dispatch, "run_gate", side_effect=gate) as gate_run, \
+                mock.patch.object(dispatch, "run_reviewer", side_effect=self._review):
+            approved = dispatch.refresh_pr_branch(9, 102, False)
+        return approved, gate_run
+
+    def assert_blocking_refresh(self, tier, threshold, *, fallback=False):
+        from tests import test_refresh_conflict as refresh_suite
+        approved, gate_run = self.refresh(tier, threshold, fallback=fallback)
+        self.assertTrue(approved)
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertNotEqual(self.github.head(), self.approved_head)
+        rows = lifecycle.read_events(dispatch.EVENTS)
+        self.assertTrue(dispatch._head_evidence_matches(rows, 9, self.github.head()))
+        checks = [row for row in rows if row.get("event") == "risk-check"]
+        self.assertEqual(len(checks), 1)
+        [check] = checks
+        self.assertEqual((check["head"], check["mutation"], check["pr_gate"]),
+                         (self.github.head(), "PASS", "PASS"))
+        self.assertEqual(check["mutation_proof"], config.MUTATION_PROOF)
+        self.assertEqual(check["mutation_base"], refresh_suite.git(self.origin, "rev-parse", "main"))
+        self.assertTrue(gate_run.call_args.kwargs["blocking_mutation"])
+        self.assertTrue(gate_run.call_args.kwargs["mutation_proof"])
+        self.assertEqual(len(self.review_reports), 1)
+        self.assertEqual(dispatch._PENDING_SECOND_REVIEWS, {})
+        self.assertFalse(any(row.get("code") == "approval_drift" for row in rows))
+
+    def test_refreshed_medium_head_gets_blocking_proof_and_approval(self):
+        self.assert_blocking_refresh("Medium", "Medium")
+
+    def test_refreshed_low_head_gets_blocking_proof_and_approval(self):
+        self.assert_blocking_refresh("Low", "Low")
+
+    def test_refreshed_low_fallback_recovers_medium_policy_after_restart(self):
+        self.assert_blocking_refresh("Low", "Medium", fallback=True)
+
+    def test_refreshed_medium_survivor_cannot_be_approved(self):
+        approved, gate_run = self.refresh("Medium", "Medium", mutation_status="FAIL")
+        self.assertFalse(approved)
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+        rows = lifecycle.read_events(dispatch.EVENTS)
+        self.assertFalse(dispatch._head_evidence_matches(rows, 9, self.github.head()))
+        self.assertTrue(gate_run.call_args.kwargs.get("blocking_mutation"))
+        self.assertEqual(self.review_reports, [])
+        self.assertFalse(any(row.get("code") == "approval_drift" for row in rows))
+
+    def test_refreshed_medium_default_stays_report_only(self):
+        approved, gate_run = self.refresh("Medium", self.cfg.mutation_blocking_tier)
+        self.assertTrue(approved)
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(gate_run.call_count, 1)  # existing refresh path: attempt gate only
+        self.assertEqual(len(self.review_reports), 1)
