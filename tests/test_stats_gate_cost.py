@@ -128,9 +128,11 @@ class GateCostAggregationTest(unittest.TestCase):
         rows = [
             {"event": "lifecycle", "gate_event": "gate-start", "run_id": "cross", "ticket": 8, "head": "abc",
              "host": "alpha", "tier": "attempt", "rerun": True,
+             "attempt": 1,
              "at": stamp(-700000), "started_at": stamp(-700000)},
             {"event": "lifecycle", "gate_event": "gate-run", "run_id": "cross", "ticket": 8, "head": "abc",
              "host": "alpha", "tier": "attempt", "rerun": True, "duration_seconds": 600000,
+             "attempt": 1,
              "at": stamp(-100000), "ended_at": stamp(-100000)},
             {"event": "attempt", "ticket": 8, "head": "abc", "attempt": 1,
              "gate": "PASS", "at": stamp(-99999)},
@@ -275,6 +277,57 @@ class GateCostAggregationTest(unittest.TestCase):
             self.assertEqual(set(group["by_tier"]), {"pr"})
             self.assertEqual(group["by_tier"]["pr"]["total_count"], 1)
             self.assertEqual(group["by_tier"]["pr"]["total_wall_time_seconds"], 7)
+
+    def test_mixed_tiers_keep_counts_and_wall_time_separate(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": tier,
+             "ticket": 64, "host": "tank", "tier": tier, "rerun": rerun,
+             "duration_seconds": duration, "at": stamp(-1)}
+            for tier, duration, rerun in [
+                ("attempt", 5, False), ("pr", 7, True),
+                ("release", 11, False), ("unknown", 13, None),
+            ]
+        ]
+        result = stats.gate_cost_metrics(rows)
+        for group in (result["by_ticket"]["64"], result["by_host"]["tank"]):
+            for tier, duration, reruns in [
+                ("attempt", 5, 0), ("pr", 7, 1),
+                ("release", 11, 0), ("unknown", 13, None),
+            ]:
+                with self.subTest(tier=tier):
+                    totals = group["by_tier"][tier]
+                    self.assertEqual(totals["total_count"], 1)
+                    self.assertEqual(totals["total_wall_time_seconds"], duration)
+                    self.assertEqual(totals["rerun_count"], reruns)
+
+    def test_ambiguous_legacy_attempts_keep_missing_gate_cost(self) -> None:
+        for modern_attempt, legacy_attempt, modern_head, legacy_head in [
+            (2, 1, "same", "same"),
+            (None, 1, "same", "same"),
+            (2, None, "same", "same"),
+            (1, 1, None, None),
+            (1, 1, "new", "old"),
+        ]:
+            with self.subTest(modern_attempt=modern_attempt, legacy_attempt=legacy_attempt,
+                              modern_head=modern_head, legacy_head=legacy_head):
+                rows = [
+                    {"event": "attempt", "ticket": 65, "attempt": legacy_attempt,
+                     "head": legacy_head, "host": "tank", "gate": "PASS", "at": stamp(-2)},
+                    {"event": "lifecycle", "gate_event": "gate-run", "run_id": "modern",
+                     "ticket": 65, "attempt": modern_attempt, "head": modern_head,
+                     "host": "tank", "tier": "attempt", "rerun": True,
+                     "duration_seconds": 7, "at": stamp(-1)},
+                ]
+                result = stats.gate_cost_metrics(rows)
+                for group in (result["by_ticket"]["65"], result["by_host"]["tank"]):
+                    self.assertEqual(group["total_count"], 2)
+                    self.assertEqual(group["known_total_wall_time_seconds"], 7)
+                    self.assertEqual(group["missing_duration_count"], 1)
+                    self.assertIsNone(group["total_wall_time_seconds"])
+                    self.assertEqual(group["known_rerun_count"], 1)
+                    self.assertIsNone(group["rerun_count"])
+                    self.assertIsNone(group["rerun_wall_time_seconds"])
+                    self.assertIsNone(group["rerun_wall_time_share"])
 
     def test_noise_and_late_starts_cannot_replace_completed_gate_cost(self) -> None:
         rows = [
