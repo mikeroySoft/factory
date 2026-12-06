@@ -1206,8 +1206,22 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    authenticated triage account's `Triage:` comment records the nonempty reason
    and skips only this fail-before/pass-after check. Other commenters and worker
    handoffs cannot grant this exemption; triage comments grant no protected-path
-   or existing-test override. Otherwise make
-   protected changes outside the worker flow. Then `conflict-markers`, your
+   or existing-test override. Otherwise make protected changes outside the worker flow.
+   Run worker-focused tests with `factory gate --focused-command '<exact shell command>'`
+   (repeatable). Gate reports give each execution its own command, PASS/FAIL, exit
+   status, counts and start/end SHA line. Unsupported summaries say `counts unavailable`.
+   Configured unittest, pytest, ctest and cargo test commands are captured too; name a
+   custom runner's configured check `focused` to capture it without runner recognition.
+   Only checks named `test` / `test-pr-tier` are labelled `Full suite`. Lint and registry
+   validators are not focused tests; opted mutation-proof commands have no test receipts.
+   Current-head evidence appears first; at most three mismatched receipts appear as
+   `STALE`, with an omitted-history count. No focused evidence is stated explicitly.
+   This invocation's executions are labelled `gate-run`; persisted worktree-local
+   `.factory/focused-tests.jsonl` claims are `worker-recorded / unverified`, even at
+   matching SHAs. Reading is bounded to the newest 64 KiB and never waits on file locks;
+   current-run evidence survives a failed append. These receipts do not authenticate
+   a worker's claim or replace the dispatcher's own gate.
+   Then `conflict-markers`, your
    `[[gate.check]]` list in order, and a `leak-scan`
    run. Checks marked `exclusive` serialise on a host-wide lock. Every check
    has a timeout. `[[gate.check]]` has three tiers, selected by `when`

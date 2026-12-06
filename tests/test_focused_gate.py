@@ -87,8 +87,8 @@ class FocusedGateTest(unittest.TestCase):
             path = repo / '.factory' / 'focused-tests.jsonl'
             path.parent.mkdir(exist_ok=True)
             def receipt(command, sha):
-                return json.dumps(dict(command=command, head=sha, end_head=sha,
-                                       result='PASS', counts='7 passed', exit=0)) + '\n'
+                return json.dumps({'command': command, 'head': sha, 'end_head': sha,
+                                   'result': 'PASS', 'counts': '7 passed', 'exit': 0}) + '\n'
             path.write_text(receipt('current-worker-test', head)
                             + receipt('old-worker-test', 'a' * 40) * 100)
             code, output, report = gate(repo)
@@ -135,3 +135,35 @@ class FocusedGateTest(unittest.TestCase):
             code, output, report = gate(repo)
             self.assertEqual(code, 1, output + report)
             self.assertIn('Focused tests: none recorded', report.splitlines())
+
+    def test_revision_change_during_command_is_stale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, start = self.make_repo(directory)
+            command = 'git -c commit.gpgsign=false commit --allow-empty -qm changed; printf "3 passed\\n"'
+            code, output, report = gate(repo, '--focused-command', command)
+            self.assertEqual(code, 0, output + report)
+            [line] = self.focused(report)
+            for text in ('STALE', start, git(repo, 'rev-parse', 'HEAD'), '3 passed'):
+                self.assertIn(text, line)
+
+    def test_persisted_gate_receipt_is_unverified_on_next_invocation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, head = self.make_repo(directory)
+            code, output, report = gate(repo, '--focused-command', 'printf "3 passed\\n"')
+            self.assertEqual(code, 0, output + report)
+            self.assertIn('gate-run', self.focused(report)[0])
+            code, output, report = gate(repo)
+            self.assertEqual(code, 0, output + report)
+            [line] = self.focused(report)
+            self.assertIn('worker-recorded / unverified', line)
+            self.assertIn(head, line)
+
+    def test_linter_test_named_operands_are_not_test_commands(self):
+        from factory.focused import kind
+        for command in (
+            ['ruff', 'check', 'pytest'],
+            ['validator', '-m', 'unittest'],
+            ['uv', 'run', '--frozen', 'ruff', 'check', 'ctest'],
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(kind('lint', command))

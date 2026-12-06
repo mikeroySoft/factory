@@ -24,7 +24,7 @@ import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
-from factory import config, lifecycle, mutation_scope, runner
+from factory import config, focused, lifecycle, mutation_scope, runner
 from factory.config import CONFIG_NAME, Config
 
 cfg: Config
@@ -132,9 +132,13 @@ def timed(
             execution.child_done(proc.pid)
 
 
-def run(cmd: list[str], unittest_path: Path | None = None) -> tuple[bool, str]:
+def run(
+    cmd: list[str], unittest_path: Path | None = None,
+    receipt: tuple[focused.Evidence, str] | None = None,
+) -> tuple[bool, str]:
     """Run a command, return (passed, combined output)."""
-    proc = timed(cmd, unittest_path=unittest_path)
+    proc = (receipt[0].run(timed, cmd, label=receipt[1], unittest_path=unittest_path)
+            if receipt else timed(cmd, unittest_path=unittest_path))
     execution = lifecycle.current()
     if execution and proc.returncode != 0 and execution.outcome == "completed":
         execution.outcome = "product_feedback"
@@ -1056,7 +1060,7 @@ def _repro_command(test_id: str, record: dict) -> tuple[list[str], bool]:
 
 
 def _run_at(
-    ref: str, command: list[str]
+    ref: str, command: list[str], evidence: focused.Evidence | None = None,
 ) -> tuple[subprocess.CompletedProcess, bool]:
     with tempfile.TemporaryDirectory(prefix="factory-repro-") as directory:
         checkout = Path(directory) / "checkout"
@@ -1064,13 +1068,15 @@ def _run_at(
         if added.returncode:
             return added, False
         try:
-            return timed(command, cwd=checkout, pythonpath=checkout), True
+            return (evidence.run(timed, command, cwd=checkout, pythonpath=checkout)
+                    if evidence else timed(command, cwd=checkout, pythonpath=checkout)), True
         finally:
             timed(["git", "worktree", "remove", "--force", str(checkout)])
 
 
 def check_bug_reproduction(
-    base: str, test_id: str | None, no_repro_test: str | None, execution=None
+    base: str, test_id: str | None, no_repro_test: str | None, execution=None,
+    evidence: focused.Evidence | None = None,
 ) -> list[tuple[str, str, str]]:
     if no_repro_test:
         return [("bug-repro", f"SKIP (No repro test: {no_repro_test})", "")]
@@ -1119,7 +1125,8 @@ def check_bug_reproduction(
     command, exclusive = _repro_command(test_id, test_record)
     gpu_lock = _acquire_exclusive(execution) if exclusive else None
     try:
-        reproduced, ran = _run_at(test_commit, command)
+        reproduced, ran = (_run_at(test_commit, command, evidence) if evidence
+                           else _run_at(test_commit, command))
         if not ran or reproduced.returncode == 124:
             return [(
                 "bug-repro-before",
@@ -1153,7 +1160,8 @@ def check_bug_reproduction(
                 "FAIL",
                 f"declared reproduction test changed at HEAD: `{test_id}`",
             )]
-        fixed = timed(command, cwd=Path.cwd(), pythonpath=Path.cwd())
+        fixed = (evidence.run(timed, command, cwd=Path.cwd(), pythonpath=Path.cwd())
+                 if evidence else timed(command, cwd=Path.cwd(), pythonpath=Path.cwd()))
         return [
             *results,
             (
@@ -1173,6 +1181,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--report", default=".factory/gate-report.md", help="report output path"
     )
+    parser.add_argument("--focused-command", action="append", default=[], metavar="COMMAND",
+                        help="run an exact focused shell test command and retain revision-bound evidence (repeatable)")
     parser.add_argument(
         "--skip",
         default="",
@@ -1273,7 +1283,12 @@ def toolchain() -> dict[str, str]:
 
 def execute(args: argparse.Namespace, execution) -> int:
     global CHECK_TIMEOUT
-    head = None
+    head = focused.head()
+    evidence = focused.Evidence()
+
+    def evidence_header() -> str:
+        return f"Head SHA: {head}\n" + "\n".join(evidence.lines(head)) + "\n"
+
     host = toolchain()
     execution.emit("toolchain", **host)
     if args.base is None:
@@ -1286,7 +1301,6 @@ def execute(args: argparse.Namespace, execution) -> int:
     audit = []  # the reviewed protected transition this run actually verified and exempted
 
     if args.tier == "attempt":
-        head = timed(["git", "rev-parse", "--verify", "-q", "HEAD"]).stdout.strip() or "unavailable"
         if not args.protected_override:
             passed, reason, detail = check_protected_paths(
                 args.base, args.upstream, args.add_only_override,
@@ -1302,7 +1316,7 @@ def execute(args: argparse.Namespace, execution) -> int:
                 report = Path(args.report)
                 report.parent.mkdir(parents=True, exist_ok=True)
                 note = f" ({ADD_ONLY_NOTE})" if reason == "add_only_paths" else ""
-                report.write_text(f"# Gate report\n\n- protected-paths: FAIL{note}\n\n"
+                report.write_text(f"# Gate report\n\n{evidence_header()}\n- protected-paths: FAIL{note}\n\n"
                                   "## protected-paths failure\n\n```diff\n" + detail + "\n```\n")
                 print(f"report: {report}\ngate FAIL: protected-paths")
                 return 1
@@ -1315,7 +1329,7 @@ def execute(args: argparse.Namespace, execution) -> int:
                 report = Path(args.report)
                 report.parent.mkdir(parents=True, exist_ok=True)
                 report.write_text(
-                    "# Gate report\n\n"
+                    f"# Gate report\n\n{evidence_header()}\n"
                     "- protected-tests: FAIL (existing test deleted or modified)\n\n"
                     "## protected-tests failure\n\n```\n" + detail + "\n```\n"
                 )
@@ -1382,29 +1396,31 @@ def execute(args: argparse.Namespace, execution) -> int:
 
     def run_configured(check: config.Check) -> tuple[bool, str]:
         cmd = command(check)
+        label = focused.kind(check.name, check.run)
+        receipt = (evidence, label) if label else None
         if check.name in unittest_checks:
             with tempfile.TemporaryDirectory(prefix="factory-unittest-") as directory:
                 record = Path(directory) / "result.json"
                 record.touch()
-                passed, output = run(cmd, unittest_path=record)
+                passed, output = run(cmd, unittest_path=record, receipt=receipt)
                 try:
-                    evidence = json.loads(record.read_text())
+                    record_evidence = json.loads(record.read_text())
                     if (
-                        not isinstance(evidence["testsRun"], int)
-                        or isinstance(evidence["testsRun"], bool)
-                        or evidence["testsRun"] < 0
-                        or not isinstance(evidence["skipped"], list)
+                        not isinstance(record_evidence["testsRun"], int)
+                        or isinstance(record_evidence["testsRun"], bool)
+                        or record_evidence["testsRun"] < 0
+                        or not isinstance(record_evidence["skipped"], list)
                         or not all(
                             isinstance(skip["name"], str) and isinstance(skip["reason"], str)
-                            for skip in evidence["skipped"]
+                            for skip in record_evidence["skipped"]
                         )
                     ):
                         raise ValueError("invalid unittest result record fields")
-                    test_evidence[check.name] = evidence
+                    test_evidence[check.name] = record_evidence
                 except (ValueError, OSError, KeyError, TypeError) as error:
                     return False, output + f"\nunittest result record unavailable: {error}"
                 return passed, output
-        fn = (lambda: run_proved(check)) if proved(check) else (lambda: run(command(check)))
+        fn = (lambda: run_proved(check)) if proved(check) else (lambda: run(cmd, receipt=receipt))
         mutation = (check.name == "mutation" or check.proof == config.MUTATION_PROOF
                     or "scripts/mutation.py" in check.run)
         if args.tier != "pr" or cfg.mutation_slots is None or not mutation:
@@ -1427,14 +1443,23 @@ def execute(args: argparse.Namespace, execution) -> int:
     ] if args.tier == "attempt" else configured
     later_tier = {check.name: check.when for check in listed if check.when != args.tier}
 
-    results: list[tuple[str, str, str]] = (
+    focused_results = []
+    for index, cmd in enumerate(getattr(args, "focused_command", []), 1):
+        proc = evidence.run(timed, ["sh", "-c", cmd], shell=cmd)
+        focused_results.append((f"focused-{index}", "PASS" if proc.returncode == 0 else "FAIL",
+                                proc.stdout + proc.stderr))
+
+    results: list[tuple[str, str, str]] = focused_results + (
         check_bug_reproduction(
-            args.base, args.repro_test, args.no_repro_test, execution
+            args.base, args.repro_test, args.no_repro_test, execution, evidence
         )
         if args.bug and args.tier == "attempt" else []
     )
     outcome, reason = (
-        ("product_feedback", "bug_reproduction_failed")
+        (execution.outcome, execution.reason) if execution.outcome != "completed"
+        else ("product_feedback", "focused_command_failed")
+        if any(status == "FAIL" for _, status, _ in focused_results)
+        else ("product_feedback", "bug_reproduction_failed")
         if any(status == "FAIL" for _, status, _ in results)
         else ("completed", None)
     )
@@ -1473,7 +1498,7 @@ def execute(args: argparse.Namespace, execution) -> int:
                    for name, (status, binding) in proofs.items()]
     lines = [
         "# Gate report" if args.tier == "attempt" else f"# Gate report ({args.tier} tier)", "",
-        *([f"Head SHA: {head}", ""] if head is not None else []),
+        evidence_header(), "",
         *([*proof_lines, ""] if proof_lines else []),
         *[f"Mutation slot wait: {name} {waited:.3f}s" for name, waited in slot_waits.items()],
         "## Host toolchain",
