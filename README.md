@@ -1214,8 +1214,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    custom runner's configured check `focused` to capture it without runner recognition.
    Only checks named `test` / `test-pr-tier` are labelled `Full suite`. Lint and registry
    validators are not focused tests; opted mutation-proof commands have no test receipts.
-   Current-head evidence appears first; at most three mismatched receipts appear as
-   `STALE`, with an omitted-history count. No focused evidence is stated explicitly.
+   Current-head evidence appears first; at most three persisted mismatched receipts
+   appear as `STALE`, with an omitted-history count. This invocation's receipts are
+   never capped, including after HEAD moves. No focused evidence is stated explicitly.
    This invocation's executions are labelled `gate-run`; persisted worktree-local
    `.factory/focused-tests.jsonl` claims are `worker-recorded / unverified`, even at
    matching SHAs. Reading is bounded to the newest 64 KiB and never waits on file locks;

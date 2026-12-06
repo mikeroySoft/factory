@@ -157,28 +157,29 @@ class Evidence:
 
         # Current gate memory is authoritative for this invocation only. Never trust a file label.
         entries = [(row, 'gate-run') for row in self.rows]
-        entries += [(row, 'worker-recorded / unverified') for row in self.saved
-                    if not row.get('full_suite', False)]
+        entries += [(row, 'worker-recorded / unverified') for row in self.saved]
         entries.sort(key=lambda entry: not current(entry[0]))
         lines = []
         stale = 0
         for row, source in entries:
             binding = ''
             if not current(row):
-                stale += 1
-                if stale > 3:
-                    continue
+                if source != 'gate-run':
+                    stale += 1
+                    if stale > 3:
+                        continue
                 binding = f'STALE / revision mismatch (reported-head={reported_head}) '
             label = row.get('label', 'Focused test') if source == 'gate-run' else 'Focused test'
             lines.append(f'{label}: {source} {binding}{row["result"]} '
                          f'({json.dumps(row["counts"])}; exit={row["exit"]}) '
                          f'command={json.dumps(row["command"])} '
                          f'head={json.dumps(row["head"])} end-head={json.dumps(row["end_head"])}')
-        if not any(current(row) and row.get('label', 'Focused test') == 'Focused test'
-                   for row, _ in entries):
-            lines.insert(0, 'Focused tests: none recorded at reported head')
-        if not any(line.startswith('Focused test:') for line in lines):
+        focused_rows = [row for row, _ in entries
+                        if row.get('label', 'Focused test') == 'Focused test']
+        if not focused_rows:
             lines.insert(0, 'Focused tests: none recorded')
+        elif not any(current(row) for row in focused_rows):
+            lines.insert(0, 'Focused tests: none recorded at reported head')
         if stale > 3:
             lines.append(f'Focused evidence: {stale - 3} additional stale receipts omitted')
         lines.extend(f'Focused evidence: {error}' for error in dict.fromkeys(self.errors))
