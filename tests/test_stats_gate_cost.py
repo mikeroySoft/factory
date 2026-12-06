@@ -732,6 +732,149 @@ class GateCostAggregationTest(unittest.TestCase):
         self.assertIsNone(rows[3]["work_type_source"])
         self.assertEqual(rows[2]["gate_cost"]["total_wall_time_seconds"], 7)
 
+    def test_only_exact_attempt_events_can_attribute_upstream_gate_cost(self) -> None:
+        for noise_event in ("abort", "review"):
+            with self.subTest(noise_event=noise_event):
+                rows = json.loads(json.dumps([
+                    {"event": "lifecycle", "gate_event": "gate-run", "run_id": "upstream",
+                     "parent_execution_id": "sync", "head": "same", "host": "tank",
+                     "ticket": None, "tier": "attempt", "duration_seconds": 7},
+                    {"event": "attempt", "execution_id": "sync", "ticket": 111,
+                     "attempt": 2, "head": "same", "gate": "PASS"},
+                    {"event": noise_event, "execution_id": "sync", "ticket": 999,
+                     "attempt": 1, "head": "same"},
+                ]))
+
+                result = stats.gate_cost_metrics(rows)["by_ticket"]
+                self.assertEqual(result["111"]["total_count"], 1)
+                self.assertEqual(result["111"]["total_wall_time_seconds"], 7)
+                self.assertEqual(result["999"]["total_count"], 0)
+                self.assertNotIn("unknown", result)
+
+    def test_equal_duplicate_attributions_keep_the_measured_gate_assigned(self) -> None:
+        rows = json.loads(json.dumps([
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "upstream",
+             "parent_execution_id": "sync", "head": "same", "host": "tank",
+             "ticket": None, "tier": "attempt", "duration_seconds": 7},
+            *({"event": "attempt", "execution_id": "sync", "ticket": 112,
+               "attempt": 3, "head": "same", "gate": "PASS"} for _ in range(2)),
+        ]))
+
+        result = stats.gate_cost_metrics(rows)
+        self.assertEqual(set(result["by_ticket"]), {"112"})
+        self.assertEqual(result["by_ticket"]["112"]["total_count"], 1)
+        self.assertEqual(result["by_ticket"]["112"]["total_wall_time_seconds"], 7)
+        self.assertEqual(result["by_host"]["tank"]["total_count"], 1)
+
+    def test_conflicting_attempt_numbers_remain_unassigned_in_either_order(self) -> None:
+        for attempts in ((3, 4, 3), (4, 3, 4)):
+            with self.subTest(attempts=attempts):
+                rows = json.loads(json.dumps([
+                    {"event": "lifecycle", "gate_event": "gate-run", "run_id": "upstream",
+                     "parent_execution_id": "sync", "head": "same", "host": "tank",
+                     "ticket": None, "tier": "attempt", "duration_seconds": 7},
+                    *({"event": "attempt", "execution_id": "sync", "ticket": 113,
+                       "attempt": attempt, "head": "same", "gate": "PASS"}
+                      for attempt in attempts),
+                ]))
+
+                result = stats.gate_cost_metrics(rows)["by_ticket"]
+                self.assertEqual(result["unknown"]["total_count"], 1)
+                self.assertEqual(result["unknown"]["total_wall_time_seconds"], 7)
+                self.assertEqual(result["113"]["total_count"], 2)
+                self.assertEqual(result["113"]["missing_duration_count"], 2)
+                self.assertIsNone(result["113"]["total_wall_time_seconds"])
+
+    def test_upstream_attribution_cannot_overwrite_an_explicit_gate_ticket(self) -> None:
+        rows = json.loads(json.dumps([
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "explicit",
+             "parent_execution_id": "sync", "head": "same", "host": "tank",
+             "ticket": 114, "attempt": 1, "tier": "attempt", "duration_seconds": 7},
+            {"event": "attempt", "execution_id": "sync", "ticket": 115,
+             "attempt": 2, "head": "same", "gate": "PASS"},
+        ]))
+
+        result = stats.gate_cost_metrics(rows)["by_ticket"]
+        self.assertEqual(result["114"]["total_count"], 1)
+        self.assertEqual(result["114"]["total_wall_time_seconds"], 7)
+        self.assertEqual(result["115"]["total_count"], 1)
+        self.assertEqual(result["115"]["missing_duration_count"], 1)
+        self.assertIsNone(result["115"]["total_wall_time_seconds"])
+
+    def test_attributed_attempt_number_deduplicates_matching_legacy_summary(self) -> None:
+        rows = json.loads(json.dumps([
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "upstream",
+             "parent_execution_id": "sync", "head": "same", "host": "tank",
+             "ticket": None, "tier": "attempt", "duration_seconds": 7},
+            {"event": "attempt", "execution_id": "sync", "ticket": 116,
+             "attempt": 2, "head": "same", "gate": "PASS"},
+            {"event": "attempt", "ticket": 116, "attempt": 2,
+             "head": "same", "host": "legacy", "gate": "PASS"},
+        ]))
+
+        result = stats.gate_cost_metrics(rows)
+        self.assertEqual(result["by_ticket"]["116"]["total_count"], 1)
+        self.assertEqual(result["by_ticket"]["116"]["total_wall_time_seconds"], 7)
+        self.assertEqual(result["by_ticket"]["116"]["missing_duration_count"], 0)
+        self.assertEqual(result["by_host"]["legacy"]["total_count"], 0)
+
+    def test_malformed_lifecycle_execution_ids_cannot_collapse_unrelated_rows(self) -> None:
+        for execution_id in ("", 17, True, None, ["bad"], {"bad": "id"}):
+            with self.subTest(execution_id=execution_id):
+                rows = [
+                    {"event": "lifecycle", "stage": "gate", "kind": kind,
+                     "execution_id": execution_id, "ticket": 117, "host": host}
+                    for kind, host in (("enter", "first"), ("exit", "second"))
+                ]
+
+                result = stats.gate_cost_metrics(rows)
+                self.assertEqual(result["by_ticket"]["117"]["total_count"], 2)
+                self.assertEqual(result["by_ticket"]["117"]["missing_duration_count"], 2)
+                self.assertIsNone(result["by_ticket"]["117"]["total_wall_time_seconds"])
+                for host in ("first", "second"):
+                    self.assertEqual(result["by_host"][host]["total_count"], 1)
+
+    def test_linked_summary_deduplication_keeps_all_following_legacy_evidence(self) -> None:
+        rows = json.loads(json.dumps([
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "modern",
+             "ticket": 118, "host": "measured", "tier": "pr",
+             "duration_seconds": 7, "rerun": False},
+            {"event": "gate", "ticket": 118, "host": "shadow",
+             "execution_id": "modern", "gate": "PASS"},
+            {"event": "gate", "ticket": 118, "host": "old-gate", "gate": "PASS"},
+            {"event": "gate-rerun", "ticket": 118, "host": "old-rerun", "gate": "FAIL"},
+            {"event": "attempt", "ticket": 118, "attempt": 2,
+             "host": "old-attempt", "gate": "PASS"},
+        ]))
+
+        result = stats.gate_cost_metrics(rows)
+        ticket = result["by_ticket"]["118"]
+        self.assertEqual(ticket["total_count"], 4)
+        self.assertEqual(ticket["known_total_wall_time_seconds"], 7)
+        self.assertEqual(ticket["missing_duration_count"], 3)
+        self.assertIsNone(ticket["total_wall_time_seconds"])
+        self.assertEqual(result["by_host"]["shadow"]["total_count"], 0)
+        for host in ("measured", "old-gate", "old-rerun", "old-attempt"):
+            self.assertEqual(result["by_host"][host]["total_count"], 1)
+
+    def test_gate_cost_window_requires_both_bounds(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": run_id,
+             "ticket": ticket, "host": "tank", "tier": "attempt",
+             "duration_seconds": duration, "rerun": False, "at": stamp(at)}
+            for run_id, ticket, duration, at in [
+                ("before", 119, 3, -60), ("after", 120, 5, 60),
+            ]
+        ]
+        for start, end in ((NOW, None), (None, NOW)):
+            with self.subTest(start=start, end=end):
+                result = stats.gate_cost_metrics(rows, start=start, end=end)
+                self.assertEqual(set(result["by_ticket"]), {"119", "120"})
+                self.assertEqual(result["by_ticket"]["119"]["total_wall_time_seconds"], 3)
+                self.assertEqual(result["by_ticket"]["120"]["total_wall_time_seconds"], 5)
+                self.assertEqual(result["by_host"]["tank"]["total_count"], 2)
+                self.assertEqual(result["by_host"]["tank"]["total_wall_time_seconds"], 8)
+
 
 class StatsCliOutputTest(unittest.TestCase):
     def setUp(self) -> None:
