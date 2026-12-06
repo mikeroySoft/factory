@@ -3138,6 +3138,24 @@ def _blocking_mutation(tier: str) -> bool:
     return tiers.index(tier) >= tiers.index(threshold)
 
 
+def _policy_tier(n: int, tier: str, events: list[dict] | None = None) -> str:
+    """Recover the Low→Medium loop from accepted reviews, including after restart."""
+    if tier != "Low":
+        return tier
+    if n in _LOW_FALLBACK:
+        return "Medium"
+    events = lifecycle.read_events(EVENTS) if events is None else events
+    for row in reversed(generation.current(events, n).rows):
+        if (
+            row.get("event") == "review" and row.get("role") in {None, "primary"}
+            and row.get("accepted") is True and row.get("verdict") in {"REVISE", "REJECT"}
+            and row.get("actual_head") == row.get("head")
+            and risk_for_head(n, row["head"], events)[0] == "Low"
+        ):
+            return "Medium"
+    return tier
+
+
 def _mutation_proof_opted() -> bool:
     """The repository's own `.factory.toml` declared a `proof = "mutation-v1"` pr check."""
     checks = getattr(globals().get("cfg"), "checks", None) or []
@@ -3272,7 +3290,7 @@ def pr_gate_and_review(
     it is ignored. On the opted path it always starts a new gate run, never a cached one."""
     _PENDING_RISK.pop(n, None)
     tier, rules = risk_for_head(n, head)
-    policy_tier = "Medium" if tier == "Low" and n in _LOW_FALLBACK else tier
+    policy_tier = _policy_tier(n, tier)
     ok, pr_report = True, ""
     blocking = _blocking_mutation(policy_tier)
     proof = blocking and _mutation_proof_opted()
@@ -4005,9 +4023,7 @@ def _head_evidence_matches(
         and primary.get("verdict") == "APPROVE"
         and primary.get("actual_head") == head
     )
-    blocking = _blocking_mutation(tier) or (
-        n in _LOW_FALLBACK and _blocking_mutation("Medium")
-    )
+    blocking = _blocking_mutation(_policy_tier(n, tier, events))
     if blocking and not (
         mutation in {"PASS", "SKIP"} and pr_gate == "PASS"
         and (mutation_proof == config.MUTATION_PROOF or not _mutation_proof_opted())
@@ -4743,7 +4759,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
     )
     record_risk(wt, n, head)
     tier, _ = risk_for_head(n, head)
-    if tier == "High":
+    if tier == "High" or _blocking_mutation(_policy_tier(n, tier)):
         verdict, findings, pr_failed = pr_gate_and_review(wt, n, report, head, {})
         if cfg.fixups:
             head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()

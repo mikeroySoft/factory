@@ -256,6 +256,26 @@ class BlockingTierCaller(proof_caller.ProofCallerCases.__bases__[0]):
         self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
         self.assertEqual(self.gate_cmds, [])
 
+    def test_restart_ignores_reviews_that_did_not_enter_low_fallback(self):
+        self.configure(tier="Low")
+        self.cfg.mutation_blocking_tier = "Medium"
+        cases = (
+            ("Medium", {}), ("High", {}), ("Low", {"accepted": False}),
+            ("Low", {"role": "second"}), ("Low", {"verdict": "APPROVE"}),
+            ("Low", {"actual_head": "other-head"}), ("Low", {"ticket": witness.N + 1}),
+        )
+        for index, (tier, override) in enumerate(cases):
+            with self.subTest(tier=tier, override=override):
+                head = f"{index:040x}"
+                dispatch.record("risk", ticket=witness.N, head=head, tier=tier)
+                review = {"ticket": witness.N, "head": head, "actual_head": head,
+                          "role": "primary", "accepted": True, "verdict": "REVISE"}
+                dispatch.record("review", **{**review, **override})
+                dispatch.configure(self.cfg)
+                result = self.invoke()
+                self.assertEqual((result["verdict"], result["head_accepted"]), ("APPROVE", True))
+                self.assertEqual(self.gate_cmds, [])
+
 
 class BlockingTierRefresh(unittest.TestCase):
     def setUp(self):
