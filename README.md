@@ -1172,8 +1172,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    manager may use `AUTHORIZE`, with an auditable justification and worker
    guidance, to apply that label and requeue the ticket when the ticket requires
    the existing add-only edit or an obsolete wording-only assertion must be
-   removed from a retained file; a human may apply it directly.
-   File deletions, renames, mode changes and binary changes still fail with that label and
+   removed from a retained file; a human may apply it directly. File deletions,
+   renames, mode changes and binary changes still fail with that label and
    require human-only `factory-protected-override`. Their escalations name that
    label instead. If `factory-add-only-override` is already present and protection
    still fails, the escalation explicitly rules out repeated manager `AUTHORIZE`.
@@ -1208,7 +1208,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    ```
 
    Use `{}` for an unused scope; at least one map must be nonempty. `reviewer`
-   must match the comment's GitHub author; the ruling must be a nonempty id.
+   must match the comment's GitHub author. `ruling` must match
+   `[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}`: 1–128 ASCII characters, starting with
+   a letter or digit, followed by letters, digits, `_`, `.`, `:`, or `-`.
    GitHub's ticket URL and author association, not JSON claims or worker-local
    files, establish the receipt's scope and reviewer authority. Review the
    committed blob contents before posting. All listed paths are one approval:

@@ -1412,8 +1412,11 @@ def execute(args: argparse.Namespace, execution) -> int:
                 report = Path(args.report)
                 report.parent.mkdir(parents=True, exist_ok=True)
                 note = f" ({ADD_ONLY_NOTE})" if reason == "add_only_paths" else ""
-                report.write_text(f"# Gate report\n\n- protected-paths: FAIL{note}\n\n"
-                                  "## protected-paths failure\n\n```diff\n" + detail + "\n```\n")
+                report.write_text(
+                    f"# Gate report\n\n- protected-paths: FAIL{note}\n\n"
+                    + "\n".join(audit) + "\n\n"
+                    + "## protected-paths failure\n\n```diff\n" + detail + "\n```\n"
+                )
                 print(f"report: {report}\ngate FAIL: protected-paths")
                 return 1
         if args.bug and not (
@@ -1427,7 +1430,8 @@ def execute(args: argparse.Namespace, execution) -> int:
                 report.write_text(
                     "# Gate report\n\n"
                     "- protected-tests: FAIL (existing test deleted or modified)\n\n"
-                    "## protected-tests failure\n\n```\n" + detail + "\n```\n"
+                    + "\n".join(audit) + "\n\n"
+                    + "## protected-tests failure\n\n```\n" + detail + "\n```\n"
                 )
                 print(f"report: {report}\ngate FAIL: protected-tests")
                 return 1
