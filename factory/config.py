@@ -94,6 +94,7 @@ KNOWN_KEYS = {
     "workers": None,
     "worker_wrap": ("command",),
     "review": ("command", "second_command", "json_mode", "policy"),
+    "merge": ("advisory_checks", "queued_check_timeout"),
     "manager": ("model", "command", "rounds", "review", "stale_days", "max_active_cap", "budget_min_cap"),
     "learn": ("evaluate", "max_tickets", "max_tokens", "budget_min"),
     "release": ("auto", "version_file", "min_tickets", "bar_min_tickets",
@@ -229,6 +230,8 @@ class Config:
     reviewer_json_mode: bool | None = None
     review_policy: str = "REVIEW.md"
     second_reviewer: list[str] = field(default_factory=lambda: list(DEFAULT_SECOND_REVIEWER))
+    merge_advisory_checks: list[str] = field(default_factory=list)
+    merge_queued_check_timeout: str = "6h"
     manager: list[str] | None = None
     manager_rounds: int = 1
     manager_review: str = "escalated"
@@ -287,6 +290,18 @@ class Config:
     land_host: str | None = None
     release_host: str | None = None
     claim_ttl: str = "2h"
+
+    @property
+    def merge_queued_check_timeout_seconds(self) -> int:
+        value = self.merge_queued_check_timeout
+        if not isinstance(value, str) or re.fullmatch(r"(?:\d+[smhd])+", value) is None:
+            raise ConfigError("merge.queued_check_timeout must be a duration using s, m, h, or d (for example, 6h)")
+        multipliers = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+        seconds = sum(int(amount) * multipliers[unit]
+                      for amount, unit in re.findall(r"(\d+)([smhd])", value))
+        if seconds <= 0:
+            raise ConfigError("merge.queued_check_timeout must be a positive duration")
+        return seconds
 
     @property
     def claim_ttl_seconds(self) -> int:
@@ -765,6 +780,17 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
         setattr(cfg, key, value)
     cfg.claim_ttl = layered.get("claim_ttl", cfg.claim_ttl)
     _ = cfg.claim_ttl_seconds
+    merge_settings = raw.get("merge", {})
+    if not isinstance(merge_settings, dict):
+        raise ConfigError("[merge] must be a table")
+    advisory = merge_settings.get("advisory_checks", cfg.merge_advisory_checks)
+    if not isinstance(advisory, list) or any(
+        not isinstance(pattern, str) or not pattern.strip() for pattern in advisory
+    ):
+        raise ConfigError("merge.advisory_checks must be an array of nonempty fnmatch patterns")
+    cfg.merge_advisory_checks = advisory
+    cfg.merge_queued_check_timeout = merge_settings.get("queued_check_timeout", cfg.merge_queued_check_timeout)
+    _ = cfg.merge_queued_check_timeout_seconds
     cfg.watch_bands = band_settings(root / BANDS_NAME)
     cfg.upstream = repo_t.get("upstream") or None
     cfg.main = repo_t.get("main", cfg.main)

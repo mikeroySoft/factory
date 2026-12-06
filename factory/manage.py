@@ -991,9 +991,20 @@ def frontier_pass(dry_run: bool = False) -> None:
                     dispatch.log(f"PR #{number}: not factory-owned ({observation['owner']['relation']}); not in frontier")
                     continue
                 head = pr["headRefOid"]
-                checks = dispatch.pr_checks(number, head)
+                checks = dispatch.triage_cancelled(number, dispatch.pr_checks(number, head), dry_run, n, head)
                 red = [c for c in checks if c["bucket"] in ("fail", "cancel")]
                 late = undelivered(observation, events, n)
+                if any(type(c.get("required")) is bool for c in checks):
+                    selected = {c["name"] for c in checks if c["bucket"] not in ("advisory", "skipped-infra")}
+                    late = [i for i in late if i["kind"] not in CI_KINDS
+                            or not i.get("summary") or i["summary"] in selected]
+                starved = [c for c in checks if c["bucket"] == "infra"]
+                if starved:
+                    dispatch.runner_unavailable(n, number, starved, dry_run)
+                    if execution:
+                        execution.outcome, execution.reason = "not_eligible", "ci_runner"
+                        execution.wait("ci_runner", mode="eligibility", pr=number)
+                    continue
                 if ticket_generation.awaiting_attempt:
                     late = after_watermark(n, ticket_generation.rows, observation, late, head, dry_run)
                 # A release to ready-for-agent (owner decision or manager RETRY) answers the red CI
@@ -1035,6 +1046,11 @@ def frontier_pass(dry_run: bool = False) -> None:
                     dispatch.log(f"PR #{number}: CI pending; waiting")
                     if execution:
                         execution.wait("ci_pending", mode="eligibility", pr=number)
+                    continue
+                if checks and all(c["bucket"] in ("advisory", "skipped-infra") for c in checks):
+                    dispatch.log(f"PR #{number}: only ignored CI checks reported; waiting")
+                    if execution:
+                        execution.wait("no_passing_ci", mode="eligibility", pr=number)
                     continue
                 if cfg.manager_review != "all" or approved or not dispatch._head_evidence_matches(events, n, head) \
                             or dispatch.manager_approval(events, n, head):

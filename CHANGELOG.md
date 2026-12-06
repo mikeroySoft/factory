@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Merge CI uses required checks first, with an all-check fallback when none are required. `[merge] advisory_checks` preserves nonblocking evidence, while stale never-assigned self-hosted jobs require complete runner inventory before being ignored. Required runner outages still block merge and report `ci_runner` waits; `[merge] queued_check_timeout` defaults to `6h` (#369).
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 
 ## 0.4.15 — 2026-12-04

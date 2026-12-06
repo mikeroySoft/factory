@@ -445,19 +445,35 @@ Blocked outcomes and approvals are journaled once per head; `merged` is written
 only after a successful merge. A human-merged lessons PR is reconciled on the
 next pass with `by: human` and opens the same promotion measurement.
 
-Merge CI and advisory review readiness verify each active base-branch ruleset's
-required context against check runs on the caller's captured PR head, including
-its source GitHub App (`integration_id`). A push before the first provenance read
-keeps that head pending rather than borrowing the new head's green checks.
-A same-name success from another app or SHA is
-not evidence. App-unpinned contexts may use legacy statuses fetched by exact head
-SHA (individual status objects have no SHA field); a pinned app requires check-run
-provenance even when other requirements are unpinned.
-Reads are paginated; a head/base change, unreadable evidence, or GitHub's
-blocked/unknown merge state keeps CI pending. Already pending or failed CI
-returns without fetching additional provenance.
-Behind-main and conflicting (`dirty`) heads remain eligible only for the existing
-merge callers' refresh path, not merge; advisory readiness still reports them pending.
+Merge CI and advisory review readiness use required checks first: when branch
+policy declares required contexts, only those contexts decide CI. With no required
+contexts, all checks decide CI except configured advisory checks and proven
+unavailable-runner cases. Required checks are matched against the caller's captured
+PR head and source GitHub App (`integration_id`); a same-name success from another
+app or SHA is not evidence. App-unpinned contexts may use legacy statuses fetched
+by exact head SHA; app-pinned contexts require check-run provenance.
+
+```toml
+[merge]
+advisory_checks = ["coverage*"]  # fnmatch check names; default []
+queued_check_timeout = "6h"     # positive s/m/h/d duration; default 6h
+```
+
+Advisory matches never exempt a required context. Ignored checks retain their
+original result as advisory evidence, and ignored checks alone cannot establish
+passing CI. A self-hosted job queued longer than `queued_check_timeout` can be
+ignored only when it has never been assigned and complete runner inventory proves
+there is no eligible repository runner or organization runner serving this
+repository. Inventory failures, missing permissions, incomplete reads, eligible
+runners and ordinary cancellations stay blocking under the normal CI rules.
+Proven runner starvation on a required check still blocks merge: Factory records
+`ci_runner` waits in the manager frontier and merge stage and hands the unavailable
+runner evidence to a human rather than treating it as a code failure.
+
+Reads are paginated; a head/base change, unreadable required evidence, or GitHub's
+blocked/unknown merge state keeps CI pending. Behind-main and conflicting (`dirty`)
+heads remain eligible only for the existing merge callers' refresh path, not
+merge; advisory readiness still reports them pending.
 
 PR [#573](https://github.com/mikeroySoft/factory/pull/573)'s successful `gate`
 runs [125588773738](https://github.com/mikeroySoft/factory/actions/runs/41536267505/job/125588773738)
@@ -2443,7 +2459,7 @@ Evidence kinds retain the common keys above and add these kind-specific keys:
 Reasons include `configured_check_failed`, `conflict_markers`,
 `leak_scan_matches`, `APPROVE`/`REVISE`, `check_timeout`,
 `triage_endpoint_unavailable`, `no_tickets`, `state_changed`, `ci_pending`,
-and `no_passing_ci`; exceptions may instead provide diagnostic text. Reasons
+`ci_runner`, and `no_passing_ci`; exceptions may instead provide diagnostic text. Reasons
 are evidence, not a replacement for `outcome`. Existing gate exit codes,
 review retry behavior, claim locks, concurrency limits, and merge prerequisites
 are unchanged.
@@ -2554,6 +2570,7 @@ not indefinitely active stages.
 | `merge_lock_contended` | Nonblocking landing lock miss; skip this pass, retry next pass, never convert to a blocking wait. |
 | `exclusive_resource` | Gate observed its exclusive lock held before the unchanged blocking acquisition. |
 | `ci_pending` | Existing `pr_checks` result contained pending checks; `pr` integer. No extra CI query or polling loop. |
+| `ci_runner` | Required CI has proven unavailable self-hosted runner infrastructure; manager frontier and merge remain blocked, with PR/run evidence retained for human attention. |
 | `no_passing_ci` | Existing result had no passing check; `pr` integer. The cause is unknown, not an inferred CI outage. |
 | `scheduled_next_pass` | Local timer explicitly active, service explicitly idle, and a future `next_at` timestamp reported by the existing systemctl seam. |
 

@@ -96,6 +96,15 @@
 # policy = "REVIEW.md"  # base-ref review rules; keep this path in gate.protected_paths
 # command = ["codex", "exec", "{prompt}"]
 
+[merge]
+# Required checks decide CI when branch policy declares any; otherwise all checks
+# block, except the advisory patterns and proven unavailable-runner cases below.
+# advisory_checks = []  # fnmatch names, e.g. ["coverage*"]; never exempts a required check
+# queued_check_timeout = "6h"  # positive duration using s, m, h, d (e.g. "1h30m")
+# Stale, never-assigned self-hosted jobs need complete runner inventory proving no
+# eligible repository or serving organization runner. Unreadable inventory stays
+# blocking. Optional jobs remain evidence; required jobs block merge with ci_runner.
+
 [manager]
 # Dashboard briefings and contextual Ask FM use a bounded, no-tools OMP process.
 # Only the model controls those briefings; generated advice cannot execute actions.
