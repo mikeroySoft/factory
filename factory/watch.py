@@ -735,11 +735,11 @@ def observed(text: str, install: str) -> str | None:
     return f"{text.rstrip()}\n\n{OBSERVED}\n{line}\n"
 
 
-def open_filings(repo: str) -> dict[str, dict]:
-    """Open `bug` dedup candidates by first-line fingerprint, newest first.
+def open_filings(repo: str, fingerprints: set[str]) -> dict[str, dict]:
+    """Open `bug` dedup candidates for actionable fingerprints, newest first.
 
     The listing API, not search: a filing from another install a minute ago is already
-    visible. Read candidate bodies only when an active signal needs reconciliation;
+    visible. Stop body reads once every requested fingerprint has a newest match;
     titles can change and are not the fingerprint contract.
     """
     issues = dispatch.gh_json(["issue", "list", "--repo", repo, "--state", "open", "--label", "bug",
@@ -750,8 +750,10 @@ def open_filings(repo: str) -> dict[str, dict]:
             issue.update(dispatch.gh_json(["issue", "view", str(issue["number"]), "--repo", repo,
                                            "--json", "body"]))
         match = FINGERPRINT.match(issue.get("body") or "")
-        if match:
+        if match and match[1] in fingerprints:
             found.setdefault(match[1], issue)
+            if len(found) == len(fingerprints):
+                break
     return found
 
 
@@ -815,10 +817,16 @@ def run_pass(
     latest_by_fingerprint = {
         signal["fingerprint"]: signal["latest"] for signal in actionable
     }
+    pending = {
+        signal["fingerprint"] for signal in actionable
+        if (previous := filings.get(signal["fingerprint"])) is None
+        or signal["latest"] is None or signal["latest"] > previous["at"]
+    }
     listing = None
     filed = []
     for signal in actionable:
         fp = signal["fingerprint"]
+        pending.discard(fp)
         if len(filed) >= MAX_ISSUES:
             dispatch.log(f"watch: deferring {fp} to the next pass (cap {MAX_ISSUES})")
             break
@@ -844,7 +852,7 @@ def run_pass(
                     datetime.fromisoformat(signal["latest"]) <= datetime.fromisoformat(state["closedAt"])):
                 continue  # closed by its fix or a human; nothing newer since
         if issue is None:
-            listing = open_filings(engine) if listing is None else listing
+            listing = open_filings(engine, pending | {fp}) if listing is None else listing
             issue = listing.get(fp)
         if issue is None:
             url = dispatch.run([
