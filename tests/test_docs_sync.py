@@ -22,6 +22,27 @@ AGENT_DOCS = ["AGENTS.md", config.LESSONS_NAME, "docs/decisions.md", "docs/eval-
               *(p.relative_to(ROOT).as_posix() for p in ROOT.glob("skills/*/SKILL.md"))]
 REPO_PATH = re.compile(r"`((?:factory|tests|docs|experiments|skills|console|scripts|\.github)/[\w./-]+)`")
 
+_README_COMMAND_DRIFT = (
+    "README.md backtick `factory <cmd>` names a command missing from factory/cli.py COMMANDS "
+    "(add to cli.COMMANDS or remove the bogus name from README.md)"
+)
+_README_COMMAND_TABLE = (
+    "README.md ## Commands table is missing a row for factory/cli.py COMMANDS "
+    "(add a `| \\`factory <cmd>\\` |` row under ## Commands)"
+)
+_README_LABELS = (
+    "README.md Labels (...) before the agent/<n> branch scheme must list every factory/config.py LABELS key "
+    "(update that parenthetical in README.md when you add or rename a label in config.LABELS)"
+)
+_README_KINDS = (
+    "README.md 'Supported kinds are ...' must match factory/runtime_events.py KINDS "
+    "(update that sentence when you add or remove a lifecycle kind in runtime_events.KINDS)"
+)
+_REVIEW_CALLERS = (
+    "factory/dispatch.py: review() is only allowed inside pr_gate_and_review and refresh_pr_branch "
+    "(route new review paths through pr_gate_and_review, or update tests/test_docs_sync.py if the contract changed)"
+)
+
 
 def backticked(sentence: str) -> set[str]:
     return set(re.findall(r"`([^`\s]+)`", sentence))
@@ -30,7 +51,7 @@ def backticked(sentence: str) -> set[str]:
 class ReadmeTest(unittest.TestCase):
     def test_names_only_real_commands(self) -> None:
         named = set(re.findall(r"`factory ([a-z][a-z-]*)`", README))
-        self.assertEqual(sorted(named - set(cli.COMMANDS)), [])
+        self.assertEqual(sorted(named - set(cli.COMMANDS)), [], msg=_README_COMMAND_DRIFT)
 
     def test_command_table_lists_every_command(self) -> None:
         table = README.partition("\n## Commands\n")[2].partition("\n## ")[0]
@@ -43,17 +64,21 @@ class ReadmeTest(unittest.TestCase):
                         named.add(piece.split()[1])
                     elif re.fullmatch(r"[a-z][a-z-]*", piece):
                         named.add(piece)
-            self.assertEqual(sorted(set(cli.COMMANDS) - named), [])
+            self.assertEqual(sorted(set(cli.COMMANDS) - named), [], msg=_README_COMMAND_TABLE)
 
     def test_label_list_is_the_label_registry(self) -> None:
         match = re.search(r"Labels \(([^)]*)\)\s+and the `agent/<n>` branch scheme", README)
         if match:
-            self.assertEqual(backticked(match.group(1)), set(config.LABELS))
+            self.assertEqual(
+                backticked(match.group(1)), set(config.LABELS), msg=_README_LABELS,
+            )
 
     def test_supported_kinds_are_the_runtime_kinds(self) -> None:
         match = re.search(r"Supported kinds are ([^.]*)\.", README)
         if match:
-            self.assertEqual(backticked(match.group(1)), runtime_events.KINDS)
+            self.assertEqual(
+                backticked(match.group(1)), runtime_events.KINDS, msg=_README_KINDS,
+            )
 
 
 class AgentDocsTest(unittest.TestCase):
@@ -88,7 +113,11 @@ class ParityTest(unittest.TestCase):
                     called = target.id if isinstance(target, ast.Name) else getattr(target, "attr", "")
                     if called == "review":
                         direct.append(f"{name}.{function.name}")
-        self.assertEqual(sorted(set(direct)), ["dispatch.pr_gate_and_review", "dispatch.refresh_pr_branch"])
+        self.assertEqual(
+            sorted(set(direct)),
+            ["dispatch.pr_gate_and_review", "dispatch.refresh_pr_branch"],
+            msg=_REVIEW_CALLERS,
+        )
 
 
 if __name__ == "__main__":
