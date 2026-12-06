@@ -3815,6 +3815,141 @@ class DispatchTest(unittest.TestCase):
             self.assertFalse(review_event["accepted"])
             self.assertNotEqual(review_event["actual_head"], expected)
 
+    def test_approve_pr_medium_primary_only_journal(self) -> None:
+        from unittest import mock
+
+        from factory import dispatch
+
+        with tempfile.TemporaryDirectory() as d:
+            repo = make_repo(Path(d))
+            dispatch.configure(config.Config(root=repo, repo="acme/widgets"))
+            head = git(repo, "rev-parse", "HEAD")
+            events = [
+                {"event": "attempt", "ticket": 7, "head": head, "actual_head": head,
+                 "gate": "PASS"},
+                {"event": "risk", "ticket": 7, "head": head, "tier": "Medium"},
+                {"event": "review", "ticket": 7, "head": head, "actual_head": head,
+                 "accepted": True, "verdict": "APPROVE", "role": "primary",
+                 "model": "primary/model"},
+            ]
+            pr = {"number": 17, "state": "OPEN", "headRefOid": head,
+                  "baseRefName": "main", "reviewDecision": ""}
+            rows = []
+            with mock.patch.object(dispatch.lifecycle, "read_events", return_value=events), \
+                    mock.patch.object(dispatch, "gh_json", return_value=pr), \
+                    mock.patch.object(dispatch, "run",
+                                      return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                    mock.patch.object(dispatch, "record",
+                                      side_effect=lambda event, **data: rows.append(
+                                          {"event": event, **data})):
+                self.assertTrue(dispatch.approve_pr(7, head))
+            decision = next(row for row in rows if row["event"] == "decision")
+            expected = (
+                "gate and primary review (primary/model) approved this exact head "
+                "(second review not required at Medium risk)"
+            )
+            self.assertEqual(decision["rationale"], expected)
+            self.assertEqual(next(option["reason"] for option in decision["options"]
+                                  if option["option"] == "APPROVE"), expected)
+            self.assertNotIn("independent", decision["rationale"])
+
+    def test_approve_pr_rationale_names_exact_head_reviews(self) -> None:
+        from unittest import mock
+
+        from factory import dispatch
+
+        cases = (
+            ("Medium", False, "primary/model", "primary"),
+            ("Medium", False, None, None),
+            ("High", False, "primary/model", "primary"),
+            ("Low", False, "primary/model", "primary"),
+            ("Low", True, "primary/model", "primary"),
+            ("Low", "reset", "primary/model", "primary"),
+        )
+        for tier, fallback, model, role in cases:
+            with self.subTest(tier=tier, fallback=fallback, model=model), \
+                    tempfile.TemporaryDirectory() as d:
+                repo = make_repo(Path(d))
+                dispatch.configure(config.Config(root=repo, repo="acme/widgets"))
+                head = git(repo, "rev-parse", "HEAD")
+                self.enterContext(mock.patch.object(dispatch, "_LOW_FALLBACK", set()))
+                if fallback:
+                    dispatch._LOW_FALLBACK.add(7)
+                if fallback == "reset":
+                    # A manager process configures afresh; fallback memory is absent.
+                    dispatch.configure(config.Config(root=repo, repo="acme/widgets"))
+                    self.assertNotIn(7, dispatch._LOW_FALLBACK)
+                events = [
+                    {"event": "attempt", "ticket": 7, "head": head, "actual_head": head,
+                     "gate": "PASS", "worker_model": "worker/model"},
+                    {"event": "risk", "ticket": 7, "head": head, "tier": tier},
+                    {"event": "review", "ticket": 7, "head": head, "actual_head": head,
+                     "accepted": True, "verdict": "APPROVE", "role": role,
+                     "model": "superseded/model"},
+                    {"event": "review", "ticket": 7, "head": head, "actual_head": head,
+                     "accepted": True, "verdict": "APPROVE", "role": role, "model": model},
+                ]
+                if tier == "High":
+                    events.extend([
+                        {"event": "review", "ticket": 7, "head": head, "actual_head": head,
+                         "accepted": True, "verdict": "APPROVE", "role": "second",
+                         "model": "second/model"},
+                        {"event": "risk-check", "ticket": 7, "head": head,
+                         "mutation": "PASS", "pr_gate": "PASS"},
+                    ])
+                events.extend([
+                    {"event": "review", "ticket": 8, "head": head, "actual_head": head,
+                     "accepted": True, "verdict": "APPROVE", "role": "primary",
+                     "model": "foreign/model"},
+                    {"event": "review", "ticket": 7, "head": "old-head",
+                     "actual_head": "old-head", "accepted": True, "verdict": "APPROVE",
+                     "role": "second", "model": "stale/model"},
+                    {"event": "review-result", "ticket": 7, "head": head,
+                     "role": "primary", "model": "result-not-review/model"},
+                ])
+                pr = {
+                    "number": 17, "state": "OPEN", "headRefOid": head,
+                    "baseRefName": "main", "reviewDecision": "",
+                }
+                rows = []
+                with mock.patch.object(dispatch.lifecycle, "read_events", return_value=events), \
+                        mock.patch.object(dispatch, "gh_json", return_value=pr), \
+                        mock.patch.object(
+                            dispatch, "run",
+                            return_value=subprocess.CompletedProcess([], 0, "", ""),
+                        ), \
+                        mock.patch.object(
+                            dispatch, "record",
+                            side_effect=lambda event, rows=rows, **data: rows.append({"event": event, **data}),
+                        ):
+                    self.assertTrue(dispatch.approve_pr(7, head))
+
+                decision = next(row for row in rows if row["event"] == "decision")
+                primary = f"primary review ({model})" if model else "primary review"
+                if tier == "High":
+                    expected = (
+                        f"gate, {primary} and second review (second/model) approved this exact head"
+                    )
+                else:
+                    policy_tier = "Medium" if fallback else tier
+                    if tier == "Low":
+                        policy_tier = "Low or Medium"
+                    expected = (
+                        f"gate and {primary} approved this exact head "
+                        f"(second review not required at {policy_tier} risk)"
+                    )
+                self.assertEqual(decision["rationale"], expected)
+                reason = next(
+                    option["reason"] for option in decision["options"]
+                    if option["option"] == "APPROVE"
+                )
+                self.assertEqual(reason, expected)
+                self.assertNotIn("independent", decision["rationale"])
+                self.assertEqual([row for row in rows if row["event"] == "approved"], [{
+                    "event": "approved", "ticket": 7, "pr": 17, "head": head,
+                    "gate_head": head, "review_head": head,
+                }])
+
     def test_approval_rejects_wrong_or_missing_base_before_label_mutation(self) -> None:
         from unittest import mock
 
