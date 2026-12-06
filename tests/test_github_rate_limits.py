@@ -522,5 +522,106 @@ class FirstWorkerThrottleDeadline(unittest.TestCase):
         self.assertEqual([r["generation"] for r in claims], [0])
 
 
+class PipelineThrottleBudgetBoundary(unittest.TestCase):
+    setUp = GitHubRateLimits.setUp
+    sleep = GitHubRateLimits.sleep
+    fail = GitHubRateLimits.fail
+    rows = GitHubRateLimits.rows
+
+    def run_boundary(self, bounce, overrun=0):
+        self.fail("pr view", "HTTP 429: secondary rate limit\nRetry-After: 900")
+        wt = self.root / ".factory/wt-7"
+        wt.mkdir(parents=True)
+        real_run = dispatch.run
+        attempts = []
+        results = iter([
+            (bounce, "PASS" if bounce else "gate failed", None, "head-1"),
+            (True, "PASS", None, "head-2"),
+        ])
+
+        def commands(cmd, **kwargs):
+            if cmd[0] == "gh":
+                return real_run(cmd, **kwargs)
+            return subprocess.CompletedProcess(cmd, 0, "head-1\n", "")
+
+        def boundary():
+            dispatch.run(["gh", "pr", "view", "7"])
+            self.now += 60 + overrun
+
+        def worker(n, worktree, labels, title, extra, attempt, deadline, **kwargs):
+            attempts.append((n, worktree, attempt, deadline))
+            result = next(results)
+            if len(attempts) == 1 and not bounce:
+                boundary()
+            return result
+
+        reviews = iter([
+            ("REVISE", "## Required fixes\n- Correct the returned value.", False),
+            ("APPROVE", "ok", False),
+        ] if bounce else [("APPROVE", "ok", False)])
+
+        def review(*args):
+            result = next(reviews)
+            if result[0] == "REVISE":
+                boundary()
+            return result
+
+        reviewer = mock.Mock(side_effect=review)
+        issue = {"number": 7, "title": "ticket", "labels": [{"name": "ready-for-agent"}]}
+        with mock.patch.object(dispatch.runner, "preflight", return_value=None), \
+                mock.patch.multiple(
+                    dispatch, MAX_ATTEMPTS=2,
+                    run=mock.Mock(side_effect=commands),
+                    observe_owner_requeue=mock.Mock(),
+                    record_worker_selection=mock.Mock(return_value="default"),
+                    record_claim_decision=mock.Mock(), admit_plan=mock.Mock(return_value=None),
+                    ensure_worktree=mock.Mock(return_value=wt),
+                    agent_lease=mock.Mock(return_value=None),
+                    sync_staged=mock.Mock(return_value=None),
+                    refresh_requeue_context=mock.Mock(return_value=""),
+                    pending_risk_requeue_head=mock.Mock(return_value=None),
+                    worker_round=mock.Mock(side_effect=worker),
+                    push_and_pr=mock.Mock(return_value=True),
+                    push_agent=mock.Mock(return_value="head-2"), record_risk=mock.Mock(),
+                    pr_gate_and_review=reviewer,
+                    pr_comment=mock.Mock(), approve_pr=mock.DEFAULT, escalate=mock.DEFAULT,
+                ) as patched:
+            dispatch.process_ticket(issue, 1, False)
+        if overrun:
+            patched["approve_pr"].assert_not_called()
+            patched["escalate"].assert_called_once()
+            self.assertEqual(patched["escalate"].call_args.kwargs["code"], "budget")
+            self.assertEqual([a[2] for a in attempts], [1])
+        else:
+            patched["escalate"].assert_not_called()
+            patched["approve_pr"].assert_called_once_with(7, "head-2")
+            self.assertEqual(attempts, [
+                (7, wt, 1, 160.0), (7, wt, 3 if bounce else 2, 1060.0),
+            ])
+            self.assertEqual(reviewer.call_count, 2 if bounce else 1)
+            rework = [r for r in self.rows() if r.get("event") == "review-rework"]
+            self.assertEqual([(r["ticket"], r["head"], r["round"], r["deferred"])
+                              for r in rework],
+                             [(7, "head-1", 1, False)] if bounce else [])
+        self.assertEqual(self.sleeps, [900])
+        claims = [r for r in self.rows() if r.get("event") == "claimed"]
+        self.assertEqual([(r["ticket"], r["generation"]) for r in claims], [(7, 0)])
+        self.assertFalse(any(r.get("event") == "generation" for r in self.rows()))
+        limits = [r for r in self.rows() if r.get("event") == "github-rate-limit"]
+        self.assertEqual([r["ticket"] for r in limits], [7])
+
+    def test_failed_worker_retries_at_budget_boundary_after_throttle(self):
+        self.run_boundary(bounce=False)
+
+    def test_revise_bounces_at_budget_boundary_after_throttle(self):
+        self.run_boundary(bounce=True)
+
+    def test_failed_worker_stops_just_after_budget_boundary(self):
+        self.run_boundary(bounce=False, overrun=0.25)
+
+    def test_revise_stops_just_after_budget_boundary(self):
+        self.run_boundary(bounce=True, overrun=0.25)
+
+
 if __name__ == "__main__":
     unittest.main()

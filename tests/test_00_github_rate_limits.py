@@ -11,6 +11,66 @@ from factory import dispatch, lifecycle
 from tests import test_github_rate_limits as fixtures
 
 
+class BoundedRetryConsumers(unittest.TestCase):
+    setUp = fixtures.GitHubRateLimits.setUp
+    sleep = fixtures.GitHubRateLimits.sleep
+
+    def test_non_github_failure_is_delivered_without_retry(self):
+        command = ["git", "fetch", "origin", "main"]
+        error = "API rate limit exceeded"
+        for check in (True, False):
+            with self.subTest(check=check):
+                failure = subprocess.CalledProcessError(1, command, "", error)
+                result = subprocess.CompletedProcess(command, 1, "", error)
+                response = failure if check else result
+                with mock.patch.object(dispatch, "_run", side_effect=[
+                    response, response, AssertionError("non-GitHub failure retried repeatedly"),
+                ]) as attempt, redirect_stdout(io.StringIO()):
+                    if check:
+                        with self.assertRaises(subprocess.CalledProcessError) as caught:
+                            dispatch.run(command)
+                        self.assertIs(caught.exception, failure)
+                    else:
+                        self.assertIs(dispatch.run(command, check=False), result)
+                self.assertEqual(attempt.call_count, 1)
+                self.assertEqual(self.sleeps, [])
+                self.assertFalse(self.events.exists())
+
+    def test_unchecked_github_failure_is_returned_without_retry(self):
+        command = ["gh", "issue", "view", "7"]
+        failure = subprocess.CompletedProcess(command, 1, "", "gh: permission denied")
+        with mock.patch.object(dispatch, "_run", side_effect=[
+            failure, failure, AssertionError("unchecked GitHub failure retried repeatedly"),
+        ]) as attempt:
+            self.assertIs(dispatch.run(command, check=False), failure)
+        self.assertEqual(attempt.call_count, 1)
+        self.assertEqual(self.sleeps, [])
+        self.assertFalse(self.events.exists())
+
+    def test_dashboard_returns_success_instead_of_reading_it_repeatedly(self):
+        from factory import dashboard
+
+        for throttled in (False, True):
+            with self.subTest(throttled=throttled):
+                self.sleeps.clear()
+                success = subprocess.CompletedProcess([], 0, '{"data":{"ready":true}}', "")
+                limited = subprocess.CompletedProcess([], 1, "", "secondary rate limit")
+                replies = ([limited] if throttled else []) + [
+                    success, success, AssertionError("successful dashboard read retried repeatedly"),
+                ]
+                with lifecycle.scope(self.events, "manage", ticket=7), \
+                        mock.patch.object(dashboard.subprocess, "run", side_effect=replies) as read, \
+                        mock.patch.object(dispatch, "_run", side_effect=[
+                            subprocess.CompletedProcess([], 0, "", ""),
+                            AssertionError("diagnostic read repeated"),
+                        ]) as probe, redirect_stdout(io.StringIO()):
+                    self.assertEqual(dashboard.github(query="query { viewer { login } }"),
+                                     {"ready": True})
+                self.assertEqual(read.call_count, 1 + int(throttled))
+                self.assertEqual(probe.call_count, int(throttled))
+                self.assertEqual(self.sleeps, [60] if throttled else [])
+
+
 class FiniteThrottleConsumers(unittest.TestCase):
     setUp = fixtures.GitHubRateLimits.setUp
     sleep = fixtures.GitHubRateLimits.sleep

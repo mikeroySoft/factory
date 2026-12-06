@@ -233,6 +233,26 @@ class GitHubRateLimitDiagnostics(unittest.TestCase):
                     assert self.sleeps == [100 if exhausted else 60]
 
 
+    def test_error_redacts_single_whitespace_header_folds_from_journal(self):
+        for whitespace in (" ", "\t"):
+            with self.subTest(whitespace=whitespace):
+                row = self.throttle(
+                    ["gh", "api", "repos/local/rate"],
+                    "GraphQL: API rate limit exceeded\n"
+                    "ordinary error detail\n"
+                    "Authorization: private-header-token\n"
+                    f"{whitespace}private-folded-token\n"
+                    "ordinary explanation after header",
+                )
+                assert row["error"] == (
+                    "GraphQL: API rate limit exceeded\n"
+                    "ordinary error detail\n"
+                    "ordinary explanation after header"
+                ), row["error"]
+                assert "private-header-token" not in self.events.read_text()
+                assert "private-folded-token" not in self.events.read_text()
+
+
 if __name__ == "__main__":
 
     unittest.main()

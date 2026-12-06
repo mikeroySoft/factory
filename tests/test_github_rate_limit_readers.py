@@ -196,6 +196,19 @@ class RuntimeThrottleReceipt(unittest.TestCase):
                             if row["kind"] == "wait")
                 self.assertEqual(wait["details"], expected)
 
+    def test_runtime_until_preserves_upper_half_of_valid_integer_deadlines(self):
+        from factory import runtime_events
+
+        for until in (2**62, 2**63 - 1):
+            with self.subTest(until=until):
+                self.events.unlink(missing_ok=True)
+                with lifecycle.scope(self.events, "manage", ticket=7) as execution:
+                    execution.wait("github_rate_limit", until=until)
+                wait = next(row["wait"] for row in runtime_events.project(self.events)["events"]
+                            if row["kind"] == "wait")
+                self.assertEqual(wait["details"], {"until": until})
+
+
 
 if __name__ == "__main__":
     unittest.main()
