@@ -19,7 +19,7 @@ class CrossHostRequeueTest(unittest.TestCase):
         self.github.issue_labels = {config.LABEL_HUMAN, "host:ultron"}
         self.github.assignees = []
         owner = config.Config(root=self.tmp / "tank", repo=self.cfg.repo)
-        owner.root.mkdir()
+        owner.root.mkdir(exist_ok=True)
         self.owner = owner
 
         def transport(argv, **kwargs):
@@ -62,7 +62,7 @@ class CrossHostRequeueTest(unittest.TestCase):
         self.cfg.workers["default"] = self.committing_worker()
         claim = mock.Mock(comment={"id": 50, "nonce": "ultron-claim"})
         with mock.patch.multiple(dispatch, gh_json=self.provider, run=self.github.run), \
-                mock.patch.object(dispatch, "host_claim_state", return_value=([], "")), \
+                mock.patch.object(dispatch, "host_claim_login", return_value="alice"), \
                 mock.patch.object(dispatch, "acquire_host_claim", return_value=claim), \
                 mock.patch.object(dispatch, "release_stale_claims", side_effect=lambda n, issue, *a, **kw: issue), \
                 mock.patch.object(dispatch, "run_gate", return_value=(True, "gate ok")):
@@ -94,6 +94,101 @@ class CrossHostRequeueTest(unittest.TestCase):
         self.assertEqual(self.events("claimed"), [])
         self.assertEqual(self.events("attempt"), [])
         self.assertIn("requeue", self.events("escalate")[-1]["reason"])
+
+    def observe(self):
+        with mock.patch.multiple(dispatch, gh_json=self.provider, run=self.github.run):
+            return dispatch.observe_owner_requeue(9, self.github.issue())
+
+    def test_resume_decision_also_crosses_hosts_and_is_consumed_once(self):
+        self.publish("resume")
+        self.assertTrue(self.observe())
+        self.assertTrue(self.observe())
+        [opened] = self.events("generation")
+        self.assertEqual((opened["generation"], opened["intent"], opened["actor"]),
+                         (1, "resume", "alice"))
+
+    def test_local_escalation_uses_shared_fresh_instead_of_label_resume(self):
+        self.publish()
+        lifecycle.append(dispatch.EVENTS, {"event": "escalate", "ticket": 9, "code": "gate_failed",
+                                          "reason": "gate failed", "at": "old"})
+        self.assertTrue(self.observe())
+        [opened] = self.events("generation")
+        self.assertEqual((opened["intent"], opened["escalation_at"]), ("fresh", "old"))
+
+    def test_later_plain_relabel_does_not_replay_fresh(self):
+        self.publish()
+        self.timeline += [
+            {"event": "labeled", "label": {"name": config.LABEL_HUMAN}},
+            {"event": "labeled", "label": {"name": config.LABEL_AGENT}, "actor": {"login": "alice"}},
+        ]
+        dispatch.record("escalate", ticket=9, code="gate_failed", reason="later")
+        self.assertTrue(self.observe())
+        self.assertEqual(self.events("generation")[0]["intent"], "resume")
+
+    def test_later_factory_release_does_not_replay_fresh(self):
+        self.publish()
+        self.assertTrue(self.observe())
+        self.timeline.append({"event": "labeled", "label": {"name": config.LABEL_AGENT},
+                              "actor": {"login": "factory"}})
+        dispatch.record("escalate", ticket=9, code="gate_failed", reason="later")
+        dispatch.record("manage", ticket=9, decision="RETRY")
+        self.assertTrue(self.observe())
+        self.assertEqual(len(self.events("generation")), 1)
+
+    def test_shared_read_failures_and_malformed_receipts_refuse_admission(self):
+        for failure in ("comments", "timeline", "shape", "body", "scope", "actor", "intent", "id"):
+            with self.subTest(failure=failure):
+                self.publish()
+                self.cfg.host_name = "ultron"
+                provider = self.provider
+                if failure in {"comments", "timeline", "shape"}:
+                    def unavailable(args, failure=failure, provider=provider):
+                        if any(arg.endswith("/" + failure) for arg in args):
+                            raise subprocess.CalledProcessError(1, args)
+                        if failure == "shape" and any(arg.endswith("/comments") for arg in args):
+                            return [None]
+                        return provider(args)
+                    read = unavailable
+                else:
+                    body = self.comments[0]["body"]
+                    value = json.loads(body[len(generation.SHARED_PREFIX):])
+                    if failure == "body":
+                        body = generation.SHARED_PREFIX + "{"
+                    else:
+                        key = {"scope": "repository", "id": "decision"}.get(failure, failure)
+                        value[key] = "invalid"
+                        body = generation.SHARED_PREFIX + json.dumps(value)
+                    self.comments[0]["body"] = body
+                    read = provider
+                dispatch.configure(self.cfg)
+                with mock.patch.multiple(dispatch, gh_json=read, run=self.github.run):
+                    self.assertFalse(dispatch.observe_owner_requeue(9, self.github.issue()))
+                self.assertEqual(self.events("generation"), [])
+                self.assertEqual(self.events("escalate")[-1]["code"], "dispatcher_error")
+
+    def test_untrusted_comment_and_another_actors_release_cannot_authorize_fresh(self):
+        self.publish()
+        self.comments[0]["author_association"] = "NONE"
+        self.assertTrue(self.observe())
+        self.assertEqual(self.events("generation"), [])
+        self.comments[0]["author_association"] = "OWNER"
+        self.timeline[-1]["actor"]["login"] = "someone-else"
+        self.assertTrue(self.observe())
+        self.assertEqual(self.events("generation"), [])
+
+    def test_intent_publication_failure_never_releases_the_ticket(self):
+        self.publish()
+        self.github.issue_labels = {config.LABEL_HUMAN, "host:ultron"}
+        transport = self.transport
+        def fail_comment(argv, **kwargs):
+            if argv[:3] == ["gh", "issue", "comment"]:
+                return subprocess.CompletedProcess(argv, 1, "", "publication failed")
+            return transport(argv, **kwargs)
+        with mock.patch.object(decisions, "_run", side_effect=fail_comment):
+            preview = actions.prepare(self.owner, "requeue_agent", {"number": 9, "intent": "fresh"}, caller="mcp")
+            result = decisions.apply(self.owner, preview["proposal_id"], preview["confirmation"])
+        self.assertEqual(result["status"], "uncertain")
+        self.assertEqual(self.github.issue_labels, {config.LABEL_HUMAN, "host:ultron"})
 
 
 if __name__ == "__main__":

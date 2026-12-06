@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from factory import config, dispatch, lifecycle
+from factory import config, dispatch, generation, lifecycle
 from factory.config import (
     LABEL_AGENT,
     LABEL_APPROVED,
@@ -788,6 +788,7 @@ def prepare(
     normalized = _normalize_requests(requests)
     deadline = time.monotonic() + PREPARE_SECONDS
     actor = _actor(cfg, deadline)
+    proposal_id = secrets.token_hex(16)
     targets: list[dict] = []
     target_by_key: dict[tuple[str, int], tuple[dict, dict | None]] = {}
     locks: set[tuple[str, int | None]] = set()
@@ -827,12 +828,23 @@ def prepare(
         if op == "issue":
             _sync_routing(request, raw)
         planned = _plan_request(cfg, request, actor, target, raw)
+        if action and action.get("name") == "requeue_agent" and any(
+            label.startswith("host:") for label in request.get("add", []) + target["labels"]
+        ):
+            shared = {
+                "repository": cfg.repo, "ticket": number, "actor": actor,
+                "decision": proposal_id, "intent": action["args"].get("intent", "resume"),
+            }
+            steps.append({**_command_step(
+                "requeue_intent",
+                ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body",
+                 generation.SHARED_PREFIX + json.dumps(shared, sort_keys=True)],
+            ), "request": index})
         steps.extend({**step, "request": index} for step in planned)
         effects.append({"request": index, **_effect(request, actor, target)})
 
     if merge_lock:
         locks.add(("merge", None))
-    proposal_id = secrets.token_hex(16)
     confirmation = secrets.token_urlsafe(24)
     now = _now()
     preview = {

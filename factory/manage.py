@@ -982,8 +982,8 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if config.LABEL_INITIATIVE in labels:
                     dispatch.log(f"PR #{number}: refused (ticket #{n} is an initiative record)")
                     continue
-                if not dry_run:
-                    dispatch.observe_owner_requeue(n, issue)
+                if not dry_run and not dispatch.observe_owner_requeue(n, issue):
+                    continue
                 events = lifecycle.read_events(dispatch.EVENTS)
                 ticket_generation = generation.current(events, n)
                 observation = observe_pr(pr, n, events)
