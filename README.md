@@ -856,6 +856,13 @@ events one projected, bounded page at a time, so either host can requeue, large 
 payloads do not block preparation, and later manager failures do not hide the pin.
 Unpinned tickets stay unpinned; unavailable history refuses preparation.
 
+Host-pinned requeues publish a `Factory requeue decision:` comment before changing
+labels. The bound host reads all shared comments and the issue timeline to match the
+decision to its author's `ready-for-agent` transition, even without a local escalation
+record. Each decision opens at most one local generation; later label transitions do
+not replay it. Unreadable or malformed shared intent escalates before a worker starts,
+rather than falling back to resume.
+
 `requeue_agent` takes an optional `intent`. With `resume` (the default, and what a
 plain relabel means), the branch, worktree and refresh context are kept. Before
 reusing a worktree (or its local branch), dispatch fetches origin and explicitly

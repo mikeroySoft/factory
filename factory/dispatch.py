@@ -2487,6 +2487,7 @@ def escalate(
     code: str,
     refreshed_head: str | None = None,
     evidence_ref: str | None = None,
+    release_claim: bool = True,
 ) -> None:
     assert code in ESCALATION_CODES, code
     assert (refreshed_head is None) == (evidence_ref is None)
@@ -2550,9 +2551,14 @@ def escalate(
         **evidence,
     )
     _ESCALATED.add(n)
-    claims = host_claims(n) if cfg.host_name else []
+    claims = host_claims(n) if cfg.host_name and release_claim else []
     elected = elected_host_claim(claims)
-    unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
+    if release_claim:
+        unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
+    else:
+        # Admission failed before ownership was readable: route to a human, retain claims.
+        run(["gh", "issue", "edit", str(n), "--repo", REPO,
+             "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN])
     body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
     if elected:
         first, _, rest = body.partition("\n")
@@ -4356,7 +4362,7 @@ def _review_rounds_used(n: int) -> int:
     return sum(row.get("event") in {"review-rework", "risk-requeue"} for row in _generation_rows(n))
 
 
-def observe_owner_requeue(n: int, issue: dict) -> None:
+def observe_owner_requeue(n: int, issue: dict) -> bool:
     """Open a generation when a human released `n`'s latest escalation.
 
     Called wherever a stage first reads the live ticket, before it reads a round budget, so
@@ -4366,17 +4372,48 @@ def observe_owner_requeue(n: int, issue: dict) -> None:
     labels = {label["name"] for label in issue.get("labels", [])}
     # A read right after this pass's own escalation relabel may still show the old labels.
     if LABEL_AGENT not in labels or LABEL_HUMAN in labels or n in _ESCALATED:
-        return
+        return True
     opened = generation.owner_requeue(lifecycle.read_events(EVENTS), n)
+    if any(label.startswith("host:") for label in labels):
+        try:
+            def shared_rows(endpoint: str) -> list[dict]:
+                pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/{endpoint}"])
+                if not isinstance(pages, list) or any(
+                    not isinstance(page, list) or any(not isinstance(row, dict) for row in page)
+                    for page in pages
+                ):
+                    raise ValueError(f"invalid shared requeue {endpoint}")
+                return [row for page in pages for row in page]
+
+            comments = shared_rows("comments")
+            shared = None
+            if any((row.get("body") or "").startswith(generation.SHARED_PREFIX) for row in comments):
+                shared = generation.shared_requeue(comments, shared_rows("timeline"), REPO, n)
+            if shared:
+                events = lifecycle.read_events(EVENTS)
+                if any(row.get("event") == "generation" and row.get("ticket") == n
+                       and row.get("decision") == shared["decision"] for row in events):
+                    return True
+                opened = {
+                    "generation": generation.current(events, n).number + 1,
+                    "intent": shared["intent"], "source": "requeue_agent",
+                    "actor": shared["actor"], "decision": shared["decision"],
+                    "escalation_at": opened["escalation_at"] if opened else None,
+                }
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+            escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume", None,
+                     code="dispatcher_error", release_claim=False)
+            return False
     if opened is None:
-        return
+        return True
     if "assignees" not in issue:
         issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"])
     if issue.get("assignees") and not cfg.host_name:
-        return
+        return True
     record("generation", ticket=n, cause="owner_requeue", **opened)
     log(f"#{n}: owner requeue opened generation {opened['generation']} ({opened['intent']}); "
         "round budgets restart")
+    return True
 
 
 def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
@@ -4548,7 +4585,8 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         # path without authority, rounds used up, or a ticket that is no longer open.
         # A manager-FIX-approved PR may still have a ready-for-human issue; restore agent flow.
         issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "state,labels"])
-        observe_owner_requeue(n, issue)
+        if not observe_owner_requeue(n, issue):
+            return False
         labels = {label["name"] for label in issue.get("labels", [])}
         rounds = sum(e.get("event") == "conflict-requeue" for e in _generation_rows(n))
         protected = [] if LABEL_PROTECTED_OVERRIDE in labels else [
@@ -4590,7 +4628,8 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
     ]
     before_status = run(status_cmd, cwd=wt).stdout.strip()
     issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels,body,comments"])
-    observe_owner_requeue(n, issue)
+    if not observe_owner_requeue(n, issue):
+        return False
     labels = {label["name"] for label in issue.get("labels", [])}
     handoff = wt / ".factory" / f"handoff-{n}.md"
     flags = gate_flags(
@@ -5622,7 +5661,14 @@ def process_ticket(
             claims = []
             shared_context = ""
             if cfg.host_name:
-                claims, shared_context = host_claim_state(n, require_shared_login=True)
+                try:
+                    claims, shared_context = host_claim_state(n, require_shared_login=True)
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+                    if any(label["name"].startswith("host:") for label in fresh["labels"]):
+                        escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume",
+                                 None, code="dispatcher_error", release_claim=False)
+                        return
+                    raise
                 fresh = release_stale_claims(n, fresh, claims)
             if not forced and (
                 fresh["state"].upper() != "OPEN"
@@ -5661,7 +5707,8 @@ def process_ticket(
                     )
                     return
             labels = {label["name"] for label in fresh["labels"]}
-            observe_owner_requeue(n, fresh)
+            if not observe_owner_requeue(n, fresh):
+                return
             profile = cfg.worker_key(labels)
             launch = fallback_worker(profile)
             if not forced and launch is None:
