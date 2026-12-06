@@ -50,7 +50,7 @@ class NativeJournalAcceptanceTest(unittest.TestCase):
             start = time.monotonic()
             result = subprocess.run([sys.executable, "-m", "factory", "stats", "--repo", "mikeroySoft/factory", "--escapes"],
                                     cwd=source, env={**os.environ, "XDG_CONFIG_HOME": str(host.parent)},
-                                    capture_output=True, text=True, timeout=59)
+                                    capture_output=True, text=True, timeout=59, check=False)
             elapsed = time.monotonic() - start
             print(f"stats fixture: {journal.stat().st_size} bytes, 69734 rows, {elapsed:.3f}s\n{result.stdout}", flush=True)
             self.assertEqual(result.returncode, 0, result.stderr)
