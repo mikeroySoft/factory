@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import contextvars
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -53,6 +54,7 @@ from factory.config import (
     USAGE_FIELDS,
     Config,
 )
+from factory.gate import RunnerStorageLow, storage_diagnostic
 
 cfg: Config
 ROOT: Path
@@ -714,7 +716,7 @@ def delete_host_claim(n: int, claim: dict) -> None:
                  "--add-label", f"host:{claim['host']}"])
         result.check_returncode()
     if remove_label:
-        record("claim-label-removed", ticket=n, label=f"host:{claim['host']}")
+        storage_journal(record, "claim-label-removed", ticket=n, label=f"host:{claim['host']}")
 
 
 def release_stale_claims(n: int, issue: dict, claims: list[dict], *, replacement: int | None = None) -> dict:
@@ -746,7 +748,7 @@ def release_stale_claims(n: int, issue: dict, claims: list[dict], *, replacement
     stale = [row for row in current if row["id"] not in live_ids]
     for claim in stale:
         delete_host_claim(n, claim)
-        record("claim-released", ticket=n, host=claim["host"], last_heartbeat=claim["at"])
+        storage_journal(record, "claim-released", ticket=n, host=claim["host"], last_heartbeat=claim["at"])
     # All hosts share @me. Never clear it here: a replacement can assign between
     # any read and that edit. The elected replacement reapplies it idempotently.
     return gh_json(["issue", "view", str(n), "--repo", REPO, "--json",
@@ -1117,6 +1119,9 @@ def review_external_pr(n: int, base: str, head: str, branch: str = "", author: s
             command, structured = _review_command("@review-prompt.md" if omp else prompt)
             proc = _run_reviewer(command, **({"prompt": prompt} if omp else {}))
         except (OSError, subprocess.CalledProcessError) as exc:
+            if storage_failure(exc):
+                defer_runner_storage(None, exc, release=False)
+                return
             execution.outcome = "unknown"
             execution.reason = f"{type(exc).__name__}: {exc}"
             log(f"PR #{n}: reviewer launch failed ({exc})")
@@ -1356,6 +1361,40 @@ def record(event: str, **fields: object) -> None:
 
         trace.validate(row)
     lifecycle.append(EVENTS, row)
+
+
+def storage_failure(exc: BaseException) -> bool:
+    """Storage evidence from runner exceptions, never from completed product reports."""
+    if isinstance(exc, RunnerStorageLow):
+        return True
+    if isinstance(exc, OSError):
+        return exc.errno == errno.ENOSPC
+    return isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) and any(
+        storage_diagnostic(output) for output in (exc.stdout, exc.stderr)
+    )
+
+
+def storage_journal(write, *args, **kwargs):
+    """A full journal must not prevent releasing a claim or a local lock."""
+    try:
+        return write(*args, **kwargs)
+    except OSError as exc:
+        if exc.errno != errno.ENOSPC:
+            raise
+
+
+def defer_runner_storage(n: int | None, exc: BaseException, *, release: bool = True) -> None:
+    if execution := lifecycle.current():
+        execution.outcome, execution.reason = "unknown", "runner_storage_low"
+    storage_journal(record, "runner-infra", **({"ticket": n} if n is not None else {}),
+                    reason="runner_storage_low", detail=stderr_tail(str(exc)))
+    log(f"{'#' + str(n) + ': ' if n is not None else ''}runner_storage_low; retry next pass")
+    if release and n is not None:
+        # gh must still run when lifecycle.env/child/child_done cannot append to disk.
+        contextvars.Context().run(
+            unclaim, n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+            assignee_last=True,
+        )
 
 
 def _decision_actor(kind: str, name: str, *, model: str | None = None) -> dict:
@@ -2343,6 +2382,8 @@ def run_gate(
     if mutation_duration is not None:  # as given: the gate's parser is the one validation point
         cmd.append(f"--mutation-duration={mutation_duration}")
     proc = run(cmd, cwd=wt, check=False, timeout=timeout)
+    if proc.returncode == 75:
+        raise RunnerStorageLow((proc.stderr or proc.stdout).strip() or "runner_storage_low")
     if report.exists():
         text = report.read_text()
         ok = proc.returncode == 0
@@ -2387,6 +2428,8 @@ def retry_gate_fixups(
         try:
             proc = run(argv, cwd=wt, check=False, timeout=cfg.check_timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
+            if storage_failure(exc):
+                raise
             notes.append(f"- `{shlex.join(argv)}` ran: {stderr_tail(str(exc))}")
             return finish(False, report, head)
         notes.append(f"- `{shlex.join(argv)}` ran: exit {proc.returncode}")
@@ -2403,6 +2446,8 @@ def retry_gate_fixups(
     try:
         commit_leftovers(wt, n, "mechanical gate fixups")
     except subprocess.CalledProcessError as exc:
+        if storage_failure(exc):
+            raise
         notes.append(f"Mechanical fixup commit failed: {stderr_tail(exc.stderr)}")
         return finish(False, report, head)
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
@@ -3859,6 +3904,15 @@ def newest_clean_upstream_commit(wt: Path, tip: str) -> str | None:
 
 
 def sync_pass(dry_run: bool) -> None:
+    try:
+        _sync_pass(dry_run)
+    except Exception as exc:
+        if not storage_failure(exc):
+            raise
+        defer_runner_storage(None, exc, release=False)
+
+
+def _sync_pass(dry_run: bool) -> None:
     """Stage upstream main as a sync ticket when upstream moved; one ticket at a time.
 
     The candidate is built in a detached worktree: the tip merged (or, when it
@@ -3904,7 +3958,12 @@ def sync_pass(dry_run: bool) -> None:
             gate = report = None
             merge = merge_upstream_rev(wt, f"{UPSTREAM}/{cfg.main}", tip, count)
             if merge.returncode == 0:
-                ok, report = run_gate(wt, "upstream", skip="leak-scan", protected_override=True)
+                try:
+                    ok, report = run_gate(wt, "upstream", skip="leak-scan", protected_override=True)
+                except Exception as exc:
+                    if storage_failure(exc):
+                        execution.outcome, execution.reason = "unknown", "runner_storage_low"
+                    raise
                 gate = "PASS" if ok else "FAIL"
                 staged = f"contains the merge of the tip; the dispatcher's gate on it {'passed' if ok else 'FAILED'}"
                 evidence = f"## Gate report (detached candidate)\n\n{report.strip()[-6000:]}"
@@ -4463,6 +4522,25 @@ def refresh_requeue_context(n: int) -> str:
 
 
 def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
+    restore = []
+    try:
+        return _refresh_pr_branch(n, pr, carries_upstream, restore)
+    except Exception as exc:
+        if not storage_failure(exc):
+            raise
+        try:
+            if restore:
+                contextvars.Context().run(restore[0])
+        except Exception as cleanup:
+            if not storage_failure(cleanup):
+                raise
+            log(f"#{n}: storage prevented restoring the PR head ({cleanup})")
+        finally:
+            defer_runner_storage(n, exc)
+        return False
+
+
+def _refresh_pr_branch(n: int, pr: int, carries_upstream: bool, restore: list) -> bool:
     """Refresh, gate, push, and independently review the resulting immutable head."""
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
     if target.get("baseRefName") != cfg.main:
@@ -4574,6 +4652,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+    restore.append(lambda: restore_pr_head(run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()))
     empty = run(
         ["git", "merge-base", "--is-ancestor", "HEAD", f"origin/{cfg.main}"], cwd=wt, check=False
     ).returncode == 0
@@ -5532,6 +5611,20 @@ def process_ticket(
     issue: dict, budget_min: int, dry_run: bool, forced: bool = False,
     admission_id: str | None = None,
 ) -> bool | None:
+    claimed = [False]
+    try:
+        return _process_ticket(issue, budget_min, dry_run, forced, admission_id, claimed)
+    except Exception as exc:
+        if not storage_failure(exc):
+            raise
+        defer_runner_storage(issue["number"], exc, release=claimed[0])
+        return False
+
+
+def _process_ticket(
+    issue: dict, budget_min: int, dry_run: bool, forced: bool,
+    admission_id: str | None, claim_state: list[bool],
+) -> bool | None:
     """None when the ticket was processed or skipped; False when the host could not launch its worker.
 
     An `issue["_factory_admitted"]` event is set once the `claimed` row is journaled, before the
@@ -5571,8 +5664,9 @@ def process_ticket(
 
     with lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
         if failure := runner.preflight(ROOT):
-            record("runner-infra", ticket=n, **failure)
-            execution.outcome, execution.reason = "mechanism_failure", failure["reason"]
+            storage_journal(record, "runner-infra", ticket=n, **failure)
+            execution.outcome = "unknown" if failure["reason"] == "runner_storage_low" else "mechanism_failure"
+            execution.reason = failure["reason"]
             log(f"#{n}: skipped ({failure}); runner infrastructure, retry next pass")
             return False
         deadline = time.monotonic() + budget_min * 60
@@ -5699,9 +5793,13 @@ def process_ticket(
                 if host_claim is None:
                     execution.outcome, execution.reason = "not_admitted", "claim_lost"
                     return
+            claim_state[0] = True  # gh may assign before child-exit journaling runs out of disk.
             try:
                 run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-assignee", "@me"])
             except subprocess.CalledProcessError as exc:
+                if storage_failure(exc):
+                    raise
+                claim_state[0] = False
                 if host_claim is not None:
                     host_claim.release()
                 # Nothing was claimed: skip this pass; the ticket stays claimable.
@@ -5970,6 +6068,9 @@ def process_ticket(
             unclaim(n)
             return False
         except Exception as exc:
+            if storage_failure(exc):
+                execution.outcome, execution.reason = "unknown", "runner_storage_low"
+                raise
             # A crash after the claim strands the ticket assigned + ready-for-agent, which every
             # later pass skips forever; hand it back to a human first, worktree intact, then
             # still surface the crash.
@@ -5984,7 +6085,7 @@ def process_ticket(
             _AGENT_LEASE_BASES.pop((wt, n), None)
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             lock_fd.close()
-            execution.resource("released", lock_path, scope="repository")
+            storage_journal(execution.resource, "released", lock_path, scope="repository")
 
 
 def fairness_session() -> dict:

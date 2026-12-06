@@ -517,6 +517,11 @@ def stale_equivalents(reviewed: dict[tuple, dict], disproven: set[tuple]) -> boo
     return bool(stale)
 
 
+def process_output(*streams: str | bytes | None) -> str:
+    return "\n".join(stream.decode("utf-8", errors="replace") if isinstance(stream, bytes)
+                     else stream for stream in streams if stream)
+
+
 def mutant_tests(command: str, timeout: float):
     """Cosmic Ray's test boundary, retaining signal deaths as incomplete evidence."""
     import signal
@@ -524,25 +529,33 @@ def mutant_tests(command: str, timeout: float):
 
     from cosmic_ray.work_item import TestOutcome
 
+    from factory.gate import storage_diagnostic
+
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     try:
         with subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, start_new_session=True) as proc:
             try:
-                stdout, _ = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
                 try:
                     os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 except (AttributeError, OSError):
                     proc.kill()
-                proc.communicate()
+                stdout, stderr = proc.communicate()
+                output = process_output(stdout, stderr, exc.output, exc.stderr)
+                if storage_diagnostic(output):
+                    return TestOutcome.INCOMPETENT, output
                 return TestOutcome.KILLED, "timeout"
+            output = process_output(stdout, stderr)
+            if storage_diagnostic(output):
+                return TestOutcome.INCOMPETENT, output
             if proc.returncode < 0 or proc.returncode in (137, 143):
                 return (TestOutcome.INCOMPETENT,
                         f"test process terminated with return code {proc.returncode}\n"
-                        + stdout.decode("utf-8"))
+                        + output)
             return (TestOutcome.KILLED if proc.returncode else TestOutcome.SURVIVED,
-                    stdout.decode("utf-8"))
+                    output)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         # Match Cosmic Ray's launch/communication error classification.
         return TestOutcome.INCOMPETENT, traceback.format_exc()
@@ -554,9 +567,33 @@ def main(argv: list[str] | None = None) -> int:
     proof_path = os.environ.pop(PROOF_ENV, None)
     proof_base = os.environ.pop(PROOF_BASE_ENV, None)
     outcome: dict = {}
-    code = _main(argv, outcome, proof_base if proof_path else BASE, proof=bool(proof_path))
-    if proof_path and "status" in outcome:
-        write_proof(proof_path, proof_record(exit_code=code, **outcome))
+    from factory.gate import RunnerStorageLow, storage_diagnostic
+
+    try:
+        code = _main(argv, outcome, proof_base if proof_path else BASE, proof=bool(proof_path))
+        if proof_path and "status" in outcome:
+            write_proof(proof_path, proof_record(exit_code=code, **outcome))
+    except RunnerStorageLow as exc:
+        print(f"runner_storage_low\n{exc}")
+        return 75
+    except shutil.Error as exc:
+        for _, _, error in exc.args[0]:
+            diagnostic = storage_diagnostic(f"OSError: {error}")
+            if diagnostic:
+                print(f"runner_storage_low\n{diagnostic}")
+                return 75
+        raise
+    except OSError as exc:
+        if exc.errno != errno.ENOSPC:
+            raise
+        print(f"runner_storage_low\n{exc}")
+        return 75
+    except subprocess.CalledProcessError as exc:
+        diagnostic = storage_diagnostic(process_output(exc.output, exc.stderr))
+        if not diagnostic:
+            raise
+        print(f"runner_storage_low\n{diagnostic}")
+        return 75
     return code
 
 
@@ -578,6 +615,7 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     args = parser.parse_args(argv)
     if args.test_module is not None:
         return run_tests(args.test_module)
+    from factory.gate import RunnerStorageLow, storage_diagnostic
     outcome["mode"] = "blocking" if args.blocking else "report-only"
     if base is None:
         print("mutation proof requested without a base commit")
@@ -586,6 +624,12 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     try:
         reviewed = load_equivalents(args.equivalents)
     except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            raise
+        if isinstance(exc, subprocess.CalledProcessError):
+            diagnostic = storage_diagnostic(process_output(exc.output, exc.stderr))
+            if diagnostic:
+                raise RunnerStorageLow(diagnostic) from exc
         print(f"invalid equivalents: {exc}")
         outcome.update(status="error", reason="invalid-equivalents")
         return 1
@@ -709,9 +753,15 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
             proc = subprocess.run(shlex.split(test_command(copies[0])), stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, check=False,
                                   timeout=remaining)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            diagnostic = storage_diagnostic(process_output(exc.output, exc.stderr))
+            if diagnostic:
+                raise RunnerStorageLow(diagnostic) from exc
             return baseline_timed_out()
         baseline_finished = time.monotonic()
+        diagnostic = storage_diagnostic(process_output(proc.stdout, proc.stderr))
+        if diagnostic:
+            raise RunnerStorageLow(diagnostic)
         if baseline_finished >= deadline:
             return baseline_timed_out()
         baseline = baseline_finished - baseline_started
@@ -760,6 +810,11 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         with patch("cosmic_ray.mutating.run_tests", mutant_tests, create=True), \
                 ThreadPoolExecutor(workers) as pool:
             list(pool.map(worker, copies))
+
+    for _, result in results:
+        diagnostic = storage_diagnostic(result.output)
+        if diagnostic:
+            raise RunnerStorageLow(diagnostic)
 
     survivors = [(m, r) for m, r in results if r.test_outcome == TestOutcome.SURVIVED]
     accepted = {mutation_key(m, r) for m, r in survivors} & reviewed.keys()

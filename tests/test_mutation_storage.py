@@ -22,7 +22,7 @@ QUOTED = "FAIL: test_message\nAssertionError: unexpected report:\n" + DIAGNOSTIC
 
 class MutationStorageTest(unittest.TestCase):
     def runner(self, *, baseline=None, result=None, clock=None, prep=None):
-        scope = SimpleNamespace(head="head", receipt=lambda: {})
+        scope = SimpleNamespace(head="head", receipt=dict)
         def scope_lines(_base, computed):
             computed.append(scope)
             return {"factory/example.py": {1}}

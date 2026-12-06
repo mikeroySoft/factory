@@ -873,6 +873,10 @@ def apply_fix(n: int, issue: dict, data: dict, packet: Path, **decided: object) 
         dispatch.record("manage-pending", ticket=n, decision="FIX", worker=data["worker"],
                         guidance=data["guidance"], packet=str(packet), reason=str(exc), **decided)
         raise
+    except Exception as exc:
+        if not dispatch.storage_failure(exc):
+            raise
+        dispatch.defer_runner_storage(n, exc)
 
 
 pending_fix = handoff.pending_fix

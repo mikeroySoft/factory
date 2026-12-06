@@ -13,7 +13,6 @@ from factory import gate, lifecycle
 from tests.test_gate import gate as run_gate
 from tests.test_gate import repo_with_test
 
-
 ERROR = "OSError: [Errno 28] No space left on device"
 SEPARATOR = "=" * 70
 
@@ -84,6 +83,16 @@ class StorageReportBoundariesTest(unittest.TestCase):
         with mock.patch.object(gate.subprocess, "Popen", side_effect=OSError(28, "No space left on device")), \
                 self.assertRaises(gate.RunnerStorageLow):
             gate.timed(completed.args)
+
+    def test_mutation_preparation_storage_exit_is_infrastructure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = "runner_storage_low\n[Errno 28] No space left on device"
+            command = [sys.executable, "-c", f"import sys; print({output!r}); sys.exit(75)"]
+            toml = "[[gate.check]]\nname='mutation'\nrun=" + json.dumps(command) + "\n"
+            repo = repo_with_test(Path(tmp), toml)
+            code, _, report = run_gate(repo)
+            self.assertEqual(code, 75, report)
+            self.assertIn("- mutation: INFRA (runner_storage_low)", report)
 
 
 if __name__ == "__main__":

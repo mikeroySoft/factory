@@ -45,7 +45,7 @@ class StorageRecovery(unittest.TestCase):
     def test_gate_exit_75_raises_before_recording_product_failure(self):
         for report_exists in (False, True):
             with self.subTest(report_exists=report_exists):
-                def run(cmd, **kwargs):
+                def run(cmd, report_exists=report_exists, **kwargs):
                     if "rev-parse" in cmd:
                         return self.completed(cmd, "head\n")
                     if report_exists:
@@ -53,9 +53,9 @@ class StorageRecovery(unittest.TestCase):
                     return self.completed(cmd, code=75, stderr="runner_storage_low")
 
                 with mock.patch.object(dispatch, "run", side_effect=run), \
-                     mock.patch.object(dispatch, "_record_gate_decision") as decision:
-                    with self.assertRaises(gate.RunnerStorageLow):
-                        dispatch.run_gate(self.root, 7)
+                     mock.patch.object(dispatch, "_record_gate_decision") as decision, \
+                     self.assertRaises(gate.RunnerStorageLow):
+                    dispatch.run_gate(self.root, 7)
                 decision.assert_not_called()
 
     def test_completed_assertion_report_remains_product_failure(self):
@@ -77,9 +77,9 @@ class StorageRecovery(unittest.TestCase):
         with mock.patch.object(dispatch, "risk_for_head", return_value=("High", [])), \
              mock.patch.object(dispatch, "_mutation_proof_opted", return_value=False), \
              mock.patch.object(dispatch, "run_gate", side_effect=self.storage_error()), \
-             mock.patch.object(dispatch, "review") as review:
-            with self.assertRaises(gate.RunnerStorageLow):
-                dispatch.pr_gate_and_review(self.root, 7, "attempt passed", "head", {})
+             mock.patch.object(dispatch, "review") as review, \
+             self.assertRaises(gate.RunnerStorageLow):
+            dispatch.pr_gate_and_review(self.root, 7, "attempt passed", "head", {})
         review.assert_not_called()
         self.assertNotIn(7, dispatch._PENDING_RISK)
 
@@ -87,12 +87,18 @@ class StorageRecovery(unittest.TestCase):
         exhausted = False
         released = []
         append = lifecycle.Execution._append
+        append_event = lifecycle.append
         real_run = dispatch.run
 
         def journal(execution, rows):
             if exhausted and full_journal:
                 raise OSError(errno.ENOSPC, "No space left on device")
             return append(execution, rows)
+
+        def journal_event(path, row):
+            if exhausted and full_journal:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return append_event(path, row)
 
         def worker(*args, **kwargs):
             nonlocal exhausted
@@ -124,6 +130,7 @@ class StorageRecovery(unittest.TestCase):
              mock.patch.object(dispatch, "run", side_effect=run), \
              mock.patch.object(dispatch.subprocess, "run", side_effect=child), \
              mock.patch.object(lifecycle.Execution, "_append", journal), \
+             mock.patch.object(lifecycle, "append", side_effect=journal_event), \
              mock.patch.object(dispatch, "escalate") as escalate:
             self.assertIs(dispatch.process_ticket(self.issue, 1, False), False)
         escalate.assert_not_called()
@@ -148,27 +155,26 @@ class StorageRecovery(unittest.TestCase):
     def test_refresh_restores_unpushed_head_before_storage_requeue(self):
         for failed_run in (1, 2):
             with self.subTest(failed_run=failed_run):
-                head = "remote"
+                state = {"head": "remote"}
                 order = []
 
-                def run(cmd, **kwargs):
-                    nonlocal head
+                def run(cmd, state=state, order=order, **kwargs):
                     if cmd[0] == "git":
                         if cmd[1] == "rebase":
-                            head = "refreshed"
+                            state["head"] = "refreshed"
                         if cmd[1:3] == ["reset", "--hard"]:
-                            head = "remote"
+                            state["head"] = "remote"
                             order.append("restore")
                         if cmd[1:3] == ["rev-parse", "HEAD"]:
-                            return self.completed(cmd, head)
+                            return self.completed(cmd, state["head"])
                         if cmd[1] == "rev-parse":
                             return self.completed(cmd, "remote")
                         if cmd[1] == "merge-base":
                             return self.completed(cmd, code=1)
                     return self.completed(cmd)
 
-                def unclaim(*args, **kwargs):
-                    self.assertEqual(head, "remote")
+                def unclaim(*args, state=state, order=order, **kwargs):
+                    self.assertEqual(state["head"], "remote")
                     order.append("release")
 
                 results = [(False, "- tests: FAIL")] * (failed_run - 1) + [self.storage_error()]
@@ -220,9 +226,9 @@ class StorageRecovery(unittest.TestCase):
     def test_learning_gate_head_does_not_journal_gate_fail_on_storage(self):
         with mock.patch.object(dispatch, "run", return_value=self.completed([], "head")), \
              mock.patch.object(dispatch, "run_gate", side_effect=self.storage_error()), \
-             mock.patch.object(dispatch, "record") as record:
-            with self.assertRaises(gate.RunnerStorageLow):
-                learn.gate_head(self.root, "agent/lessons-test", False)
+             mock.patch.object(dispatch, "record") as record, \
+             self.assertRaises(gate.RunnerStorageLow):
+            learn.gate_head(self.root, "agent/lessons-test", False)
         record.assert_not_called()
 
     def test_learning_promotion_storage_does_not_pin_gate_or_refresh_failure(self):
@@ -245,6 +251,7 @@ class ManagerStorageRecovery(unittest.TestCase):
     setUp = StorageRecovery.setUp
     completed = StorageRecovery.completed
     storage_error = StorageRecovery.storage_error
+
     def test_manager_fix_storage_requeues_without_product_failure(self):
         from factory import manage
 

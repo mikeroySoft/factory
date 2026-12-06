@@ -679,7 +679,8 @@ def evaluate_candidates(
             try:
                 row = replay_ticket(cfg, case, None, deadline)
             except Exception as exc:  # noqa: BLE001 - an unavailable replay is evidence, not escalation
-                baseline_error = f"baseline replay failed for #{case.ticket}: {type(exc).__name__}: {exc}"
+                prefix = "runner_storage_low: " if dispatch.storage_failure(exc) else ""
+                baseline_error = f"{prefix}baseline replay failed for #{case.ticket}: {type(exc).__name__}: {exc}"
                 break
             baseline.append({"ticket": case.ticket, "base": case.base, **row})
             reported_tokens = row.get("reported_tokens", row.get("tokens"))
@@ -707,7 +708,8 @@ def evaluate_candidates(
                 try:
                     row = replay_ticket(cfg, case, candidate, deadline)
                 except Exception as exc:  # noqa: BLE001 - report and skip the proposal
-                    reason = f"variant replay failed for #{case.ticket}: {type(exc).__name__}: {exc}"
+                    prefix = "runner_storage_low: " if dispatch.storage_failure(exc) else ""
+                    reason = f"{prefix}variant replay failed for #{case.ticket}: {type(exc).__name__}: {exc}"
                     break
                 variant.append({"ticket": case.ticket, "base": case.base, **row})
                 reported_tokens = row.get("reported_tokens", row.get("tokens"))
@@ -1243,6 +1245,18 @@ def run(
     evaluate: bool | None = None,
     **fields: object,
 ) -> dict | None:
+    try:
+        return _run(cfg, last, dry_run, evaluate, **fields)
+    except Exception as exc:
+        if not dispatch.storage_failure(exc):
+            raise
+        dispatch.defer_runner_storage(None, exc, release=False)
+        return None
+
+
+def _run(
+    cfg: config.Config, last: int, dry_run: bool, evaluate: bool | None, **fields: object,
+) -> dict | None:
     """One `factory learn` over the newest `last` finished tickets; `fields` extend its `learn` event.
 
     Returns the recorded event's fields, or None when nothing was recorded (no finished tickets,
@@ -1674,7 +1688,10 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
             return
         try:
             _gate_pr_head(cfg, branch, head)
-        except Exception:
+        except Exception as exc:
+            if dispatch.storage_failure(exc):
+                dispatch.defer_runner_storage(None, exc, release=False)
+                return
             _promotion_blocked(events, n, branch, head, "gate failed", False)
             raise
     elif gates[-1].get("gate") != "PASS":
@@ -1712,7 +1729,10 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
         if not dry_run:
             try:
                 refresh(cfg, n, branch, head)
-            except Exception:
+            except Exception as exc:
+                if dispatch.storage_failure(exc):
+                    dispatch.defer_runner_storage(None, exc, release=False)
+                    return
                 _promotion_blocked(events, n, branch, head, "refresh failed", False)
                 raise
         return
@@ -1778,7 +1798,10 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
                 dispatch.log(f"PR #{n}: refreshing {branch} after strict-base merge refusal")
                 try:
                     refresh(cfg, n, branch, head)
-                except Exception:
+                except Exception as exc:
+                    if dispatch.storage_failure(exc):
+                        dispatch.defer_runner_storage(None, exc, release=False)
+                        return
                     _promotion_blocked(events, n, branch, head, reason, False)
                     raise
                 return
@@ -1830,6 +1853,9 @@ def decide_promotions(cfg: config.Config, dry_run: bool = False) -> list[str]:
                 fields["branch"] = revert(cfg, opened, reason, candidate)
                 reverts.append(fields["branch"])
         except Exception as exc:  # noqa: BLE001 - e.g. a conflicting revert; never blocks later promotions
+            if dispatch.storage_failure(exc):
+                dispatch.defer_runner_storage(None, exc, release=False)
+                continue
             dispatch.log(f"promotion #{opened['pr']}: failed ({type(exc).__name__}: {exc})")
             continue
         dispatch.record(f"promotion-{verdict}", pr=opened["pr"], head=opened.get("head"),
