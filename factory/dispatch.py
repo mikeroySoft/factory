@@ -3904,15 +3904,6 @@ def newest_clean_upstream_commit(wt: Path, tip: str) -> str | None:
 
 
 def sync_pass(dry_run: bool) -> None:
-    try:
-        _sync_pass(dry_run)
-    except Exception as exc:
-        if not storage_failure(exc):
-            raise
-        defer_runner_storage(None, exc, release=False)
-
-
-def _sync_pass(dry_run: bool) -> None:
     """Stage upstream main as a sync ticket when upstream moved; one ticket at a time.
 
     The candidate is built in a detached worktree: the tip merged (or, when it
@@ -3923,80 +3914,85 @@ def _sync_pass(dry_run: bool) -> None:
     merge pipeline owns it from there. Nothing here moves main. One open sync
     issue, worker- or human-owned, parks the stage until it closes.
     """
-    if UPSTREAM is None:
-        return
-    if dry_run:
-        log(f"upstream sync: would fetch and evaluate {UPSTREAM}/{cfg.main} (dry-run does not update refs)")
-        return
-    run(["git", "fetch", "origin", cfg.main], cwd=ROOT)
-    run(["git", "fetch", UPSTREAM, cfg.main], cwd=ROOT)
-    tip = run(["git", "rev-parse", f"{UPSTREAM}/{cfg.main}"], cwd=ROOT).stdout.strip()
-    contained = run(
-        ["git", "merge-base", "--is-ancestor", tip, f"origin/{cfg.main}"],
-        cwd=ROOT,
-        check=False,
-    )
-    if contained.returncode == 0:
-        log(f"upstream sync: {cfg.main} contains upstream tip {tip[:12]}")
-        return
-    count = run(
-        ["git", "rev-list", "--count", f"origin/{cfg.main}..{UPSTREAM}/{cfg.main}"],
-        cwd=ROOT,
-    ).stdout.strip()
-    issue = open_sync_issue()
-    if issue:
-        log(f"upstream sync: {count} commit(s) behind; waiting on sync ticket #{issue}")
-        return
-    wt = FACTORY / "wt-upstream"
-    if wt.is_dir():
-        run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
-    run(
-        ["git", "worktree", "add", "--detach", str(wt), f"origin/{cfg.main}"], cwd=ROOT
-    )
     try:
-        with lifecycle.scope(EVENTS, "upstream-sync") as execution:
-            gate = report = None
-            merge = merge_upstream_rev(wt, f"{UPSTREAM}/{cfg.main}", tip, count)
-            if merge.returncode == 0:
-                try:
-                    ok, report = run_gate(wt, "upstream", skip="leak-scan", protected_override=True)
-                except Exception as exc:
-                    if storage_failure(exc):
-                        execution.outcome, execution.reason = "unknown", "runner_storage_low"
-                    raise
-                gate = "PASS" if ok else "FAIL"
-                staged = f"contains the merge of the tip; the dispatcher's gate on it {'passed' if ok else 'FAILED'}"
-                evidence = f"## Gate report (detached candidate)\n\n{report.strip()[-6000:]}"
-            else:
-                conflicts = run(
-                    ["git", "diff", "--name-only", "--diff-filter=U"], cwd=wt, check=False
-                ).stdout
-                run(["git", "merge", "--abort"], cwd=wt, check=False)
-                prefix = newest_clean_upstream_commit(wt, tip)
-                if prefix is not None:
-                    staged_count = run(["git", "rev-list", "--count", f"HEAD..{prefix}"], cwd=wt).stdout.strip()
-                    prefix = prefix if merge_upstream_rev(wt, prefix, prefix, staged_count).returncode == 0 else None
-                if prefix is None:
+        if UPSTREAM is None:
+            return
+        if dry_run:
+            log(f"upstream sync: would fetch and evaluate {UPSTREAM}/{cfg.main} (dry-run does not update refs)")
+            return
+        run(["git", "fetch", "origin", cfg.main], cwd=ROOT)
+        run(["git", "fetch", UPSTREAM, cfg.main], cwd=ROOT)
+        tip = run(["git", "rev-parse", f"{UPSTREAM}/{cfg.main}"], cwd=ROOT).stdout.strip()
+        contained = run(
+            ["git", "merge-base", "--is-ancestor", tip, f"origin/{cfg.main}"],
+            cwd=ROOT,
+            check=False,
+        )
+        if contained.returncode == 0:
+            log(f"upstream sync: {cfg.main} contains upstream tip {tip[:12]}")
+            return
+        count = run(
+            ["git", "rev-list", "--count", f"origin/{cfg.main}..{UPSTREAM}/{cfg.main}"],
+            cwd=ROOT,
+        ).stdout.strip()
+        issue = open_sync_issue()
+        if issue:
+            log(f"upstream sync: {count} commit(s) behind; waiting on sync ticket #{issue}")
+            return
+        wt = FACTORY / "wt-upstream"
+        if wt.is_dir():
+            run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
+        run(
+            ["git", "worktree", "add", "--detach", str(wt), f"origin/{cfg.main}"], cwd=ROOT
+        )
+        try:
+            with lifecycle.scope(EVENTS, "upstream-sync") as execution:
+                gate = report = None
+                merge = merge_upstream_rev(wt, f"{UPSTREAM}/{cfg.main}", tip, count)
+                if merge.returncode == 0:
+                    try:
+                        ok, report = run_gate(wt, "upstream", skip="leak-scan", protected_override=True)
+                    except Exception as exc:
+                        if storage_failure(exc):
+                            execution.outcome, execution.reason = "unknown", "runner_storage_low"
+                        raise
+                    gate = "PASS" if ok else "FAIL"
+                    staged = f"contains the merge of the tip; the dispatcher's gate on it {'passed' if ok else 'FAILED'}"
+                    evidence = f"## Gate report (detached candidate)\n\n{report.strip()[-6000:]}"
+                else:
+                    conflicts = run(
+                        ["git", "diff", "--name-only", "--diff-filter=U"], cwd=wt, check=False
+                    ).stdout
                     run(["git", "merge", "--abort"], cwd=wt, check=False)
-                staged = (
-                    f"contains the conflict-free prefix through `{prefix}`; merging the tip conflicts"
-                    if prefix else "contains no upstream commits: even the oldest unmerged one conflicts"
-                )
-                detail = (conflicts.strip() or merge.stderr.strip())[-6000:]
-                evidence = f"## Conflicted files when merging the tip\n\n```\n{detail}\n```"
-            head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-            n = sync_issue(tip, count, staged, evidence)
-            wt_n = FACTORY / f"wt-{n}"
-            run(["git", "worktree", "add", str(wt_n), "-b", f"agent/{n}", head], cwd=ROOT)
-            if report is not None:
-                (wt_n / ".factory").mkdir(exist_ok=True)
-                (wt_n / ".factory" / f"gate-report-{n}.md").write_text(report)
-            record("attempt", ticket=n, attempt=0, gate=gate, head=head, actual_head=head, clean=True)
-            sync_record(ticket=n, upstream=tip, commits=count, result="staged", head=head, gate=gate)
-            execution.reason = "upstream_staged"
-            log(f"upstream sync: staged {count} commit(s) at {tip[:12]} as #{n} (agent/{n} at {head[:12]}, gate {gate or 'not run: merge conflict'})")
-    finally:
-        run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
+                    prefix = newest_clean_upstream_commit(wt, tip)
+                    if prefix is not None:
+                        staged_count = run(["git", "rev-list", "--count", f"HEAD..{prefix}"], cwd=wt).stdout.strip()
+                        prefix = prefix if merge_upstream_rev(wt, prefix, prefix, staged_count).returncode == 0 else None
+                    if prefix is None:
+                        run(["git", "merge", "--abort"], cwd=wt, check=False)
+                    staged = (
+                        f"contains the conflict-free prefix through `{prefix}`; merging the tip conflicts"
+                        if prefix else "contains no upstream commits: even the oldest unmerged one conflicts"
+                    )
+                    detail = (conflicts.strip() or merge.stderr.strip())[-6000:]
+                    evidence = f"## Conflicted files when merging the tip\n\n```\n{detail}\n```"
+                head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                n = sync_issue(tip, count, staged, evidence)
+                wt_n = FACTORY / f"wt-{n}"
+                run(["git", "worktree", "add", str(wt_n), "-b", f"agent/{n}", head], cwd=ROOT)
+                if report is not None:
+                    (wt_n / ".factory").mkdir(exist_ok=True)
+                    (wt_n / ".factory" / f"gate-report-{n}.md").write_text(report)
+                record("attempt", ticket=n, attempt=0, gate=gate, head=head, actual_head=head, clean=True)
+                sync_record(ticket=n, upstream=tip, commits=count, result="staged", head=head, gate=gate)
+                execution.reason = "upstream_staged"
+                log(f"upstream sync: staged {count} commit(s) at {tip[:12]} as #{n} (agent/{n} at {head[:12]}, gate {gate or 'not run: merge conflict'})")
+        finally:
+            run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
+    except Exception as exc:
+        if not storage_failure(exc):
+            raise
+        defer_runner_storage(None, exc, release=False)
 
 
 # ---------------------------------------------------------------------------
@@ -4522,9 +4518,327 @@ def refresh_requeue_context(n: int) -> str:
 
 
 def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
+    """Refresh, gate, push, and independently review the resulting immutable head."""
     restore = []
     try:
-        return _refresh_pr_branch(n, pr, carries_upstream, restore)
+        target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
+        if target.get("baseRefName") != cfg.main:
+            log(f"PR #{pr}: targets {target.get('baseRefName')!r}, not {cfg.main!r}; not refreshing")
+            return False
+        try:
+            wt = ensure_worktree(n)
+        except WorktreeRefused as exc:
+            run(["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED], check=False)
+            escalate(n, str(exc), None, code="refresh_head")
+            return False
+
+        def restore_pr_head(refreshed_head: str) -> str:
+            """Keep the unpushed candidate as evidence before restoring the live PR head."""
+            evidence_ref = f"refs/factory-evidence/{n}-refreshed-{refreshed_head[:12]}"
+            run(["git", "update-ref", evidence_ref, refreshed_head], cwd=wt)
+            run(
+                [
+                    "git",
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/agent/{n}:refs/remotes/origin/agent/{n}",
+                ],
+                cwd=wt,
+            )
+            run(["git", "reset", "--hard", f"origin/agent/{n}"], cwd=wt)
+            run(
+                [
+                    "git",
+                    "clean",
+                    "-fd",
+                    "--",
+                    ".",
+                    ":(exclude).factory-prompt.md",
+                    ":(exclude).factory",
+                ],
+                cwd=wt,
+            )
+            return evidence_ref
+
+        def withdraw(
+            reason: str,
+            code: str,
+            extra: str = "",
+            *,
+            refreshed_head: str | None = None,
+        ) -> None:
+            evidence_ref = restore_pr_head(refreshed_head) if refreshed_head is not None else None
+            escalate(
+                n,
+                f"PR #{pr}: {reason}; `{FACTORY_APPROVED}` label removed",
+                None,
+                extra=extra,
+                code=code,
+                refreshed_head=refreshed_head,
+                evidence_ref=evidence_ref,
+            )
+
+        removed = run(
+            ["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED],
+            check=False,
+        )
+        if removed.returncode:
+            escalate(n, f"PR #{pr}: could not remove stale `{FACTORY_APPROVED}` approval", None, code="gh_failed")
+            return False
+        run(["git", "fetch", "origin"], cwd=wt)
+        local_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        remote_head = run(["git", "rev-parse", f"origin/agent/{n}"], cwd=wt).stdout.strip()
+        if local_head != remote_head:
+            withdraw(f"kept worktree head {local_head} differs from remote head {remote_head}", "refresh_head")
+            return False
+        verb, cmd = (
+            ("merge", ["git", "merge", f"origin/{cfg.main}", "--no-edit", *(["--signoff"] if cfg.signoff else [])])
+            if carries_upstream
+            else ("rebase", ["git", "rebase", f"origin/{cfg.main}"])
+        )
+        if run(cmd, cwd=wt, check=False).returncode != 0:
+            unmerged = run(["git", "diff", "--name-only", "-z", "--diff-filter=U"], cwd=wt, check=False).stdout
+            conflicts = [path for path in unmerged.split("\0") if path]
+            run(["git", verb, "--abort"], cwd=wt, check=False)
+            # Routine worker work (#295): the ticket goes back to the frontier on the same worktree and
+            # branch, bounded by `review_rounds` conflict rounds. A human gets it only for a protected
+            # path without authority, rounds used up, or a ticket that is no longer open.
+            # A manager-FIX-approved PR may still have a ready-for-human issue; restore agent flow.
+            issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "state,labels"])
+            observe_owner_requeue(n, issue)
+            labels = {label["name"] for label in issue.get("labels", [])}
+            rounds = sum(e.get("event") == "conflict-requeue" for e in _generation_rows(n))
+            protected = [] if LABEL_PROTECTED_OVERRIDE in labels else [
+                path for path in conflicts if any(fnmatch.fnmatchcase(path, glob) for glob in cfg.protected_paths)
+            ]
+            why = (
+                f"protected paths without `{LABEL_PROTECTED_OVERRIDE}`" if protected
+                else f"after {rounds} conflict-resolution round(s)" if rounds >= cfg.review_rounds
+                else "ticket is not open" if issue.get("state") != "OPEN"
+                else ""
+            )
+            if why:
+                files = "## Conflicting files\n\n" + ("\n".join(f"- `{path}`" for path in conflicts) or "(none listed)")
+                withdraw(f"{verb} onto moved main conflicts ({why}); worktree {wt}", "refresh_conflict", extra=files)
+                return False
+            record_merge_decision(
+                n, pr, "conflict-requeue",
+                f"{verb} onto moved {cfg.main} conflicted; requeued to a worker",
+                remote_head, remote_head, [],
+            )
+            record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb, files=conflicts, round=rounds + 1)
+            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+            log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
+            return False
+        head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        restore.append(lambda: restore_pr_head(run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()))
+        empty = run(
+            ["git", "merge-base", "--is-ancestor", "HEAD", f"origin/{cfg.main}"], cwd=wt, check=False
+        ).returncode == 0
+        if empty:
+            withdraw(
+                f"nothing ahead of {cfg.main} after {verb}; refusing to push",
+                "refresh_empty",
+                refreshed_head=head,
+            )
+            return False
+        status_cmd = [
+            "git", "status", "--porcelain", "--untracked-files=all", "--", ".",
+            ":(exclude).factory-prompt.md", ":(exclude).factory",
+        ]
+        before_status = run(status_cmd, cwd=wt).stdout.strip()
+        issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels,body,comments"])
+        observe_owner_requeue(n, issue)
+        labels = {label["name"] for label in issue.get("labels", [])}
+        handoff = wt / ".factory" / f"handoff-{n}.md"
+        flags = gate_flags(
+            sync_event(n), labels, issue.get("body") or "",
+            handoff.read_text() if handoff.exists() else "",
+            comments=issue.get("comments"),
+        )
+        ok, report = run_gate(wt, n, **flags)
+        reports = [report]
+        gate_rerun = False
+        actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        after_status = run(status_cmd, cwd=wt).stdout.strip()
+        evidence_clean = actual_head == head and not before_status and not after_status
+        if actual_head != head:
+            ok = False
+            report += f"\n\nGate evidence rejected: HEAD changed from {head} to {actual_head}."
+        if before_status or after_status:
+            ok = False
+            report += "\n\nGate evidence rejected: worktree was not clean for the gated commit."
+        if not ok and evidence_clean and "- protected-paths: FAIL" in report:
+            ok, report, head = retry_gate_fixups(wt, n, report, head, **flags)
+            reports = [report]
+            if not ok:
+                _changed_files, unrelated = _refresh_failure_scope(wt, n, reports)
+                assessment = (
+                    "\n\n**Assessment:** failure appears unrelated to this PR's changes."
+                    if unrelated else ""
+                )
+                withdraw(
+                    f"gate failed after {verb} onto moved main (protected or add-only paths without authority)",
+                    "protected_paths",
+                    extra=f"## First refresh gate report\n\n{report}{assessment}",
+                    refreshed_head=head,
+                )
+                return False
+        if not ok and evidence_clean:
+            first_report = report
+            ok, report = run_gate(wt, n, **flags)
+            gate_rerun = True
+            actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+            after_status = run(status_cmd, cwd=wt).stdout.strip()
+            rerun_clean = actual_head == head and not after_status
+            if actual_head != head:
+                ok = False
+                report += f"\n\nGate evidence rejected: HEAD changed from {head} to {actual_head}."
+            if after_status:
+                ok = False
+                report += "\n\nGate evidence rejected: worktree was not clean for the gated commit."
+            if not ok and rerun_clean and cfg.fixups:
+                ok, report, head = retry_gate_fixups(wt, n, report, head, **flags)
+                actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                after_status = run(status_cmd, cwd=wt).stdout.strip()
+                rerun_clean = actual_head == head and not after_status
+            reports = [first_report, report]
+            changed_files, unrelated = _refresh_failure_scope(wt, n, reports)
+            record(
+                "gate-rerun", ticket=n, pr=pr, head=head, gate="PASS" if ok else "FAIL",
+                reports=reports, changed_files=changed_files, unrelated=unrelated,
+            )
+            assessment = (
+                "\n\n**Assessment:** failure appears unrelated to this PR's changes."
+                if unrelated else ""
+            )
+            details = (
+                f"## First refresh gate report\n\n{first_report}\n\n"
+                f"## Refresh gate re-run report\n\n{report}{assessment}"
+            )
+            if not rerun_clean:
+                withdraw(
+                    "gate re-run changed the refreshed head or worktree", "refresh_head",
+                    extra=details, refreshed_head=head,
+                )
+                return False
+            if not ok and "- protected-paths: FAIL" in report:
+                withdraw(
+                    f"gate failed after {verb} onto moved main (protected or add-only paths without authority)",
+                    "protected_paths", extra=details, refreshed_head=head,
+                )
+                return False
+            if not ok:
+                rounds = sum(event.get("event") == "gate-requeue" for event in _generation_rows(n))
+                issue_state = gh_json(
+                    ["issue", "view", str(n), "--repo", REPO, "--json", "state"]
+                ).get("state")
+                why = (
+                    f"after {rounds} gate-resolution round(s)" if rounds >= cfg.review_rounds
+                    else "ticket is not open" if issue_state != "OPEN"
+                    else ""
+                )
+                if why:
+                    withdraw(
+                        f"gate failed twice after {verb} onto moved main ({why}); worktree {wt}",
+                        "gate_failed", extra=details, refreshed_head=head,
+                    )
+                    return False
+                evidence_ref = restore_pr_head(head)
+                remote_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                record_merge_decision(
+                    n, pr, "gate-requeue",
+                    f"gate failed twice after {verb} onto moved {cfg.main}; requeued to a worker",
+                    remote_head, remote_head, [],
+                )
+                record(
+                    "gate-requeue", ticket=n, pr=pr, head=remote_head, verb=verb,
+                    reports=reports, changed_files=changed_files, unrelated=unrelated, round=rounds + 1,
+                    refreshed_head=head, evidence_ref=evidence_ref,
+                )
+                unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+                log(f"#{n}: PR #{pr} gate failed twice after {verb} onto {cfg.main}; requeued to a worker")
+                return False
+        if not ok:
+            pr_comment(n, f"Gate failed after {verb} onto current main:\n\n{report}")
+            withdraw(
+                f"gate failed after {verb} onto moved main",
+                "gate_failed",
+                refreshed_head=head,
+            )
+            return False
+        if push_agent(wt, n, remote_head, check=False) is None:
+            withdraw(
+                "remote head changed while refreshed evidence was being produced",
+                "refresh_head",
+                refreshed_head=head,
+            )
+            return False
+        record(
+            "refreshed", ticket=n, pr=pr, head=head, gate="PASS",
+            gate_head=head, actual_head=head, clean=True, gate_rerun=gate_rerun,
+        )
+        record_risk(wt, n, head)
+        tier, _ = risk_for_head(n, head)
+        if tier == "High":
+            verdict, findings, pr_failed = pr_gate_and_review(wt, n, report, head, {})
+            if cfg.fixups:
+                head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        else:
+            verdict, findings = review(wt, n, report, head)
+            pr_failed = False
+        if verdict == PR_GATE_WAIT:
+            defer_mutation_proof(n, head, "refresh")
+            return False
+        pending = _PENDING_REVIEWS.get(n)
+        failure = _PENDING_RISK.get(n, {})
+        failure_code = failure.get("failure_code", "reviewer_unavailable")
+        unavailable = (
+            pending is not None and pending.get("verdict") is None
+            or "failure_code" in failure
+        )
+        pr_comment(n, findings)
+        if unavailable:
+            withdraw(
+                failure["packet"] if failure else f"reviewer unavailable after {verb} onto moved main",
+                failure_code,
+                extra=findings,
+            )
+            return False
+        if verdict != "APPROVE":
+            if verdict == "REJECT":
+                withdraw("review rejected the refreshed head", "review_revise", extra=findings)
+                return False
+            if pr_failed and (guidance := _protected_gate_guidance(findings, set())):
+                withdraw("PR gate blocked by protected paths", "protected_paths",
+                         extra=f"{guidance}\n\n{findings}")
+                return False
+            if _actionable_review(n, head, verdict, findings, pr_failed):
+                if _review_rounds_used(n) < cfg.review_rounds and issue_is_open(n):
+                    _record_rework(n, head, findings, deferred=True)
+                else:
+                    withdraw("review round budget exhausted after refresh", "review_revise", extra=findings)
+                return False
+            state = _PENDING_RISK.get(n) or {}
+            if state.get("head") == head and state.get("disagreement"):
+                rounds = sum(event.get("event") == "risk-requeue" for event in _generation_rows(n))
+                record(
+                    "risk-requeue", ticket=n, pr=pr, head=head,
+                    packet=state["packet"], round=rounds + 1,
+                )
+                unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+                log(f"#{n}: PR #{pr} High-risk checks disagreed after refresh; requeued to a worker")
+                return False
+            withdraw(
+                f"fresh review requested changes after {verb} onto moved main",
+                "pr_checks_failed" if pr_failed else "review_revise",
+            )
+            return False
+        if not approve_pr(n, head):
+            withdraw("approval evidence, head, or human review state changed before refreshed approval", "approval_drift")
+            return False
+        log(f"#{n}: PR #{pr} {verb}d onto current main, re-gated, and re-approved at {head[:12]}")
+        return True
     except Exception as exc:
         if not storage_failure(exc):
             raise
@@ -4538,328 +4852,6 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         finally:
             defer_runner_storage(n, exc)
         return False
-
-
-def _refresh_pr_branch(n: int, pr: int, carries_upstream: bool, restore: list) -> bool:
-    """Refresh, gate, push, and independently review the resulting immutable head."""
-    target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
-    if target.get("baseRefName") != cfg.main:
-        log(f"PR #{pr}: targets {target.get('baseRefName')!r}, not {cfg.main!r}; not refreshing")
-        return False
-    try:
-        wt = ensure_worktree(n)
-    except WorktreeRefused as exc:
-        run(["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED], check=False)
-        escalate(n, str(exc), None, code="refresh_head")
-        return False
-
-    def restore_pr_head(refreshed_head: str) -> str:
-        """Keep the unpushed candidate as evidence before restoring the live PR head."""
-        evidence_ref = f"refs/factory-evidence/{n}-refreshed-{refreshed_head[:12]}"
-        run(["git", "update-ref", evidence_ref, refreshed_head], cwd=wt)
-        run(
-            [
-                "git",
-                "fetch",
-                "origin",
-                f"+refs/heads/agent/{n}:refs/remotes/origin/agent/{n}",
-            ],
-            cwd=wt,
-        )
-        run(["git", "reset", "--hard", f"origin/agent/{n}"], cwd=wt)
-        run(
-            [
-                "git",
-                "clean",
-                "-fd",
-                "--",
-                ".",
-                ":(exclude).factory-prompt.md",
-                ":(exclude).factory",
-            ],
-            cwd=wt,
-        )
-        return evidence_ref
-
-    def withdraw(
-        reason: str,
-        code: str,
-        extra: str = "",
-        *,
-        refreshed_head: str | None = None,
-    ) -> None:
-        evidence_ref = restore_pr_head(refreshed_head) if refreshed_head is not None else None
-        escalate(
-            n,
-            f"PR #{pr}: {reason}; `{FACTORY_APPROVED}` label removed",
-            None,
-            extra=extra,
-            code=code,
-            refreshed_head=refreshed_head,
-            evidence_ref=evidence_ref,
-        )
-
-    removed = run(
-        ["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED],
-        check=False,
-    )
-    if removed.returncode:
-        escalate(n, f"PR #{pr}: could not remove stale `{FACTORY_APPROVED}` approval", None, code="gh_failed")
-        return False
-    run(["git", "fetch", "origin"], cwd=wt)
-    local_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-    remote_head = run(["git", "rev-parse", f"origin/agent/{n}"], cwd=wt).stdout.strip()
-    if local_head != remote_head:
-        withdraw(f"kept worktree head {local_head} differs from remote head {remote_head}", "refresh_head")
-        return False
-    verb, cmd = (
-        ("merge", ["git", "merge", f"origin/{cfg.main}", "--no-edit", *(["--signoff"] if cfg.signoff else [])])
-        if carries_upstream
-        else ("rebase", ["git", "rebase", f"origin/{cfg.main}"])
-    )
-    if run(cmd, cwd=wt, check=False).returncode != 0:
-        unmerged = run(["git", "diff", "--name-only", "-z", "--diff-filter=U"], cwd=wt, check=False).stdout
-        conflicts = [path for path in unmerged.split("\0") if path]
-        run(["git", verb, "--abort"], cwd=wt, check=False)
-        # Routine worker work (#295): the ticket goes back to the frontier on the same worktree and
-        # branch, bounded by `review_rounds` conflict rounds. A human gets it only for a protected
-        # path without authority, rounds used up, or a ticket that is no longer open.
-        # A manager-FIX-approved PR may still have a ready-for-human issue; restore agent flow.
-        issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "state,labels"])
-        observe_owner_requeue(n, issue)
-        labels = {label["name"] for label in issue.get("labels", [])}
-        rounds = sum(e.get("event") == "conflict-requeue" for e in _generation_rows(n))
-        protected = [] if LABEL_PROTECTED_OVERRIDE in labels else [
-            path for path in conflicts if any(fnmatch.fnmatchcase(path, glob) for glob in cfg.protected_paths)
-        ]
-        why = (
-            f"protected paths without `{LABEL_PROTECTED_OVERRIDE}`" if protected
-            else f"after {rounds} conflict-resolution round(s)" if rounds >= cfg.review_rounds
-            else "ticket is not open" if issue.get("state") != "OPEN"
-            else ""
-        )
-        if why:
-            files = "## Conflicting files\n\n" + ("\n".join(f"- `{path}`" for path in conflicts) or "(none listed)")
-            withdraw(f"{verb} onto moved main conflicts ({why}); worktree {wt}", "refresh_conflict", extra=files)
-            return False
-        record_merge_decision(
-            n, pr, "conflict-requeue",
-            f"{verb} onto moved {cfg.main} conflicted; requeued to a worker",
-            remote_head, remote_head, [],
-        )
-        record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb, files=conflicts, round=rounds + 1)
-        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
-        log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
-        return False
-    head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-    restore.append(lambda: restore_pr_head(run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()))
-    empty = run(
-        ["git", "merge-base", "--is-ancestor", "HEAD", f"origin/{cfg.main}"], cwd=wt, check=False
-    ).returncode == 0
-    if empty:
-        withdraw(
-            f"nothing ahead of {cfg.main} after {verb}; refusing to push",
-            "refresh_empty",
-            refreshed_head=head,
-        )
-        return False
-    status_cmd = [
-        "git", "status", "--porcelain", "--untracked-files=all", "--", ".",
-        ":(exclude).factory-prompt.md", ":(exclude).factory",
-    ]
-    before_status = run(status_cmd, cwd=wt).stdout.strip()
-    issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels,body,comments"])
-    observe_owner_requeue(n, issue)
-    labels = {label["name"] for label in issue.get("labels", [])}
-    handoff = wt / ".factory" / f"handoff-{n}.md"
-    flags = gate_flags(
-        sync_event(n), labels, issue.get("body") or "",
-        handoff.read_text() if handoff.exists() else "",
-        comments=issue.get("comments"),
-    )
-    ok, report = run_gate(wt, n, **flags)
-    reports = [report]
-    gate_rerun = False
-    actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-    after_status = run(status_cmd, cwd=wt).stdout.strip()
-    evidence_clean = actual_head == head and not before_status and not after_status
-    if actual_head != head:
-        ok = False
-        report += f"\n\nGate evidence rejected: HEAD changed from {head} to {actual_head}."
-    if before_status or after_status:
-        ok = False
-        report += "\n\nGate evidence rejected: worktree was not clean for the gated commit."
-    if not ok and evidence_clean and "- protected-paths: FAIL" in report:
-        ok, report, head = retry_gate_fixups(wt, n, report, head, **flags)
-        reports = [report]
-        if not ok:
-            _changed_files, unrelated = _refresh_failure_scope(wt, n, reports)
-            assessment = (
-                "\n\n**Assessment:** failure appears unrelated to this PR's changes."
-                if unrelated else ""
-            )
-            withdraw(
-                f"gate failed after {verb} onto moved main (protected or add-only paths without authority)",
-                "protected_paths",
-                extra=f"## First refresh gate report\n\n{report}{assessment}",
-                refreshed_head=head,
-            )
-            return False
-    if not ok and evidence_clean:
-        first_report = report
-        ok, report = run_gate(wt, n, **flags)
-        gate_rerun = True
-        actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-        after_status = run(status_cmd, cwd=wt).stdout.strip()
-        rerun_clean = actual_head == head and not after_status
-        if actual_head != head:
-            ok = False
-            report += f"\n\nGate evidence rejected: HEAD changed from {head} to {actual_head}."
-        if after_status:
-            ok = False
-            report += "\n\nGate evidence rejected: worktree was not clean for the gated commit."
-        if not ok and rerun_clean and cfg.fixups:
-            ok, report, head = retry_gate_fixups(wt, n, report, head, **flags)
-            actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-            after_status = run(status_cmd, cwd=wt).stdout.strip()
-            rerun_clean = actual_head == head and not after_status
-        reports = [first_report, report]
-        changed_files, unrelated = _refresh_failure_scope(wt, n, reports)
-        record(
-            "gate-rerun", ticket=n, pr=pr, head=head, gate="PASS" if ok else "FAIL",
-            reports=reports, changed_files=changed_files, unrelated=unrelated,
-        )
-        assessment = (
-            "\n\n**Assessment:** failure appears unrelated to this PR's changes."
-            if unrelated else ""
-        )
-        details = (
-            f"## First refresh gate report\n\n{first_report}\n\n"
-            f"## Refresh gate re-run report\n\n{report}{assessment}"
-        )
-        if not rerun_clean:
-            withdraw(
-                "gate re-run changed the refreshed head or worktree", "refresh_head",
-                extra=details, refreshed_head=head,
-            )
-            return False
-        if not ok and "- protected-paths: FAIL" in report:
-            withdraw(
-                f"gate failed after {verb} onto moved main (protected or add-only paths without authority)",
-                "protected_paths", extra=details, refreshed_head=head,
-            )
-            return False
-        if not ok:
-            rounds = sum(event.get("event") == "gate-requeue" for event in _generation_rows(n))
-            issue_state = gh_json(
-                ["issue", "view", str(n), "--repo", REPO, "--json", "state"]
-            ).get("state")
-            why = (
-                f"after {rounds} gate-resolution round(s)" if rounds >= cfg.review_rounds
-                else "ticket is not open" if issue_state != "OPEN"
-                else ""
-            )
-            if why:
-                withdraw(
-                    f"gate failed twice after {verb} onto moved main ({why}); worktree {wt}",
-                    "gate_failed", extra=details, refreshed_head=head,
-                )
-                return False
-            evidence_ref = restore_pr_head(head)
-            remote_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-            record_merge_decision(
-                n, pr, "gate-requeue",
-                f"gate failed twice after {verb} onto moved {cfg.main}; requeued to a worker",
-                remote_head, remote_head, [],
-            )
-            record(
-                "gate-requeue", ticket=n, pr=pr, head=remote_head, verb=verb,
-                reports=reports, changed_files=changed_files, unrelated=unrelated, round=rounds + 1,
-                refreshed_head=head, evidence_ref=evidence_ref,
-            )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
-            log(f"#{n}: PR #{pr} gate failed twice after {verb} onto {cfg.main}; requeued to a worker")
-            return False
-    if not ok:
-        pr_comment(n, f"Gate failed after {verb} onto current main:\n\n{report}")
-        withdraw(
-            f"gate failed after {verb} onto moved main",
-            "gate_failed",
-            refreshed_head=head,
-        )
-        return False
-    if push_agent(wt, n, remote_head, check=False) is None:
-        withdraw(
-            "remote head changed while refreshed evidence was being produced",
-            "refresh_head",
-            refreshed_head=head,
-        )
-        return False
-    record(
-        "refreshed", ticket=n, pr=pr, head=head, gate="PASS",
-        gate_head=head, actual_head=head, clean=True, gate_rerun=gate_rerun,
-    )
-    record_risk(wt, n, head)
-    tier, _ = risk_for_head(n, head)
-    if tier == "High":
-        verdict, findings, pr_failed = pr_gate_and_review(wt, n, report, head, {})
-        if cfg.fixups:
-            head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-    else:
-        verdict, findings = review(wt, n, report, head)
-        pr_failed = False
-    if verdict == PR_GATE_WAIT:
-        defer_mutation_proof(n, head, "refresh")
-        return False
-    pending = _PENDING_REVIEWS.get(n)
-    failure = _PENDING_RISK.get(n, {})
-    failure_code = failure.get("failure_code", "reviewer_unavailable")
-    unavailable = (
-        pending is not None and pending.get("verdict") is None
-        or "failure_code" in failure
-    )
-    pr_comment(n, findings)
-    if unavailable:
-        withdraw(
-            failure["packet"] if failure else f"reviewer unavailable after {verb} onto moved main",
-            failure_code,
-            extra=findings,
-        )
-        return False
-    if verdict != "APPROVE":
-        if verdict == "REJECT":
-            withdraw("review rejected the refreshed head", "review_revise", extra=findings)
-            return False
-        if pr_failed and (guidance := _protected_gate_guidance(findings, set())):
-            withdraw("PR gate blocked by protected paths", "protected_paths",
-                     extra=f"{guidance}\n\n{findings}")
-            return False
-        if _actionable_review(n, head, verdict, findings, pr_failed):
-            if _review_rounds_used(n) < cfg.review_rounds and issue_is_open(n):
-                _record_rework(n, head, findings, deferred=True)
-            else:
-                withdraw("review round budget exhausted after refresh", "review_revise", extra=findings)
-            return False
-        state = _PENDING_RISK.get(n) or {}
-        if state.get("head") == head and state.get("disagreement"):
-            rounds = sum(event.get("event") == "risk-requeue" for event in _generation_rows(n))
-            record(
-                "risk-requeue", ticket=n, pr=pr, head=head,
-                packet=state["packet"], round=rounds + 1,
-            )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
-            log(f"#{n}: PR #{pr} High-risk checks disagreed after refresh; requeued to a worker")
-            return False
-        withdraw(
-            f"fresh review requested changes after {verb} onto moved main",
-            "pr_checks_failed" if pr_failed else "review_revise",
-        )
-        return False
-    if not approve_pr(n, head):
-        withdraw("approval evidence, head, or human review state changed before refreshed approval", "approval_drift")
-        return False
-    log(f"#{n}: PR #{pr} {verb}d onto current main, re-gated, and re-approved at {head[:12]}")
-    return True
 
 
 def retain_handoff(n: int, head: str) -> bool:
@@ -5611,401 +5603,291 @@ def process_ticket(
     issue: dict, budget_min: int, dry_run: bool, forced: bool = False,
     admission_id: str | None = None,
 ) -> bool | None:
-    claimed = [False]
-    try:
-        return _process_ticket(issue, budget_min, dry_run, forced, admission_id, claimed)
-    except Exception as exc:
-        if not storage_failure(exc):
-            raise
-        defer_runner_storage(issue["number"], exc, release=claimed[0])
-        return False
-
-
-def _process_ticket(
-    issue: dict, budget_min: int, dry_run: bool, forced: bool,
-    admission_id: str | None, claim_state: list[bool],
-) -> bool | None:
     """None when the ticket was processed or skipped; False when the host could not launch its worker.
 
     An `issue["_factory_admitted"]` event is set once the `claimed` row is journaled, before the
     worker runs: `ticket_pass` ranks its next pick only then."""
-    admission_id = admission_id or issue.get("_factory_admission_id")
-    n, title = issue["number"], issue["title"]
-    labels = {label["name"] for label in issue.get("labels", [])}
-    wt = FACTORY / f"wt-{n}"
-    worker_key = cfg.worker_key(labels)
-    lock_path = FACTORY / "locks" / f"{n}.lock"
-    if lock_held(lock_path):
-        log(f"#{n}: skipped (in flight, lock held on {lock_path})")
-        if not dry_run:
-            with lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
-                request = execution.resource("requested", lock_path, scope="repository")
-                execution.wait("ticket_lock_contended", mode="retry_next_pass", resource=request["resource"])
-        return
-    if dry_run:
-        if initiative_kind(n):
-            log(f"#{n}: refused (initiative records are never executed)")
+    claim_state = [False]
+    try:
+        admission_id = admission_id or issue.get("_factory_admission_id")
+        n, title = issue["number"], issue["title"]
+        labels = {label["name"] for label in issue.get("labels", [])}
+        wt = FACTORY / f"wt-{n}"
+        worker_key = cfg.worker_key(labels)
+        lock_path = FACTORY / "locks" / f"{n}.lock"
+        if lock_held(lock_path):
+            log(f"#{n}: skipped (in flight, lock held on {lock_path})")
+            if not dry_run:
+                with lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
+                    request = execution.resource("requested", lock_path, scope="repository")
+                    execution.wait("ticket_lock_contended", mode="retry_next_pass", resource=request["resource"])
             return
-        from factory import binding
-
-        fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "body"])
-        try:
-            admit_plan(n, fresh)
-        except binding.BindingError as exc:
-            log(f"#{n}: refused ({exc})")
-            return
-        spec = cfg.worker_spec(worker_key, wt / ".factory-prompt.md", wt)
-        log(
-            f"#{n}: would claim (assign @me), create worktree {wt} on branch agent/{n}, "
-            f"run worker `{spec.profile}` ({spec.source}; model {spec.model or 'implicit'}: "
-            f"{' '.join(spec.argv)}), gate, push, open PR, review"
-        )
-        return
-
-    with lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
-        if failure := runner.preflight(ROOT):
-            storage_journal(record, "runner-infra", ticket=n, **failure)
-            execution.outcome = "unknown" if failure["reason"] == "runner_storage_low" else "mechanism_failure"
-            execution.reason = failure["reason"]
-            log(f"#{n}: skipped ({failure}); runner infrastructure, retry next pass")
-            return False
-        deadline = time.monotonic() + budget_min * 60
-        lock_fd = ticket_lock(n).open("w")  # held for the life of this pipeline
-        request = execution.resource("requested", lock_path, scope="repository")
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            execution.wait("ticket_lock_contended", mode="retry_next_pass", resource=request["resource"])
-            log(f"#{n}: skipped (lost lock race)")
-            lock_fd.close()
-            return
-
-        claimed = False  # once True, nothing may leave this block without releasing the ticket
-        host_claim = None
-        try:
-            execution.resource("acquired", lock_path, scope="repository")
-            # Strong re-read before claiming: `issue list` is search-backed and lags
-            # label/assignee edits, which re-claimed #16/#17 seconds after escalation.
-            # The initiative kind is read here even when forced: `--ticket` cannot bypass it.
-            from factory.plan import is_initiative  # plan -> evidence -> dashboard -> dispatch
-
-            fresh = gh_json(
-                [
-                    "issue",
-                    "view",
-                    str(n),
-                    "--repo",
-                    REPO,
-                    "--json",
-                    "state,labels,assignees,title,body,comments",
-                ]
-            )
-            if is_initiative(fresh):
+        if dry_run:
+            if initiative_kind(n):
                 log(f"#{n}: refused (initiative records are never executed)")
-                execution.outcome = "not_admitted"
-                execution.reason = "initiative"
                 return
-            # `issue view` comments are GraphQL-shaped; host_setup_problem reads REST fields.
-            if not cfg.host_name and (problem := host_setup_problem(
-                None, "", fresh.get("labels", []), [
-                    {"user": c.get("author"), "author_association": c.get("authorAssociation"), **c}
-                    for c in fresh.get("comments", [])
-                ],
-            )):
-                raise HostSetupError(problem)
-            claims = []
-            shared_context = ""
-            if cfg.host_name:
-                claims, shared_context = host_claim_state(n, require_shared_login=True)
-                fresh = release_stale_claims(n, fresh, claims)
-            if not forced and (
-                fresh["state"].upper() != "OPEN"
-                # Authenticated claims arbitrate a shared bot assignment below;
-                # stale recovery must not clear a replacement's assignment.
-                or (fresh["assignees"] and not (cfg.host_name and claims))
-                or LABEL_AGENT not in {label["name"] for label in fresh["labels"]}
-            ):
-                log(f"#{n}: skipped (state changed since frontier query)")
-                execution.outcome = "not_admitted"
-                execution.reason = "state_changed"
-                return
-            if cfg.host_name and (interrupted := interrupted_host_claim(n, claims)):
-                # Admission reads can race a heartbeat or another host's replacement.
-                current = host_claims(n)
-                owner = interrupted_host_claim(n, current)
-                if (owner is not None and owner["nonce"] == interrupted["nonce"]
-                        and host_claim_hold(n, fresh, current) is None
-                        and gh_json(["pr", "list", "--repo", REPO, "--state", "open",
-                                     "--head", f"agent/{n}", "--json", "number"])):
-                    evidence = "local history unavailable"
-                    if (wt / ".git").exists():
-                        head = run(["git", "rev-parse", "HEAD"], cwd=wt, check=False).stdout.strip()
-                        remote = _remote_agent_head(wt, n, check=False)
-                        evidence = f"local HEAD {head or '(unavailable)'}; remote agent/{n} {remote or '(none)'}"
-                        if head and remote and remote != "(unavailable)":
-                            commits = run(["git", "log", "--format=%H", f"{remote}..{head}"],
-                                          cwd=wt, check=False)
-                            unpublished = (commits.stdout.strip().replace("\n", ", ") or "(none)"
-                                           if commits.returncode == 0 else "(unavailable)")
-                            evidence += f"; local commits not on remote: {unpublished}"
-                    escalate(
-                        n, f"own-host claim expired during an unfinished attempt with an open PR; "
-                        f"worktree kept at {wt}; {evidence}; resume agent/{n} after merging {cfg.main}",
-                        None, code="dispatcher_error",
-                    )
-                    return
-            labels = {label["name"] for label in fresh["labels"]}
-            observe_owner_requeue(n, fresh)
-            profile = cfg.worker_key(labels)
-            launch = fallback_worker(profile)
-            if not forced and launch is None:
-                log(f"#{n}: skipped (worker `{profile}` unavailable: {UNAVAILABLE_WORKERS[profile]}); retry next pass")
-                execution.wait("worker_unavailable", mode="retry_next_pass", worker=profile)
-                return
-            launch_spec = None if launch is None else cfg.worker_spec(launch, wt / ".factory-prompt.md", wt)
-            # The PATH the launch itself gets: the host's, overridden by the profile's `env`.
-            missing = launch_spec and worker_missing(launch_spec, {**os.environ, **launch_spec.env})
-            if not forced and missing:
-                # Frontier claims only: `--ticket` is an operator's explicit ask and fails loudly.
-                # ponytail: PATH probe only; a binary swapped out between here and Popen still
-                # fails the launch. Not claimed, so the next pass retries once it is back.
-                log(f"#{n}: skipped (worker executable not on PATH: {missing}); retry next pass")
-                execution.wait("worker_unavailable", mode="retry_next_pass", executable=missing)
-                return
-            if forced and admission_id is None:
-                admission_id = record_direct_admission({**fresh, "number": n})
-            worker_key = record_worker_selection(n, labels, cause=admission_id)
             from factory import binding
 
+            fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "body"])
             try:
-                baseline = admit_plan(n, fresh)
+                admit_plan(n, fresh)
             except binding.BindingError as exc:
                 log(f"#{n}: refused ({exc})")
-                execution.outcome = "not_admitted"
-                execution.reason = str(exc)
                 return
-            if baseline is not None:
-                record("plan-bound", ticket=n, schema_version=1, baseline=baseline,
-                       issue={key: fresh.get(key) for key in ("title", "body", "comments")})
+            spec = cfg.worker_spec(worker_key, wt / ".factory-prompt.md", wt)
+            log(
+                f"#{n}: would claim (assign @me), create worktree {wt} on branch agent/{n}, "
+                f"run worker `{spec.profile}` ({spec.source}; model {spec.model or 'implicit'}: "
+                f"{' '.join(spec.argv)}), gate, push, open PR, review"
+            )
+            return
 
-            if cfg.host_name:
-                host_claim = acquire_host_claim(n, fresh, claims, forced=forced)
-                if host_claim is None:
-                    execution.outcome, execution.reason = "not_admitted", "claim_lost"
-                    return
-            claim_state[0] = True  # gh may assign before child-exit journaling runs out of disk.
+        with lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
+            if failure := runner.preflight(ROOT):
+                storage_journal(record, "runner-infra", ticket=n, **failure)
+                execution.outcome = "unknown" if failure["reason"] == "runner_storage_low" else "mechanism_failure"
+                execution.reason = failure["reason"]
+                log(f"#{n}: skipped ({failure}); runner infrastructure, retry next pass")
+                return False
+            deadline = time.monotonic() + budget_min * 60
+            lock_fd = ticket_lock(n).open("w")  # held for the life of this pipeline
+            request = execution.resource("requested", lock_path, scope="repository")
             try:
-                run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-assignee", "@me"])
-            except subprocess.CalledProcessError as exc:
-                if storage_failure(exc):
-                    raise
-                claim_state[0] = False
-                if host_claim is not None:
-                    host_claim.release()
-                # Nothing was claimed: skip this pass; the ticket stays claimable.
-                log(f"#{n}: skipped (claim failed, exit {exc.returncode}); retry next pass")
-                record_claim_decision(n, False, admission_id, returncode=exc.returncode)
-                record("claim-failed", ticket=n, returncode=exc.returncode,
-                       stderr_tail=stderr_tail(exc.stderr))
-                execution.wait("claim_failed", mode="retry_next_pass")
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                execution.wait("ticket_lock_contended", mode="retry_next_pass", resource=request["resource"])
+                log(f"#{n}: skipped (lost lock race)")
+                lock_fd.close()
                 return
-            claimed = True
-            if host_claim is not None:
-                fresh = release_stale_claims(n, fresh, claims, replacement=host_claim.comment["id"])
-            record_claim_decision(n, True, admission_id)
-            from factory import schedule
 
-            tier, why = schedule.priority(n, fresh.get("body"), REPO)
+            claimed = False  # once True, nothing may leave this block without releasing the ticket
+            host_claim = None
+            try:
+                execution.resource("acquired", lock_path, scope="repository")
+                # Strong re-read before claiming: `issue list` is search-backed and lags
+                # label/assignee edits, which re-claimed #16/#17 seconds after escalation.
+                # The initiative kind is read here even when forced: `--ticket` cannot bypass it.
+                from factory.plan import is_initiative  # plan -> evidence -> dashboard -> dispatch
 
-            ticket_generation = generation.current(lifecycle.read_events(EVENTS), n)
-            receipt = ticket_generation.restart
-            # A claim journaled with no receipt predates receipts: that generation already restarted.
-            if ticket_generation.intent == "fresh" and receipt is None and not ticket_generation.claimed:
-                wt = restart_worktree(n, ticket_generation.number)
-                receipt = generation.current(lifecycle.read_events(EVENTS), n).restart
-            else:
-                wt = ensure_worktree(n, preserved=receipt["remote"]) if receipt else ensure_worktree(n)
-            replay_base = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-            record(
-                "claimed", ticket=n, title=title, labels=sorted(labels),
-                worker=worker_key, worker_version=cfg.worker_version.get(worker_key),
-                worker_model=cfg.worker_model(worker_key),
-                priority=tier, priority_source=why, experiment=schedule.is_experiment(fresh),
-                base=replay_base, generation=ticket_generation.number,
-                claim_nonce=host_claim.comment["nonce"] if host_claim is not None else None,
-                issue={key: fresh.get(key) for key in ("title", "body", "comments")},
-            )
-            if admitted := issue.get("_factory_admitted"):
-                admitted.set()
-            lease = agent_lease(wt, n, preserved=receipt["remote"]) if receipt else agent_lease(wt, n)
-            # Until the fresh generation first publishes, the remote still holds the preserved head.
-            restart = receipt is not None and lease == receipt["remote"]
-            LOGS.mkdir(parents=True, exist_ok=True)
-
-            # Attempts 1..MAX_ATTEMPTS: worker + gate, feeding the failed report back. A sync
-            # candidate the dispatcher's own gate passed at this exact head needs no worker,
-            # unless a refresh conflict or repeated refresh gate failure requeued it.
-            local_context = "" if restart else refresh_requeue_context(n)
-            resolve = shared_context or local_context
-            prior_risk_disagreement_head = (
-                pending_risk_requeue_head(n) if resolve == local_context else None
-            )
-            extra, logfile, report = resolve, None, ""
-            staged = None if resolve else sync_staged(n, wt)
-            if staged is not None:
-                report, gate_head = staged
-            for attempt in range(1, MAX_ATTEMPTS + 1 if staged is None else 1):
-                ok, report, logfile, gate_head = worker_round(
-                    n, wt, labels, title, extra, attempt, deadline, body=fresh.get("body") or "",
-                    comments=fresh.get("comments"),
-                    fixups=attempt == MAX_ATTEMPTS,
+                fresh = gh_json(
+                    [
+                        "issue",
+                        "view",
+                        str(n),
+                        "--repo",
+                        REPO,
+                        "--json",
+                        "state,labels,assignees,title,body,comments",
+                    ]
                 )
-                if ok:
-                    break
-                if guidance := _protected_gate_guidance(report, labels):
-                    tests = "- protected-tests: FAIL" in report or "- protected-paths: FAIL (add-only" in report
-                    reason = (
-                        "worker removed or changed existing tests"
-                        if tests else "worker edited protected paths"
-                    )
-                    escalate(
-                        n, reason, logfile,
-                        extra=f"{guidance}\n\n## Offending diff\n\n{report}",
-                        code="protected_paths",
-                    )
+                if is_initiative(fresh):
+                    log(f"#{n}: refused (initiative records are never executed)")
+                    execution.outcome = "not_admitted"
+                    execution.reason = "initiative"
                     return
-                if time.monotonic() > deadline:
-                    escalate(n, f"wall-clock budget ({budget_min} min) exceeded", logfile, code="budget")
-                    return
-                extra = f"{resolve}## Previous gate report (attempt {attempt} failed)\n\n{report}"
-            else:
-                if staged is None:
-                    stuck = report.startswith("worker stuck")
-                    failed = (f"idle_timeout fired (worker stuck) on attempt {MAX_ATTEMPTS}"
-                              if stuck else f"gate failed {MAX_ATTEMPTS} times")
-                    escalate(n, f"{failed}; worktree kept at {wt}", logfile,
-                             code="worker_stuck" if stuck else "gate_failed")
-                    return
-
-            with _REMOTE_REFS:
-                run(["git", "fetch", "origin", cfg.main], cwd=wt)
-            ahead = run(["git", "rev-list", "--count", f"origin/{cfg.main}..HEAD"], cwd=wt).stdout.strip()
-            if ahead == "0" and (wt / ".factory" / f"handoff-{n}.md").exists():
-                # A ticket outcome, not a publish failure: the worker finished and found nothing
-                # to change (already fixed, duplicate, or blocked); its handoff says which. Without
-                # a handoff the worker died, which stays `pr_unpublished` so watch still counts it.
-                escalate(n, f"agent/{n}: worker committed nothing over {cfg.main}; read the handoff",
-                         logfile, code="no_change")
-                return
-            body = f"Closes #{n}\n\n## Gate report\n\n{report}\n"
-            if not push_and_pr(wt, f"agent/{n}", f"agent/{n}: {title}", body, ticket=n, lease=lease):
-                escalate(
-                    n, f"agent/{n}: PR not published (no commits over main and no handoff, or existing "
-                    f"PR targets a base other than {cfg.main}); inspect dispatcher log", logfile,
-                    code="pr_unpublished",
-                )
-                return
-            lease = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-            execution.review_round = 1
-            pr_runs: dict[str, tuple[bool, str]] = {}
-            record_risk(wt, n, gate_head)
-            verdict, findings, pr_failed = pr_gate_and_review(wt, n, report, gate_head, pr_runs)
-            if cfg.fixups:
-                gate_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-                if _remote_agent_head(wt, n) == gate_head:
-                    lease = gate_head
-            if verdict == PR_GATE_WAIT:
-                defer_mutation_proof(n, gate_head, "ticket review")
-                execution.wait(
-                    "mutation_proof_stale", mode="retry_next_pass", head=gate_head,
-                )
-                return
-            pr_comment(n, findings)
-            current_risk = _PENDING_RISK.get(n) or {}
-            risk_disagreement_head, repeated_disagreement = risk_disagreement_transition(
-                prior_risk_disagreement_head, current_risk, gate_head,
-            )
-            if repeated_disagreement:
-                escalate(
-                    n, "High-risk machine checks disagreed on two successive heads",
-                    logfile, code="risk_disagreement", extra=current_risk["packet"],
-                )
-                return
-            if verdict is None:
-                failure_code = current_risk.get("failure_code", "reviewer_unavailable")
-                log(
-                    f"#{n}: review unavailable ({failure_code}); not a REVISE verdict after "
-                    f"{cfg.review_rounds} review round(s)"
-                )
-                escalate(
-                    n, current_risk["packet"] if current_risk else "reviewer unavailable after retries",
-                    logfile, extra=findings, code=failure_code,
-                )
-                return
-            # Durable charges survive pass boundaries; a deferred round is paid before requeue.
-            rounds_used = _review_rounds_used(n)
-            for bounce in range(1, cfg.review_rounds + 2):
-                if pr_failed and (guidance := _protected_gate_guidance(findings, labels)):
-                    escalate(n, "PR gate blocked by protected paths", logfile,
-                             extra=f"{guidance}\n\n{findings}", code="protected_paths")
-                    return
-                actionable = _actionable_review(n, gate_head, verdict, findings, pr_failed)
-                if verdict in {"APPROVE", "REJECT"} or (
-                    rounds_used >= cfg.review_rounds and (actionable or risk_disagreement_head is None)
+                # `issue view` comments are GraphQL-shaped; host_setup_problem reads REST fields.
+                if not cfg.host_name and (problem := host_setup_problem(
+                    None, "", fresh.get("labels", []), [
+                        {"user": c.get("author"), "author_association": c.get("authorAssociation"), **c}
+                        for c in fresh.get("comments", [])
+                    ],
+                )):
+                    raise HostSetupError(problem)
+                claims = []
+                shared_context = ""
+                if cfg.host_name:
+                    claims, shared_context = host_claim_state(n, require_shared_login=True)
+                    fresh = release_stale_claims(n, fresh, claims)
+                if not forced and (
+                    fresh["state"].upper() != "OPEN"
+                    # Authenticated claims arbitrate a shared bot assignment below;
+                    # stale recovery must not clear a replacement's assignment.
+                    or (fresh["assignees"] and not (cfg.host_name and claims))
+                    or LABEL_AGENT not in {label["name"] for label in fresh["labels"]}
                 ):
-                    break
-                if time.monotonic() > deadline:
-                    finished = _worker_finished_for_head(n, gate_head)
-                    if actionable and finished:
-                        _record_rework(n, gate_head, findings, deferred=True)
-                        execution.wait("review_rework", mode="retry_next_pass", head=gate_head)
+                    log(f"#{n}: skipped (state changed since frontier query)")
+                    execution.outcome = "not_admitted"
+                    execution.reason = "state_changed"
+                    return
+                if cfg.host_name and (interrupted := interrupted_host_claim(n, claims)):
+                    # Admission reads can race a heartbeat or another host's replacement.
+                    current = host_claims(n)
+                    owner = interrupted_host_claim(n, current)
+                    if (owner is not None and owner["nonce"] == interrupted["nonce"]
+                            and host_claim_hold(n, fresh, current) is None
+                            and gh_json(["pr", "list", "--repo", REPO, "--state", "open",
+                                         "--head", f"agent/{n}", "--json", "number"])):
+                        evidence = "local history unavailable"
+                        if (wt / ".git").exists():
+                            head = run(["git", "rev-parse", "HEAD"], cwd=wt, check=False).stdout.strip()
+                            remote = _remote_agent_head(wt, n, check=False)
+                            evidence = f"local HEAD {head or '(unavailable)'}; remote agent/{n} {remote or '(none)'}"
+                            if head and remote and remote != "(unavailable)":
+                                commits = run(["git", "log", "--format=%H", f"{remote}..{head}"],
+                                              cwd=wt, check=False)
+                                unpublished = (commits.stdout.strip().replace("\n", ", ") or "(none)"
+                                               if commits.returncode == 0 else "(unavailable)")
+                                evidence += f"; local commits not on remote: {unpublished}"
+                        escalate(
+                            n, f"own-host claim expired during an unfinished attempt with an open PR; "
+                            f"worktree kept at {wt}; {evidence}; resume agent/{n} after merging {cfg.main}",
+                            None, code="dispatcher_error",
+                        )
                         return
-                    escalate(
-                        n,
-                        f"wall-clock budget ({budget_min} min) exceeded before bounce {bounce}",
-                        logfile, code="budget",
-                    )
+                labels = {label["name"] for label in fresh["labels"]}
+                observe_owner_requeue(n, fresh)
+                profile = cfg.worker_key(labels)
+                launch = fallback_worker(profile)
+                if not forced and launch is None:
+                    log(f"#{n}: skipped (worker `{profile}` unavailable: {UNAVAILABLE_WORKERS[profile]}); retry next pass")
+                    execution.wait("worker_unavailable", mode="retry_next_pass", worker=profile)
                     return
-                _record_rework(n, gate_head, findings, deferred=False)
-                rounds_used += 1
-                execution.review_round = bounce + 1
-                extra = (
-                    f"## PR-tier gate report, round {bounce} (failed)\n\n{findings}"
-                    if pr_failed else
-                    f"## Reviewer findings, round {bounce}\n\n"
-                    f"Address required fixes only; optional suggestions are not requirements.\n\n"
-                    f"{findings}"
+                launch_spec = None if launch is None else cfg.worker_spec(launch, wt / ".factory-prompt.md", wt)
+                # The PATH the launch itself gets: the host's, overridden by the profile's `env`.
+                missing = launch_spec and worker_missing(launch_spec, {**os.environ, **launch_spec.env})
+                if not forced and missing:
+                    # Frontier claims only: `--ticket` is an operator's explicit ask and fails loudly.
+                    # ponytail: PATH probe only; a binary swapped out between here and Popen still
+                    # fails the launch. Not claimed, so the next pass retries once it is back.
+                    log(f"#{n}: skipped (worker executable not on PATH: {missing}); retry next pass")
+                    execution.wait("worker_unavailable", mode="retry_next_pass", executable=missing)
+                    return
+                if forced and admission_id is None:
+                    admission_id = record_direct_admission({**fresh, "number": n})
+                worker_key = record_worker_selection(n, labels, cause=admission_id)
+                from factory import binding
+
+                try:
+                    baseline = admit_plan(n, fresh)
+                except binding.BindingError as exc:
+                    log(f"#{n}: refused ({exc})")
+                    execution.outcome = "not_admitted"
+                    execution.reason = str(exc)
+                    return
+                if baseline is not None:
+                    record("plan-bound", ticket=n, schema_version=1, baseline=baseline,
+                           issue={key: fresh.get(key) for key in ("title", "body", "comments")})
+
+                if cfg.host_name:
+                    host_claim = acquire_host_claim(n, fresh, claims, forced=forced)
+                    if host_claim is None:
+                        execution.outcome, execution.reason = "not_admitted", "claim_lost"
+                        return
+                claim_state[0] = True  # gh may assign before child-exit journaling runs out of disk.
+                try:
+                    run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-assignee", "@me"])
+                except subprocess.CalledProcessError as exc:
+                    if storage_failure(exc):
+                        raise
+                    claim_state[0] = False
+                    if host_claim is not None:
+                        host_claim.release()
+                    # Nothing was claimed: skip this pass; the ticket stays claimable.
+                    log(f"#{n}: skipped (claim failed, exit {exc.returncode}); retry next pass")
+                    record_claim_decision(n, False, admission_id, returncode=exc.returncode)
+                    record("claim-failed", ticket=n, returncode=exc.returncode,
+                           stderr_tail=stderr_tail(exc.stderr))
+                    execution.wait("claim_failed", mode="retry_next_pass")
+                    return
+                claimed = True
+                if host_claim is not None:
+                    fresh = release_stale_claims(n, fresh, claims, replacement=host_claim.comment["id"])
+                record_claim_decision(n, True, admission_id)
+                from factory import schedule
+
+                tier, why = schedule.priority(n, fresh.get("body"), REPO)
+
+                ticket_generation = generation.current(lifecycle.read_events(EVENTS), n)
+                receipt = ticket_generation.restart
+                # A claim journaled with no receipt predates receipts: that generation already restarted.
+                if ticket_generation.intent == "fresh" and receipt is None and not ticket_generation.claimed:
+                    wt = restart_worktree(n, ticket_generation.number)
+                    receipt = generation.current(lifecycle.read_events(EVENTS), n).restart
+                else:
+                    wt = ensure_worktree(n, preserved=receipt["remote"]) if receipt else ensure_worktree(n)
+                replay_base = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                record(
+                    "claimed", ticket=n, title=title, labels=sorted(labels),
+                    worker=worker_key, worker_version=cfg.worker_version.get(worker_key),
+                    worker_model=cfg.worker_model(worker_key),
+                    priority=tier, priority_source=why, experiment=schedule.is_experiment(fresh),
+                    base=replay_base, generation=ticket_generation.number,
+                    claim_nonce=host_claim.comment["nonce"] if host_claim is not None else None,
+                    issue={key: fresh.get(key) for key in ("title", "body", "comments")},
                 )
-                retry_decision = _latest_decision_id(n, {"gate"} if pr_failed else {"review"})
-                if retry_decision:
-                    record_worker_selection(n, labels, cause=retry_decision, relation="retries")
-                    record_claim_decision(n, True, retry_decision, relation="retries")
-                ok, report, logfile, gate_head = worker_round(
-                    n, wt, labels, title, extra, MAX_ATTEMPTS + bounce, deadline,
-                    body=fresh.get("body") or "",
-                    comments=fresh.get("comments"),
+                if admitted := issue.get("_factory_admitted"):
+                    admitted.set()
+                lease = agent_lease(wt, n, preserved=receipt["remote"]) if receipt else agent_lease(wt, n)
+                # Until the fresh generation first publishes, the remote still holds the preserved head.
+                restart = receipt is not None and lease == receipt["remote"]
+                LOGS.mkdir(parents=True, exist_ok=True)
+
+                # Attempts 1..MAX_ATTEMPTS: worker + gate, feeding the failed report back. A sync
+                # candidate the dispatcher's own gate passed at this exact head needs no worker,
+                # unless a refresh conflict or repeated refresh gate failure requeued it.
+                local_context = "" if restart else refresh_requeue_context(n)
+                resolve = shared_context or local_context
+                prior_risk_disagreement_head = (
+                    pending_risk_requeue_head(n) if resolve == local_context else None
                 )
-                if guidance := _protected_gate_guidance(report, labels):
-                    tests = "- protected-tests: FAIL" in report or "- protected-paths: FAIL (add-only" in report
-                    reason = (
-                        "worker removed or changed existing tests"
-                        if tests else "worker edited protected paths"
+                extra, logfile, report = resolve, None, ""
+                staged = None if resolve else sync_staged(n, wt)
+                if staged is not None:
+                    report, gate_head = staged
+                for attempt in range(1, MAX_ATTEMPTS + 1 if staged is None else 1):
+                    ok, report, logfile, gate_head = worker_round(
+                        n, wt, labels, title, extra, attempt, deadline, body=fresh.get("body") or "",
+                        comments=fresh.get("comments"),
+                        fixups=attempt == MAX_ATTEMPTS,
                     )
+                    if ok:
+                        break
+                    if guidance := _protected_gate_guidance(report, labels):
+                        tests = "- protected-tests: FAIL" in report or "- protected-paths: FAIL (add-only" in report
+                        reason = (
+                            "worker removed or changed existing tests"
+                            if tests else "worker edited protected paths"
+                        )
+                        escalate(
+                            n, reason, logfile,
+                            extra=f"{guidance}\n\n## Offending diff\n\n{report}",
+                            code="protected_paths",
+                        )
+                        return
+                    if time.monotonic() > deadline:
+                        escalate(n, f"wall-clock budget ({budget_min} min) exceeded", logfile, code="budget")
+                        return
+                    extra = f"{resolve}## Previous gate report (attempt {attempt} failed)\n\n{report}"
+                else:
+                    if staged is None:
+                        stuck = report.startswith("worker stuck")
+                        failed = (f"idle_timeout fired (worker stuck) on attempt {MAX_ATTEMPTS}"
+                                  if stuck else f"gate failed {MAX_ATTEMPTS} times")
+                        escalate(n, f"{failed}; worktree kept at {wt}", logfile,
+                                 code="worker_stuck" if stuck else "gate_failed")
+                        return
+
+                with _REMOTE_REFS:
+                    run(["git", "fetch", "origin", cfg.main], cwd=wt)
+                ahead = run(["git", "rev-list", "--count", f"origin/{cfg.main}..HEAD"], cwd=wt).stdout.strip()
+                if ahead == "0" and (wt / ".factory" / f"handoff-{n}.md").exists():
+                    # A ticket outcome, not a publish failure: the worker finished and found nothing
+                    # to change (already fixed, duplicate, or blocked); its handoff says which. Without
+                    # a handoff the worker died, which stays `pr_unpublished` so watch still counts it.
+                    escalate(n, f"agent/{n}: worker committed nothing over {cfg.main}; read the handoff",
+                             logfile, code="no_change")
+                    return
+                body = f"Closes #{n}\n\n## Gate report\n\n{report}\n"
+                if not push_and_pr(wt, f"agent/{n}", f"agent/{n}: {title}", body, ticket=n, lease=lease):
                     escalate(
-                        n, reason, logfile,
-                        extra=f"{guidance}\n\n## Offending diff\n\n{report}",
-                        code="protected_paths",
+                        n, f"agent/{n}: PR not published (no commits over main and no handoff, or existing "
+                        f"PR targets a base other than {cfg.main}); inspect dispatcher log", logfile,
+                        code="pr_unpublished",
                     )
                     return
-                if not ok:
-                    stuck = report.startswith("worker stuck")
-                    failed = "idle_timeout fired (worker stuck)" if stuck else "gate failed"
-                    escalate(
-                        n, f"{failed} after review bounce {bounce}; worktree kept at {wt}", logfile,
-                        code="worker_stuck" if stuck else "gate_failed",
-                    )
-                    return
-                lease = push_agent(wt, n, lease)
+                lease = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                execution.review_round = 1
+                pr_runs: dict[str, tuple[bool, str]] = {}
                 record_risk(wt, n, gate_head)
                 verdict, findings, pr_failed = pr_gate_and_review(wt, n, report, gate_head, pr_runs)
                 if cfg.fixups:
@@ -6013,15 +5895,15 @@ def _process_ticket(
                     if _remote_agent_head(wt, n) == gate_head:
                         lease = gate_head
                 if verdict == PR_GATE_WAIT:
-                    defer_mutation_proof(n, gate_head, "ticket re-review")
+                    defer_mutation_proof(n, gate_head, "ticket review")
                     execution.wait(
                         "mutation_proof_stale", mode="retry_next_pass", head=gate_head,
                     )
                     return
                 pr_comment(n, findings)
                 current_risk = _PENDING_RISK.get(n) or {}
-                current_disagreement_head, repeated_disagreement = risk_disagreement_transition(
-                    risk_disagreement_head, current_risk, gate_head,
+                risk_disagreement_head, repeated_disagreement = risk_disagreement_transition(
+                    prior_risk_disagreement_head, current_risk, gate_head,
                 )
                 if repeated_disagreement:
                     escalate(
@@ -6029,63 +5911,166 @@ def _process_ticket(
                         logfile, code="risk_disagreement", extra=current_risk["packet"],
                     )
                     return
-                risk_disagreement_head = current_disagreement_head
                 if verdict is None:
                     failure_code = current_risk.get("failure_code", "reviewer_unavailable")
+                    log(
+                        f"#{n}: review unavailable ({failure_code}); not a REVISE verdict after "
+                        f"{cfg.review_rounds} review round(s)"
+                    )
                     escalate(
                         n, current_risk["packet"] if current_risk else "reviewer unavailable after retries",
                         logfile, extra=findings, code=failure_code,
                     )
                     return
-            if verdict != "APPROVE" and pr_failed:
-                escalate(n, "pr checks failed", logfile, extra="## PR-tier gate report\n\n" + findings,
-                         code="pr_checks_failed")
-            elif verdict != "APPROVE":
-                escalate(n, f"REVISE verdict after {cfg.review_rounds} review round(s)", logfile, code="review_revise")
-            elif approve_pr(n, gate_head):
-                log(f"#{n}: done (approved at {gate_head[:12]})")
-            else:
-                escalate(n, "approval evidence, head, or human review state changed before approval", logfile,
-                         code="approval_drift")
-        except HostSetupError as exc:
-            log(f"#{n}: refused ({exc})")
-            execution.outcome, execution.reason = "not_admitted", "host_setup"
-            return False
-        except (LeaseRefused, WorktreeRefused) as exc:
-            escalate(n, str(exc), None, code="lease_refused")
-        except WorkerUnavailable as exc:
-            # Host defect like a missing executable (#662): the claim goes back, no attempt is spent.
-            execution.outcome, execution.reason = "mechanism_failure", "worker_unavailable"
-            log(f"#{n}: {exc}; unclaimed, retry once the worker is healthy")
-            unclaim(n)
-            return False
-        except FileNotFoundError as exc:
-            # Host defect (worker executable not on PATH, #260), not a ticket defect: give the
-            # claim back so the frontier retries once the host is fixed; the pass goes on.
-            # Covers every worker launch of this ticket, first attempt and review bounces alike.
-            execution.outcome, execution.reason = "mechanism_failure", f"{type(exc).__name__}: {exc}"
-            log(f"#{n}: worker launch failed ({exc}); unclaimed, fix PATH or [workers] (`factory doctor`)")
-            unclaim(n)
-            return False
-        except Exception as exc:
-            if storage_failure(exc):
-                execution.outcome, execution.reason = "unknown", "runner_storage_low"
+                # Durable charges survive pass boundaries; a deferred round is paid before requeue.
+                rounds_used = _review_rounds_used(n)
+                for bounce in range(1, cfg.review_rounds + 2):
+                    if pr_failed and (guidance := _protected_gate_guidance(findings, labels)):
+                        escalate(n, "PR gate blocked by protected paths", logfile,
+                                 extra=f"{guidance}\n\n{findings}", code="protected_paths")
+                        return
+                    actionable = _actionable_review(n, gate_head, verdict, findings, pr_failed)
+                    if verdict in {"APPROVE", "REJECT"} or (
+                        rounds_used >= cfg.review_rounds and (actionable or risk_disagreement_head is None)
+                    ):
+                        break
+                    if time.monotonic() > deadline:
+                        finished = _worker_finished_for_head(n, gate_head)
+                        if actionable and finished:
+                            _record_rework(n, gate_head, findings, deferred=True)
+                            execution.wait("review_rework", mode="retry_next_pass", head=gate_head)
+                            return
+                        escalate(
+                            n,
+                            f"wall-clock budget ({budget_min} min) exceeded before bounce {bounce}",
+                            logfile, code="budget",
+                        )
+                        return
+                    _record_rework(n, gate_head, findings, deferred=False)
+                    rounds_used += 1
+                    execution.review_round = bounce + 1
+                    extra = (
+                        f"## PR-tier gate report, round {bounce} (failed)\n\n{findings}"
+                        if pr_failed else
+                        f"## Reviewer findings, round {bounce}\n\n"
+                        f"Address required fixes only; optional suggestions are not requirements.\n\n"
+                        f"{findings}"
+                    )
+                    retry_decision = _latest_decision_id(n, {"gate"} if pr_failed else {"review"})
+                    if retry_decision:
+                        record_worker_selection(n, labels, cause=retry_decision, relation="retries")
+                        record_claim_decision(n, True, retry_decision, relation="retries")
+                    ok, report, logfile, gate_head = worker_round(
+                        n, wt, labels, title, extra, MAX_ATTEMPTS + bounce, deadline,
+                        body=fresh.get("body") or "",
+                        comments=fresh.get("comments"),
+                    )
+                    if guidance := _protected_gate_guidance(report, labels):
+                        tests = "- protected-tests: FAIL" in report or "- protected-paths: FAIL (add-only" in report
+                        reason = (
+                            "worker removed or changed existing tests"
+                            if tests else "worker edited protected paths"
+                        )
+                        escalate(
+                            n, reason, logfile,
+                            extra=f"{guidance}\n\n## Offending diff\n\n{report}",
+                            code="protected_paths",
+                        )
+                        return
+                    if not ok:
+                        stuck = report.startswith("worker stuck")
+                        failed = "idle_timeout fired (worker stuck)" if stuck else "gate failed"
+                        escalate(
+                            n, f"{failed} after review bounce {bounce}; worktree kept at {wt}", logfile,
+                            code="worker_stuck" if stuck else "gate_failed",
+                        )
+                        return
+                    lease = push_agent(wt, n, lease)
+                    record_risk(wt, n, gate_head)
+                    verdict, findings, pr_failed = pr_gate_and_review(wt, n, report, gate_head, pr_runs)
+                    if cfg.fixups:
+                        gate_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                        if _remote_agent_head(wt, n) == gate_head:
+                            lease = gate_head
+                    if verdict == PR_GATE_WAIT:
+                        defer_mutation_proof(n, gate_head, "ticket re-review")
+                        execution.wait(
+                            "mutation_proof_stale", mode="retry_next_pass", head=gate_head,
+                        )
+                        return
+                    pr_comment(n, findings)
+                    current_risk = _PENDING_RISK.get(n) or {}
+                    current_disagreement_head, repeated_disagreement = risk_disagreement_transition(
+                        risk_disagreement_head, current_risk, gate_head,
+                    )
+                    if repeated_disagreement:
+                        escalate(
+                            n, "High-risk machine checks disagreed on two successive heads",
+                            logfile, code="risk_disagreement", extra=current_risk["packet"],
+                        )
+                        return
+                    risk_disagreement_head = current_disagreement_head
+                    if verdict is None:
+                        failure_code = current_risk.get("failure_code", "reviewer_unavailable")
+                        escalate(
+                            n, current_risk["packet"] if current_risk else "reviewer unavailable after retries",
+                            logfile, extra=findings, code=failure_code,
+                        )
+                        return
+                if verdict != "APPROVE" and pr_failed:
+                    escalate(n, "pr checks failed", logfile, extra="## PR-tier gate report\n\n" + findings,
+                             code="pr_checks_failed")
+                elif verdict != "APPROVE":
+                    escalate(n, f"REVISE verdict after {cfg.review_rounds} review round(s)", logfile, code="review_revise")
+                elif approve_pr(n, gate_head):
+                    log(f"#{n}: done (approved at {gate_head[:12]})")
+                else:
+                    escalate(n, "approval evidence, head, or human review state changed before approval", logfile,
+                             code="approval_drift")
+            except HostSetupError as exc:
+                log(f"#{n}: refused ({exc})")
+                execution.outcome, execution.reason = "not_admitted", "host_setup"
+                return False
+            except (LeaseRefused, WorktreeRefused) as exc:
+                escalate(n, str(exc), None, code="lease_refused")
+            except WorkerUnavailable as exc:
+                # Host defect like a missing executable (#662): the claim goes back, no attempt is spent.
+                execution.outcome, execution.reason = "mechanism_failure", "worker_unavailable"
+                log(f"#{n}: {exc}; unclaimed, retry once the worker is healthy")
+                unclaim(n)
+                return False
+            except FileNotFoundError as exc:
+                # Host defect (worker executable not on PATH, #260), not a ticket defect: give the
+                # claim back so the frontier retries once the host is fixed; the pass goes on.
+                # Covers every worker launch of this ticket, first attempt and review bounces alike.
+                execution.outcome, execution.reason = "mechanism_failure", f"{type(exc).__name__}: {exc}"
+                log(f"#{n}: worker launch failed ({exc}); unclaimed, fix PATH or [workers] (`factory doctor`)")
+                unclaim(n)
+                return False
+            except Exception as exc:
+                if storage_failure(exc):
+                    execution.outcome, execution.reason = "unknown", "runner_storage_low"
+                    raise
+                # A crash after the claim strands the ticket assigned + ready-for-agent, which every
+                # later pass skips forever; hand it back to a human first, worktree intact, then
+                # still surface the crash.
+                if claimed:
+                    escalate(n, f"dispatcher error: {exc!r}; worktree kept at {wt}", None, code="dispatcher_error")
+                    execution.outcome, execution.reason = "unknown", f"{type(exc).__name__}: {exc}"
                 raise
-            # A crash after the claim strands the ticket assigned + ready-for-agent, which every
-            # later pass skips forever; hand it back to a human first, worktree intact, then
-            # still surface the crash.
-            if claimed:
-                escalate(n, f"dispatcher error: {exc!r}; worktree kept at {wt}", None, code="dispatcher_error")
-                execution.outcome, execution.reason = "unknown", f"{type(exc).__name__}: {exc}"
+            finally:
+                if host_claim is not None:
+                    host_claim.stop()
+                    _HOST_CLAIMS.pop(n, None)
+                _AGENT_LEASE_BASES.pop((wt, n), None)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                lock_fd.close()
+                storage_journal(execution.resource, "released", lock_path, scope="repository")
+    except Exception as exc:
+        if not storage_failure(exc):
             raise
-        finally:
-            if host_claim is not None:
-                host_claim.stop()
-                _HOST_CLAIMS.pop(n, None)
-            _AGENT_LEASE_BASES.pop((wt, n), None)
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            lock_fd.close()
-            storage_journal(execution.resource, "released", lock_path, scope="repository")
+        defer_runner_storage(issue["number"], exc, release=claim_state[0])
+        return False
 
 
 def fairness_session() -> dict:

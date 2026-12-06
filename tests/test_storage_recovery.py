@@ -139,7 +139,7 @@ class StorageRecovery(unittest.TestCase):
         self.assertIn(config.LABEL_AGENT, released[0][0])
         self.assertFalse(dispatch.lock_held(dispatch.ticket_lock(7)))
 
-    def test_ticket_storage_is_unknown_infrastructure_and_requeued(self):
+    def test_runner_storage_low_dispatch_requeues_without_gate_failure(self):
         self.process_storage()
         rows = lifecycle.read_events(self.events)
         terminal = next(row for row in rows if row.get("stage") == "ticket" and row.get("kind") == "exit")
