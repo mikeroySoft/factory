@@ -266,11 +266,11 @@ class GateTimingTest(unittest.TestCase):
         self.git("checkout", "-q", "--detach")
         head = self.git("rev-parse", "HEAD")
         with mock.patch.object(dispatch, "EVENTS", self.events, create=True), \
-                mock.patch.object(gate, "execute", return_value=0):
-            with lifecycle.scope(self.events, "upstream-sync"):
-                self.assertEqual(gate.main([]), 0)
-                dispatch.record("attempt", ticket=91, attempt=0, head=head, gate="PASS")
-                self.assertEqual(gate.main(["--ticket", "91", "--tier", "pr"]), 0)
+                mock.patch.object(gate, "execute", return_value=0), \
+                lifecycle.scope(self.events, "upstream-sync"):
+            self.assertEqual(gate.main([]), 0)
+            dispatch.record("attempt", ticket=91, attempt=0, head=head, gate="PASS")
+            self.assertEqual(gate.main(["--ticket", "91", "--tier", "pr"]), 0)
 
         rows = lifecycle.read_events(self.events)
         costs = stats.gate_cost_metrics(rows)["by_ticket"]

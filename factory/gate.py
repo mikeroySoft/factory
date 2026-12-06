@@ -1189,45 +1189,15 @@ def _gate_ticket(explicit: int | None) -> int | None:
 def _gate_rerun(rows: list[dict], ticket: int | None, tier: str, run_id: str) -> bool | None:
     if ticket is None:
         return None
-    previous = [row for row in rows
-                if row.get("ticket") == ticket and row.get("execution_id") != run_id]
-    typed = [row for row in previous if row.get("gate_event") in ("gate-start", "gate-run")]
-    if any(row.get("tier") == tier for row in typed):
+    from factory.stats import _gate_runs
+
+    previous = [
+        row for row in _gate_runs([row for row in rows if row.get("execution_id") != run_id])
+        if row["ticket"] == ticket
+    ]
+    if any(row["recorded"] and row["tier"] == tier for row in previous):
         return True
-    typed_ids = {row["execution_id"] for row in typed
-                 if isinstance(row.get("execution_id"), str) and row["execution_id"]}
-    summary_keys = {
-        (row["parent_execution_id"], row["head"]) for row in typed
-        if isinstance(row.get("parent_execution_id"), str) and row["parent_execution_id"]
-        and isinstance(row.get("head"), str) and row["head"]
-    }
-    attempt_keys = {
-        (row["attempt"], row["head"]) for row in typed
-        if row.get("tier") == "attempt" and type(row.get("attempt")) is int
-        and isinstance(row.get("head"), str) and row["head"]
-    }
-
-    def covered(row: dict) -> bool:
-        execution_id, head = row.get("execution_id"), row.get("head")
-        if isinstance(execution_id, str):
-            if execution_id in typed_ids:
-                return True
-            if isinstance(head, str) and (execution_id, head) in summary_keys:
-                return True
-        return (row.get("event") == "attempt" and type(row.get("attempt")) is int
-                and isinstance(head, str) and (row["attempt"], head) in attempt_keys)
-
-    unknown = any(
-        (
-            row.get("gate_event") in ("gate-start", "gate-run") and row.get("tier") is None
-            or row.get("event") in ("attempt", "gate", "gate-rerun")
-            and row.get("gate") in ("PASS", "FAIL")
-            and not covered(row)
-            or row.get("event") == "lifecycle" and row.get("kind") == "enter"
-            and row.get("stage") == "gate" and row.get("tier") is None and not covered(row)
-        )
-        for row in previous
-    )
+    unknown = any(not row["recorded"] or row["tier"] == "unknown" for row in previous)
     return None if unknown else False
 
 

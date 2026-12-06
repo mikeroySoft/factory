@@ -369,6 +369,21 @@ class GateCostAggregationTest(unittest.TestCase):
         self.assertEqual(result["by_ticket"]["68"]["total_count"], 1)
         self.assertIsNone(result["by_ticket"]["68"]["total_wall_time_seconds"])
 
+    def test_conflicting_ticket_attributions_leave_the_measured_gate_unassigned(self) -> None:
+        rows = [
+            {"event": "lifecycle", "gate_event": "gate-run", "run_id": "upstream",
+             "parent_execution_id": "sync", "head": "same", "host": "tank",
+             "ticket": None, "tier": "attempt", "rerun": None, "duration_seconds": 7},
+            *({"event": "attempt", "execution_id": "sync", "ticket": ticket,
+               "attempt": 0, "head": "same", "gate": "PASS"} for ticket in (101, 102, 101)),
+        ]
+        result = stats.gate_cost_metrics(rows)["by_ticket"]
+        self.assertEqual(result["unknown"]["total_count"], 1)
+        self.assertEqual(result["unknown"]["total_wall_time_seconds"], 7)
+        for ticket in ("101", "102"):
+            self.assertEqual(result[ticket]["total_count"], 1)
+            self.assertIsNone(result[ticket]["total_wall_time_seconds"])
+
     def test_noise_and_late_starts_cannot_replace_completed_gate_cost(self) -> None:
         rows = [
             {"event": "lifecycle", "gate_event": "gate-zombie", "run_id": "repeat",

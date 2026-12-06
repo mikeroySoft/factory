@@ -240,7 +240,26 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
                     continue  # A late start cannot erase a completed run.
             custom[run_id] = {**previous, **row}
 
-    def run(row, *, tier=None, started_at=None, ended_at=None, duration=None):
+    attributions: dict[tuple[str, str], tuple[int, int] | None] = {}
+    for row in rows:
+        if (isinstance(row, dict) and row.get("event") == "attempt"
+                and type(row.get("ticket")) is int and type(row.get("attempt")) is int
+                and isinstance(row.get("execution_id"), str) and row["execution_id"]
+                and isinstance(row.get("head"), str) and row["head"]):
+            key = (row["execution_id"], row["head"])
+            value = (row["ticket"], row["attempt"])
+            if key in attributions and attributions[key] != value:
+                attributions[key] = None
+            else:
+                attributions.setdefault(key, value)
+    for run_id, row in custom.items():
+        parent, head = row.get("parent_execution_id"), row.get("head")
+        if row.get("ticket") is None and isinstance(parent, str) and isinstance(head, str):
+            attribution = attributions.get((parent, head))
+            if attribution is not None:
+                custom[run_id] = {**row, "ticket": attribution[0], "attempt": attribution[1]}
+
+    def run(row, *, tier=None, started_at=None, ended_at=None, duration=None, recorded=False):
         seconds = duration if type(duration) in {int, float} and math.isfinite(duration) and duration >= 0 else None
         return {
             "at": ended_at or started_at or row.get("at"),
@@ -250,6 +269,7 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
             "tier": tier if tier in ("attempt", "pr", "release") else "unknown",
             "rerun": row.get("rerun") if type(row.get("rerun")) is bool else None,
             "duration_seconds": seconds,
+            "recorded": recorded,
         }
 
     result = [
@@ -257,6 +277,7 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
             row, tier=row.get("tier"),
             started_at=row.get("started_at"), ended_at=row.get("ended_at"),
             duration=row.get("duration_seconds"),
+            recorded=True,
         )
         for row in custom.values()
     ]
@@ -264,9 +285,12 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
     lifecycle_runs: dict[str, list[dict]] = {}
     for row in rows:
         if (isinstance(row, dict) and row.get("event") == "lifecycle"
-                and row.get("stage") == "gate" and row.get("kind") in {"enter", "exit"}
-                and isinstance(row.get("execution_id"), str) and row["execution_id"]):
-            lifecycle_runs.setdefault(row["execution_id"], []).append(row)
+                and row.get("stage") == "gate" and row.get("kind") in {"enter", "exit"}):
+            execution_id = row.get("execution_id")
+            if isinstance(execution_id, str) and execution_id:
+                lifecycle_runs.setdefault(execution_id, []).append(row)
+            else:
+                result.append(run(row))
     legacy_slots: set[tuple[int, int]] = set()
     for execution_id, events in lifecycle_runs.items():
         if execution_id in custom:
@@ -294,15 +318,15 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
                 or row.get("gate") not in {"PASS", "FAIL"}
                 or row.get("event") == "attempt" and type(row.get("ticket")) is not int):
             continue
+        execution_id = row.get("execution_id")
+        if isinstance(execution_id, str) and (
+            execution_id in custom or execution_id in lifecycle_runs
+            or isinstance(row.get("head"), str)
+            and (execution_id, row.get("ticket") if type(row.get("ticket")) is int else None,
+                 row["head"]) in custom_summary_keys
+        ):
+            continue
         if row["event"] != "attempt":
-            execution_id = row.get("execution_id")
-            if isinstance(execution_id, str) and (
-                execution_id in custom or execution_id in lifecycle_runs
-                or isinstance(row.get("head"), str)
-                and (execution_id, row.get("ticket") if type(row.get("ticket")) is int else None,
-                     row["head"]) in custom_summary_keys
-            ):
-                continue
             result.append(run(row))
             continue
         attempt = row.get("attempt")
