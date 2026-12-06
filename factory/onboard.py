@@ -404,9 +404,12 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
         if sys.platform == "darwin":
             if not collision:
                 return True, f"available on {host}"
-            owner = sh(["launchctl", "print", f"gui/{os.getuid()}/{cfg.unit}-dashboard"])
+            try:
+                owner = sh(["launchctl", "print", f"gui/{os.getuid()}/{cfg.unit}-dashboard"])
+                listeners = sh(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"])
+            except OSError:
+                return False, dashboard_port_error(cfg, host, port, "is in use by an unknown process")
             pid = re.search(r"^\s*pid = (\d+)\s*$", owner.stdout, re.MULTILINE)
-            listeners = sh(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"])
             holders = {line[1:] for line in listeners.stdout.splitlines() if line.startswith("p")}
             if owner.returncode == 0 and listeners.returncode == 0 and pid and holders == {pid[1]}:
                 return True, f"owned by {cfg.unit}-dashboard (pid {pid[1]})"

@@ -25,10 +25,10 @@ class LaunchdDrainTest(unittest.TestCase):
                                  ('2026-11-06T13:01:00Z', False)]:
                 with self.subTest(now=now):
                     calls = []
-                    def launch(argv, **kwargs):
+                    def launch(argv, calls=calls, **kwargs):
                         calls.append(argv[4])
                         return SimpleNamespace(wait=lambda: 0)
-                    def watch(argv, **kwargs):
+                    def watch(argv, calls=calls, **kwargs):
                         calls.append(argv[4])
                         self.assertEqual(kwargs['env']['SERVICE_RESULT'], 'success')
                         return subprocess.CompletedProcess(argv, 0)

@@ -6115,7 +6115,8 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
                     refresh = False
         # Interrupt an event wait, not Thread.join: interrupted joins can appear
         # finished while their threads still own detached workers (CPython #45274).
-        wait([future for _, future in pipelines])
+        if pending:
+            wait(pending)
     except BaseException as error:
         # Ctrl-C reaches only this thread: stop the claimed pipelines too (each within WATCH_POLL).
         # A ranking failure (an Exception) leaves them to finish.

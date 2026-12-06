@@ -336,6 +336,7 @@ class DetachedPassTest(unittest.TestCase):
                     (root / 'continued').touch()
                 with ExitStack() as stack:
                     stack.enter_context(patch.object(config, 'load', return_value=cfg))
+                    stack.enter_context(patch.object(dispatch, 'github_preflight', return_value=None))
                     stack.enter_context(patch.object(dispatch, 'WATCH_POLL', 0.05))
                     stack.enter_context(patch.object(dispatch, '_activity', return_value=(0, 0, 0, 0)))
                     stack.enter_context(patch.object(dispatch, 'active_tickets', return_value=[]))
