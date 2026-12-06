@@ -258,6 +258,42 @@ class ProducerTest(RunnerHarness):
         self.assertEqual(self.verdict(1), "FAIL")
 
 
+class DeadlineReasonTest(RunnerHarness):
+    def test_cut_short_reason_includes_broken_count_at_gate(self) -> None:
+        for broken in (0, 3):
+            with self.subTest(broken=broken):
+                calls = 0
+
+                def result(_self, broken=broken):
+                    nonlocal calls
+                    calls += 1
+                    return "" if calls <= broken else "timeout"
+
+                type_with_output = type("TimedResult", (), {
+                    "output": property(result),
+                    "test_outcome": TestOutcome.INCOMPETENT,
+                    "worker_outcome": WorkerOutcome.NORMAL,
+                })
+                mixed = type_with_output()
+                # Baseline takes .1s; the final mutant starts with less than
+                # the .225s timeout remaining, so its timeout is cut short.
+                clock = [0, 0, 0, .1, .2, *([.3] * broken), .9, 2]
+                code, _, _ = self.runner(
+                    ["--blocking"], mixed, clock=clock,
+                    sampled=([SPEC] * (broken + 1), broken + 1),
+                )
+                record = self.record()
+                reason = f"deadline; {broken} tool-broken" if broken else "deadline"
+                self.assertEqual(record["counts"]["broken"], broken)
+                self.assertEqual(record["counts"]["cut_short"], 1)
+                self.assertEqual((record["status"], record["reason"]), ("incomplete", reason))
+                verdict, why = gate.read_mutation_proof(
+                    self.proof.read_bytes(), code, mutation_scope.compute(self.base),
+                )
+                self.assertEqual(verdict, "FAIL")
+                self.assertEqual(why, f"incomplete ({reason})")
+
+
 SCOPE = mutation_scope.Scope("b" * 40, "c" * 40, "d" * 40, (("factory/example.py", "e" * 40, (1, 2)),))
 EMPTY = mutation_scope.Scope("b" * 40, "c" * 40, "d" * 40, ())
 
