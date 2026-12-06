@@ -3970,22 +3970,20 @@ def _head_evidence_failure(
             reviews[event.get("role") or "primary"] = event
         elif event.get("event") == "risk-check" and event.get("head") == head:
             risk_check = event
-    if gate is not True:
+    if not gate:
         failures.append("attempt gate is missing or failed")
     match tier:
         case "High":
             roles = ("primary", "second")
         case _:
             roles = ("primary",)
-    missing = sum(
-        not (
-            row.get("accepted") is True and row.get("verdict") == "APPROVE"
-            and row.get("actual_head") == head
-        )
+    approvals = [
+        row.get("accepted") is True and row.get("verdict") == "APPROVE"
+        and row.get("actual_head") == head
         for role in roles for row in [reviews.get(role) or {}]
-    )
-    if missing:
-        failures.append(f"reviews: {len(roles) - missing} of {len(roles)} required at exact head {head}")
+    ]
+    if not all(approvals):
+        failures.append(f"reviews: {sum(approvals)} of {len(roles)} required at exact head {head}")
     match tier:
         case "High":
             checks = risk_check.get("pr_checks") or {}

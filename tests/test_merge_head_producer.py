@@ -122,6 +122,15 @@ class MergeHeadProducerTest(unittest.TestCase):
     def test_passing_mutation_allows_actionable_review_rework(self) -> None:
         self.h.configure()
         self.reviews(("REVISE", "APPROVE"))
+        reviewer = dispatch.review.side_effect
+
+        def required_review(*args, **kwargs):
+            verdict, findings = reviewer(*args, **kwargs)
+            if verdict == "REVISE":
+                findings = "## Required fixes\n- factory/example.py:2 repair the changed behavior"
+            return verdict, findings
+
+        dispatch.review.side_effect = required_review
         result = self.h.invoke([witness.COMPLETE_PASS])
         self.assertEqual(result["verdict"], "REVISE")
         state = dispatch._PENDING_RISK[witness.N]
