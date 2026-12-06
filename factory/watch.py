@@ -736,12 +736,19 @@ def observed(text: str, install: str) -> str | None:
 
 
 def open_filings(repo: str) -> dict[str, dict]:
-    """Open `bug` issues of `repo` by `Fingerprint:` first line, newest first. The listing API,
-    not search: a filing from another install a minute ago is already visible."""
+    """Open `bug` dedup candidates by first-line fingerprint, newest first.
+
+    The listing API, not search: a filing from another install a minute ago is already
+    visible. Read candidate bodies only when an active signal needs reconciliation;
+    titles can change and are not the fingerprint contract.
+    """
     issues = dispatch.gh_json(["issue", "list", "--repo", repo, "--state", "open", "--label", "bug",
-                               "--limit", str(MAX_OPEN), "--json", "number,body"])
+                               "--limit", str(MAX_OPEN), "--json", "number"])
     found: dict[str, dict] = {}
     for issue in issues:
+        if "body" not in issue:
+            issue.update(dispatch.gh_json(["issue", "view", str(issue["number"]), "--repo", repo,
+                                           "--json", "body"]))
         match = FINGERPRINT.match(issue.get("body") or "")
         if match:
             found.setdefault(match[1], issue)

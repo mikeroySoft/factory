@@ -55,6 +55,41 @@ class LightweightListsTest(unittest.TestCase):
                     fields = set(args[args.index("--json") + 1].split(","))
                     self.assertFalse(fields & {"body", "comments"}, args)
 
+    def test_merge_rechecks_live_head_labels_and_checks_instead_of_list_metadata(self):
+        head = "a" * 40
+        listed = {
+            "number": 80, "headRefName": "agent/3", "headRefOid": head,
+            "baseRefName": "main", "state": "OPEN", "isDraft": False,
+            "labels": [{"name": "factory-approved"}], "reviewDecision": "APPROVED",
+            "statusCheckRollup": [{"state": "SUCCESS"}],
+        }
+        for drift in ("head", "labels", "checks"):
+            with self.subTest(drift=drift):
+                fresh = {**listed, "headRefOid": "b" * 40} if drift == "head" else {**listed, "labels": []}
+                calls = []
+
+                def github(args, calls=calls, fresh=fresh):
+                    calls.append(args)
+                    if args[:2] == ["pr", "list"]:
+                        return [listed]
+                    if args[:2] == ["issue", "view"]:
+                        return {"labels": []}
+                    self.assertEqual(args[:3], ["pr", "view", "80"])
+                    return fresh
+
+                with patch.object(dispatch, "gh_json", side_effect=github), \
+                        patch.object(learn, "promote_pass"), \
+                        patch.object(dispatch, "pr_checks", return_value=[
+                            {"name": "live CI", "bucket": "fail" if drift == "checks" else "pass"},
+                        ]) as checks, \
+                        patch.object(dispatch, "escalate"), \
+                        patch.object(dispatch, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+                    dispatch.merge_pass_locked(False)
+                checks.assert_called_once_with(80, head)
+                if drift != "checks":
+                    self.assertTrue(any(args[:3] == ["pr", "view", "80"] for args in calls))
+                self.assertFalse(any(call.args[0][:3] == ["gh", "pr", "merge"] for call in run.call_args_list))
+
     def test_frontier_reads_bodies_only_for_schedulable_candidates(self):
         rows = [
             {"number": 1, "title": "initiative", "labels": [{"name": "initiative"}], "assignees": []},
@@ -77,6 +112,24 @@ class LightweightListsTest(unittest.TestCase):
         self.assertEqual(reads, [3])
         blockers.assert_called_once_with(3, "Blocked by: #99")
         self.assertEqual([row["held"] for row in result], ["initiative record", "assigned", "blocked by #99"])
+
+    def test_frontier_body_read_preserves_pinned_priority_order(self):
+        from factory import schedule
+        from tests.test_schedule import REPO, ticket
+
+        candidates = [ticket(1, "2025-01-01", body="unbound"), ticket(3, "2026-01-01")]
+
+        def github(args):
+            if args[:2] == ["issue", "list"]:
+                fields = args[args.index("--json") + 1].split(",")
+                return [{k: v for k, v in row.items() if k in fields} for row in candidates]
+            return {"body": next(row["body"] for row in candidates if row["number"] == int(args[2]))}
+
+        with patch.object(dispatch, "gh_json", side_effect=github), \
+                patch.object(dispatch, "open_blockers", return_value=[]):
+            rows = dispatch.frontier()
+        decided = schedule.plan(rows, 1, repo=REPO, streak=0, experiments=0)
+        self.assertEqual([row["number"] for row in decided["selected"]], [3])
 
     def test_escalation_fetches_body_only_after_selecting_actionable_round(self):
         packet = self.cfg.factory / "packet.md"

@@ -901,7 +901,7 @@ def escapes() -> list[dict[str, Any]]:
     """Candidate escaped defects: closed `bug` issues whose fix changed lines an earlier agent ticket wrote.
     SZZ-style and noisy: refactors yield false candidates, add-only fixes yield none."""
     bugs = gh("issue", "list", "--state", "closed", "--label", "bug", "--limit", "1000",
-              "--json", "number,title,body,closedAt")
+              "--json", "number,title,closedAt")
     if not bugs:
         return []
     commits = agent_commits()
@@ -917,7 +917,8 @@ def escapes() -> list[dict[str, Any]]:
                            "--json", "mergeCommit,closingIssuesReferences")
             fixes = [pr["mergeCommit"]["oid"] for pr in pulls if pr.get("mergeCommit")
                      and any(ref["number"] == number for ref in pr["closingIssuesReferences"])]
-        declared = sorted({int(n) for n in REGRESSED_BY.findall(bug.get("body") or "")})
+        body = bug["body"] if "body" in bug else gh("issue", "view", str(number), "--json", "body")["body"]
+        declared = sorted({int(n) for n in REGRESSED_BY.findall(body or "")})
         candidates: dict[int, dict] = {}
         skipped: list[str] = []
         if declared:
