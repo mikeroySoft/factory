@@ -6113,7 +6113,10 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
                 refresh = bool(completed)
                 while admit(refresh=refresh):
                     refresh = False
-        pool.shutdown()  # wait for every pipeline here, where a Ctrl-C is handled below
+        # Interrupt an event wait, not Thread.join: interrupted joins can appear
+        # finished while their threads still own detached workers (CPython #45274).
+        if pending:
+            wait(pending)
     except BaseException as error:
         # Ctrl-C reaches only this thread: stop the claimed pipelines too (each within WATCH_POLL).
         # A ranking failure (an Exception) leaves them to finish.
@@ -6152,6 +6155,20 @@ def pin_root() -> list[str]:
     return paths
 
 
+@contextmanager
+def _interrupt_on_termination():
+    """Use the existing Ctrl-C cleanup for a service manager's SIGTERM."""
+    def terminate(_signum, _frame):
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        raise KeyboardInterrupt("dispatcher terminated")
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def github_preflight(dry_run: bool) -> int | None:
     """No GitHub mutations until both API budgets and repository host setup are safe."""
     detail = ""
@@ -6184,6 +6201,7 @@ def github_preflight(dry_run: bool) -> int | None:
     return None
 
 
+@_interrupt_on_termination()
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="AI-factory dispatcher (one pass, stateless)"

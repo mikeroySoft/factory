@@ -58,10 +58,37 @@ factory init            # .factory.toml, .gitignore, issue template, labels
 $EDITOR .factory.toml   # put your real test/lint commands in [[gate.check]]
 git add .factory.toml .gitignore .github/ISSUE_TEMPLATE && git commit
 factory doctor          # tools, auth, remotes, model, dashboard port and .factory safety
-factory install --dashboard   # ticket timer every 10 min, land timer every 2 min + dashboard
+factory install --dashboard   # systemd timer (Linux) or launchd agents (macOS), every 10 min
 ```
 
-`factory install` enables and starts new units. On reinstall it snapshots each
+`factory install` selects systemd on Linux and launchd on macOS. On macOS, the
+pass label is exactly `Config.unit`, `factory-<repo basename>`; optional labels
+append `-dashboard`, `-triage-probe`, or `-eval`. Each file is
+`~/Library/LaunchAgents/<label>.plist` in launchd domain `gui/<uid>`. District
+uses this label/file/domain contract to manage agents. `install --print` emits
+plist XML prefixed by `# <label>.plist` instead of systemd text.
+
+The pass agent runs at load and every `[install].every` / `--every` interval
+(default `10min`). macOS accepts finite spans in seconds (also bare numbers),
+`min`, `h`, `d`, or weeks, including compound spans such as `1h 30min`; the sum
+must be a positive whole number of seconds. `factory pass` runs triage, dispatch,
+then watch without a shell: triage failure does not block dispatch, watch receives
+`SERVICE_RESULT`, `EXIT_CODE`, and `EXIT_STATUS`, and watch failure does not replace
+dispatch's exit status. SIGTERM of the wrapper signals its active phase's process
+group and waits for the phase (including dispatch's detached-worker cleanup).
+Any remaining group members are killed before watch runs with `SERVICE_RESULT=signal`,
+`EXIT_CODE=killed`, and the signal number in `EXIT_STATUS`.
+The dashboard uses KeepAlive and `--host/--port --no-open`.
+The optional probe runs every 120 seconds; the optional eval runs Monday at 00:00.
+Agent stdout/stderr go to `.factory/logs/<label>.stdout.log` / `.stderr.log`.
+Installation checks `launchctl print` for identical plists: loaded agents are left
+alone, while unloaded agents are bootstrapped again, including after a failed
+bootstrap. Changed agents are booted out before rewriting and bootstrapping.
+Disabled optional agents are booted out before deleting their plists. Bootout's
+missing-service error is harmless; other errors stop installation without rewriting
+or deleting that plist. A hand-made agent with a different label is not adopted or removed.
+
+On Linux, `factory install` enables and starts new units. On reinstall it snapshots each
 unit's enabled/active state before rewriting files and running `daemon-reload`.
 Existing stopped or disabled timers and dashboard services stay paused, even
 when their unit files change; enabled, active units retain the usual restart
@@ -112,7 +139,9 @@ before triage. Exit 0 admits the whole pass; exit 1 skips it without failing the
 unit. `watch` ignores the resulting `SERVICE_RESULT=exec-condition`; a skip adds
 no lifecycle failure or failure-metric sample. Dashboard, triage-probe and eval
 units are not gated. Timers fire normally: the drain feature never changes their
-state. Hand-run `triage`, `dispatch` and `gate` remain ungated.
+state. On macOS, `factory pass` calls the same admission check once before any
+phase; a drain skip exits 0 without running triage, dispatch or watch, so it adds
+no watch failure. Hand-run `triage`, `dispatch` and `gate` remain ungated.
 
 District atomically writes (same-directory temporary file + rename) and removes
 `${XDG_STATE_HOME:-$HOME/.local/state}/district/drain`, one UTF-8 JSON object per
@@ -148,8 +177,8 @@ flag blocks only until the mtime cap; `district doctor` diagnoses stale/malforme
 flags and `district drain --clear` removes them. `FACTORY_NOW` injects RFC 3339 UTC
 wall time for deterministic `drain-check` regression tests; leave it unset in service.
 
-For hand-maintained launchd plists, begin the pass's shell script with this guard
-(Factory's installer here only renders systemd units):
+For hand-maintained launchd plists that do not use `factory pass`, begin the
+pass's shell script with this guard:
 
 ```sh
 factory drain-check || { echo "=== skipped: district drain"; exit 0; }
@@ -194,15 +223,17 @@ selected by host-owned, optional `[install].python`, or `sys.executable` (the in
 `factory install`) when unset, followed by `-P -m factory`. Set
 `python = "/path/to/venv/bin/python"` under `[defaults.install]` or
 `[repo."owner/name".install]`; a committed `[install]` remains a host-setting warning.
-The selected path preserves symlink identity and is rendered as one systemd
+The selected path preserves symlink identity. On Linux it is rendered as one systemd
 argument: control characters are rejected, and backslash, quote, `$` and `%` are
-escaped so systemd executes the validated literal path.
+escaped so systemd executes the validated literal path. On macOS it is a literal
+plist `ProgramArguments` element; environment values need no systemd escaping.
 
 For a configured interpreter, `doctor` and a real `install` check the path and run
-a 10-second probe from the repository working directory. Validation snapshots the
+a 10-second probe from the repository working directory. On Linux validation snapshots the
 user manager environment read-only with `systemctl --user show-environment`,
 parses its assignments, applies the PATH rendered into units, then overlays
-`[install].env`. Failures stop installation before any mutation.
+`[install].env`. On macOS it uses session HOME/USER/LOGNAME/TMPDIR plus the rendered
+PATH and `[install].env`, without calling systemctl. Failures stop installation before mutation.
 The probe loads every generated service command and reports the loaded Factory version
 and location. It checks every loaded service module origin (`factory`,
 `factory.cli`, `factory.drain`, `factory.triage`, `factory.dispatch` and `factory.dashboard`), with
@@ -219,8 +250,9 @@ To act on GitHub under a separate machine account, set host-owned
 `[install].dispatch_env` (same shape as `[install].env`), for example
 `GH_CONFIG_DIR` pointing at a gh config logged in as that account, plus
 `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`.
-Its lines are rendered into the triage+dispatcher and landing units, after `[install].env`;
-the dashboard unit keeps the human identity. The token stays in gh's store and is
+These values are rendered only into the triage+dispatcher pass service/agent and landing units, after `[install].env`;
+the dashboard keeps the human identity. Every agent receives the installing shell's PATH
+and `[install].env`, so Homebrew and `~/.local/bin` tools remain available. The token stays in gh's store and is
 never written into a unit. `doctor` then reports both logins (`gh api user`) and
 fails when they are equal; unset, nothing changes. Worker and reviewer agents never
 get a GitHub credential: the dispatcher drops `GH_TOKEN`/`GITHUB_TOKEN` and points
