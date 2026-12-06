@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
+- Gate reports retain focused test commands, PASS/FAIL, counts (or unavailable), exit status and start/end SHA on separate lines. Current-head receipts precede bounded stale history; gate-run evidence is distinguished from persisted worker claims, with explicit absence reporting and separate full-suite labels (#865).
 
 ## 0.4.15 — 2026-12-04
 
