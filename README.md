@@ -460,8 +460,10 @@ Legacy attempt summaries are deduplicated against modern receipts only when
 ticket, attempt number, and a nonempty head SHA match; ambiguous summaries remain
 unknown gate-cost evidence even when they share a head with a later run.
 Unmatched legacy `gate` and `gate-rerun` summaries also remain unknown evidence,
-including ticketless learning gates; an exact lifecycle execution ID suppresses
-a duplicate summary, but a shared head alone does not.
+including ticketless learning gates. A matching gate execution ID, or the caller's
+execution ID plus matching ticket and nonempty head on a typed child receipt,
+suppresses a duplicate summary; a shared head alone does not. Re-run classification
+uses the same execution-level evidence before dismissing legacy history.
 JSON week output adds `work_types.{total,counts,percentages}` and
 `gate_cost.{by_ticket,by_host}`. Gate totals expose `total_wall_time_seconds`,
 `rerun_count`, `rerun_wall_time_seconds`, count-based `rerun_share`, and

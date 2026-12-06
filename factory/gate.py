@@ -1191,20 +1191,40 @@ def _gate_rerun(rows: list[dict], ticket: int | None, tier: str, run_id: str) ->
         return None
     previous = [row for row in rows
                 if row.get("ticket") == ticket and row.get("execution_id") != run_id]
-    if any(row.get("gate_event") in ("gate-start", "gate-run") and row.get("tier") == tier
-           for row in previous):
+    typed = [row for row in previous if row.get("gate_event") in ("gate-start", "gate-run")]
+    if any(row.get("tier") == tier for row in typed):
         return True
-    attempt_heads = {row.get("head") for row in previous
-                     if row.get("gate_event") in ("gate-start", "gate-run")
-                     and row.get("tier") == "attempt" and row.get("head")}
+    typed_ids = {row["execution_id"] for row in typed
+                 if isinstance(row.get("execution_id"), str) and row["execution_id"]}
+    summary_keys = {
+        (row["parent_execution_id"], row["head"]) for row in typed
+        if isinstance(row.get("parent_execution_id"), str) and row["parent_execution_id"]
+        and isinstance(row.get("head"), str) and row["head"]
+    }
+    attempt_keys = {
+        (row["attempt"], row["head"]) for row in typed
+        if row.get("tier") == "attempt" and type(row.get("attempt")) is int
+        and isinstance(row.get("head"), str) and row["head"]
+    }
+
+    def covered(row: dict) -> bool:
+        execution_id, head = row.get("execution_id"), row.get("head")
+        if isinstance(execution_id, str):
+            if execution_id in typed_ids:
+                return True
+            if isinstance(head, str) and (execution_id, head) in summary_keys:
+                return True
+        return (row.get("event") == "attempt" and type(row.get("attempt")) is int
+                and isinstance(head, str) and (row["attempt"], head) in attempt_keys)
+
     unknown = any(
         (
             row.get("gate_event") in ("gate-start", "gate-run") and row.get("tier") is None
             or row.get("event") in ("attempt", "gate", "gate-rerun")
             and row.get("gate") in ("PASS", "FAIL")
-            and row.get("head") not in attempt_heads
+            and not covered(row)
             or row.get("event") == "lifecycle" and row.get("kind") == "enter"
-            and row.get("stage") == "gate" and row.get("tier") is None
+            and row.get("stage") == "gate" and row.get("tier") is None and not covered(row)
         )
         for row in previous
     )

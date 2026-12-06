@@ -12,7 +12,6 @@ from pathlib import Path
 from unittest import mock
 
 from factory import gate, lifecycle
-from factory import dispatch, stats
 
 
 class GateTimingTest(unittest.TestCase):
@@ -214,9 +213,11 @@ class GateTimingTest(unittest.TestCase):
         self.assertEqual(end["duration_seconds"], 2.5)
 
     def test_real_parent_summaries_do_not_duplicate_measured_child_gates(self) -> None:
+        from factory import dispatch, stats
+
         self.git("checkout", "-q", "-b", "agent/lessons")
         head = self.git("rev-parse", "HEAD")
-        with mock.patch.object(dispatch, "EVENTS", self.events), \
+        with mock.patch.object(dispatch, "EVENTS", self.events, create=True), \
                 mock.patch.object(gate, "execute", return_value=0):
             for event, ticket, count in [("gate", 41, 1), ("gate-rerun", 42, 2), ("gate", None, 1)]:
                 with lifecycle.scope(self.events, "worker", ticket=ticket, attempt=1):

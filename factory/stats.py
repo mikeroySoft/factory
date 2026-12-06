@@ -281,6 +281,13 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
         if row.get("tier") == "attempt" and type(row.get("ticket")) is int
         and type(row.get("attempt")) is int and isinstance(row.get("head"), str) and row["head"]
     }
+    custom_summary_keys = {
+        (row["parent_execution_id"], row.get("ticket"), row["head"])
+        for row in custom.values()
+        if isinstance(row.get("parent_execution_id"), str) and row["parent_execution_id"]
+        and isinstance(row.get("head"), str) and row["head"]
+        and (row.get("ticket") is None or type(row.get("ticket")) is int)
+    }
     seen_attempts: set[tuple[int, int]] = set()
     for row in rows:
         if (not isinstance(row, dict) or row.get("event") not in {"attempt", "gate", "gate-rerun"}
@@ -291,6 +298,9 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
             execution_id = row.get("execution_id")
             if isinstance(execution_id, str) and (
                 execution_id in custom or execution_id in lifecycle_runs
+                or isinstance(row.get("head"), str)
+                and (execution_id, row.get("ticket") if type(row.get("ticket")) is int else None,
+                     row["head"]) in custom_summary_keys
             ):
                 continue
             result.append(run(row))
