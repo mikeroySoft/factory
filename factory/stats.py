@@ -264,7 +264,6 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
         return {
             "at": ended_at or started_at or row.get("at"),
             "ticket": row.get("ticket") if type(row.get("ticket")) is int else None,
-            "head": row.get("head") if isinstance(row.get("head"), str) else None,
             "host": row.get("host") if isinstance(row.get("host"), str) and row["host"] else "unknown",
             "tier": tier if tier in ("attempt", "pr", "release") else "unknown",
             "rerun": row.get("rerun") if type(row.get("rerun")) is bool else None,

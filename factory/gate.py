@@ -1300,18 +1300,23 @@ def main(argv: list[str]) -> int:
         os.environ["TMPDIR"] = tmpdir
         try:
             with lifecycle.scope(
-                cfg.factory / "events.jsonl", "gate", ticket=ticket, tier=args.tier,
+                cfg.factory / "events.jsonl", "gate", ticket=ticket, tier=args.tier, lazy=True,
             ) as execution:
-                rerun = _gate_rerun(
-                    lifecycle.read_events(execution.path), ticket, args.tier,
-                    execution.execution_id,
-                )
-                started_clock = time.monotonic()
-                started_at = _utc_now()
-                _gate_event(
-                    "gate-start", execution, args, started_at, None, None,
-                    head, host, rerun,
-                )
+                # Publish the buffered enter and start together; only starts are serialized.
+                execution.path.parent.mkdir(parents=True, exist_ok=True)
+                with execution.path.with_name(execution.path.name + ".gate-start.lock").open("a+b") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    rerun = _gate_rerun(
+                        lifecycle.read_events(execution.path), ticket, args.tier,
+                        execution.execution_id,
+                    )
+                    started_clock = time.monotonic()
+                    started_at = _utc_now()
+                    _gate_event(
+                        "gate-start", execution, args, started_at, None, None,
+                        head, host, rerun,
+                    )
+                    execution.commit()
                 try:
                     return execute(args, execution)
                 finally:

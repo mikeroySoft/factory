@@ -467,6 +467,9 @@ uses the same execution-level evidence before dismissing legacy history.
 A ticketless upstream gate can acquire its later ticket/attempt attribution from
 an unambiguous attempt summary with the same caller execution ID and head.
 Original missing re-run flags remain unknown; attribution never invents a flag.
+Concurrent gate starts serialize classification and publication in the inherited
+journal's persistent `.gate-start.lock`; checks themselves remain concurrent.
+A buffered lifecycle enter is published with its start, not mistaken for legacy history.
 JSON week output adds `work_types.{total,counts,percentages}` and
 `gate_cost.{by_ticket,by_host}`. Gate totals expose `total_wall_time_seconds`,
 `rerun_count`, `rerun_wall_time_seconds`, count-based `rerun_share`, and
