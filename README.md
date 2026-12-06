@@ -3585,7 +3585,7 @@ not a row here.
 <!-- feature-map:start -->
 | Feature | Entry files | Tests | Gate checks |
 |---|---|---|---|
-| Ticket changelog and feature-map fragments | `factory/changelog.py`, `factory/release.py`, `factory/gate.py` | `tests/test_changelog_fragments.py` | `test`; `changelog-fragments` |
+| Ticket changelog and feature-map fragments | `factory/changelog.py`, `factory/release.py`, `factory/gate.py`, `factory/config.py`, `scripts/mutation.py` | `tests/test_changelog_fragments.py`, `tests/test_changelog_revision.py`, `tests/test_fragment_gate_revision.py`, `tests/test_fragment_release_revision.py`, `tests/test_fragment_gate_nongit.py`, `tests/test_fragment_gate_survivors.py` | `test`; `changelog-fragments` |
 | Accepted handoff retention | `factory/results.py` | `tests/test_results.py` | `test` |
 | Accepted-priority scheduling | `factory/schedule.py` | `tests/test_schedule.py`, `tests/test_schedule_fairness.py` | `test` |
 | Attempt scoring (`score`) | `factory/score.py` | `tests/test_score.py`, `tests/test_skill_score.py`, `tests/test_learning_progress.py` | `test` |
