@@ -1878,8 +1878,8 @@ WATCH_POLL = 5.0  # seconds between worker activity checks
 TIMEOUT_REASONS = {"idle_timeout": "stuck", "exit_grace": "hung_after_done", "budget_min": "budget_exceeded"}
 
 
-def _activity(wt: Path, logfile: Path, handoff: Path) -> tuple:
-    """What a working worker changes: its log, HEAD, the worktree, and its handoff file."""
+def _activity(wt: Path, logfile: Path, handoff: Path, transcript_dir: Path | None = None) -> tuple:
+    """Worker output and source changes; ignored gate reports and transcripts count too."""
     def stat(path: Path) -> tuple[int, int] | None:
         with suppress(OSError):
             st = path.stat()
@@ -1892,25 +1892,76 @@ def _activity(wt: Path, logfile: Path, handoff: Path) -> tuple:
             capture_output=True, encoding="utf-8", errors="replace", check=False,
         ).stdout
 
+    artifacts = list((wt / ".factory").glob("gate-report*"))
+    if transcript_dir is not None:
+        artifacts.extend(transcript_dir.glob("*.jsonl"))
     return (stat(logfile), git("rev-parse", "HEAD"),
-            git("status", "--porcelain", "--untracked-files=all"), stat(handoff))
+            git("status", "--porcelain", "--untracked-files=all"), stat(handoff),
+            tuple((str(path), stat(path)) for path in sorted(artifacts)))
+
+
+def _child_activity(pid: int) -> dict[str, str]:
+    """Live descendants and cumulative CPU time; idle tool servers are not heartbeats."""
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,stat=,time="], capture_output=True,
+            encoding="utf-8", errors="replace", check=False, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    children: dict[str, list[tuple[str, str, str]]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 4:
+            child, parent, state, cpu = fields
+            children.setdefault(parent, []).append((child, state, cpu))
+    owner = str(pid)
+    pending, found = [owner], {}
+    while pending:
+        for child, state, cpu in children.get(pending.pop(), ()):
+            if child not in found and child != owner and state[0] not in {"Z", "X"}:
+                found[child] = cpu
+                pending.append(child)
+    return found
+
+
+def _bounded_check_active(wt: Path, children: dict[str, str], now: float) -> bool:
+    """A live check may be silent until its own existing timeout, never beyond it."""
+    for root in {FACTORY, wt / ".factory"}:
+        for path in (root / "active-checks").glob("*.json"):
+            try:
+                row = json.loads(path.read_text())
+                if not isinstance(row, dict):
+                    continue
+                process, deadline = row.get("process"), row.get("deadline")
+                if (isinstance(process, dict) and str(process.get("pid")) in children
+                        and type(deadline) in (int, float) and now < deadline
+                        and lifecycle._process_state(process) == "alive"):
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
 
 
 def _watch(proc: subprocess.Popen, wt: Path, logfile: Path, handoff: Path, deadline: float,
-           start: tuple) -> str | None:
+           start: tuple, transcript_dir: Path | None = None) -> str | None:
     """Wait for the worker to exit; None if it did, else the timeout that fired first.
     Raises KeyboardInterrupt within WATCH_POLL of the dispatcher's interrupt; the caller
     stops the worker."""
     state, changed = start, time.monotonic()
+    children = {}
     while True:
         try:
             proc.wait(timeout=WATCH_POLL)
             return None
         except subprocess.TimeoutExpired:
             raise_if_interrupted()
-        now, current = time.monotonic(), _activity(wt, logfile, handoff)
-        if current != state:
-            state, changed = current, now
+        current = _activity(wt, logfile, handoff, transcript_dir)
+        active = _child_activity(proc.pid)
+        now = time.monotonic()
+        if current != state or active != children or _bounded_check_active(wt, active, now):
+            changed = now
+        state, children = current, active
         quiet = now - changed
         # Done: committed or wrote its handoff during this run. A done worker is never "stuck".
         done = current[1] != start[1] or current[3] != start[3]
@@ -1947,7 +1998,7 @@ def run_worker(
 ) -> tuple[int, str | None]:
     """Run the worker; return its exit code and the timeout that stopped it, if any.
 
-    `idle_timeout`: no log output and no worktree change (stuck mid-work).
+    `idle_timeout`: no output, source change, descendant progress, or live budgeted check.
     `exit_grace`: committed or wrote `handoff`, then stayed quiet without exiting.
     `budget_min`: the ticket's overall wall-clock deadline passed.
     Evaluation replays set `journal=False`; their aggregate result is the durable evidence.
@@ -1956,8 +2007,16 @@ def run_worker(
     started = time.monotonic()
     identity = {"worker": worker, "worker_version": worker_version} if worker else {}
     scope = lifecycle.scope(EVENTS, "worker", **identity) if journal else nullcontext(None)
+    transcript_dir = None
+    for index, arg in enumerate(cmd):
+        if arg == "--session-dir" and index + 1 < len(cmd):
+            transcript_dir = wt / cmd[index + 1]
+            break
+        if arg.startswith("--session-dir="):
+            transcript_dir = wt / arg.split("=", 1)[1]
+            break
     with scope as execution, logfile.open("a") as out:
-        start = _activity(wt, logfile, handoff)  # before launch: a fast handoff must count as done
+        start = _activity(wt, logfile, handoff, transcript_dir)  # capture fast completion
         launch = execution.env() if execution is not None else dict(os.environ)
         # Own session, so a timeout stops the whole tree (tests, servers), not just the agent.
         if env_overrides:
@@ -1972,7 +2031,7 @@ def run_worker(
             try:
                 if execution is not None:
                     execution.child(proc.pid)
-                fired = _watch(proc, wt, logfile, handoff, deadline, start)
+                fired = _watch(proc, wt, logfile, handoff, deadline, start, transcript_dir)
             finally:
                 if proc.poll() is None:
                     _stop(proc)

@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from factory import config, lifecycle, mutation_scope, runner
@@ -71,6 +71,26 @@ def mutation_duration(value: str) -> float:
     return seconds
 
 
+@contextmanager
+def _check_activity(proc: subprocess.Popen, limit: float):
+    """Expose an existing check budget to the worker watch, including silent checks."""
+    execution = lifecycle.current()
+    path = None
+    if execution is not None:
+        path = execution.path.parent / "active-checks" / f"{proc.pid}.json"
+        process = execution._children.get(proc.pid) or lifecycle._identity(proc.pid)
+        # Best-effort observation only; the check's communicate() still owns its timeout.
+        with suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"process": process, "deadline": time.monotonic() + limit}))
+    try:
+        yield
+    finally:
+        if path is not None:
+            with suppress(OSError):
+                path.unlink()
+
+
 def timed(
     cmd: list[str], cwd: Path | None = None, pythonpath: Path | None = None,
     proof_path: Path | None = None, proof_base: str | None = None,
@@ -108,7 +128,8 @@ def timed(
     if execution:
         execution.child(proc.pid)
     try:
-        out, _ = proc.communicate(timeout=limit)
+        with _check_activity(proc, limit):
+            out, _ = proc.communicate(timeout=limit)
         if execution:
             execution.emit("result", command=cmd, returncode=proc.returncode, timed_out=False)
             if proc.returncode < 0:
@@ -319,7 +340,8 @@ def _provision_trusted_uv_environment(
         text=True, start_new_session=True,
     )
     try:
-        out, _ = proc.communicate(timeout=CHECK_TIMEOUT)
+        with _check_activity(proc, CHECK_TIMEOUT):
+            out, _ = proc.communicate(timeout=CHECK_TIMEOUT)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
