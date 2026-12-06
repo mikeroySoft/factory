@@ -71,6 +71,38 @@ PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_su
                 "not_started", "cut_short", "broken")
 
 
+class RunnerStorageLow(RuntimeError):
+    """The runner cannot provide mutation evidence; retry on a healthy host."""
+
+
+def storage_diagnostic(output: str | bytes | None) -> str | None:
+    """The gate's diagnostic boundaries, without importing host or reviewed-head code.
+
+    The trusted producer is copied alone; test-only children also run against
+    repositories with no factory gate package.
+    """
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    if not output or not any(marker in output for marker in (
+        "[Errno 28]", "ENOSPC", "No space left on device",
+    )):
+        return None
+    for section in re.split(r"(?m)^_{3,} .+ _{3,}\s*$", output or ""):
+        section = re.split(r"(?m)^FAIL: ", section, maxsplit=1)[0]
+        if re.search(r"(?m)^(?:E\s+)?AssertionError(?::|$)", section):
+            continue
+        for line in section.splitlines():
+            text = re.sub(r"^E\s+", "", line)
+            if re.match(r"^\[Errno 28\]", text):
+                return line
+            if re.match(r"^(?:OSError|IOError):\s*(?:\[Errno 28\]|\bENOSPC\b)", text):
+                return line
+            if re.match(r"^(?!(?:warning|Warning|WARNING):)[\w./-]+: .*"
+                        r"(?:No space left on device|\bENOSPC\b)", text):
+                return line
+    return None
+
+
 def proof_record(*, mode: str, status: str, reason: str, exit_code: int,
                  files: list[str] | tuple[str, ...] = (), scope: dict | None = None,
                  hot: int = 0, timeout_mutants: list[str] | tuple[str, ...] = (),
@@ -529,8 +561,6 @@ def mutant_tests(command: str, timeout: float):
 
     from cosmic_ray.work_item import TestOutcome
 
-    from factory.gate import storage_diagnostic
-
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     try:
         with subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
@@ -567,7 +597,6 @@ def main(argv: list[str] | None = None) -> int:
     proof_path = os.environ.pop(PROOF_ENV, None)
     proof_base = os.environ.pop(PROOF_BASE_ENV, None)
     outcome: dict = {}
-    from factory.gate import RunnerStorageLow, storage_diagnostic
 
     try:
         code = _main(argv, outcome, proof_base if proof_path else BASE, proof=bool(proof_path))
@@ -615,7 +644,6 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     args = parser.parse_args(argv)
     if args.test_module is not None:
         return run_tests(args.test_module)
-    from factory.gate import RunnerStorageLow, storage_diagnostic
     outcome["mode"] = "blocking" if args.blocking else "report-only"
     if base is None:
         print("mutation proof requested without a base commit")

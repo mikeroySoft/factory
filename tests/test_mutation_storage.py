@@ -144,3 +144,15 @@ class MutationStorageTest(unittest.TestCase):
             self.assertIn(DIAGNOSTIC.strip(), output)
             self.assert_infra(result=SimpleNamespace(
                 test_outcome=outcome, output=output, diff=""))
+
+    def test_nested_assertion_report_does_not_hide_independent_storage_error(self):
+        nested = ("FAIL: test_assertion\nAssertionError: child report:\n"
+                  + "=" * 70 + "\nERROR: test_write\n" + DIAGNOSTIC
+                  + "Ran 1 test\nFAILED (errors=1)\nERROR: quoted again\n" + DIAGNOSTIC)
+        killed, _ = self.boundary(stderr=nested.encode())
+        self.assertEqual(killed, TestOutcome.KILLED)
+        incomplete, output = self.boundary(
+            stderr=("ERROR: test_write\n" + DIAGNOSTIC + nested).encode())
+        self.assertEqual(incomplete, TestOutcome.INCOMPETENT)
+        self.assert_infra(result=SimpleNamespace(
+            test_outcome=incomplete, output=output, diff=""))
