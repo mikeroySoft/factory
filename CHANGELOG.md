@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- OMP reviewer prompt transport is centralized across ticket and PR reviews, with private 0600 temporary files, full prompt/diff delivery and errno-preserving launch failures (#911).
 - Host-pinned owner requeues carry FRESH intent across hosts through a shared GitHub decision receipt. The bound dispatcher recreates the checkout from current origin/main once per decision and refuses unreadable shared intent instead of silently resuming (#1145).
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 

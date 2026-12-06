@@ -354,15 +354,32 @@ def _sweep_stale_factory_tempdirs() -> None:
                 shutil.rmtree(path, ignore_errors=True)
 
 
+def _reviewer_prompt_file(command: list[str], prompt: str, directory: Path) -> list[str]:
+    """Move expanded prompt arguments into one private OMP input file."""
+    arguments, payload = [command[0]], []
+    for argument in command[1:]:
+        if argument == prompt or (prompt and prompt in argument):
+            payload.append(argument)
+        else:
+            arguments.append(argument)
+    if payload:
+        descriptor, name = tempfile.mkstemp(dir=directory)
+        os.close(descriptor)
+        prompt_path = Path(name).replace(directory / "review-prompt.md")
+        prompt_path.write_text(" ".join(payload), encoding="utf-8")
+        arguments.append("@review-prompt.md")
+    return arguments
+
+
 def _run_reviewer(
     command: list[str],
     source: Path | None = None,
     rev: str = "HEAD",
     diff: str = "",
+    prompt: str | None = None,
     *,
     env_overrides: dict[str, str] | None = None,
     timeout: float | None = None,
-    prompt: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Launch outside any checkout, optionally with a read-only revision snapshot."""
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -372,8 +389,8 @@ def _run_reviewer(
             without_github({**clean, "TMPDIR": tmp}) as env:
         review_dir = Path(tmp)
         try:
-            if prompt is not None:
-                (review_dir / "review-prompt.md").write_text(prompt, encoding="utf-8")
+            if prompt is not None and Path(command[0]).name == "omp":
+                command = _reviewer_prompt_file(command, prompt, review_dir)
             if source is not None:
                 snapshot = review_dir / "snapshot"
                 snapshot.mkdir()
@@ -1114,8 +1131,8 @@ def review_external_pr(n: int, base: str, head: str, branch: str = "", author: s
                 execution.reason = "prompt_too_large"
                 log(f"PR #{n}: diff too large to review at {head}")
                 return
-            command, structured = _review_command("@review-prompt.md" if omp else prompt)
-            proc = _run_reviewer(command, **({"prompt": prompt} if omp else {}))
+            command, structured = _review_command(prompt)
+            proc = _run_reviewer(command, prompt=prompt)
         except (OSError, subprocess.CalledProcessError) as exc:
             execution.outcome = "unknown"
             execution.reason = f"{type(exc).__name__}: {exc}"
@@ -2944,8 +2961,7 @@ def run_reviewer(
     attempts = 0
     structured = False
     if before == expected_head:
-        omp = os.path.basename((reviewer or cfg.reviewer)[0]) == "omp"
-        command, structured = _review_command("@review-prompt.md" if omp else prompt, reviewer)
+        command, structured = _review_command(prompt, reviewer)
         for attempts in range(1, 4):
             proc = None
             launch_error = None
@@ -2957,12 +2973,12 @@ def run_reviewer(
                     cwd=wt,
                     env=clean,
                 ).stdout
-                kwargs = {"prompt": prompt} if omp else {}
+                kwargs = {}
                 if env is not None:
                     kwargs["env_overrides"] = env
                 if deadline is not None:
                     kwargs["timeout"] = max(0.001, deadline - time.monotonic())
-                proc = _run_reviewer(command, wt, expected_head, diff, **kwargs)
+                proc = _run_reviewer(command, wt, expected_head, diff, prompt, **kwargs)
             except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 launch_error = f"{type(exc).__name__}: {exc}"
                 log(f"{subject}: reviewer launch failed ({exc}); fix PATH or [review] (`factory doctor`)")

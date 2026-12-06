@@ -159,3 +159,63 @@ class ReviewerPromptTransportTest(unittest.TestCase):
                 env_overrides={'WAIT': '1'},
             )
         self.assertFalse(Path(json.loads(self.receipt.read_text())['cwd']).exists())
+
+    def test_transport_uses_executable_value_not_identity(self):
+        class NonInternedPath(type(Path())):
+            @property
+            def name(self):
+                return ''.join(list(super().name))
+
+        self.assertEqual(NonInternedPath(self.omp).name, 'omp')
+        self.assertIsNot(NonInternedPath(self.omp).name, 'omp')
+        prompt = 'review packet ' + 'x' * (128 * 1024 + 1)
+        with mock.patch.object(dispatch, 'Path', NonInternedPath):
+            result = dispatch.run_reviewer(self.repo, prompt, self.base, base_ref=self.base)
+        self.assertTrue(result['accepted'], result['findings'])
+        self.assert_receipt(prompt, '')
+
+    def test_non_omp_reviewers_keep_inline_prompt(self):
+        for name in ('alpha-reviewer', 'zeta-reviewer'):
+            with self.subTest(name=name):
+                executable = self.root / name
+                executable.write_text(self.omp.read_text())
+                executable.chmod(0o755)
+                result = dispatch.run_reviewer(
+                    self.repo, 'review packet é', self.base, base_ref=self.base,
+                    reviewer=[str(executable), '{prompt}'],
+                )
+                self.assertTrue(result['accepted'], result['findings'])
+                seen = json.loads(self.receipt.read_text())
+                self.assertEqual(seen['prompt'], 'review packet é')
+                self.assertEqual(seen['argv'][-1], 'review packet é')
+                self.assertIsNone(seen['mode'])
+                self.assertFalse(Path(seen['cwd']).exists())
+
+    def test_prompt_cleanup_on_exec_failure(self):
+        mkstemp = tempfile.mkstemp
+        directories = []
+
+        def record_prompt(*args, **kwargs):
+            directories.append(Path(kwargs['dir']))
+            return mkstemp(*args, **kwargs)
+
+        with mock.patch.object(dispatch.tempfile, 'mkstemp', side_effect=record_prompt):
+            result = dispatch.run_reviewer(
+                self.repo, 'review packet', self.base, base_ref=self.base,
+                reviewer=[str(self.root / 'missing' / 'omp'), '{prompt}'],
+            )
+        self.assertEqual(result['reason'], 'reviewer_unavailable')
+        self.assertIsNone(result['verdict'])
+        self.assertFalse(result['accepted'])
+        self.assertIn('[Errno 2]', result['findings'])
+        self.assertEqual(len(directories), 3)
+        self.assertTrue(all(not directory.exists() for directory in directories))
+        self.assertFalse(self.receipt.exists())
+
+    def test_omp_without_prompt_argument_keeps_command_intact(self):
+        result = dispatch._run_reviewer([str(self.omp), 'fixed packet'], prompt='unused prompt')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = json.loads(self.receipt.read_text())
+        self.assertEqual(seen['prompt'], 'fixed packet')
+        self.assertIsNone(seen['mode'])
+        self.assertFalse(Path(seen['cwd']).exists())

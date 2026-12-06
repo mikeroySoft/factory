@@ -35,7 +35,7 @@ npx skills add mikeroysoft/factory
 - a **worker** agent CLI that accepts a prompt file and works in a directory
   (default `omp -p`; `droid`, `codex exec`, `claude -p`, … work the same way)
 - optionally, a **manager** agent CLI that accepts a prompt file and works in a directory
-- a **reviewer** CLI that answers an inline prompt on stdout (default `omp -p --model anthropic/claude-fable-5-1`; `codex exec` works the same way)
+- a **reviewer** CLI that answers a prompt on stdout (default `omp -p --model anthropic/claude-fable-5-1`; `codex exec` works the same way)
 - optionally, an OpenAI-compatible local model for triage (Ollama, vLLM,
   llama.cpp, LM Studio)
 
@@ -685,8 +685,8 @@ uncommitted edit; keep the root clean and land config through PRs.
 
 Worker and manager commands receive `{prompt}` as a prompt-file path and `{cwd}`
 as the worktree (or repository root). OMP reviewers receive `{prompt}` as an
-`@`-prefixed file in the isolated review directory, removed after each attempt;
-other reviewers receive inline text. OMP loads a prompt file only when it is prefixed with `@`, so use
+`@`-prefixed 0600 file in the isolated review directory, removed after each attempt;
+other reviewers receive inline text. For worker and manager commands, OMP loads a prompt file only when it is prefixed with `@`, so use
 `@{prompt}`: bare `omp {prompt}` passes the path as prompt text. Factory rejects
 that bare argument for manager commands, not worker commands.
 
@@ -2002,9 +2002,10 @@ Findings must each cite `path:line`; malformed output or a failed reviewer
 publishes nothing. Branch advancement cannot retarget the supplied diff or review.
 The same base-ref `[review].policy`, structured tally, nit cap, and
 Important-only blocking rule apply to this lane.
-Prompts exceeding 120 KiB (UTF-8, including the diff) are skipped before reviewer
-execution and recorded as `unknown` with reason `prompt_too_large`; intake
-continues with the next PR. The recorded revision is not automatically retried.
+For non-OMP reviewers, prompts exceeding 120 KiB (UTF-8, including the diff) are
+skipped before execution and recorded as `unknown` with reason `prompt_too_large`;
+intake continues with the next PR. OMP reviewers use file transport without this
+size limit. The recorded revision is not automatically retried.
 Dispatch records SHA-specific required-CI readiness for admitted PRs and escalates
 exhausted review attempts to a human issue. This lane does not change contributor
 branches or merge external PRs.
