@@ -266,6 +266,51 @@ check.assertEqual(exited.exception.code, 0)
             self.assertIn("feature_documents", namespace)
             self.assertEqual({path: path.read_bytes() for path in originals}, originals)
 
+    def test_release_processes_all_fragments_after_keep_file_in_directory_order(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "CHANGELOG.md").write_text("## Unreleased\n\n")
+            fragments = root / "changelog.d"
+            fragments.mkdir()
+            entries = {
+                ".gitkeep": "",
+                "20.md": "- Twenty (#20).\n",
+                "migrated.md": "- Legacy.\n",
+                "3.md": "- Three (#3).\n",
+            }
+            for name, text in entries.items():
+                (fragments / name).write_text(text)
+            with mock.patch.object(
+                Path, "iterdir", return_value=iter(fragments / name for name in entries),
+            ):
+                rendered, consumed = changelog.render_changelog(root, "1.0", date(2026, 11, 30))
+            self.assertEqual(
+                rendered,
+                "## Unreleased\n\n## 1.0 — 2026-11-30\n\n"
+                "- Legacy.\n- Three (#3).\n- Twenty (#20).\n",
+            )
+            self.assertEqual(
+                consumed, [fragments / name for name in ("migrated.md", "3.md", "20.md")],
+            )
+
+    def test_assembly_rejects_reversed_or_repeated_start_markers_without_writes(self) -> None:
+        start, end = "<!-- feature-map:start -->", "<!-- feature-map:end -->"
+        for name in ("AGENTS.md", "README.md"):
+            for opening, closing in ((end, start), (start, start)):
+                with self.subTest(name=name, markers=(opening, closing)), \
+                        tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    FeatureRowBoundaryTest().fixture(root, "| Item | entry | tests | gate |\n")
+                    (root / name).write_text(f"# Before\n{opening}\nold\n{closing}\n# After\n")
+                    originals = {root / document: (root / document).read_bytes()
+                                 for document in ("AGENTS.md", "README.md")}
+                    with self.assertRaisesRegex(ValueError, "ordered feature-map marker pair"), \
+                            changelog.assembled_feature_maps(root):
+                        self.fail("assembled invalid feature-map markers")
+                    self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
 
 if __name__ == "__main__":
     unittest.main()

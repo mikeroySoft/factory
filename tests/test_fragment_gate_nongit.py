@@ -91,3 +91,33 @@ class NonGitFragmentGateTest(unittest.TestCase):
                     with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(root / "xdg")}), \
                             self.assertRaisesRegex(config.ConfigError, "changelog-fragments"):
                         config.load(root)
+
+    def test_config_accepts_large_unique_check_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git(root, "init", "-q", "-b", "main")
+            names = [f"check-{number}" for number in range(300)]
+            (root / ".factory.toml").write_text(
+                '[repo]\nslug = "acme/widgets"\n'
+                + "".join(
+                    f'[[gate.check]]\nname = "{name}"\nrun = ["true"]\n'
+                    for name in names
+                )
+            )
+            with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(root / "xdg")}):
+                loaded = config.load(root)
+
+            self.assertEqual([check.name for check in loaded.checks], names)
+
+    def test_config_rejects_duplicate_non_builtin_check_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git(root, "init", "-q", "-b", "main")
+            (root / ".factory.toml").write_text(
+                '[repo]\nslug = "acme/widgets"\n'
+                '[[gate.check]]\nname = "local-check"\nrun = ["true"]\n'
+                '[[gate.check]]\nname = "local-check"\nrun = ["false"]\n'
+            )
+            with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(root / "xdg")}), \
+                    self.assertRaisesRegex(config.ConfigError, "unique"):
+                config.load(root)

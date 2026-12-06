@@ -161,6 +161,46 @@ class FragmentReleaseRevisionTest(unittest.TestCase):
 
         self.assertEqual({path: path.read_bytes() for path in paths}, before)
 
+    def test_version_bump_preserves_the_minimum_supported_version(self) -> None:
+        fixture = self.fixture()
+        version = fixture.repo / fixture.cfg.release_version_file
+        version.write_text(
+            '__version__ = "0.0.1"\n'
+            'MIN_SUPPORTED_VERSION = "0.0.1"\n'
+        )
+
+        release._update_release_files(fixture.cfg, fixture.repo, "0.0.1", "0.0.2")
+
+        self.assertEqual(
+            version.read_text(),
+            '__version__ = "0.0.2"\n'
+            'MIN_SUPPORTED_VERSION = "0.0.1"\n',
+        )
+        self.assertIn("## 0.0.2 — ", (fixture.repo / "CHANGELOG.md").read_text())
+        self.assertIn(
+            "factory@v0.0.2   # a specific release",
+            (fixture.repo / "README.md").read_text(),
+        )
+
+    def test_exact_retry_rejects_duplicate_new_versions_without_writes(self) -> None:
+        fixture = self.fixture()
+        release._update_release_files(fixture.cfg, fixture.repo, "0.0.1", "0.0.2")
+        version = fixture.repo / fixture.cfg.release_version_file
+        version.write_text(
+            '__version__ = "0.0.2"\n'
+            'MIN_SUPPORTED_VERSION = "0.0.2"\n'
+        )
+        paths = (
+            version, fixture.repo / "CHANGELOG.md",
+            fixture.repo / "README.md", fixture.repo / "docs/index.html",
+        )
+        before = {path: path.read_bytes() for path in paths}
+
+        with self.assertRaisesRegex(ValueError, "does not contain version 0.0.1"):
+            release._update_release_files(fixture.cfg, fixture.repo, "0.0.1", "0.0.2")
+
+        self.assertEqual(before, {path: path.read_bytes() for path in paths})
+
 
 if __name__ == "__main__":
     unittest.main()

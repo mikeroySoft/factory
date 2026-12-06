@@ -179,3 +179,15 @@ class FragmentGateSurvivorTest(unittest.TestCase):
             self.assertIn("- changelog-fragments: PASS", report)
             self.assertEqual((linked / "changelog.d/migrated.md").read_bytes(), legacy)
             self.assertFalse((main / "changelog.d/43.md").exists())
+
+    def test_non_git_legacy_project_without_fragments_passes_validation_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            document = root / "CHANGELOG.md"
+            original = b"# Changelog\n\n## Unreleased\n\n- Legacy inline note (#42).\n"
+            document.write_bytes(original)
+
+            self.assertEqual(
+                gate.check_changelog_fragments("missing-base", root), (True, ""),
+            )
+            self.assertEqual(document.read_bytes(), original)
