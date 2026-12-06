@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Repositories can set `[gate].mutation_blocking_tier` to `Low`, `Medium`, or `High` to choose the lowest mutation-blocking PR risk tier. The default remains `High`; reviewer selection and mutation-proof opt-in are unchanged (#1058).
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 
 ## 0.4.15 — 2026-12-04

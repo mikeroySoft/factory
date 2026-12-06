@@ -1335,6 +1335,14 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    guards and new literal-false flag declarations, with no unguarded executable
    additions or existing flag bindings. Uncertain cases stay Medium.
 
+   `[gate].mutation_blocking_tier = "Medium"` makes mutation blocking at Medium
+   and High. Allowed values are `Low`, `Medium`, and `High`; omission defaults to
+   `High`. `Low` also runs PR-tier checks on Low heads. A Low head in the Medium
+   fallback loop is treated as Medium. Blocking heads require mutation `PASS` or
+   `SKIP` for exact-head approval; `proof = "mutation-v1"` on a `when = "pr"`
+   check retains the opt-in to bound completion-record proof. The threshold does
+   not change reviewer selection, sampling, or mutation caps.
+
    Worker identity comes from the recorded launch spec (`attempt.worker_model`),
    never the current worker configuration. Both High review packets and the
    published result name the worker and reviewer models; the same journal lookup

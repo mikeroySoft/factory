@@ -99,7 +99,7 @@ KNOWN_KEYS = {
     "release": ("auto", "version_file", "min_tickets", "bar_min_tickets",
                 "bar_floor_human_rate", "bar_floor_first_pass"),
     "eval": ("max_cases", "max_tokens", "budget_min", "profile", "schedule"),
-    "gate": ("timeout", "mutation_duration", "mutation_slots", "lock", "check", "fixups", "protected_paths", "add_only_paths"),
+    "gate": ("timeout", "mutation_blocking_tier", "mutation_duration", "mutation_slots", "lock", "check", "fixups", "protected_paths", "add_only_paths"),
     "leak_scan": ("pattern", "exclude", "extra"),
     "triage": ("url", "model", "timeout", "service", "max_tokens", "chat_template_kwargs"),
     "journal": ("max_mb", "retention"),
@@ -114,7 +114,7 @@ KNOWN_KEYS = {
 USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cost")
 CHECK_KEYS = ("name", "run", "exclusive", "when", "proof")
 CHECK_TIERS = ("attempt", "pr", "release")
-# Repository-owned opt-in (`proof = "mutation-v1"` on a `when = "pr"` check): High-risk PR
+# Repository-owned opt-in (`proof = "mutation-v1"` on a `when = "pr"` check): blocking PR
 # gates then accept that check only from the runner's own completion record, never from
 # its exit status or stdout. Unset (every existing repository) keeps exit-status behaviour.
 MUTATION_PROOF = "mutation-v1"
@@ -256,6 +256,7 @@ class Config:
     protected_paths: list[str] = field(default_factory=list)
     add_only_paths: list[str] = field(default_factory=list)
     check_timeout: int = 1200
+    mutation_blocking_tier: str = "High"
     mutation_duration: float | None = None  # total seconds for an opted PR mutation proof check
     mutation_slots: int | None = None  # host-wide concurrent PR mutation runs; None = uncapped
     lock: Path = Path("/tmp/factory.lock")  # host-wide: one GPU, many repos
@@ -956,6 +957,9 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
         cfg.collaboration = collaboration_settings(raw["collaboration"])
     cfg.prices = price_table(raw.get("prices", {}))
     cfg.check_timeout = int(gate.get("timeout", cfg.check_timeout))
+    cfg.mutation_blocking_tier = gate.get("mutation_blocking_tier", cfg.mutation_blocking_tier)
+    if cfg.mutation_blocking_tier not in ("Low", "Medium", "High"):
+        raise ConfigError("gate.mutation_blocking_tier must be Low, Medium, or High")
     if "mutation_duration" in gate:
         duration = gate["mutation_duration"]
         if (

@@ -141,6 +141,8 @@
 
 [gate]
 # timeout = 1200                      # seconds per check; a wedged check FAILs
+# mutation_blocking_tier = "High"      # lowest blocking tier: Low, Medium, High (higher tiers also block)
+# `proof = "mutation-v1"` on a `when = "pr"` check opts into completion-record proof.
 # lock = "/tmp/factory.lock"          # host-wide lock held by `exclusive` checks
 # fixups = [["cargo", "xtask", "manifest"]]  # opt-in mechanical repair before gate escalation
 # Commands run once in order, without a shell; stop on failure. Changed files are
