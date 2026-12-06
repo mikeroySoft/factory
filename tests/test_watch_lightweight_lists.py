@@ -93,7 +93,7 @@ class WatchLightweightListsTest(unittest.TestCase):
                           for command in self.operations("list")], ["number"])
         self.assertEqual([(command[3], command[command.index("--json") + 1])
                           for command in self.operations("view")],
-                         [("30", "body"), ("29", "body"), ("28", "body")])
+                         [("30", "body"), ("29", "body")])
         self.assertEqual([command[3] for command in self.operations("comment")], ["29"])
         self.assertEqual([command[3] for command in self.operations("edit")], ["29"])
         self.assertEqual(self.operations("create"), [])
@@ -154,6 +154,54 @@ class WatchLightweightListsTest(unittest.TestCase):
         self.assertEqual([command[3] for command in self.operations("view")], ["29"])
         self.assertEqual([command[3] for command in self.operations("comment")], ["29"])
         self.assertEqual(self.issues[29]["body"], watch.observed(original, self.cfg.repo))
+
+    def test_newest_matching_filing_stops_before_unrelated_bodies(self) -> None:
+        self.failure()
+        fingerprint = watch.fingerprint("lifecycle", "KeyError: 'state'")
+        self.add_issue(30, f"Fingerprint: {fingerprint}\n")
+        self.add_issue(29, "Fingerprint: unrelated\n")
+
+        watch.run_pass(self.cfg)
+
+        self.assertEqual([command[3] for command in self.operations("view")], ["30"])
+        self.assertEqual([command[3] for command in self.operations("comment")], ["30"])
+        self.assertEqual(self.operations("create"), [])
+
+    def test_scan_continues_until_every_actionable_fingerprint_matches(self) -> None:
+        first = self.failure()
+        second = {**first, "reason": "TypeError: broken"}
+        lifecycle.append(dispatch.EVENTS, second)
+        fp1 = watch.fingerprint("lifecycle", first["reason"])
+        fp2 = watch.fingerprint("lifecycle", second["reason"])
+        self.add_issue(30, f"Fingerprint: {fp1}\n")
+        self.add_issue(29, f"Fingerprint: {fp1}\n\nOlder duplicate\n")
+        self.add_issue(28, f"Fingerprint: {fp2}\n")
+        self.add_issue(27, "Fingerprint: unrelated\n")
+
+        watch.run_pass(self.cfg)
+
+        self.assertEqual([command[3] for command in self.operations("view")], ["30", "29", "28"])
+        self.assertEqual({command[3] for command in self.operations("comment")}, {"30", "28"})
+        self.assertEqual(self.operations("create"), [])
+
+    def test_already_reported_fingerprint_does_not_extend_active_scan(self) -> None:
+        first = self.failure()
+        second = {**first, "reason": "TypeError: broken"}
+        lifecycle.append(dispatch.EVENTS, second)
+        fp1 = watch.fingerprint("lifecycle", first["reason"])
+        fp2 = watch.fingerprint("lifecycle", second["reason"])
+        lifecycle.append(dispatch.EVENTS, {
+            "event": "watch", "fingerprint": fp2, "issue": 29,
+            "repo": self.cfg.watch_engine_repo, "commented": True, "at": second["at"],
+        })
+        self.add_issue(30, f"Fingerprint: {fp1}\n")
+        self.add_issue(29, f"Fingerprint: {fp2}\n")
+
+        watch.run_pass(self.cfg)
+
+        self.assertEqual([command[3] for command in self.operations("view")], ["30"])
+        self.assertEqual([command[3] for command in self.operations("comment")], ["30"])
+        self.assertEqual(self.operations("create"), [])
 
 
 if __name__ == "__main__":
