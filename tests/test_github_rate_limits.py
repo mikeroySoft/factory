@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -621,6 +622,87 @@ class PipelineThrottleBudgetBoundary(unittest.TestCase):
 
     def test_revise_stops_just_after_budget_boundary(self):
         self.run_boundary(bounce=True, overrun=0.25)
+
+
+class HostClaimThrottleStop(unittest.TestCase):
+    setUp = GitHubRateLimits.setUp
+    sleep = GitHubRateLimits.sleep
+    rows = GitHubRateLimits.rows
+    receipt = GitHubRateLimits.receipt
+
+    def test_stop_interrupts_throttled_ownership_read_and_patch_without_retry(self):
+        for stage in ("read", "patch"):
+            with self.subTest(stage=stage):
+                self.events.unlink(missing_ok=True)
+                claim = dispatch.HostClaim(7, {"id": 42, "nonce": "same-claim"})
+                waiting = threading.Event()
+                real_wait = claim.stopped.wait
+                scheduled = False
+                errors = []
+                error = ("GraphQL: API rate limit already exceeded\n"
+                         "X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 4600")
+
+                def stop_wait(seconds):
+                    nonlocal scheduled
+                    if not scheduled:
+                        scheduled = True
+                        return False
+                    waiting.set()
+                    return real_wait(min(seconds, 1))
+
+                def old_wait(seconds):
+                    waiting.set()
+                    return real_wait(min(seconds, 1))
+
+                def ownership(n):
+                    if stage == "read":
+                        dispatch.run(["gh", "api", "repos/local/rate/issues/7/comments"])
+                    return claim.comment
+
+                def heartbeat():
+                    try:
+                        claim.heartbeat()
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                claim.thread = threading.Thread(target=heartbeat)
+                with mock.patch.object(claim.stopped, "wait", side_effect=stop_wait), \
+                        mock.patch.object(dispatch._CANCEL, "wait", side_effect=old_wait), \
+                        mock.patch.object(dispatch, "owned_host_claim", side_effect=ownership), \
+                        mock.patch.object(dispatch, "_run", side_effect=[
+                            subprocess.CalledProcessError(1, ["gh"], "", error),
+                            AssertionError("stopped heartbeat retried a rejected command"),
+                        ]) as attempt, redirect_stdout(io.StringIO()):
+                    claim.thread.start()
+                    try:
+                        self.assertTrue(waiting.wait(2), "heartbeat never reached the throttle wait")
+                    finally:
+                        claim.stop()
+                self.assertFalse(claim.thread.is_alive())
+                self.assertEqual(errors, [], "stopping must not retry or fail the heartbeat")
+                self.assertEqual(attempt.call_count, 1)
+                row = self.receipt()
+                self.assertEqual((row["resource"], row["remaining"], row["reset"]),
+                                 ("graphql", 0, 4600))
+                self.assertIn("already exceeded", row["error"])
+
+    def test_stop_after_ownership_read_prevents_patch_and_does_not_cancel_parent(self):
+        GitHubRateLimits.fail(self, "unused", "")
+        claim = dispatch.HostClaim(7, {"id": 42, "nonce": "same-claim"})
+
+        def ownership(n):
+            claim.stopped.set()
+            return claim.comment
+
+        with mock.patch.object(claim.stopped, "wait", side_effect=[False, True]), \
+                mock.patch.object(dispatch, "owned_host_claim", side_effect=ownership), \
+                redirect_stdout(io.StringIO()):
+            claim.heartbeat()
+        calls = json.loads(self.state.read_text()).get("calls", [])
+        self.assertEqual(calls, [], "stopped heartbeat must not PATCH its claim")
+        result = dispatch.run(["gh", "issue", "view", "7"])
+        self.assertEqual(json.loads(result.stdout)["number"], 7)
+
 
 
 if __name__ == "__main__":
