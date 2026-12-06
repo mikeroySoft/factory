@@ -13,6 +13,10 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - name: Ruff
         run: uvx ruff@0.16.10 check .
+      - name: Pyright ratchet
+        env:
+          PYRIGHT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: uv run --frozen --no-managed-python --isolated python scripts/pyright_ratchet.py
       - run: python -m pip install '.[atlas]'
       # test_real_cli runs uv run --frozen --group mutation with UV_OFFLINE=1 so the wheels
       # of the mutation group must already be in the uv cache. Sync into a throwaway environment

@@ -22,6 +22,7 @@ map or a path in it does not exist; update the map in the same change.
 
 | Feature | Entry files | Tests | Gate checks |
 |---|---|---|---|
+| CI type-error ratchet (gate activation deferred) | `scripts/pyright_ratchet.py`, `pyrightconfig.json`, `pyright-baseline.json` | `tests/test_pyright_ratchet.py` | `test`; CI/manual pyright ratchet |
 | Mechanical gate repair and agent merge signing | `factory/config.py`, `factory/dispatch.py`, `factory/manage.py`, `factory/learn.py`, `factory/templates/factory.toml` | `tests/test_gate_fixups.py`, `tests/test_agent_merge_signoff.py` | `test` |
 | CLI and package | `factory/cli.py`, `factory/__main__.py`, `factory/__init__.py` | `tests/test_runtime.py`, `tests/test_chat.py`, `tests/test_factory.py` | `test` |
 | Test venv interpreter isolation | `tests/venv_helpers.py` | `tests/test_venv.py`, `tests/test_factory.py`, `tests/test_checkout_alias.py`, `tests/test_dispatch_lifecycle.py` | `test` |

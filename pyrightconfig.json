@@ -1,0 +1,7 @@
+{
+  "typeCheckingMode": "standard",
+  "pythonVersion": "3.11",
+  "pythonPlatform": "All",
+  "include": ["."],
+  "exclude": [".factory", ".venv", "**/node_modules", "**/__pycache__"]
+}

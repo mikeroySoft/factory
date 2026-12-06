@@ -50,6 +50,27 @@ default branch is `main`, so a bare URL installs development code. Select
 `@stable` explicitly for the released channel or a version tag for a fixed release;
 see [CHANGELOG.md](CHANGELOG.md). TOMLKit is installed automatically for comment-preserving settings updates.
 
+### Repository type-error ratchet
+
+CI runs `uv run --frozen --no-managed-python --isolated python scripts/pyright_ratchet.py`.
+The pinned standard-mode checker scans Python sources, including tests and experiments.
+Only new errors in touched files fail; existing debt elsewhere does not block a PR.
+The default comparison is the merge base with `origin/main`; `--base REF` or
+`PYRIGHT_BASE` selects another base. Dirty tracked and untracked files count as touched.
+Missing refs, baselines and checker failures fail closed.
+
+`pyright-baseline.json` records file/rule/message/source identities and occurrence
+counts rather than line numbers. Line shifts preserve allowances; duplicate errors
+need separate allowances. Entries and counts can only shrink against the base
+commit, including in untouched files. For the initial rollout, the base tree's
+actual diagnostics supply the ceiling, not the PR's proposed baseline.
+After fixing debt, append `--write-baseline` to the command and commit the reduced
+baseline. This removes resolved allowances; it cannot buy new ones. The ticket's
+historical 526-error count is not a fixed allowance count.
+
+Part 1 (#542) enables CI and manual use only. The `.factory.toml` gate policy entry
+is deferred to Part 2 and requires Michael's human protected-path override.
+
 ## Set up a repository
 
 ```sh
