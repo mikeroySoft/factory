@@ -279,9 +279,9 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
         finally:
             if proc.poll() is not None:
                 execution.child_done(proc.pid)
-    # The terminal's Ctrl-C also killed this child, maybe a moment before the main thread set
-    # _CANCEL: the command was interrupted, not failed, so nothing may act on its result.
-    if proc.returncode in (-signal.SIGINT, 128 + signal.SIGINT):
+    # A group interrupt can kill this child before the main thread sets _CANCEL:
+    # the command was interrupted, not failed, so nothing may act on its result.
+    if proc.returncode in (-signal.SIGINT, 128 + signal.SIGINT, -signal.SIGTERM, 128 + signal.SIGTERM):
         _CANCEL.wait(1)
     raise_if_interrupted()
     result = subprocess.CompletedProcess(cmd, proc.returncode, out, err)

@@ -31,12 +31,12 @@ class LaunchdReviewTest(unittest.TestCase):
                     with self.subTest(signal=signum, shell_status=shell_status, check=check):
                         dispatch._CANCEL.clear()
                         code = (f'raise SystemExit({128 + signum})' if shell_status else
-                                f'import os, signal; os.kill(os.getpid(), {signum})')
+                                f'import os, signal; signal.signal({signum}, signal.SIG_DFL); os.kill(os.getpid(), {signum})')
                         with tempfile.TemporaryDirectory() as tmp, lifecycle.scope(
                             Path(tmp) / 'events.jsonl', 'dispatch'
-                        ), patch.object(dispatch._CANCEL, 'wait', side_effect=lambda _: dispatch._CANCEL.set()):
-                            with self.assertRaises(KeyboardInterrupt):
-                                dispatch.run([sys.executable, '-c', code], check=check)
+                        ), patch.object(dispatch._CANCEL, 'wait', side_effect=lambda _: dispatch._CANCEL.set()), \
+                                self.assertRaises(KeyboardInterrupt):
+                            dispatch.run([sys.executable, '-c', code], check=check)
 
     def test_missing_native_observer_preserves_fail_closed_port_diagnostic(self):
         with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
@@ -140,14 +140,15 @@ class LaunchdReviewTest(unittest.TestCase):
                         proc.communicate()
 
     def test_watch_receives_exact_dispatch_status_and_cannot_replace_it(self):
+        real_run = subprocess.run
+        real_popen = subprocess.Popen
         for status in (-1, 0, 1, 7):
             calls = []
             def launch(argv, status=status, calls=calls, **_):
                 calls.append(argv[4])
                 return SimpleNamespace(wait=lambda: 9 if argv[4] == 'triage' else status)
             # Run a real failing watch, so check=True would incorrectly raise.
-            real_run = subprocess.run
-            def watch(argv, **kwargs):
+            def watch(argv, status=status, **kwargs):
                 self.assertEqual(argv[4], 'watch')
                 self.assertEqual({k: kwargs['env'][k] for k in ('SERVICE_RESULT', 'EXIT_CODE', 'EXIT_STATUS')}, {
                     'SERVICE_RESULT': 'signal' if status < 0 else 'success' if status == 0 else 'exit-code',
@@ -155,7 +156,6 @@ class LaunchdReviewTest(unittest.TestCase):
                 })
                 with patch.object(onboard.subprocess, 'Popen', real_popen):
                     return real_run([sys.executable, '-c', 'raise SystemExit(9)'], **kwargs)
-            real_popen = subprocess.Popen
             with self.subTest(status=status), patch.object(onboard.drain, 'main', return_value=0), patch.object(
                 onboard.subprocess, 'Popen', side_effect=launch
             ), patch.object(onboard.subprocess, 'run', side_effect=watch):
@@ -165,9 +165,8 @@ class LaunchdReviewTest(unittest.TestCase):
     def test_watch_records_failed_launch_even_if_no_child_was_created(self):
         with patch.object(onboard.drain, 'main', return_value=0), patch.object(
             onboard.subprocess, 'Popen', side_effect=FileNotFoundError('python missing')
-        ), patch.object(onboard.subprocess, 'run') as watch:
-            with self.assertRaises(FileNotFoundError):
-                cli.main(['pass'])
+        ), patch.object(onboard.subprocess, 'run') as watch, self.assertRaises(FileNotFoundError):
+            cli.main(['pass'])
         self.assertEqual({k: watch.call_args.kwargs['env'][k] for k in ('SERVICE_RESULT', 'EXIT_CODE', 'EXIT_STATUS')}, {
             'SERVICE_RESULT': 'exit-code', 'EXIT_CODE': 'exited', 'EXIT_STATUS': '1',
         })

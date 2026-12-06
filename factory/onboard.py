@@ -407,8 +407,10 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
             try:
                 owner = sh(["launchctl", "print", f"gui/{os.getuid()}/{cfg.unit}-dashboard"])
                 listeners = sh(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"])
-            except OSError:
-                return False, dashboard_port_error(cfg, host, port, "is in use by an unknown process")
+            except OSError as exc:
+                reason = (_ss_failure(exc) if isinstance(exc, FileNotFoundError)
+                          else "is in use by an unknown process")
+                return False, dashboard_port_error(cfg, host, port, f"{reason}; launchctl/lsof: {exc}")
             pid = re.search(r"^\s*pid = (\d+)\s*$", owner.stdout, re.MULTILINE)
             holders = {line[1:] for line in listeners.stdout.splitlines() if line.startswith("p")}
             if owner.returncode == 0 and listeners.returncode == 0 and pid and holders == {pid[1]}:
@@ -1163,14 +1165,14 @@ def pass_main(argv: list[str]) -> int:
         status = -signum
         signal_child(signum)
 
-    previous = signal.signal(signal.SIGTERM, terminate)
+    previous = {sig: signal.signal(sig, terminate) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         try:
             for command in ("triage", "dispatch"):
                 if status < 0:
                     break
                 child = subprocess.Popen([*exe, command], start_new_session=True)
-                # SIGTERM may have arrived between the check and child assignment.
+                # An interrupt may have arrived between the check and child assignment.
                 if status < 0:
                     signal_child(-status)
                 result = child.wait()
@@ -1182,13 +1184,15 @@ def pass_main(argv: list[str]) -> int:
                 if command == "dispatch" and status >= 0:
                     status = result
         finally:
-            # Ignore repeats only in the parent; watch keeps its default SIGTERM.
-            signal.signal(signal.SIGTERM, lambda *_: None)
+            # Ignore repeats only in the parent; watch keeps its default handlers.
+            for sig in previous:
+                signal.signal(sig, lambda *_: None)
             env = {**os.environ, "SERVICE_RESULT": "success" if status == 0 else "signal" if status < 0 else "exit-code",
                    "EXIT_CODE": "killed" if status < 0 else "exited", "EXIT_STATUS": str(abs(status))}
             subprocess.run([*exe, "watch"], env=env, check=False)
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     return 128 - status if status < 0 else status
 
 
