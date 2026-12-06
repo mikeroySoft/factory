@@ -5,6 +5,7 @@ import json
 import math
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime
@@ -372,6 +373,84 @@ class GateTimingTest(unittest.TestCase):
                 start, end = self.timing_rows()
                 self.assert_pair(start, end)
                 self.assertEqual(end["duration_seconds"], elapsed)
+
+    def test_concurrent_gate_starts_keep_first_and_rerun_accounting_known(self) -> None:
+        from factory import stats
+
+        script = """
+import os
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from unittest import mock
+from factory import gate, lifecycle
+
+original_scope = lifecycle.scope
+
+@contextmanager
+def simultaneous_enter(*args, **kwargs):
+    with original_scope(*args, **kwargs) as execution:
+        barrier = Path(sys.argv[1])
+        (barrier / str(os.getpid())).touch()
+        deadline = time.monotonic() + 10
+        while len(list(barrier.iterdir())) < 2:
+            if time.monotonic() > deadline:
+                raise RuntimeError("concurrent gate did not enter")
+            time.sleep(0.01)
+        yield execution
+
+with mock.patch.object(lifecycle, "scope", simultaneous_enter), \\
+        mock.patch.object(gate, "execute", return_value=0), \\
+        mock.patch("socket.gethostname", return_value=sys.argv[2]):
+    raise SystemExit(gate.main(["--ticket", "41", "--tier", sys.argv[3]]))
+"""
+        for index, tiers in enumerate([("attempt", "attempt"), ("attempt", "pr")]):
+            with self.subTest(tiers=tiers):
+                self.events.unlink(missing_ok=True)
+                barrier = self.root / f"barrier-{index}"
+                barrier.mkdir()
+                processes = [
+                    subprocess.Popen(
+                        [sys.executable, "-c", script, str(barrier), host, tier],
+                        cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        env={**os.environ, "PYTHONPATH": str(self.old_cwd)},
+                    )
+                    for host, tier in zip(("alpha", "beta"), tiers)
+                ]
+                try:
+                    for process in processes:
+                        stdout, stderr = process.communicate(timeout=20)
+                        self.assertEqual(process.returncode, 0, stdout + stderr)
+                finally:
+                    for process in processes:
+                        if process.poll() is None:
+                            process.kill()
+                            process.communicate()
+
+                rows = self.timing_rows()
+                starts = [row for row in rows if row["gate_event"] == "gate-start"]
+                self.assertEqual([row["rerun"] for row in starts],
+                                 [False, tiers[0] == tiers[1]])
+                for start in starts:
+                    end = next(row for row in rows
+                               if row["run_id"] == start["run_id"]
+                               and row["gate_event"] == "gate-run")
+                    self.assert_pair(start, end)
+                costs = stats.gate_cost_metrics(lifecycle.read_events(self.events))
+                ticket = costs["by_ticket"]["41"]
+                self.assertEqual(ticket["total_count"], 2)
+                self.assertEqual(ticket["rerun_count"], int(tiers[0] == tiers[1]))
+                self.assertEqual(ticket["missing_duration_count"], 0)
+                self.assertIsNotNone(ticket["total_wall_time_seconds"])
+                self.assertIsNotNone(ticket["rerun_wall_time_seconds"])
+                self.assertEqual(ticket["rerun_share"], 0.5 if tiers[0] == tiers[1] else 0)
+                for host in ("alpha", "beta"):
+                    cell = ticket["by_host"][host]
+                    self.assertEqual(cell["total_count"], 1)
+                    self.assertEqual(cell["missing_rerun_count"], 0)
+                    self.assertEqual(cell["total_wall_time_seconds"],
+                                     costs["by_host"][host]["total_wall_time_seconds"])
 
 
 if __name__ == "__main__":
