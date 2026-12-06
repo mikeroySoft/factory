@@ -276,9 +276,10 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
         if type(evidence.get("ticket")) is int and type(evidence.get("attempt")) is int:
             legacy_slots.add((evidence["ticket"], evidence["attempt"]))
 
-    custom_attempt_heads = {
-        (item["ticket"], item["head"]) for item in result
-        if item["tier"] == "attempt" and item["head"] is not None
+    custom_attempts = {
+        (row["ticket"], row["attempt"], row["head"]) for row in custom.values()
+        if row.get("tier") == "attempt" and type(row.get("ticket")) is int
+        and type(row.get("attempt")) is int and isinstance(row.get("head"), str) and row["head"]
     }
     seen_attempts: set[tuple[int, int]] = set()
     for row in rows:
@@ -290,7 +291,7 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
         key = (row["ticket"], attempt) if type(attempt) is int else None
         if key is not None and key in seen_attempts:
             continue
-        if (row["ticket"], row.get("head")) in custom_attempt_heads:
+        if key is not None and (*key, row.get("head")) in custom_attempts:
             continue
         if key is not None:
             seen_attempts.add(key)

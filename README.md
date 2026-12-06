@@ -456,6 +456,9 @@ remain unknown; reported subtotals are not presented as complete totals.
 For duplicate run IDs, receipt fields merge in journal order; a late start never
 overwrites a completion. Legacy lifecycle runs use the latest exit, or the first
 enter when no exit was retained. Tier groups without selected runs are omitted.
+Legacy attempt summaries are deduplicated against modern receipts only when
+ticket, attempt number, and a nonempty head SHA match; ambiguous summaries remain
+unknown gate-cost evidence even when they share a head with a later run.
 JSON week output adds `work_types.{total,counts,percentages}` and
 `gate_cost.{by_ticket,by_host}`. Gate totals expose `total_wall_time_seconds`,
 `rerun_count`, `rerun_wall_time_seconds`, count-based `rerun_share`, and
