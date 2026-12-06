@@ -1287,7 +1287,8 @@ def execute(args: argparse.Namespace, execution) -> int:
     evidence = focused.Evidence()
 
     def evidence_header() -> str:
-        return f"Head SHA: {head}\n" + "\n".join(evidence.lines(head)) + "\n"
+        header = f"Head SHA: {head}\n" if args.tier == "attempt" else ""
+        return header + "\n".join(evidence.lines(head)) + "\n"
 
     host = toolchain()
     execution.emit("toolchain", **host)
