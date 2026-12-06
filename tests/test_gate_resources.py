@@ -319,6 +319,8 @@ class GateResourcesTest(unittest.TestCase):
         interrupted_wait = self.event(interrupted, "wait")
         interrupted.send_signal(signal.SIGINT)
         self.event(interrupted, "exit")
+        self.until(lambda: interrupted.poll() is not None,
+                   "interrupted requester did not terminate after exit event")
         interrupted.communicate(timeout=self.wait_timeout)
         self.assertNotEqual(interrupted.returncode, 0)
         self.assertFalse(any(row.get("execution_id") == interrupted_wait["execution_id"]
@@ -404,8 +406,8 @@ class GateResourcesTest(unittest.TestCase):
             requester.send_signal(signal.SIGCONT)
 
     def test_interrupted_requester_exit_tolerates_cpu_load(self) -> None:
-        # Inject a short deadline and deterministic descheduling instead of
-        # depending on host load to delay the interrupted gate's shutdown.
+        # Deterministically deschedule shutdown. The short communicate deadline
+        # tests pipe draining only after bounded process termination is observed.
         communicate = subprocess.Popen.communicate
         send_signal = subprocess.Popen.send_signal
         paused = []
@@ -434,6 +436,24 @@ class GateResourcesTest(unittest.TestCase):
                 resume.cancel()
                 resume.join()
                 send_signal(proc, signal.SIGCONT)
+
+    def test_interrupted_requester_exit_with_parallel_gate(self) -> None:
+        other = GateResourcesTest()
+        other.setUp()
+        self.addCleanup(other.doCleanups)
+        parallel, control = other.gate("parallel")
+        other.until((control / "exclusive.ready").exists, "parallel gate did not start")
+        startup = self.base / "startup"
+        startup.mkdir()
+        (startup / "sitecustomize.py").write_text(
+            "import atexit, os, time\n"
+            "if os.environ.get('GATE_CONTROL', '').endswith('/interrupted-requester'):\n"
+            "    atexit.register(time.sleep, 1)\n"
+        )
+        self.env["PYTHONPATH"] = str(startup) + os.pathsep + self.env["PYTHONPATH"]
+        self.test_interrupted_requester_exit_tolerates_cpu_load()
+        self.assertIsNone(parallel.poll())
+        other.finish(parallel, control)
 
     def test_interrupted_requester_exits_under_detached_launcher_sigint(self) -> None:
         # A detached launcher can hand the suite SIGINT ignored and blocked; the

@@ -95,12 +95,16 @@ def _write_probe_state(path, state: dict) -> None:
 
 
 def _restart_service(service: str) -> bool:
-    result = subprocess.run(
-        ["systemctl", "--user", "restart", service],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "restart", service],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        print(f"triage probe: could not restart {service}: systemctl unavailable ({exc})", file=sys.stderr)
+        return False
     if result.returncode:
         print(
             f"triage probe: could not restart {service}: "
@@ -664,11 +668,20 @@ def list_needs_triage(execution=None) -> list[int]:
         LABEL_TRIAGE,
         "--state",
         "open",
+        "--limit",
+        "1000",
         "--json",
         "number",
         execution=execution,
     )
-    return [item["number"] for item in json.loads(raw)]
+    issues = json.loads(raw)
+    if len(issues) > 999:
+        print("WARN triage: needs-triage listing reached --limit 1000; older issues may be omitted",
+              file=sys.stderr)
+        if execution:
+            execution.commit()
+            execution.emit("warning", code="listing_saturated", listing="needs-triage", limit=1000)
+    return [item["number"] for item in issues]
 
 
 def timeouts_last(numbers: list[int]) -> list[int]:
