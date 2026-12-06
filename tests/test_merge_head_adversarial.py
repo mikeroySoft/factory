@@ -264,3 +264,38 @@ class MergeHeadAdversarialTest(unittest.TestCase):
             self.assertTrue(dispatch.approve_pr(889, requirements.HEAD))
             dispatch.merge_pass_locked(False)
             self.assertTrue(h.merged())
+
+    def test_journal_review_requires_literal_acceptance_and_complete_verdict(self):
+        for role in ("primary", "second"):
+            for accepted, verdict in ((1, "APPROVE"), (True, ""), (True, "APPROV")):
+                with self.subTest(role=role, accepted=accepted, verdict=verdict), isolated() as h:
+                    h.evidence()
+                    append_row("review", role=role, accepted=accepted, verdict=verdict,
+                               actual_head=requirements.HEAD, model=f"{role}/model")
+                    self.assertFalse(dispatch.approve_pr(889, requirements.HEAD))
+                    h.assert_refused("1 of 2 required")
+
+    def test_vacuity_rejects_floating_point_zero_from_journal(self):
+        with isolated() as h:
+            h.evidence()
+            append_row("risk-check", mutation="VACUOUS", mutation_n=0.0,
+                       mutation_proof=config.MUTATION_PROOF, mutation_base="c" * 40,
+                       mutation_scope="d" * 64, pr_gate="PASS",
+                       pr_checks={"test-pr-tier": "PASS", "mutation": "SKIP"})
+            self.assertFalse(dispatch.approve_pr(889, requirements.HEAD))
+            h.assert_refused("mutation: VACUOUS")
+
+    def test_keyword_head_policy_agrees_with_approval_and_merge(self):
+        for mutation, allowed in (("PASS", True), ("SKIP", False)):
+            with self.subTest(mutation=mutation), isolated() as h:
+                h.evidence(mutation=mutation)
+                self.assertEqual(dispatch._head_evidence_matches(
+                    events=lifecycle.read_events(dispatch.EVENTS), n=889,
+                    head=requirements.HEAD, changed_paths=["factory/dispatch.py"],
+                ), allowed)
+                self.assertEqual(dispatch.approve_pr(889, requirements.HEAD), allowed)
+                if allowed:
+                    dispatch.merge_pass_locked(False)
+                    self.assertTrue(h.merged())
+                else:
+                    h.assert_refused("mutation: SKIP")
