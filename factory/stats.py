@@ -283,9 +283,17 @@ def _gate_runs(rows: list[dict]) -> list[dict]:
     }
     seen_attempts: set[tuple[int, int]] = set()
     for row in rows:
-        if (not isinstance(row, dict) or row.get("event") != "attempt"
+        if (not isinstance(row, dict) or row.get("event") not in {"attempt", "gate", "gate-rerun"}
                 or row.get("gate") not in {"PASS", "FAIL"}
-                or type(row.get("ticket")) is not int):
+                or row.get("event") == "attempt" and type(row.get("ticket")) is not int):
+            continue
+        if row["event"] != "attempt":
+            execution_id = row.get("execution_id")
+            if isinstance(execution_id, str) and (
+                execution_id in custom or execution_id in lifecycle_runs
+            ):
+                continue
+            result.append(run(row))
             continue
         attempt = row.get("attempt")
         key = (row["ticket"], attempt) if type(attempt) is int else None
