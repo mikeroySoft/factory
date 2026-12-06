@@ -56,6 +56,8 @@ class LaunchdReviewTest(unittest.TestCase):
                     self.assertFalse(ok)
                     self.assertIn('is in use by an unknown process (`ss` is not available on this platform)', detail)
                     self.assertIn(missing, detail)
+                    self.assertNotIn('Errno', detail)
+                    self.assertNotIn('No such file', detail)
 
     def test_interrupt_wrapper_stops_phase_and_descendant_before_watch(self):
         script = textwrap.dedent('''

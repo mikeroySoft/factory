@@ -410,7 +410,8 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
             except OSError as exc:
                 reason = (_ss_failure(exc) if isinstance(exc, FileNotFoundError)
                           else "is in use by an unknown process")
-                return False, dashboard_port_error(cfg, host, port, f"{reason}; launchctl/lsof: {exc}")
+                observer = exc.filename or "launchctl/lsof"
+                return False, dashboard_port_error(cfg, host, port, f"{reason}; {observer} is unavailable")
             pid = re.search(r"^\s*pid = (\d+)\s*$", owner.stdout, re.MULTILINE)
             holders = {line[1:] for line in listeners.stdout.splitlines() if line.startswith("p")}
             if owner.returncode == 0 and listeners.returncode == 0 and pid and holders == {pid[1]}:
