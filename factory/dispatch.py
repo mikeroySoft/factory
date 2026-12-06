@@ -3356,7 +3356,7 @@ def pr_gate_and_review(
                         proof_status = "VACUOUS"
                         proof_fields["mutation_n"] = 0
         proof_fields["pr_checks"] = dict(re.findall(
-            r"(?m)^- ([^\n]+): (PASS|FAIL|SKIP)", pr_report.split("```", 1)[0],
+            r"(?m)^- ([^\n]+): (PASS|FAIL|SKIP)", pr_report.partition("```")[0],
         ))
         report = f"{report}\n{pr_report}"
         if not ok:
