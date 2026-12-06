@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- CI adds a native macOS import and test lane, reports all skips with ticketed reasons, and fails the existing Linux gate unless macOS succeeds, including after cancellation. Linux checks and branch protection are unchanged (#571).
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 
 ## 0.4.15 — 2026-12-04

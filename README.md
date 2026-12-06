@@ -459,6 +459,23 @@ returns without fetching additional provenance.
 Behind-main and conflicting (`dirty`) heads remain eligible only for the existing
 merge callers' refresh path, not merge; advisory readiness still reports them pending.
 
+### macOS CI profile
+
+Every push and PR runs `macos` on `macos-latest`: all `factory.*` imports
+(the executable `factory.__main__` via `--help`), ordinary tests and PR-tier tests.
+The runner reports every skipped test and the total, including platform skips,
+and fails if any skip lacks both a reason and a ticket number. Linux-only sandbox
+and procfs tests are explicitly marked; Node, the Atlas dependency and the mounted
+trace browser are installed so their absence cannot silently remove coverage.
+
+The existing Linux `gate` commands are unchanged. Its job and final `Require macOS`
+step run with `always()`; only `needs.macos.result == 'success'` is accepted.
+Failure, cancellation, skipping or a missing result cannot leave `gate` green.
+This connects macOS success to `gate` without changing branch protection.
+After `macos` is green on `main`, a maintainer must separately add `macos` alongside
+the existing `gate` required check. This profile does not make that settings change.
+
+
 PR [#573](https://github.com/mikeroySoft/factory/pull/573)'s successful `gate`
 runs [125588773738](https://github.com/mikeroySoft/factory/actions/runs/41536267505/job/125588773738)
 and [125588741702](https://github.com/mikeroySoft/factory/actions/runs/41536258131/job/125588741702)
