@@ -256,10 +256,17 @@ def _github_rate_wait(cmd, err, out, cwd, env) -> bool:
     resource = field("x-ratelimit-resource")
     if resource not in {"graphql", "core", "search"}:
         resource = "graphql" if re.search(r"\bgraphql\b", text, re.IGNORECASE) else None
-        if resource is None and cmd[1:2] == ["api"]:
-            resource = "graphql" if "graphql" in cmd[2:] else (
-                "search" if any(arg.lstrip("/").startswith("search/") for arg in cmd[2:]) else "core"
-            )
+        if resource is None:
+            arguments = iter(cmd)
+            next(arguments)  # The gh executable was already checked above.
+            if next(arguments, None) == "api":
+                resource = "core"
+                for argument in arguments:
+                    if argument == "graphql":
+                        resource = "graphql"
+                        break
+                    if argument.lstrip("/").startswith("search/"):
+                        resource = "search"
     remaining = number(field("x-ratelimit-remaining"))
     reset = number(field("x-ratelimit-reset"))
     retry_after = number(field("retry-after"))

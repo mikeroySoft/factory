@@ -31,7 +31,11 @@ class FiniteThrottleConsumers(unittest.TestCase):
         responses += [success, AssertionError("successful command retried")]
         with lifecycle.scope(self.events, "manage", ticket=7), redirect_stdout(io.StringIO()), \
                 mock.patch.object(dispatch, "_run", side_effect=responses) as attempt:
-            self.assertIs(dispatch.run(command, check=check), success)
+            try:
+                result = dispatch.run(command, check=check)
+            except subprocess.CalledProcessError:
+                self.fail("throttled command was not retried to its successful result")
+            self.assertIs(result, success)
         self.assertEqual(attempt.call_count, len(responses) - 1)
         return self.receipt()
 
@@ -79,6 +83,8 @@ class FiniteThrottleConsumers(unittest.TestCase):
             (["search/gh", "api", "repos/local/rate"], "core"),
             (["gh", "api", "search/issues", "graphql"], "graphql"),
             (["gh", "api", "graphql", "search/issues"], "graphql"),
+            # Decoded argv values must not depend on string interning.
+            (["gh", b"api".decode(), b"graphql".decode()], "graphql"),
         ):
             with self.subTest(command=command):
                 row = self.retry(command, "gh: API rate limit exceeded\n"
@@ -108,7 +114,8 @@ class FiniteThrottleConsumers(unittest.TestCase):
                     "probe", success, AssertionError("successful command retried"),
                 ])
 
-                def attempt(cmd, cwd, check, stdout, stderr, env, timeout):
+                def attempt(cmd, cwd, check, stdout, stderr, env, timeout,
+                            responses=responses, duration=duration):
                     response = next(responses)
                     if isinstance(response, Exception):
                         raise response
@@ -123,7 +130,11 @@ class FiniteThrottleConsumers(unittest.TestCase):
                 started = dispatch._budget_time()
                 with lifecycle.scope(self.events, "manage", ticket=7), \
                         redirect_stdout(io.StringIO()), mock.patch.object(dispatch, "_run", side_effect=attempt):
-                    self.assertIs(dispatch.run(command), success)
+                    try:
+                        result = dispatch.run(command)
+                    except subprocess.CalledProcessError:
+                        self.fail("throttled read did not resume after its bounded diagnostic")
+                    self.assertIs(result, success)
                 row = self.receipt()
                 self.assertEqual((row["remaining"], row["reset"]), expected)
                 self.assertEqual(self.sleeps, [100 if expected[0] == 0 else 60])
