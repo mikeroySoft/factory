@@ -69,6 +69,44 @@ class ParallelReadsTest(unittest.TestCase):
         self.assertEqual(len(calls), 3 + 2 * len(tickets))
         self.assertTrue(err.getvalue().endswith(f"stats: {len(tickets)}/{len(tickets)} tickets\n"))
 
+    def test_progress_is_opt_in_and_quiet_cli_keeps_stderr_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = config.Config(Path(directory), "acme/widgets")
+            cfg.factory.mkdir()
+            (cfg.factory / "events.jsonl").write_text(json.dumps({
+                "event": "merged", "ticket": 7, "at": "2026-10-02T00:00:00Z",
+                "work_type": "bug",
+            }) + "\n")
+
+            def gh(*args: str):
+                if args[:2] in (("pr", "list"), ("issue", "list")):
+                    return []
+                if args[:2] == ("issue", "view"):
+                    return {"number": 7, "title": "fixed", "state": "CLOSED",
+                            "createdAt": "2026-10-01T00:00:00Z",
+                            "closedAt": "2026-10-02T00:00:00Z", "comments": []}
+                return [[]]
+
+            for args in (None, [], ["--quiet"]):
+                with self.subTest(args=args), \
+                     mock.patch.object(stats, "cfg", cfg, create=True), \
+                     mock.patch.object(stats, "resolve", return_value=cfg), \
+                     mock.patch.object(stats, "gh", side_effect=gh), \
+                     mock.patch.object(stats, "dispatcher_login", return_value=""), \
+                     contextlib.redirect_stderr(io.StringIO()) as err, \
+                     contextlib.redirect_stdout(io.StringIO()) as out:
+                    if args is None:
+                        rows = stats.collect_rows()
+                        self.assertEqual(rows[0]["work_type"], "bug")
+                        self.assertEqual(rows[0]["work_type_percentage"], 100.0)
+                    else:
+                        self.assertEqual(stats.main(args), 0)
+                        self.assertIn("Work classes", out.getvalue())
+                    if args == []:
+                        self.assertEqual(err.getvalue(), "\rstats: 1/1 tickets\n")
+                    else:
+                        self.assertEqual(err.getvalue(), "")
+
 
 class RootResolutionTest(unittest.TestCase):
     def setUp(self) -> None:

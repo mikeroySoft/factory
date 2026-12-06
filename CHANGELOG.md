@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `factory stats` and `--week` report speed/bug/polish/unclassified merged work plus legacy unknowns, and per-ticket/per-host gate totals, re-run counts, wall time and shares. Merge receipts retain exact-label classification; gate start/completion receipts retain tier, revision, host and timing, with missing or incomplete measurements kept unknown. Duplicate receipts preserve completions over late starts and use the latest retained legacy exit. Concurrent gate starts retain known first-run and re-run accounting without serializing checks (#869).
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 
 ## 0.4.15 — 2026-12-04
