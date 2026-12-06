@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory import gate, lifecycle
+from factory import dispatch, stats
 
 
 class GateTimingTest(unittest.TestCase):
@@ -71,6 +72,7 @@ class GateTimingTest(unittest.TestCase):
             lifecycle.append(self.events, {
                 "event": "attempt", "ticket": 41, "head": self.git("rev-parse", "HEAD"),
                 "gate": "PASS",
+                "execution_id": self.timing_rows()[0]["run_id"],
             })
             (self.repo / "change.txt").write_text("next\n")
             self.git("add", "change.txt")
@@ -210,6 +212,52 @@ class GateTimingTest(unittest.TestCase):
 
         _start, end = self.timing_rows()
         self.assertEqual(end["duration_seconds"], 2.5)
+
+    def test_real_parent_summaries_do_not_duplicate_measured_child_gates(self) -> None:
+        self.git("checkout", "-q", "-b", "agent/lessons")
+        head = self.git("rev-parse", "HEAD")
+        with mock.patch.object(dispatch, "EVENTS", self.events), \
+                mock.patch.object(gate, "execute", return_value=0):
+            for event, ticket, count in [("gate", 41, 1), ("gate-rerun", 42, 2), ("gate", None, 1)]:
+                with lifecycle.scope(self.events, "worker", ticket=ticket, attempt=1):
+                    args = ["--ticket", str(ticket)] if ticket is not None else []
+                    for _ in range(count):
+                        self.assertEqual(gate.main(args), 0)
+                    fields = {"ticket": ticket} if ticket is not None else {"branch": "agent/lessons"}
+                    dispatch.record(event, head=head, gate="PASS", **fields)
+                    if ticket is not None:
+                        self.assertEqual(gate.main([*args, "--tier", "pr"]), 0)
+
+        rows = lifecycle.read_events(self.events)
+        costs = stats.gate_cost_metrics(rows)["by_ticket"]
+        for ticket, count, reruns in [("41", 2, 0), ("42", 3, 1)]:
+            self.assertEqual(costs[ticket]["total_count"], count)
+            self.assertEqual(costs[ticket]["rerun_count"], reruns)
+            self.assertIsNotNone(costs[ticket]["total_wall_time_seconds"])
+        self.assertEqual(costs["unknown"]["total_count"], 1)
+        self.assertIsNotNone(costs["unknown"]["total_wall_time_seconds"])
+        starts = [row for row in self.timing_rows()
+                  if row["gate_event"] == "gate-start" and row["tier"] == "pr"]
+        self.assertEqual([row["rerun"] for row in starts], [False, False])
+
+    def test_same_head_cannot_hide_unmatched_legacy_history_at_other_tiers(self) -> None:
+        head = self.git("rev-parse", "HEAD")
+        with mock.patch.object(gate, "execute", return_value=0):
+            for ticket, event in [(81, "gate"), (82, "gate-rerun"), (83, "attempt")]:
+                lifecycle.append(self.events, {
+                    "event": event, "ticket": ticket, "attempt": 1,
+                    "head": head, "gate": "PASS",
+                })
+                lifecycle.append(self.events, {
+                    "event": "lifecycle", "gate_event": "gate-run",
+                    "execution_id": f"modern-{ticket}", "ticket": ticket,
+                    "attempt": 2, "tier": "attempt", "head": head,
+                })
+                self.assertEqual(gate.main(["--ticket", str(ticket), "--tier", "pr"]), 0)
+        starts = [row for row in self.timing_rows()
+                  if row["gate_event"] == "gate-start" and row["tier"] == "pr"]
+        self.assertEqual([(row["ticket"], row["rerun"]) for row in starts],
+                         [(81, None), (82, None), (83, None)])
 
     def test_non_agent_branch_leaves_ticket_and_rerun_unknown(self) -> None:
         self.git("checkout", "-q", "-b", "agent/41-extra")
