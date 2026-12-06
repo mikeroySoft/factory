@@ -1027,7 +1027,7 @@ def review_intake_pass(dry_run: bool) -> None:
 
 def review_readiness(n: int, head: str, history: list[dict]) -> None:
     """Record advisory readiness, never merge authorization, for a confirmed head."""
-    rows = pr_checks(n, head)
+    rows = _ci_checks(n, head, allow_behind=False)
     fresh = run([
         "gh", "pr", "view", str(n), "--repo", REPO, "--json", "headRefOid",
     ], check=False)
@@ -1062,9 +1062,7 @@ def review_readiness(n: int, head: str, history: list[dict]) -> None:
         elif confirmed and valid and any(row["bucket"] == "pass" for row in rows) and all(
             row["bucket"] in ("pass", "skipping", "advisory", "skipped-infra") for row in rows
         ):
-            rows += _required_ci(n, head)
-            if all(row["bucket"] in ("pass", "skipping", "advisory", "skipped-infra") for row in rows):
-                state = "ready"
+            state = "ready"
     record("review-readiness", pr=n, head=head, state=state,
            review_head=review.get("head"), checks=rows if valid else [])
 
@@ -4195,6 +4193,10 @@ def _required_ci(pr: int, expected: str | None = None, *, allow_behind: bool = F
 
 
 def pr_checks(pr: int, head: str) -> list[dict]:
+    return _ci_checks(pr, head, allow_behind=True)
+
+
+def _ci_checks(pr: int, head: str, *, allow_behind: bool) -> list[dict]:
     """Display CI plus ruleset checks bound to the caller's head; missing evidence blocks merging.
 
     Behind-main and conflicting heads remain eligible for the callers' existing
@@ -4222,13 +4224,14 @@ def pr_checks(pr: int, head: str) -> list[dict]:
     except (ValueError, TypeError):
         return [{"name": "CI evidence unavailable", "bucket": "pending"}]
     selected = []
+    inventory: dict = {}
     for row in rows:
         row = {**row, "required": required}
         if not required and any(fnmatch.fnmatchcase(row["name"], pattern)
                                 for pattern in cfg.merge_advisory_checks):
             row = {**row, "original_bucket": row["bucket"], "bucket": "advisory"}
         elif row["bucket"] in ("pending", "cancel"):
-            evidence = _unrunnable_job(row, head)
+            evidence = _unrunnable_job(row, head, inventory)
             if evidence:
                 row = {**row, **evidence, "original_bucket": row["bucket"],
                        "bucket": "infra" if required else "skipped-infra"}
@@ -4237,7 +4240,7 @@ def pr_checks(pr: int, head: str) -> list[dict]:
         row["bucket"] not in ("pass", "skipping", "advisory", "skipped-infra") for row in selected
     ):
         return selected
-    return selected + _required_ci(pr, expected=head, allow_behind=True)
+    return selected + _required_ci(pr, expected=head, allow_behind=allow_behind)
 
 
 def _ci_api(endpoint: str, *, pages: bool = False):
@@ -4256,7 +4259,7 @@ def _runner_inventory() -> list[dict]:
         org = REPO.split("/")[0]
         # GitHub applies group repository visibility, including inherited enterprise groups.
         groups = _ci_listing(
-            f"orgs/{org}/actions/runner-groups?per_page=100&visible_to_repository={REPO}",
+            f"orgs/{org}/actions/runner-groups?per_page=100&visible_to_repository={quote(cfg.name, safe='')}",
             "runner_groups",
         )
         for group in groups:
@@ -4281,7 +4284,7 @@ def _ci_listing(endpoint: str, key: str) -> list[dict]:
     return rows
 
 
-def _unrunnable_job(check: dict, head: str) -> dict | None:
+def _unrunnable_job(check: dict, head: str, inventory: dict) -> dict | None:
     """Skip only old, never-assigned self-hosted jobs with a complete negative inventory."""
     match = re.search(r"/actions/runs/(\d+)/job/(\d+)", check.get("link") or "")
     if not match:
@@ -4303,7 +4306,12 @@ def _unrunnable_job(check: dict, head: str) -> dict | None:
         age = (datetime.now(UTC) - created).total_seconds()
         if age <= cfg.merge_queued_check_timeout_seconds:
             return None
-        runners = _runner_inventory()
+        if "runners" not in inventory:
+            inventory["runners"] = None
+            inventory["runners"] = _runner_inventory()
+        runners = inventory["runners"]
+        if runners is None:
+            return None
         if any(labels <= {label["name"].casefold() for label in runner["labels"]}
                for runner in runners):
             return None

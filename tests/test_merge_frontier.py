@@ -181,3 +181,53 @@ class MergeFrontierTest(unittest.TestCase):
             manage.frontier_pass()
         self.assertEqual(self.approval_rows(), [])
         self.assertEqual([e["code"] for e in self.escalations()], ["pr_feedback"])
+
+    def test_required_failure_precedes_runner_starvation(self):
+        self.prepare_approval()
+        checks = [{"name": "unit", "bucket": "fail", "required": True},
+                  {"name": "GPU", "bucket": "infra", "required": True, "run": 42}]
+        with mock.patch.object(dispatch, "pr_checks", return_value=checks), \
+                mock.patch.object(dispatch, "runner_unavailable") as runner:
+            manage.frontier_pass()
+        self.assertEqual([e["code"] for e in self.escalations()], ["ci_failed"])
+        runner.assert_not_called()
+        self.assertEqual(self.approval_rows(), [])
+
+    def test_frontier_ci_rerun_does_not_claim_a_merge_stage_decision(self):
+        self.prepare_approval()
+        check = {"name": "gate", "bucket": "cancel", "required": True,
+                 "link": "https://github.com/example/project/actions/runs/42/job/1"}
+        infra = {"run": 42, "attempt": 1, "check": "gate", "steps_run": False,
+                 "runner": None, "annotation": ""}
+        with mock.patch.object(dispatch, "pr_checks", return_value=[check]), \
+                mock.patch.object(dispatch, "_infra_cancel", return_value=infra), \
+                mock.patch.object(dispatch, "_run_in_progress", return_value=False):
+            manage.frontier_pass()
+        self.assertEqual(sum(cmd[:3] == ["gh", "run", "rerun"] for cmd in self.mutations), 1)
+        self.assertFalse(any(e.get("stage") == "merge" for e in self.events() if e.get("event") == "decision"))
+        self.assertEqual(self.escalations(), [])
+        self.assertTrue(any(e.get("wait", {}).get("reason") == "ci_pending" for e in self.events()))
+
+    def test_human_feedback_precedes_runner_starvation(self):
+        self.prepare_approval()
+        self.provider.thread["isResolved"] = False
+        with mock.patch.object(dispatch, "pr_checks", return_value=[
+                {"name": "GPU", "bucket": "infra", "required": True, "run": 42}]), \
+                mock.patch.object(dispatch, "runner_unavailable") as runner:
+            manage.frontier_pass()
+        self.assertEqual([e["code"] for e in self.escalations()], ["pr_feedback"])
+        runner.assert_not_called()
+
+    def test_dry_run_frontier_cancel_does_not_spend_a_rerun(self):
+        self.prepare_approval()
+        before = self.events()
+        check = {"name": "gate", "bucket": "cancel", "required": True,
+                 "link": "https://github.com/example/project/actions/runs/42/job/1"}
+        infra = {"run": 42, "attempt": 1, "check": "gate", "steps_run": False,
+                 "runner": None, "annotation": ""}
+        with mock.patch.object(dispatch, "pr_checks", return_value=[check]), \
+                mock.patch.object(dispatch, "_infra_cancel", return_value=infra), \
+                mock.patch.object(dispatch, "_run_in_progress", return_value=False):
+            manage.frontier_pass(dry_run=True)
+        self.assertEqual(self.events(), before)
+        self.assertEqual(self.mutations, [])

@@ -1530,6 +1530,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    PR waits as CI pending. If the rerun is
    also starved, the ticket is escalated once as "CI runner unavailable" with the
    label kept, so a later green rerun still merges.
+   The manager frontier uses the same rerun-once journal before approval, so an
+   infrastructure cancellation cannot wait forever for entry to the merge stage.
    Existing behind PRs re-earn bound evidence through that automatic refresh.
    An up-to-date PR carrying a pre-upgrade unbound approval is withdrawn and
    escalated once; use the existing manager `FIX` path to re-run its worker,

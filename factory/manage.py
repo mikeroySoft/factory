@@ -991,20 +991,13 @@ def frontier_pass(dry_run: bool = False) -> None:
                     dispatch.log(f"PR #{number}: not factory-owned ({observation['owner']['relation']}); not in frontier")
                     continue
                 head = pr["headRefOid"]
-                checks = dispatch.triage_cancelled(number, dispatch.pr_checks(number, head), dry_run, n, head)
+                checks = dispatch.triage_cancelled(number, dispatch.pr_checks(number, head), dry_run)
                 red = [c for c in checks if c["bucket"] in ("fail", "cancel")]
                 late = undelivered(observation, events, n)
                 if any(type(c.get("required")) is bool for c in checks):
                     selected = {c["name"] for c in checks if c["bucket"] not in ("advisory", "skipped-infra")}
                     late = [i for i in late if i["kind"] not in CI_KINDS
                             or not i.get("summary") or i["summary"] in selected]
-                starved = [c for c in checks if c["bucket"] == "infra"]
-                if starved:
-                    dispatch.runner_unavailable(n, number, starved, dry_run)
-                    if execution:
-                        execution.outcome, execution.reason = "not_eligible", "ci_runner"
-                        execution.wait("ci_runner", mode="eligibility", pr=number)
-                    continue
                 if ticket_generation.awaiting_attempt:
                     late = after_watermark(n, ticket_generation.rows, observation, late, head, dry_run)
                 # A release to ready-for-agent (owner decision or manager RETRY) answers the red CI
@@ -1041,6 +1034,13 @@ def frontier_pass(dry_run: bool = False) -> None:
                     continue
                 if red and not failed:
                     dispatch.log(f"PR #{number}: red CI predates ticket #{n}'s release to {LABEL_AGENT}; waiting for a worker")
+                    continue
+                starved = [c for c in checks if c["bucket"] == "infra"]
+                if starved:
+                    dispatch.runner_unavailable(n, number, starved, dry_run)
+                    if execution:
+                        execution.outcome, execution.reason = "not_eligible", "ci_runner"
+                        execution.wait("ci_runner", mode="eligibility", pr=number)
                     continue
                 if any(c["bucket"] == "pending" for c in checks):
                     dispatch.log(f"PR #{number}: CI pending; waiting")

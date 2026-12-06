@@ -78,7 +78,7 @@ class MergeChecksTest(unittest.TestCase):
                 self.assertIn("--paginate", cmd)
                 self.assertIn("--slurp", cmd)
                 value = self.inventory
-            elif endpoint == "orgs/acme/actions/runner-groups?per_page=100&visible_to_repository=acme/widgets":
+            elif endpoint == "orgs/acme/actions/runner-groups?per_page=100&visible_to_repository=widgets":
                 self.assertIn("--paginate", cmd)
                 self.assertIn("--slurp", cmd)
                 value = self.groups
@@ -220,7 +220,7 @@ class MergeChecksTest(unittest.TestCase):
             "repos/acme/widgets/actions/jobs/456",
             "repos/acme/widgets/actions/runners?per_page=100",
             "repos/acme/widgets",
-            "orgs/acme/actions/runner-groups?per_page=100&visible_to_repository=acme/widgets",
+            "orgs/acme/actions/runner-groups?per_page=100&visible_to_repository=widgets",
             "orgs/acme/actions/runner-groups/9/runners?per_page=100",
         ]
         for endpoint in endpoints:
@@ -396,3 +396,49 @@ class MergeChecksTest(unittest.TestCase):
                 mock.patch.object(learn, "_promotion_blocked") as blocked:
             learn.promote(dispatch.cfg, pr, events, dry_run=True)
             blocked.assert_called_once()
+
+    def test_readiness_uses_one_strict_required_evidence_query(self):
+        history = [{"event": "review-result", "pr": 70, "head": self.head, "verdict": "APPROVE"}]
+        original = self.run_command
+
+        def readiness_run(cmd, **kwargs):
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"headRefOid": self.head}), "")
+            return original(cmd, **kwargs)
+
+        with mock.patch.object(dispatch, "run", side_effect=readiness_run), \
+                mock.patch.object(dispatch, "_required_ci", return_value=[]) as evidence:
+            dispatch.review_readiness(70, self.head, history)
+        evidence.assert_called_once_with(70, expected=self.head, allow_behind=False)
+        self.assertEqual(lifecycle.read_events(dispatch.EVENTS)[-1]["state"], "ready")
+
+    def test_runner_inventory_is_reused_only_within_a_single_check_snapshot(self):
+        self.required = None
+        self.all_checks = [{"name": "unit", "bucket": "pass"}, self.gpu(),
+                           {**self.gpu(), "name": "GPU second lane"}]
+        rows = dispatch.pr_checks(70, self.head)
+        self.assertEqual([r["bucket"] for r in rows], ["pass", "skipped-infra", "skipped-infra"])
+        queries = [cmd for cmd in self.commands if "/actions/runners?" in cmd[2]]
+        self.assertEqual(len(queries), 1)
+        self.inventory = [{"total_count": 1, "runners": [{"labels": [
+            {"name": label} for label in self.job["labels"]]}]}]
+        self.assertEqual([r["bucket"] for r in dispatch.pr_checks(70, self.head)],
+                         ["pass", "pending", "pending"])
+
+    def test_dashboard_review_queue_consumes_new_check_buckets(self):
+        from factory import dashboard
+
+        pr = {**self.pr, "url": "https://github.com/acme/widgets/pull/70",
+              "labels": {"nodes": [{"name": "needs-review"}]}, "reviewRequests": {"nodes": []}}
+        review = {"event": "review-result", "pr": 70, "head": self.head, "verdict": "APPROVE"}
+        for buckets, state, ci in (
+            (["pass", "advisory", "skipped-infra", "skipping"], "ready", "pass"),
+            (["pass", "infra"], "ci_runner", "infra"),
+            (["pass", "fail", "infra"], "ci_failed", "fail"),
+            (["advisory", "skipped-infra"], "ci_pending", "pending"),
+        ):
+            with self.subTest(buckets=buckets):
+                readiness = {"event": "review-readiness", "pr": 70, "head": self.head,
+                             "state": state, "checks": [{"bucket": b} for b in buckets]}
+                [row] = dashboard.review_queue([pr], [review, readiness], "")
+                self.assertEqual((row["state"], row["ci_state"]), (state, ci))
