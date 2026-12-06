@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Gate accepts ticket-scoped reviewer receipts pinning `mutation-equivalents.json` and add-only edits to a head, merge-base and exact blobs. Dispatch discovers receipts from live comments at gate time, including approvals posted during a worker round; the existing add-only label and protected/test blanket overrides skip receipt lookup instead of emitting incompatible flags. Gate independently re-fetches reviewer evidence and records it in the report. Existing label/AUTHORIZE behavior and local explicit overrides remain unchanged; the pinned route requires neither label nor blanket override (#827).
+
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 
 ## 0.4.15 — 2026-12-04
