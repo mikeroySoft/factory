@@ -5,6 +5,7 @@
 - GitHub API throttles in dispatch, manager, handoff and list commands journal bounded, credential-redacted limit diagnostics and wait before retrying the rejected command. Waits do not spend ticket budgets or restart workers, rounds or generations; ordinary GitHub failures retain their existing behavior (#1037).
   Partial response bodies cannot turn ordinary failures into throttles; stalled diagnostic reads are killed after five seconds and leave unknown fields without blocking the journal or wait.
   Runtime wait receipts retain the `github_rate_limit` reason and numeric `until` deadline.
+  Stopping a host-claim heartbeat interrupts its throttle waits and retries, so ticket cleanup does not retain its lock or dispatcher slot until GitHub's reset.
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 
 ## 0.4.15 — 2026-12-04

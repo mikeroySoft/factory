@@ -630,61 +630,71 @@ class HostClaimThrottleStop(unittest.TestCase):
     rows = GitHubRateLimits.rows
     receipt = GitHubRateLimits.receipt
 
+    def stop_throttled_heartbeat(self, stage):
+        self.events.unlink(missing_ok=True)
+        claim = dispatch.HostClaim(7, {"id": 42, "nonce": "same-claim"})
+        waiting = threading.Event()
+        dispatcher_wait_released = threading.Event()
+        stopped = threading.Event()
+        real_wait = claim.stopped.wait
+        scheduled = False
+        errors = []
+        error = ("GraphQL: API rate limit already exceeded\n"
+                 "X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 4600")
+
+        def stop_wait(seconds):
+            nonlocal scheduled
+            if not scheduled:
+                scheduled = True
+                return False
+            waiting.set()
+            return real_wait(min(seconds, 1))
+
+        def old_wait(seconds):
+            waiting.set()
+            return dispatcher_wait_released.wait(2)
+
+        def ownership(n):
+            if stage == "read":
+                dispatch.run(["gh", "api", "repos/local/rate/issues/7/comments"])
+            return claim.comment
+
+        def stop():
+            claim.stop()
+            stopped.set()
+
+        with mock.patch.object(claim.stopped, "wait", side_effect=stop_wait), \
+                mock.patch.object(dispatch._CANCEL, "wait", side_effect=old_wait), \
+                mock.patch.object(dispatch, "owned_host_claim", side_effect=ownership), \
+                mock.patch.object(threading, "excepthook",
+                                  side_effect=lambda args: errors.append(args.exc_value)), \
+                mock.patch.object(dispatch, "_run", side_effect=[
+                    subprocess.CalledProcessError(1, ["gh"], "", error),
+                    AssertionError("stopped heartbeat retried a rejected command"),
+                ]) as attempt, redirect_stdout(io.StringIO()):
+            claim.thread.start()
+            stopping = threading.Thread(target=stop)
+            try:
+                self.assertTrue(waiting.wait(2), "heartbeat never reached the throttle wait")
+                stopping.start()
+                self.assertTrue(stopped.wait(1), "cleanup blocked on the dispatcher-wide wait")
+            finally:
+                dispatcher_wait_released.set()
+                claim.stop()
+                if stopping.ident is not None:
+                    stopping.join()
+        self.assertFalse(claim.thread.is_alive())
+        self.assertEqual(errors, [], "stopping must not retry or fail the heartbeat")
+        self.assertEqual(attempt.call_count, 1)
+        row = self.receipt()
+        self.assertEqual((row["resource"], row["remaining"], row["reset"]),
+                         ("graphql", 0, 4600))
+        self.assertIn("already exceeded", row["error"])
+
     def test_stop_interrupts_throttled_ownership_read_and_patch_without_retry(self):
         for stage in ("read", "patch"):
             with self.subTest(stage=stage):
-                self.events.unlink(missing_ok=True)
-                claim = dispatch.HostClaim(7, {"id": 42, "nonce": "same-claim"})
-                waiting = threading.Event()
-                real_wait = claim.stopped.wait
-                scheduled = False
-                errors = []
-                error = ("GraphQL: API rate limit already exceeded\n"
-                         "X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 4600")
-
-                def stop_wait(seconds):
-                    nonlocal scheduled
-                    if not scheduled:
-                        scheduled = True
-                        return False
-                    waiting.set()
-                    return real_wait(min(seconds, 1))
-
-                def old_wait(seconds):
-                    waiting.set()
-                    return real_wait(min(seconds, 1))
-
-                def ownership(n):
-                    if stage == "read":
-                        dispatch.run(["gh", "api", "repos/local/rate/issues/7/comments"])
-                    return claim.comment
-
-                def heartbeat():
-                    try:
-                        claim.heartbeat()
-                    except BaseException as exc:
-                        errors.append(exc)
-
-                claim.thread = threading.Thread(target=heartbeat)
-                with mock.patch.object(claim.stopped, "wait", side_effect=stop_wait), \
-                        mock.patch.object(dispatch._CANCEL, "wait", side_effect=old_wait), \
-                        mock.patch.object(dispatch, "owned_host_claim", side_effect=ownership), \
-                        mock.patch.object(dispatch, "_run", side_effect=[
-                            subprocess.CalledProcessError(1, ["gh"], "", error),
-                            AssertionError("stopped heartbeat retried a rejected command"),
-                        ]) as attempt, redirect_stdout(io.StringIO()):
-                    claim.thread.start()
-                    try:
-                        self.assertTrue(waiting.wait(2), "heartbeat never reached the throttle wait")
-                    finally:
-                        claim.stop()
-                self.assertFalse(claim.thread.is_alive())
-                self.assertEqual(errors, [], "stopping must not retry or fail the heartbeat")
-                self.assertEqual(attempt.call_count, 1)
-                row = self.receipt()
-                self.assertEqual((row["resource"], row["remaining"], row["reset"]),
-                                 ("graphql", 0, 4600))
-                self.assertIn("already exceeded", row["error"])
+                self.stop_throttled_heartbeat(stage)
 
     def test_stop_after_ownership_read_prevents_patch_and_does_not_cancel_parent(self):
         GitHubRateLimits.fail(self, "unused", "")

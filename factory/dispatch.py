@@ -223,6 +223,7 @@ _GITHUB_RATE_LIMIT = re.compile(
     re.IGNORECASE,
 )
 _GITHUB_WAIT_SECONDS = contextvars.ContextVar("github_wait_seconds", default=0.0)
+_GITHUB_WAIT_STOP = contextvars.ContextVar("github_wait_stop", default=None)
 
 
 def _budget_time() -> float:
@@ -324,7 +325,7 @@ def _github_rate_wait(cmd, err, out, cwd, env) -> bool:
     if execution:
         execution.wait("github_rate_limit", until=until)
     try:
-        _CANCEL.wait(delay)
+        (_GITHUB_WAIT_STOP.get() or _CANCEL).wait(delay)
         raise_if_interrupted()
     finally:
         _GITHUB_WAIT_SECONDS.set(_GITHUB_WAIT_SECONDS.get() + time.monotonic() - started)
@@ -370,9 +371,12 @@ _CANCEL = threading.Event()
 
 
 def raise_if_interrupted() -> None:
-    """Raise KeyboardInterrupt in this pipeline thread if its dispatcher was interrupted."""
+    """Stop interrupted pipelines and commands belonging to a stopped host heartbeat."""
     if _CANCEL.is_set():
         raise KeyboardInterrupt("dispatcher interrupted")
+    stopped = _GITHUB_WAIT_STOP.get()
+    if stopped is not None and stopped.is_set():
+        raise InterruptedError("host claim heartbeat stopped")
 
 
 def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedProcess:
@@ -889,16 +893,22 @@ class HostClaim:
                 f"at={datetime.now(UTC).isoformat()}")
 
     def heartbeat(self) -> None:
-        while not self.stopped.wait(cfg.claim_ttl_seconds / 4):
-            try:
-                owned = owned_host_claim(self.n)
-                if owned is None or owned["nonce"] != self.comment["nonce"]:
-                    log(f"#{self.n}: host claim heartbeat stopped (ownership lost)")
+        token = _GITHUB_WAIT_STOP.set(self.stopped)
+        try:
+            while not self.stopped.wait(cfg.claim_ttl_seconds / 4):
+                try:
+                    owned = owned_host_claim(self.n)
+                    if owned is None or owned["nonce"] != self.comment["nonce"]:
+                        log(f"#{self.n}: host claim heartbeat stopped (ownership lost)")
+                        return
+                    run(["gh", "api", f"repos/{REPO}/issues/comments/{self.comment['id']}",
+                         "--method", "PATCH", "-f", f"body={self.body()}"])
+                except InterruptedError:
                     return
-                run(["gh", "api", f"repos/{REPO}/issues/comments/{self.comment['id']}",
-                     "--method", "PATCH", "-f", f"body={self.body()}"])
-            except (OSError, subprocess.CalledProcessError) as exc:
-                log(f"#{self.n}: host claim heartbeat failed ({exc})")
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    log(f"#{self.n}: host claim heartbeat failed ({exc})")
+        finally:
+            _GITHUB_WAIT_STOP.reset(token)
 
     def stop(self) -> None:
         self.stopped.set()

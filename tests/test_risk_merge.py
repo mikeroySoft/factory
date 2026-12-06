@@ -163,6 +163,29 @@ def assert_journal_isolated(
     test.assertGreater(written[0], 0)
 
 
+class BoundedThrottleConsumers(unittest.TestCase):
+    """Risk tests precede feature-map tests in the mutation runner's fail-fast order."""
+
+    def test_failed_git_ancestry_check_returns_false_without_retry(self) -> None:
+        command = ["git", "merge-base", "--is-ancestor", HEAD, NEW_HEAD]
+        failure = subprocess.CompletedProcess(command, 1, "", "")
+        with mock.patch.object(dispatch, "_run", side_effect=[
+            failure, AssertionError("negative Git ancestry check retried"),
+        ]) as attempt:
+            self.assertFalse(dispatch._is_ancestor(Path("."), HEAD, NEW_HEAD))
+        self.assertEqual(attempt.call_count, 1)
+
+    def test_missing_dependency_api_returns_no_blockers_without_retry(self) -> None:
+        command = ["gh", "api", "repos/acme/widgets/issues/7/dependencies/blocked_by"]
+        failure = subprocess.CompletedProcess(command, 1, "", "gh: Not Found (HTTP 404)")
+        with mock.patch.object(dispatch, "REPO", "acme/widgets", create=True), \
+                mock.patch.object(dispatch, "_run", side_effect=[
+                    failure, AssertionError("missing dependency API retried"),
+                ]) as attempt:
+            self.assertEqual(dispatch.open_blockers(7, ""), [])
+        self.assertEqual(attempt.call_count, 1)
+
+
 class HighEvidenceTest(unittest.TestCase):
     def test_high_requires_two_distinct_reviews_and_blocking_mutation(self) -> None:
         self.assertTrue(dispatch._head_evidence_matches(high_events(), 7, HEAD))

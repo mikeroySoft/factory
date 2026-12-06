@@ -501,6 +501,8 @@ wait, without replaying earlier worker or manager steps, opening a generation,
 charging an attempt/round, or escalating. Waiting time is excluded from the
 ticket's wall-clock budget. Only stderr identifies throttles; partial response
 bodies on stdout do not change how other nonzero `gh` exits are handled.
+Stopping a ticket's host-claim heartbeat interrupts its throttle wait and prevents
+further heartbeat retries or PATCHes; its throttle diagnostic remains journaled.
 
 Each failure writes one `github-rate-limit` journal row: bounded redacted stderr
 (`error`), `resource` (`graphql`, `core`, `search` or null), `remaining`, `reset`,
