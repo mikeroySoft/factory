@@ -19,6 +19,7 @@ HIGH_RULES = (
     ("high:approval, gate, and dispatch control", (
         "factory/dispatch.py", "factory/gate.py", "factory/manage.py",
         "factory/decisions.py", "factory/config.py",
+        "scripts/mutation.py", "factory/mutation_scope.py", "mutation-equivalents.json",
     )),
     ("high:risk policy", ("factory/risk.py",)),
     ("high:factory configuration", (".factory.toml", "factory-bands.toml")),
