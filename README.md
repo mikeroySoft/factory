@@ -502,7 +502,7 @@ or changing verdicts; unavailable/unparsed evidence records `null`.
 
 ### GitHub rate-limit waits
 
-Dispatch, manager, handoff and list commands retry a rate-limited `gh` command in
+Dispatch, triage, manager, handoff and list commands retry a rate-limited `gh` command in
 place after its `Retry-After` or reset hint. Each wait is capped at one hour;
 missing or expired hints wait one minute. Repeated throttles repeat this bounded
 wait, without replaying earlier worker or manager steps, opening a generation,
