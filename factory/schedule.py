@@ -58,7 +58,7 @@ def explicit_streak(events: list[dict], *, session: dict | None = None) -> int:
     claims = []
     active = session is None
     for position, row in enumerate(events):
-        if row.get("event") == "decision" and row.get("stage") == "admission":
+        if row.get("event") == "decision":
             admissions[row["decision_id"]] = position
         if session is not None and row.get("event") == "scheduling":
             active = row.get("fairness_session") == session

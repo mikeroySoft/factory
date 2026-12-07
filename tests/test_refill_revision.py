@@ -386,5 +386,42 @@ class RefillRevisionTest(unittest.TestCase):
         ]
         self.assertEqual(schedule.explicit_streak(restarted, session=session), 1)
 
+    def test_interleaved_decisions_and_events_preserve_next_pass_fairness(self):
+        from factory import schedule, trace
+
+        with patch.object(schedule, "priority",
+                          side_effect=lambda n, *_: (None if n in (1, 5) else "NEXT", "test")):
+            picks = schedule.plan(self.rows(1, 2, 3, 4), 4, repo=dispatch.REPO,
+                                  streak=3, experiments=0)
+            self.assertEqual([r["number"] for r in picks["selected"]], [1, 2, 3, 4])
+            dispatch.record("scheduling", fairness_session={})
+            for decision in picks["decisions"]:
+                dispatch.record("decision", **decision)
+            # Real trace IDs are unique across stages; only linked claims count.
+            for stage in trace.ALL_STAGES:
+                if stage != "admission":
+                    dispatch.record("decision", **trace.decision(
+                        ticket=1, stage=stage, inputs=[], options=[], chosen="continue",
+                        rationale="unrelated pipeline decision", causes=[], cost=None,
+                        actor={"kind": "deterministic", "name": "test"},
+                    ))
+            for n in (2, 3, 4, 1):
+                dispatch.record("attempt", ticket=n, gate="PASS")
+                dispatch.record("claimed", ticket=n, priority=None if n == 1 else "NEXT",
+                                admission_id=picks["decisions"][n - 1]["decision_id"])
+                dispatch.record("scheduling", fairness_session={})
+            dispatch.record("approved", ticket=2)
+            events = lifecycle.read_events(dispatch.EVENTS)
+            streak = schedule.explicit_streak(events, session={})
+            self.assertEqual(streak, 3)
+            next_pass = schedule.plan(self.rows(5, 6), 1, repo=dispatch.REPO,
+                                      streak=streak, experiments=0)
+            self.assertEqual([r["number"] for r in next_pass["selected"]], [5])
+            # Unlinked legacy claims still use their own journal positions.
+            dispatch.record("claimed", ticket=5, priority=None)
+            dispatch.record("claimed", ticket=6, priority="NEXT")
+            events = lifecycle.read_events(dispatch.EVENTS)
+            self.assertEqual(schedule.explicit_streak(events, session={}), 1)
+
 if __name__ == "__main__":
     unittest.main()
