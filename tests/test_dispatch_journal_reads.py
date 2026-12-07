@@ -1,4 +1,6 @@
 """#1163: the post-PR manager scans read each journal file once, not per ticket."""
+# Callbacks finish before each subtest advances; preserve the committed reproduction verbatim.
+# ruff: noqa: B023
 import gzip
 import json
 import os
@@ -22,7 +24,7 @@ class DispatchJournalReadsTest(unittest.TestCase):
                                       manager_rounds=1, host_name=None, triage_host=None)
                 tickets = (761, 752, 747)
 
-                def rows(n, *, reason="original", request=None, root=root):
+                def rows(n, *, reason="original", request=None):
                     return [
                         {"event": "escalate", "ticket": n, "round": 2,
                          "packet": str(root / f"{n}.md"), "reason": reason,
@@ -38,18 +40,17 @@ class DispatchJournalReadsTest(unittest.TestCase):
                 opened, decoded = Counter(), Counter()
                 path_open, gzip_open, loads = Path.open, gzip.open, json.loads
 
-                def open_path(path, mode="r", *args, journal=journal, opened=opened,
-                              path_open=path_open, **kwargs):
+                def open_path(path, mode="r", *args, **kwargs):
                     if path == journal and mode == "rb":
                         opened[path.name] += 1
                     return path_open(path, mode, *args, **kwargs)
 
-                def open_gzip(path, mode="rb", *args, opened=opened, gzip_open=gzip_open, **kwargs):
+                def open_gzip(path, mode="rb", *args, **kwargs):
                     if mode == "rb":
                         opened[Path(path).name] += 1
                     return gzip_open(path, mode, *args, **kwargs)
 
-                def decode(data, *args, loads=loads, decoded=decoded, **kwargs):
+                def decode(data, *args, **kwargs):
                     value = loads(data, *args, **kwargs)
                     if isinstance(value, dict) and "probe" in value:
                         decoded[value["probe"]] += 1
@@ -57,8 +58,7 @@ class DispatchJournalReadsTest(unittest.TestCase):
 
                 observed = []
 
-                def observe(_cfg, n, escalation, *, root=root, journal=journal,
-                            observed=observed, **kwargs):
+                def observe(_cfg, n, escalation, **kwargs):
                     self.assertTrue(dispatch.lock_held(root / "locks" / f"{n}.lock"))
                     observed.append((n, escalation["reason"]))
                     if n == 761:
