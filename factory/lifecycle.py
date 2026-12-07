@@ -21,6 +21,7 @@ from factory import darwin_observer, platform_identity
 
 CONTEXT_ENV = "FACTORY_LIFECYCLE_CONTEXT"
 _CURRENT = contextvars.ContextVar("factory_execution", default=None)
+_READ_SESSION = contextvars.ContextVar("factory_journal_reader", default=None)
 _UNKNOWN_HOST = str(uuid.uuid4())
 _IDENTITY_FIELDS = (
     "dispatcher_run_id", "root_execution_id", "execution_id", "parent_execution_id",
@@ -93,12 +94,13 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-def _rows(handle) -> list[dict]:
-    handle.seek(0)
+def _rows(handle, start: int = 0) -> list[dict]:
+    handle.seek(start)
     rows = []
     for line in handle:
         if not line.endswith(b"\n"):
-            continue
+            handle.seek(-len(line), os.SEEK_CUR)
+            break
         try:
             row = json.loads(line)
         except (ValueError, UnicodeError):
@@ -200,8 +202,83 @@ def append(path: Path, row: dict) -> None:
         _write(handle, row)
 
 
+class _JournalReader:
+    """A pass-local cursor; only committed append tails are decoded again."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.handle = None
+        self.rows = []
+        self.segments = None
+        self.archives = {}
+
+    def read(self) -> list[dict]:
+        if self.handle is None:
+            try:
+                self.handle = self.path.open("rb")
+            except FileNotFoundError:
+                return []
+        handle = self.handle
+        fcntl.flock(handle, fcntl.LOCK_SH)
+        try:
+            segments = []
+            for n in _segments(self.path):
+                path = _segment(self.path, n)
+                stat = path.stat()
+                segments.append((path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)))
+            # Rotation rewrites the live inode. Rebuild the ordered view, reusing
+            # immutable gzip contents even when rotation renumbers their paths.
+            signature = tuple(key for _, key in segments)
+            size = handle.seek(0, os.SEEK_END)  # Discard buffered bytes before observing writers.
+            if signature != self.segments or size < self.offset:
+                archives = {}
+                rows = []
+                for path, key in segments:
+                    if key in self.archives:
+                        archived = self.archives[key]
+                    else:
+                        with gzip.open(path, "rb") as archive:
+                            archived = _rows(archive)
+                    archives[key] = archived
+                    rows.extend(archived)
+                self.archives = archives
+                self.rows = rows
+                self.offset = 0
+                self.segments = signature
+            self.rows.extend(_rows(handle, start=self.offset))
+            self.offset = handle.tell()
+            return self.rows.copy()  # Preserve read_events' independent snapshot for each caller.
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+@contextmanager
+def journal_read_session(path: Path):
+    """Reuse history within a synchronous pass, refreshing tails under each read's flock.
+
+    Unlike journal_snapshot, no journal lock is held across caller actions.
+    Missing journals remain missing; sessions open lazily and never escape the pass.
+    """
+    path = Path(path)
+    current = _READ_SESSION.get()
+    if current is not None and current.path == path:
+        yield
+        return
+    reader = _JournalReader(path)
+    token = _READ_SESSION.set(reader)
+    try:
+        yield
+    finally:
+        _READ_SESSION.reset(token)
+        if reader.handle is not None:
+            reader.handle.close()
+
+
 def read_events(path: Path) -> list[dict]:
     """Read committed JSON objects from gzip segments and the live journal, oldest first."""
+    reader = _READ_SESSION.get()
+    if reader is not None and reader.path == Path(path):
+        return reader.read()
     try:
         with Path(path).open("rb") as handle:
             fcntl.flock(handle, fcntl.LOCK_SH)
