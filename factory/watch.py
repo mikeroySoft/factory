@@ -736,27 +736,13 @@ def observed(text: str, install: str) -> str | None:
 
 
 def open_filings(repo: str) -> dict[str, dict]:
-    """Newest open `bug` dedup candidates, with bounded REST body batches.
-
-    Read missing selected IDs directly: REST pages also contain PRs, and an issue
-    may have changed labels or state since the metadata selection.
-    """
+    """Read bodies only for the newest metadata-selected open `bug` issues."""
     issues = dispatch.gh_json(["issue", "list", "--repo", repo, "--state", "open", "--label", "bug",
                                "--limit", str(MAX_OPEN), "--json", "number"])
-    bodies = {}
-    if any("body" not in issue for issue in issues):
-        for page_number in range(1, (len(issues) + 99) // 100 + 1):
-            page = dispatch.gh_json([
-                "api", f"repos/{repo}/issues?state=open&labels=bug&per_page=100&page={page_number}",
-            ])
-            bodies.update((issue["number"], issue.get("body")) for issue in page)
     found: dict[str, dict] = {}
     for issue in issues:
         if "body" not in issue:
-            number = issue["number"]
-            if number not in bodies:
-                bodies[number] = dispatch.gh_json(["api", f"repos/{repo}/issues/{number}"])["body"]
-            issue["body"] = bodies[number]
+            issue["body"] = dispatch.gh_json(["api", f"repos/{repo}/issues/{issue['number']}"])["body"]
         match = FINGERPRINT.match(issue.get("body") or "")
         if match:
             found.setdefault(match[1], issue)
