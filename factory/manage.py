@@ -690,7 +690,7 @@ def viability_pass(dry_run: bool = False) -> None:
     # A shared issue-number lock also serializes PRs, which share GitHub's namespace.
     for kind, label in (("pr", LABEL_REVIEW), ("issue", LABEL_VIABILITY)):
         issues = dispatch.gh_json([kind, "list", "--repo", cfg.repo, "--state", "open", "--label", label,
-                                   "--json", "number,title,body,labels", "--limit", "1000"])
+                                   "--json", "number,title,labels", "--limit", "1000"])
         for candidate in issues:
             labels = {item["name"] for item in candidate.get("labels", [])}
             if label not in labels or labels & VIABILITY_BLOCKED:
@@ -982,8 +982,8 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if config.LABEL_INITIATIVE in labels:
                     dispatch.log(f"PR #{number}: refused (ticket #{n} is an initiative record)")
                     continue
-                if not dry_run:
-                    dispatch.observe_owner_requeue(n, issue)
+                if not dry_run and not dispatch.observe_owner_requeue(n, issue):
+                    continue
                 events = lifecycle.read_events(dispatch.EVENTS)
                 ticket_generation = generation.current(events, n)
                 observation = observe_pr(pr, n, events)
@@ -1121,24 +1121,25 @@ def frontier_pass(dry_run: bool = False) -> None:
 
 def manage_pass(dry_run: bool = False) -> None:
     """Viability (a GitHub-wide label scan) runs on the triage host; frontier and escalation rounds, owned through the local journal, run on every host with a manager; terminal handoffs need no manager."""
-    try:
-        cfg = dispatch.cfg
-        shared = cfg.host_name is not None and cfg.triage_host is not None and cfg.host_name != cfg.triage_host
-        if shared:
-            dispatch.log(f"manage: viability skipped, triage host is {cfg.triage_host}")
-        if cfg.manager:
-            if not shared:
-                viability_pass(dry_run)
-            frontier_pass(dry_run)
-            escalation_pass(dry_run)
-    finally:
-        handoff.handoff_pass(dry_run)
+    with lifecycle.journal_read_session(dispatch.EVENTS):
+        try:
+            cfg = dispatch.cfg
+            shared = cfg.host_name is not None and cfg.triage_host is not None and cfg.host_name != cfg.triage_host
+            if shared:
+                dispatch.log(f"manage: viability skipped, triage host is {cfg.triage_host}")
+            if cfg.manager:
+                if not shared:
+                    viability_pass(dry_run)
+                frontier_pass(dry_run)
+                escalation_pass(dry_run)
+        finally:
+            handoff.handoff_pass(dry_run)
 
 
 def escalation_pass(dry_run: bool = False) -> None:
     cfg = dispatch.cfg
     issues = dispatch.gh_json(["issue", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_HUMAN,
-                               "--json", "number,title,body,labels", "--limit", "1000"])
+                               "--json", "number,title,labels", "--limit", "1000"])
     for issue in issues:
         n = issue["number"]
         lock_path = cfg.factory / "locks" / f"{n}.lock"
@@ -1181,6 +1182,8 @@ def escalation_pass(dry_run: bool = False) -> None:
                     dispatch.log(f"#{n}: would " + ("resume the pending manager FIX" if pending else
                                                      f"manage escalation round {round_number}"))
                     continue
+                if "body" not in issue:
+                    issue.update(dispatch.gh_json(["issue", "view", str(n), "--repo", cfg.repo, "--json", "body"]))
                 if pending is not None:
                     execution.commit()
                     try:

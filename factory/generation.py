@@ -13,9 +13,12 @@ fresh is the generation's `intent`, never whether a worktree or branch survived.
 """
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
 
 INTENTS = ("resume", "fresh")
+SHARED_PREFIX = "Factory requeue decision: "
 # `manage.apply` relabels the ticket ready-for-agent after these decisions; their `manage`
 # row is journaled before the edit.
 RELEASING_DECISIONS = frozenset({"RETRY", "REWRITE", "AUTHORIZE", "ROUTE"})
@@ -109,3 +112,37 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
         "decision": release.get("proposal_id") if release else None,
         "escalation_at": rows[escalation].get("at"),
     }
+
+
+def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
+    """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
+    decisions = {}
+    for comment in comments:
+        body = comment.get("body") or ""
+        if not body.startswith(SHARED_PREFIX):
+            continue
+        if comment.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}:
+            continue
+        decision = json.loads(body[len(SHARED_PREFIX):])
+        actor = comment["user"]["login"]
+        if (
+            decision["repository"] != repo or decision["ticket"] != n
+            or decision["actor"] != actor or decision["intent"] not in INTENTS
+            or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
+        ):
+            raise ValueError("invalid shared requeue decision")
+        decisions[comment["id"]] = decision
+    pending = released = None
+    for event in timeline:
+        match event.get("event"), (event.get("label") or {}).get("name"):
+            case "commented", _:
+                if event.get("id") in decisions:
+                    pending = decisions[event["id"]]
+            case "labeled", "ready-for-human":
+                pending = released = None
+            case "labeled", "ready-for-agent":
+                released = pending if pending and (
+                    event.get("actor") or {}
+                ).get("login") == pending["actor"] else None
+                pending = None
+    return released
