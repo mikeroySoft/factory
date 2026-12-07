@@ -94,7 +94,7 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-def _rows(handle, *, start: int = 0) -> list[dict]:
+def _rows(handle, start: int = 0) -> list[dict]:
     handle.seek(start)
     rows = []
     for line in handle:
@@ -209,7 +209,6 @@ class _JournalReader:
         self.path = path
         self.handle = None
         self.rows = []
-        self.offset = 0
         self.segments = None
         self.archives = {}
 

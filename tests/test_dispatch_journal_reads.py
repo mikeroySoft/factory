@@ -2,6 +2,7 @@
 # Callbacks finish before each subtest advances; preserve the committed reproduction verbatim.
 # ruff: noqa: B023
 import gzip
+import io
 import json
 import os
 import tempfile
@@ -156,6 +157,70 @@ class JournalReadSessionTest(unittest.TestCase):
                                          [{"n": i, "payload": "rotation"} for i in range(n + 1)])
             self.assertTrue(opened)
             self.assertEqual(set(opened.values()), {1})
+
+    def test_bounded_incomplete_tail_preserves_cursor(self):
+        class BoundedReader(io.BytesIO):
+            def __next__(self):
+                position = self.tell()
+                if position in self.visited:
+                    raise AssertionError("reader revisited an incomplete tail")
+                self.visited.add(position)
+                return super().__next__()
+
+        for prefix in (b"", b'{"n":1}\n'):
+            with self.subTest(prefix=prefix):
+                handle = BoundedReader(prefix + b'{"n":2}')
+                handle.visited = set()
+                self.assertEqual(lifecycle._rows(handle), [{"n": 1}] if prefix else [])
+                self.assertEqual(handle.tell(), len(prefix))
+
+    def test_one_byte_truncation_invalidates_live_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            path.write_bytes(b'{"n":1}\n')
+            with lifecycle.journal_read_session(path), \
+                 mock.patch.object(json, "loads", wraps=json.loads) as loads:
+                self.assertEqual(lifecycle.read_events(path), [{"n": 1}])
+                self.assertEqual(lifecycle.read_events(path), [{"n": 1}])
+                self.assertEqual(loads.call_count, 1)
+                with path.open("r+b") as output:
+                    output.truncate(path.stat().st_size - 1)
+                self.assertEqual(lifecycle.read_events(path), [])
+                with path.open("ab") as output:
+                    output.write(b'\n{"n":2}\n')
+                self.assertEqual(lifecycle.read_events(path), [{"n": 1}, {"n": 2}])
+
+    def test_sessions_reuse_equal_paths_and_isolate_other_journals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / name for name in ("a.jsonl", "m.jsonl", "z.jsonl")]
+            for n, path in enumerate(paths):
+                lifecycle.append(path, {"n": n})
+            opened = Counter()
+            path_open = Path.open
+
+            def open_path(path, mode="r", *args, **kwargs):
+                if mode == "rb":
+                    opened[path] += 1
+                return path_open(path, mode, *args, **kwargs)
+
+            middle = paths[1]
+            with mock.patch.object(Path, "open", open_path), \
+                 lifecycle.journal_read_session(middle):
+                # Equal, independently constructed paths must share the cursor.
+                self.assertEqual(lifecycle.read_events(str(middle)), [{"n": 1}])
+                with lifecycle.journal_read_session(Path(str(middle))):
+                    self.assertEqual(lifecycle.read_events(middle), [{"n": 1}])
+                # Both orderings distinguish equality from >= and <= mutations.
+                for n in (0, 2):
+                    path = paths[n]
+                    self.assertEqual(lifecycle.read_events(path), [{"n": n}])
+                    with lifecycle.journal_read_session(path):
+                        self.assertEqual(lifecycle.read_events(path), [{"n": n}])
+                        lifecycle.append(path, {"appended": n})
+                        self.assertEqual(lifecycle.read_events(path),
+                                         [{"n": n}, {"appended": n}])
+                    self.assertEqual(lifecycle.read_events(middle), [{"n": 1}])
+            self.assertEqual(opened, {paths[0]: 2, middle: 1, paths[2]: 2})
 
 
 
