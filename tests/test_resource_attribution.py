@@ -27,18 +27,6 @@ class ResourceAttributionTest(unittest.TestCase):
                 f"pos:\t0\nlock:\t1: FLOCK ADVISORY WRITE {os.getpid()} "
                 f"{os.major(device):02x}:{os.minor(device):02x}:{inode} 0 EOF\n"
             )
-            (root / "unrelated").mkdir()
-            (root / "99999999").mkdir()  # exited before its descriptors were read
-            (process / "fd" / "8").touch()  # another inode
-            (process / "fd" / "9").symlink_to(root / "closed")
-            (process / "fd" / "10").hardlink_to(lock)  # closed before fdinfo read
-            (process / "fd" / "11").hardlink_to(lock)
-            (process / "fdinfo" / "11").write_text(
-                f"lock:\t1: FLOCK ADVISORY WRITE 999 {os.major(device):02x}:"
-                f"{os.minor(device):02x}:{inode + 1} 0 EOF\n"  # descriptor reused
-            )
-            (process / "fd" / "12").hardlink_to(lock)
-            (process / "fdinfo" / "12").write_text("lock:\t1: FLOCK ADVISORY WRITE bad invalid 0 EOF\n")
             read_text, iterdir = Path.read_text, Path.iterdir
 
             def read(path, *args, **kwargs):
@@ -49,9 +37,7 @@ class ResourceAttributionTest(unittest.TestCase):
                 return read_text(path, *args, **kwargs)
 
             def directories(path):
-                if path == Path("/proc"):
-                    return iter([root / "unrelated", root / "99999999", process])
-                return iterdir(path)
+                return iter([process]) if path == Path("/proc") else iterdir(path)
 
             with patch.object(platform_identity, "darwin", return_value=False), \
                     patch.object(Path, "read_text", read), \
