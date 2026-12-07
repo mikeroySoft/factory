@@ -8,7 +8,8 @@ after a complete trial even when mutants survive. ``--blocking`` exits nonzero f
 completed survivors on changed lines, except exact reviewed ``--equivalents`` matches.
 Invalid or stale equivalent entries, tool and baseline failures always exit nonzero.
 Mutants are sampled deterministically (sorted, then shuffled with a fixed
-seed, capped at CAP). One absolute deadline, `[gate].timeout` - 60 (or, with an
+seed): every changed-line mutant, then unchanged-line fill up to CAP total. One
+absolute deadline, `[gate].timeout` - 60 (or, with an
 explicit ``--duration SECONDS``, exactly SECONDS - 60, unclamped), covers preparation, the baseline and every mutant: each run is bounded by the time
 left, and mutants not started or cut short are reported as incomplete.
 
@@ -16,8 +17,8 @@ Each worker runs in its own copy of the tree because cosmic-ray mutates files on
 the worktree itself is never touched.
 
 When the gate sets ``FACTORY_MUTATION_PROOF`` (repositories that opted in with
-``proof = "mutation-v1"``), the runner writes one JSON completion record there just
-before exiting: mode, status, reason, counts, the exit code it returns and the scope
+``proof = "mutation-v1"``), the runner writes one JSON completion record there (JSON-lines
+frames above 64 KiB) just before exiting: mode, status, reason, counts, the exit code it returns and the scope
 (resolved base, merge-base, head, fingerprint) of the lines it mutated. The gate also sets
 ``FACTORY_MUTATION_PROOF_BASE`` to its caller's resolved base commit, which then replaces
 ``origin/main``. Both variables are removed from this process's environment first, so
@@ -60,7 +61,7 @@ CAP = 200
 BASE = "origin/main"  # without a gate-named base (report-only and unopted runs)
 SEED = 197
 RESERVE = 60  # seconds kept for cleanup after the one deadline
-WORKERS = min(16, os.cpu_count() or 1)
+WORKERS = os.cpu_count() or 1
 COPY_IGNORE = shutil.ignore_patterns(".git", ".venv", ".factory", "__pycache__", ".ruff_cache")
 PROOF_ENV = "FACTORY_MUTATION_PROOF"
 PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the gate's resolved caller base commit
@@ -72,6 +73,7 @@ PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_su
 
 def proof_record(*, mode: str, status: str, reason: str, exit_code: int,
                  files: list[str] | tuple[str, ...] = (), scope: dict | None = None,
+                 hot: int = 0, timeout_mutants: list[str] | tuple[str, ...] = (),
                  **counts: int) -> dict:
     """The runner's completion record; the gate re-checks every field against its exit
     and `scope` against its own factory.mutation_scope computation."""
@@ -82,13 +84,23 @@ def proof_record(*, mode: str, status: str, reason: str, exit_code: int,
         "protocol": PROOF_PROTOCOL, "version": PROOF_VERSION, "mode": mode, "status": status,
         "reason": reason, "exit": exit_code, "files": sorted(files), "scope": scope,
         "counts": {name: int(counts.get(name, 0)) for name in PROOF_COUNTS},
+        "hot": hot, "timeout_mutants": sorted(timeout_mutants),
     }
 
 
 def write_proof(path: str, record: dict) -> None:
     target = Path(path)
     partial = target.with_name(target.name + ".partial")
-    partial.write_text(json.dumps(record, sort_keys=True))
+    data = json.dumps(record, sort_keys=True).encode()
+    with partial.open("wb") as stream:
+        if len(data) <= 64 * 1024:
+            stream.write(data)
+        else:
+            stream.write(b"factory-mutation-proof-jsonl-v1\n")
+            header = {**record, "timeout_mutants": []}
+            stream.write(json.dumps(header, sort_keys=True).encode() + b"\n")
+            for identity in record["timeout_mutants"]:
+                stream.write(json.dumps(identity).encode() + b"\n")
     os.replace(partial, target)  # never a half-written record at `path`
 
 
@@ -234,7 +246,7 @@ def gate_timeout() -> int:
 
 def sample(lines: dict[str, set[int]], scratch: Path) -> tuple[list, int]:
     """Deterministic mutant sample: mutants on changed lines first, then the rest of each
-    file; sorted, then shuffled with a fixed seed within each group, capped at CAP."""
+    file; sorted, then shuffled with a fixed seed within each group. Only fill is capped."""
     import cosmic_ray.commands
     from cosmic_ray.work_db import use_db
 
@@ -285,7 +297,9 @@ def sample(lines: dict[str, set[int]], scratch: Path) -> tuple[list, int]:
     ]
     for group in groups:
         rng.shuffle(group)
-    return (groups[0] + groups[1])[:CAP], len(groups[0])
+    hot = len(groups[0])
+    groups[0].extend(groups[1][:max(0, CAP - hot)])
+    return groups[0], hot
 
 
 def test_command(copy: Path, module: str | None = None) -> str:
@@ -503,6 +517,37 @@ def stale_equivalents(reviewed: dict[tuple, dict], disproven: set[tuple]) -> boo
     return bool(stale)
 
 
+def mutant_tests(command: str, timeout: float):
+    """Cosmic Ray's test boundary, retaining signal deaths as incomplete evidence."""
+    import signal
+    import traceback
+
+    from cosmic_ray.work_item import TestOutcome
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    try:
+        with subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (AttributeError, OSError):
+                    proc.kill()
+                proc.communicate()
+                return TestOutcome.KILLED, "timeout"
+            if proc.returncode < 0 or proc.returncode in (137, 143):
+                return (TestOutcome.INCOMPETENT,
+                        f"test process terminated with return code {proc.returncode}\n"
+                        + stdout.decode("utf-8"))
+            return (TestOutcome.KILLED if proc.returncode else TestOutcome.SURVIVED,
+                    stdout.decode("utf-8"))
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        # Match Cosmic Ray's launch/communication error classification.
+        return TestOutcome.INCOMPETENT, traceback.format_exc()
+
+
 def main(argv: list[str] | None = None) -> int:
     # Popped before any work: baseline, mutant and --test-module children inherit
     # os.environ, and must never learn where the completion record goes or its base.
@@ -605,6 +650,8 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     with tempfile.TemporaryDirectory(prefix="factory-mutation-") as tmp:
         scratch = Path(tmp)
         mutations, hot = sample(lines, scratch)
+        outcome["hot"] = hot
+        print(f"{hot} changed-line mutants")
         if drifted("dirty-tracked-inputs", root):
             return 1
         if args.blocking:
@@ -618,7 +665,17 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                            planned=len(mutations), not_started=len(mutations))
             return 1
 
-        workers = max(1, min(WORKERS, len(mutations)))
+        workers = WORKERS
+        worker_source = f"os.cpu_count() or 1 = {WORKERS}"
+        cap = os.environ.get("FACTORY_MUTATION_MAX_WORKERS")
+        if cap is not None:
+            worker_source += f"; FACTORY_MUTATION_MAX_WORKERS={cap!r}"
+            try:
+                workers = min(workers, max(1, int(cap)))
+            except ValueError:
+                worker_source += " invalid/empty, using cpu_count"
+        workers = max(1, min(workers, len(mutations)))
+        print(f"workers: {workers} (source: {worker_source}; mutants: {len(mutations)})")
         copies = [scratch / f"copy{i}" for i in range(workers)]
         for copy in copies:
             # Isolate Git metadata, but overlay current files rather than checking out HEAD:
@@ -697,7 +754,11 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                 else:
                     results.append((mutation, result))
 
-        with ThreadPoolExecutor(workers) as pool:
+        # Cosmic Ray 8.7 otherwise discards signal return codes as ordinary kills.
+        # Install once around the worker pool, never per worker (shared module state).
+        from unittest.mock import patch
+        with patch("cosmic_ray.mutating.run_tests", mutant_tests, create=True), \
+                ThreadPoolExecutor(workers) as pool:
             list(pool.map(worker, copies))
 
     survivors = [(m, r) for m, r in results if r.test_outcome == TestOutcome.SURVIVED]
@@ -706,6 +767,13 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         (mutation, result) for mutation, result in survivors
         if on_changed_line(mutation, lines) and mutation_key(mutation, result) not in accepted
     ]
+    timeout_mutants = sorted(
+        f"{m.module_path}:{m.start_pos[0]}: {m.operator_name}"
+        for m, result in results if result.output == "timeout"
+    )
+    timeouts = len(timeout_mutants)
+    for identity in timeout_mutants:
+        print(f"timeout: {identity}")
     for mutation, result in sorted(survivors, key=lambda mr: (str(mr[0].module_path), mr[0].start_pos)):
         print(f"{mutation.module_path}:{mutation.start_pos[0]}: {mutation.operator_name} "
               f"{describe(result.diff or '')}")
@@ -717,12 +785,14 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         name = (result.test_outcome or result.worker_outcome).value
         counts[name] = counts.get(name, 0) + 1
     summary = ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "none"
-    timeouts = sum(result.output == "timeout" for _, result in results)
     print(f"ran {len(results)} of {len(mutations)} mutants in {time.monotonic() - started:.0f}s: "
           f"{timeouts} timeouts (included in killed); {summary}; {len(survivors)} survived")
+    print(f"{hot} changed-line mutants")
     if queue or cut:
         print(f"incomplete: {len(queue)} mutants not started and {len(cut)} cut short by the "
               f"{deadline - started:.0f}s deadline")
+    elif len(results) < hot:
+        print(f"incomplete: ran {len(results)} of {hot} changed-line mutants")
     disproven = {
         mutation_key(m, r) for m, r in results if r.test_outcome == TestOutcome.KILLED
     }
@@ -745,15 +815,18 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     }
     # Timeout-scored mutants stay "killed" here exactly as in the summary line above.
     status, reason = (
+        ("incomplete", f"deadline; {tally['broken']} tool-broken" if tally["broken"] else "deadline")
+        if cut else
         ("error", "tool-broken") if tally["broken"]
-        else ("incomplete", "deadline") if queue or cut
+        else ("incomplete", "deadline") if queue
+        else ("incomplete", "hot-not-run") if len(results) < hot
         else ("error", "stale-equivalents") if stale
         else ("complete", "blocking-survivors" if args.blocking and hot_survivors
               # Applicable lines exist but enumerated no candidate: complete, never a skip.
               else "no-mutation-candidates" if not mutations
               else "no-blocking-survivors")
     )
-    outcome.update(status=status, reason=reason, **tally)
+    outcome.update(status=status, reason=reason, timeout_mutants=timeout_mutants, **tally)
     # cosmic-ray swallows its own failures (a mutation it could not write, a test command it
     # could not launch) into INCOMPETENT results. NO_TEST also leaves the sampled
     # mutation untested; neither is evidence of a killed or surviving mutant.
