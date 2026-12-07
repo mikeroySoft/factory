@@ -715,5 +715,93 @@ class HostClaimThrottleStop(unittest.TestCase):
 
 
 
+class IntakeListThrottle(unittest.TestCase):
+    setUp = GitHubRateLimits.setUp
+    sleep = GitHubRateLimits.sleep
+    fail = GitHubRateLimits.fail
+    rows = GitHubRateLimits.rows
+    receipt = GitHubRateLimits.receipt
+
+    def test_needs_triage_list_retries_without_failing_the_pass(self):
+        import argparse
+
+        from factory import triage
+
+        for recording in (False, True):
+            for error, delay in (
+                ("GraphQL: API rate limit already exceeded for user ID 339795455", 60),
+                ("You have exceeded a secondary rate limit", 60),
+                ("gh: secondary rate limit\nRetry-After: 12", 12),
+            ):
+                with self.subTest(recording=recording, error=error):
+                    self.events.unlink(missing_ok=True)
+                    self.sleeps.clear()
+                    self.fail("issue list", error + f"\nAuthorization: Bearer {TOKEN}")
+                    args = argparse.Namespace(issue=None, replay=None, dry_run=not recording)
+                    with mock.patch.dict(triage.__dict__, cfg=dispatch.cfg), \
+                            mock.patch.object(triage, "identity_mismatch", return_value=None), \
+                            mock.patch.object(triage, "triage_issue") as model, \
+                            mock.patch.object(dispatch, "escalate") as escalate, \
+                            lifecycle.scope(self.events, "triage", lazy=True) as execution, \
+                            redirect_stdout(io.StringIO()):
+                        try:
+                            result = triage.execute(args, execution if recording else None)
+                        except SystemExit as exc:
+                            self.assertEqual(exc.code, 0, "rate-limited triage list exited instead of retrying")
+                        self.assertEqual(result, 0)
+                    model.assert_not_called()
+                    escalate.assert_not_called()
+                    self.assertEqual(self.sleeps, [delay])
+                    row = self.receipt()
+                    self.assertEqual((row["resource"], row["remaining"], row["reset"],
+                                      row["retry_after"]),
+                                     ("graphql" if error.startswith("GraphQL") else None,
+                                      None, None, 12 if delay == 12 else None))
+                    self.assertNotIn("Authorization", row["error"])
+                    calls = json.loads(self.state.read_text())["calls"]
+                    lists = [call for call in calls if call[:2] == ["issue", "list"]]
+                    self.assertEqual(len(lists), 2)
+                    self.assertEqual(lists[0], lists[1])
+                    self.assertIn("needs-triage", lists[0])
+                    self.assertEqual(calls.count(["api", "rate_limit"]), 1)
+                    exits = [row for row in self.rows() if row.get("kind") == "exit"]
+                    self.assertTrue(all(row["outcome"] == "completed" for row in exits))
+
+    def test_needs_triage_generic_failure_still_exits_without_wait(self):
+        from factory import triage
+
+        self.fail("issue list", "gh: permission denied", failures=5)
+        with mock.patch.dict(triage.__dict__, cfg=dispatch.cfg), \
+                lifecycle.scope(self.events, "triage") as execution, \
+                mock.patch("sys.stderr", new=io.StringIO()), \
+                self.assertRaises(SystemExit) as caught:
+            triage.list_needs_triage(execution=execution)
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(len(json.loads(self.state.read_text())["calls"]), 1)
+        self.assertFalse(any(row.get("event") == "github-rate-limit" for row in self.rows()))
+        exit_row = next(row for row in self.rows() if row.get("kind") == "exit")
+        self.assertEqual((exit_row["outcome"], exit_row["reason"]),
+                         ("unknown", "github_command_failed"))
+
+    def test_host_claim_pr_list_retries_the_same_probe_without_handoff(self):
+        self.fail("pr list", "GraphQL: API rate limit already exceeded for user ID 339795455")
+        claim = {"host": "tank"}
+        with mock.patch.object(dispatch, "live_host_claims", return_value=[]), \
+                mock.patch.object(dispatch, "elected_host_claim", return_value=claim), \
+                mock.patch.object(dispatch, "escalate") as escalate, \
+                lifecycle.scope(self.events, "dispatch"), redirect_stdout(io.StringIO()):
+            self.assertIsNone(dispatch.host_claim_hold(7, {"labels": [], "assignees": []}, [claim]))
+        escalate.assert_not_called()
+        self.assertEqual(self.sleeps, [60])
+        self.assertEqual(self.receipt()["resource"], "graphql")
+        calls = json.loads(self.state.read_text())["calls"]
+        lists = [call for call in calls if call[:2] == ["pr", "list"]]
+        self.assertEqual(len(lists), 2)
+        self.assertEqual(lists[0], lists[1])
+        self.assertEqual(lists[0][lists[0].index("--head") + 1], "agent/7")
+        self.assertEqual(calls.count(["api", "rate_limit"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
