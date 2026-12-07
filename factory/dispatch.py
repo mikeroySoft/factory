@@ -300,14 +300,18 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
     return result
 
 
-def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
+def _gh_read(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """Bound each admission read while preserving progress across successful reads."""
     if _REFILL_DEADLINE.get() is not None:
         _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
-    out = run(["gh", *args], env=env).stdout
-    result = json.loads(out)
+    result = run(cmd, **kwargs)
     if _REFILL_DEADLINE.get() is not None:
         _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
     return result
+
+
+def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
+    return json.loads(_gh_read(["gh", *args], env=env).stdout)
 
 
 # Held around every ticket pipeline's `git fetch` and `git push`: concurrent tickets share the
@@ -576,7 +580,7 @@ def initiative_kind(n: int) -> bool:
 def open_blockers(number: int, body: str) -> list[int]:
     blockers: set[int] = set()
     # GitHub issue-dependency API; 404 means the feature/edges are absent.
-    proc = run(
+    proc = _gh_read(
         ["gh", "api", f"repos/{REPO}/issues/{number}/dependencies/blocked_by"],
         check=False,
     )
@@ -6080,7 +6084,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     The fairness streak comes from this timer/engine session's journal; the experiment
     slot counts active claims. Neither capacity nor ticket admission is bypassed.
     Picks are ranked and claimed one at a time, in order; each pipeline runs in its own thread.
-    Once all finish, every pipeline exception is logged and the pass raises its own, else the first pick's.
+    Once all finish, every pipeline exception is logged and the pass raises the first pick's.
     An interrupt (Ctrl-C) stops every in-flight pipeline first, as it stopped the one before #579.
     """
     from factory import schedule
@@ -6110,7 +6114,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     local_experiments = set()  # Submitted experiments reserve their slot before the claimed row.
     pipelines = []
     pending = set()
-    retry_after = 0.0
+    retry_after = None
 
     def work(issue: dict) -> bool | None:
         try:
@@ -6137,9 +6141,10 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             if (deadline := _REFILL_DEADLINE.get()) is not None and time.monotonic() >= deadline:
                 raise TimeoutError("refill admission deadline exceeded")
             if refresh:
-                experiments = (
-                    schedule.active_experiments(lifecycle.read_events(EVENTS), occupied - local_experiments)
-                    + len(local_experiments & occupied)
+                # Either external claims or local reservations can occupy the single experiment slot.
+                experiments = max(
+                    schedule.active_experiments(lifecycle.read_events(EVENTS), occupied - local_experiments),
+                    len(local_experiments & occupied),
                 )
                 if deadline is not None:
                     _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
@@ -6187,17 +6192,17 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         pipelines.append((issue["number"], future))
         pending.add(future)
         deadline = _REFILL_DEADLINE.get()
-        if not admitted.wait(timeout=max(0, deadline - time.monotonic()) if deadline is not None else None):
+        if not admitted.wait(timeout=deadline - time.monotonic() if deadline is not None else None):
             log(f"#{issue['number']}: refill admission deadline reached while waiting for claim")
             if not dry_run:
-                record("scheduling", remaining=max(remaining - 1, 0), active=active_tickets(),
+                record("scheduling", remaining=remaining - 1, active=active_tickets(),
                        explained=[], reason="claim_pending", fairness_session=session)
             return
         return future
 
     def refill(refresh: bool):
         nonlocal retry_after
-        if time.monotonic() < retry_after:
+        if retry_after is not None and time.monotonic() < retry_after:
             active = active_tickets()
             occupied = set(active) | {n for n, future in pipelines if not future.done()}
             if (remaining := MAX_ACTIVE - len(occupied)) > 0:
@@ -6206,8 +6211,8 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             return
         token = _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
         try:
-            result = admit(refresh=refresh or retry_after > 0)
-            retry_after = 0.0
+            result = admit(refresh=refresh or retry_after is not None)
+            retry_after = None
             return result
         except Exception as exc:  # noqa: BLE001 - admission failures must not end refill for this pass
             # Surface before executor shutdown, keep sibling workers and future refill ticks alive.
@@ -6220,12 +6225,12 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
                 reason = "github_rate_limit"
                 try:
                     resources = gh_json(["api", "rate_limit"])["resources"]
-                    resets = [row["reset"] for name, row in resources.items()
-                              if name in {"core", "graphql"}
-                              and (row["remaining"] == 0 or (name == "graphql" and "graphql" in detail.lower()))
-                              and type(row["reset"]) is int]
+                    resets = [row["reset"] for name in ("core", "graphql")
+                              if (row := resources[name])["remaining"] <= 0]
+                    if "graphql" in detail.lower():
+                        resets.append(resources["graphql"]["reset"])
                     if resets:
-                        reset_at = max(resets)
+                        reset_at = max(map(int, resets))
                         retry_after = max(retry_after, time.monotonic() + reset_at - time.time())
                 except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as probe_error:
                     detail += f"; reset lookup failed: {stderr_tail(str(probe_error))}"
@@ -6234,14 +6239,14 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             record("scheduling", remaining=max(MAX_ACTIVE - len(occupied), 0),
                    active=active, explained=[], reason=reason, detail=detail,
                    reset_at=reset_at, retry_at=retry_after, fairness_session=session)
-            log(f"refill backed off ({reason}); reset {reset_at}, retry in {max(0, retry_after - time.monotonic()):.1f}s")
+            log(f"refill backed off ({reason}); reset {reset_at}, retry at monotonic {retry_after}")
         finally:
             _REFILL_DEADLINE.reset(token)
 
     pool = ThreadPoolExecutor(max_workers=MAX_ACTIVE)
     try:
         for _ in range(capacity):
-            if not admit():
+            if not (admit() if dry_run else refill(refresh=False)):
                 break
         while pending and not dry_run:
             completed, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
