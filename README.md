@@ -336,12 +336,17 @@ context budget. The complete accepted evidence remains in the journal.
 `factory plan baseline N` is read-only and returns a proposed object under the
 schema-1 response's top-level `baseline` key. `factory plan drift TICKET` is
 also read-only: it loads the latest accepted `plan-bound` evidence before
-querying the live initiative and writes `status`, `baseline`, `observed`,
-`changed_sections`, `proposed_question`, and `attribution` under the top-level
-`drift` key. Status is `unchanged`, `changed`, or `unavailable`; changed results
-name only the relevant sections, while unavailable results retain the accepted
-snapshot and set `observed` to null. Attribution is always `unknown`, never
-guessed from the current issue author when plan history is unavailable.
+querying the live initiative. Without a retained admission, it reads and validates
+the complete ticket body's pinned Plan baseline instead; this does not admit work
+or write an acceptance event. Missing or malformed baselines still fail. Merely
+appearing in an initiative's links or Plan does not create an immutable baseline.
+Retained admissions take precedence over later ticket edits.
+The command writes `status`, `baseline`, `observed`, `changed_sections`,
+`proposed_question`, and `attribution` under the top-level `drift` key. Status is
+`unchanged`, `changed`, or `unavailable`; changed results name only the relevant
+sections, while unavailable results retain the baseline and set `observed` to null.
+Attribution is always `unknown`, never guessed from the current issue author when
+plan history is unavailable.
 
 To rebaseline, generate a fresh proposal after the initiative edit, have a
 human review and replace the ticket's fenced baseline, then send that ticket
