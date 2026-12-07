@@ -234,6 +234,60 @@ class WatchLightweightListsTest(unittest.TestCase):
         self.assertEqual(watch.open_filings(self.cfg.watch_engine_repo), {})
         self.assertFalse(any(call[1] == "api" for call in self.calls))
 
+    def test_mixed_issue_pr_boundary_reads_only_the_missing_selected_issue(self) -> None:
+        self.failure()
+        fingerprint = watch.fingerprint("lifecycle", "KeyError: 'state'")
+        for number in range(200, 0, -1):
+            self.add_issue(number, f"Fingerprint: unrelated-{number}\n")
+        original = f"Fingerprint: {fingerprint}\n\nRenamed old filing\n"
+        self.issues[1]["body"] = original
+        # REST includes this newer PR; issue list correctly excludes it.
+        rest_rows = [{"number": 201, "body": f"Fingerprint: {fingerprint}\n", "pull_request": {}}]
+        rest_rows.extend(self.issues.values())
+
+        def mixed_github(command: list[str], **kwargs):
+            if command[1] != "api":
+                return self.github(command, **kwargs)
+            self.calls.append(command)
+            endpoint = command[2]
+            if "?" in endpoint:
+                page = int(endpoint.rsplit("=", 1)[1])
+                result = rest_rows[(page - 1) * 100:page * 100]
+            else:
+                self.assertEqual(endpoint, f"repos/{self.cfg.watch_engine_repo}/issues/1")
+                result = self.issues[1]
+            return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+
+        with mock.patch.object(dispatch, "run", side_effect=mixed_github):
+            watch.run_pass(self.cfg)
+        self.assertEqual(self.operations("create"), [])
+        self.assertEqual([command[3] for command in self.operations("comment")], ["1"])
+        self.assertEqual(self.issues[1]["body"], watch.observed(original, self.cfg.repo))
+        self.assertEqual([call[2] for call in self.calls if call[1] == "api"], [
+            f"repos/{self.cfg.watch_engine_repo}/issues?state=open&labels=bug&per_page=100&page=1",
+            f"repos/{self.cfg.watch_engine_repo}/issues?state=open&labels=bug&per_page=100&page=2",
+            f"repos/{self.cfg.watch_engine_repo}/issues/1",
+        ])
+
+    def test_partial_rest_page_does_not_discard_a_selected_renamed_issue(self) -> None:
+        self.add_issue(30, "Fingerprint: renamed\n", "Human title")
+        original = self.github
+
+        def moved_issue(command: list[str], **kwargs):
+            if command[1] != "api":
+                return original(command, **kwargs)
+            self.calls.append(command)
+            result = [] if "?" in command[2] else self.issues[30]
+            return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+
+        with mock.patch.object(dispatch, "run", side_effect=moved_issue):
+            found = watch.open_filings(self.cfg.watch_engine_repo)
+        self.assertEqual(found["renamed"]["number"], 30)
+        self.assertEqual([call[2] for call in self.calls if call[1] == "api"], [
+            f"repos/{self.cfg.watch_engine_repo}/issues?state=open&labels=bug&per_page=100&page=1",
+            f"repos/{self.cfg.watch_engine_repo}/issues/30",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
