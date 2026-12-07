@@ -5597,7 +5597,7 @@ def process_ticket(
     """None when the ticket was processed or skipped; False when the host could not launch its worker.
 
     An `issue["_factory_admitted"]` event is set once the `claimed` row is journaled, before the
-    worker runs: `ticket_pass` ranks its next pick only then."""
+    worker runs: `ticket_pass` waits for it before ranking again, up to its claim-wait deadline."""
     admission_id = admission_id or issue.get("_factory_admission_id")
     n, title = issue["number"], issue["title"]
     labels = {label["name"] for label in issue.get("labels", [])}
@@ -5803,7 +5803,7 @@ def process_ticket(
                 worker=worker_key, worker_version=cfg.worker_version.get(worker_key),
                 worker_model=cfg.worker_model(worker_key),
                 priority=tier, priority_source=why, experiment=schedule.is_experiment(fresh),
-                base=replay_base, generation=ticket_generation.number,
+                base=replay_base, generation=ticket_generation.number, admission_id=admission_id,
                 claim_nonce=host_claim.comment["nonce"] if host_claim is not None else None,
                 issue={key: fresh.get(key) for key in ("title", "body", "comments")},
             )
@@ -6083,7 +6083,8 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     still re-reads the picked issue before claiming.
     The fairness streak comes from this timer/engine session's journal; the experiment
     slot counts active claims. Neither capacity nor ticket admission is bypassed.
-    Picks are ranked and claimed one at a time, in order; each pipeline runs in its own thread.
+    Picks wait for their claim in order up to the admission deadline; receipts link back
+    to admission decisions so a delayed claim cannot reorder persisted fairness.
     Once all finish, every pipeline exception is logged and the pass raises the first pick's.
     An interrupt (Ctrl-C) stops every in-flight pipeline first, as it stopped the one before #579.
     """
@@ -6183,7 +6184,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             local_experiments.add(issue["number"])
         # A fresh context copy per ticket: its scope parents to the dispatcher's, which
         # record("scheduling") has committed, so no thread flushes a shared lazy buffer.
-        # The next pick is ranked only once this one is claimed (or gone).
+        # Wait for this claim before ranking again, unless its bounded wait expires.
         admitted = threading.Event()
         ticket = {**issue, "_factory_admission_id": admission, "_factory_admitted": admitted}
         context = contextvars.copy_context()
@@ -6252,7 +6253,9 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             completed, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
             if pending:
                 refresh = bool(completed)
-                while refill(refresh=refresh):
+                for _ in range(MAX_ACTIVE):
+                    if not refill(refresh=refresh):
+                        break
                     refresh = False
         pool.shutdown()  # wait for every pipeline here, where a Ctrl-C is handled below
     except BaseException as error:

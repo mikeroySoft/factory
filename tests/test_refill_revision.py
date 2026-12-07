@@ -288,6 +288,7 @@ class RefillRevisionTest(unittest.TestCase):
     def test_real_claim_receipt_links_to_its_admission_decision(self):
         import sys
         import threading
+
         from factory import config
 
         class Stop(BaseException):

@@ -53,16 +53,26 @@ def is_experiment(issue: dict) -> bool:
 
 
 def explicit_streak(events: list[dict], *, session: dict | None = None) -> int:
-    """Consecutive explicit claims, optionally limited to one timer/engine session."""
-    streak = 0
+    """Consecutive explicit claims in admission order within one timer/engine session."""
+    admissions = {}
+    claims = []
     active = session is None
-    for row in events:
+    for position, row in enumerate(events):
+        if row.get("event") == "decision" and row.get("stage") == "admission":
+            admissions[row["decision_id"]] = position
         if session is not None and row.get("event") == "scheduling":
             active = row.get("fairness_session") == session
             if not active:
-                streak = 0
+                claims.clear()
         elif active and row.get("event") == "claimed":
-            streak = streak + 1 if row.get("priority") in PRIORITY_TIERS else 0
+            # A bounded claim wait can expire before later picks claim. Only actual
+            # claims count; legacy/unlinked claims retain their journal positions.
+            position = admissions.get(row.get("admission_id"), position)
+            claims.append((position, row.get("priority")))
+    claims.sort(key=lambda claim: claim[0])
+    streak = 0
+    for _, priority in claims:
+        streak = streak + 1 if priority in PRIORITY_TIERS else 0
     return streak
 
 
