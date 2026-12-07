@@ -904,11 +904,6 @@ def escapes() -> list[dict[str, Any]]:
               "--json", "number,title,closedAt")
     if not bugs:
         return []
-    bodies = {}
-    if any("body" not in bug for bug in bugs):
-        pages = gh("api", f"repos/{REPOSITORY}/issues?state=closed&labels=bug&per_page=100",
-                   "--paginate", "--slurp")
-        bodies = {bug["number"]: bug["body"] for page in pages for bug in page}
     commits = agent_commits()
     titles = {n: title for _, n, title in commits}
     pulls = None
@@ -922,7 +917,7 @@ def escapes() -> list[dict[str, Any]]:
                            "--json", "mergeCommit,closingIssuesReferences")
             fixes = [pr["mergeCommit"]["oid"] for pr in pulls if pr.get("mergeCommit")
                      and any(ref["number"] == number for ref in pr["closingIssuesReferences"])]
-        body = bug["body"] if "body" in bug else bodies[number]
+        body = bug["body"] if "body" in bug else gh("api", f"repos/{REPOSITORY}/issues/{number}")["body"]
         declared = sorted({int(n) for n in REGRESSED_BY.findall(body or "")})
         candidates: dict[int, dict] = {}
         skipped: list[str] = []

@@ -735,25 +735,30 @@ def observed(text: str, install: str) -> str | None:
     return f"{text.rstrip()}\n\n{OBSERVED}\n{line}\n"
 
 
-def open_filings(repo: str, fingerprints: set[str]) -> dict[str, dict]:
-    """Open `bug` dedup candidates for actionable fingerprints, newest first.
+def open_filings(repo: str) -> dict[str, dict]:
+    """Newest open `bug` dedup candidates; hydrate the bounded selection over REST.
 
-    The listing API, not search: a filing from another install a minute ago is already
-    visible. Stop body reads once every requested fingerprint has a newest match;
-    titles can change and are not the fingerprint contract.
+    Titles can change and are not the fingerprint contract. REST avoids a GraphQL
+    body read for every unrelated bug when a new fingerprint has no filing yet.
     """
     issues = dispatch.gh_json(["issue", "list", "--repo", repo, "--state", "open", "--label", "bug",
                                "--limit", str(MAX_OPEN), "--json", "number"])
+    bodies = {}
+    if any("body" not in issue for issue in issues):
+        for start in range(0, MAX_OPEN, 100):
+            page = dispatch.gh_json([
+                "api", f"repos/{repo}/issues?state=open&labels=bug&per_page=100&page={start // 100 + 1}",
+            ])
+            bodies.update((issue["number"], issue.get("body")) for issue in page[:MAX_OPEN - start])
+            if len(page) < 100:
+                break
     found: dict[str, dict] = {}
     for issue in issues:
         if "body" not in issue:
-            issue.update(dispatch.gh_json(["issue", "view", str(issue["number"]), "--repo", repo,
-                                           "--json", "body"]))
+            issue["body"] = bodies.get(issue["number"])
         match = FINGERPRINT.match(issue.get("body") or "")
-        if match and match[1] in fingerprints:
+        if match:
             found.setdefault(match[1], issue)
-            if len(found) == len(fingerprints):
-                break
     return found
 
 
@@ -817,16 +822,10 @@ def run_pass(
     latest_by_fingerprint = {
         signal["fingerprint"]: signal["latest"] for signal in actionable
     }
-    pending = {
-        signal["fingerprint"] for signal in actionable
-        if (previous := filings.get(signal["fingerprint"])) is None
-        or signal["latest"] is None or signal["latest"] > previous["at"]
-    }
     listing = None
     filed = []
     for signal in actionable:
         fp = signal["fingerprint"]
-        pending.discard(fp)
         if len(filed) >= MAX_ISSUES:
             dispatch.log(f"watch: deferring {fp} to the next pass (cap {MAX_ISSUES})")
             break
@@ -852,7 +851,7 @@ def run_pass(
                     datetime.fromisoformat(signal["latest"]) <= datetime.fromisoformat(state["closedAt"])):
                 continue  # closed by its fix or a human; nothing newer since
         if issue is None:
-            listing = open_filings(engine, pending | {fp}) if listing is None else listing
+            listing = open_filings(engine) if listing is None else listing
             issue = listing.get(fp)
         if issue is None:
             url = dispatch.run([
