@@ -48,6 +48,7 @@ class ResourceAttributionTest(unittest.TestCase):
         lock = {"device": os.makedev(0xab, 0xcd), "inode": 123}
         lines = [
             "pos:\t0",
+            "11: DELEG ACTIVE WRITE 92 ab:cd:123 0 EOF",
             "1: POSIX ADVISORY WRITE 99 ab:cd:123 0 EOF",
             "2: -> FLOCK ADVISORY WRITE 98 ab:cd:123 0 EOF",
             "lock:\t3: FLOCK ADVISORY WRITE 97 ab:ce:123 0 EOF",
