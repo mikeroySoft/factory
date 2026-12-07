@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Per-pass GitHub issue and PR lists omit bodies and comments; body-dependent stages read selected tickets individually, while watch dedup uses bounded REST pages instead of per-bug GraphQL reads. Exact-head landing checks remain live (#1153).
+- Per-pass GitHub issue and PR lists omit bodies and comments; body-dependent stages read selected tickets, while watch dedup and escape attribution batch bodies over bounded REST pages with per-issue reads for selected IDs displaced by PRs or label/state changes. Exact-head landing checks remain live (#1153).
 - Host-pinned owner requeues carry FRESH intent across hosts through a shared GitHub decision receipt. The bound dispatcher recreates the checkout from current origin/main once per decision and refuses unreadable shared intent instead of silently resuming (#1145).
 - Changes to the mutation harness, mutation scope rules and mutation-equivalents registry now classify as High risk, requiring the existing exact-head PR-tier proof and two-review approval bar (#1132).
 

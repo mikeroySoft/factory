@@ -904,6 +904,12 @@ def escapes() -> list[dict[str, Any]]:
               "--json", "number,title,closedAt")
     if not bugs:
         return []
+    bodies = {bug["number"]: bug["body"] for bug in bugs if "body" in bug}
+    if any("body" not in bug for bug in bugs):
+        for page in range(1, (len(bugs) + 99) // 100 + 1):
+            bodies.update((issue["number"], issue.get("body")) for issue in gh(
+                "api", f"repos/{REPOSITORY}/issues?state=closed&labels=bug&per_page=100&page={page}",
+            ))
     commits = agent_commits()
     titles = {n: title for _, n, title in commits}
     pulls = None
@@ -917,7 +923,10 @@ def escapes() -> list[dict[str, Any]]:
                            "--json", "mergeCommit,closingIssuesReferences")
             fixes = [pr["mergeCommit"]["oid"] for pr in pulls if pr.get("mergeCommit")
                      and any(ref["number"] == number for ref in pr["closingIssuesReferences"])]
-        body = bug["body"] if "body" in bug else gh("api", f"repos/{REPOSITORY}/issues/{number}")["body"]
+        # PRs or label/state changes can displace a selected issue from the REST pages.
+        if number not in bodies:
+            bodies[number] = gh("api", f"repos/{REPOSITORY}/issues/{number}")["body"]
+        body = bodies[number]
         declared = sorted({int(n) for n in REGRESSED_BY.findall(body or "")})
         candidates: dict[int, dict] = {}
         skipped: list[str] = []

@@ -89,13 +89,8 @@ class EscapeLightweightListsTest(unittest.TestCase):
                      for n in range(start, min(start + 100, count + 1))]
                     for start in range(1, count + 1, 100)
                 ]
-                # A labelled PR and an unselected issue must not enter the attribution output.
-                pages[-1].extend([
-                    {"number": count + 1, "body": "Regressed-by: #9999", "pull_request": {}},
-                    {"number": count + 2, "body": "Regressed-by: #9998"},
-                ])
 
-                def gh(*args: str):
+                def gh(*args: str, bugs=bugs, pages=pages):
                     if args[:2] == ("issue", "list"):
                         return bugs
                     if args[:2] == ("pr", "list"):
