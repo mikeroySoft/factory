@@ -226,6 +226,10 @@ _GITHUB_WAIT_SECONDS = contextvars.ContextVar("github_wait_seconds", default=0.0
 _GITHUB_WAIT_STOP = contextvars.ContextVar("github_wait_stop", default=None)
 
 
+class _RetryHeartbeat(Exception):
+    """Re-read ownership and rebuild the heartbeat instead of replaying stale argv."""
+
+
 def _budget_time() -> float:
     """Ticket work time; GitHub throttle waits never spend its wall-clock allowance."""
     return time.monotonic() - _GITHUB_WAIT_SECONDS.get()
@@ -331,6 +335,8 @@ def _github_rate_wait(cmd, err, out, cwd, env) -> bool:
         _GITHUB_WAIT_SECONDS.set(_GITHUB_WAIT_SECONDS.get() + time.monotonic() - started)
         if execution:
             execution.wait_end()
+    if _GITHUB_WAIT_STOP.get() is not None:
+        raise _RetryHeartbeat
     return True
 
 
@@ -903,6 +909,8 @@ class HostClaim:
                         return
                     run(["gh", "api", f"repos/{REPO}/issues/comments/{self.comment['id']}",
                          "--method", "PATCH", "-f", f"body={self.body()}"])
+                except _RetryHeartbeat:
+                    continue
                 except InterruptedError:
                     return
                 except (OSError, subprocess.CalledProcessError) as exc:
