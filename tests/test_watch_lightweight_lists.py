@@ -31,13 +31,20 @@ class WatchLightweightListsTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def add_issue(self, number: int, body: str, title: str = "unrelated bug") -> None:
+    def add_issue(self, number: int, body: str | None, title: str = "unrelated bug") -> None:
         self.issues[number] = {
             "number": number, "title": title, "body": body, "state": "OPEN", "closedAt": None,
         }
 
     def github(self, command: list[str], **kwargs) -> subprocess.CompletedProcess:
         self.calls.append(command)
+        if command[1] == "api":
+            endpoint = command[2]
+            prefix = f"repos/{self.cfg.watch_engine_repo}/issues?state=open&labels=bug&per_page=100&page="
+            self.assertTrue(endpoint.startswith(prefix), command)
+            page = int(endpoint.removeprefix(prefix))
+            rows = [issue for issue in self.issues.values() if issue["state"] == "OPEN"]
+            return subprocess.CompletedProcess(command, 0, json.dumps(rows[(page - 1) * 100:page * 100]), "")
         self.assertEqual(command[:2], ["gh", "issue"])
         self.assertEqual(command[command.index("--repo") + 1], self.cfg.watch_engine_repo)
         operation = command[2]
@@ -48,7 +55,7 @@ class WatchLightweightListsTest(unittest.TestCase):
                 self.assertEqual(command[command.index("--state") + 1], "open")
                 self.assertEqual(command[command.index("--label") + 1], "bug")
                 self.assertEqual(command[command.index("--limit") + 1], str(watch.MAX_OPEN))
-                rows = [issue for issue in self.issues.values() if issue["state"] == "OPEN"]
+                rows = [issue for issue in self.issues.values() if issue["state"] == "OPEN"][:watch.MAX_OPEN]
                 output = json.dumps([{field: issue[field] for field in fields} for issue in rows])
             else:
                 issue = self.issues[int(command[3])]
@@ -76,7 +83,7 @@ class WatchLightweightListsTest(unittest.TestCase):
     def operations(self, operation: str) -> list[list[str]]:
         return [command for command in self.calls if command[2] == operation]
 
-    def test_active_dedup_lists_numbers_and_reads_candidate_fingerprints(self) -> None:
+    def test_active_dedup_reads_bounded_rest_candidate_fingerprints(self) -> None:
         self.failure()
         fingerprint = watch.fingerprint("lifecycle", "KeyError: 'state'")
         unrelated = f"A manually filed bug\nFingerprint: {fingerprint}\n"
@@ -91,9 +98,8 @@ class WatchLightweightListsTest(unittest.TestCase):
         self.assertEqual([signal["fingerprint"] for signal in filed], [fingerprint])
         self.assertEqual([command[command.index("--json") + 1]
                           for command in self.operations("list")], ["number"])
-        self.assertEqual([(command[3], command[command.index("--json") + 1])
-                          for command in self.operations("view")],
-                         [("30", "body"), ("29", "body")])
+        self.assertEqual(self.operations("view"), [])
+        self.assertEqual(len([call for call in self.calls if call[1] == "api"]), 1)
         self.assertEqual([command[3] for command in self.operations("comment")], ["29"])
         self.assertEqual([command[3] for command in self.operations("edit")], ["29"])
         self.assertEqual(self.operations("create"), [])
@@ -111,7 +117,8 @@ class WatchLightweightListsTest(unittest.TestCase):
 
         filed = watch.run_pass(self.cfg)
 
-        self.assertEqual([command[3] for command in self.operations("view")], ["30"])
+        self.assertEqual(self.operations("view"), [])
+        self.assertEqual(len([call for call in self.calls if call[1] == "api"]), 1)
         self.assertEqual(len(self.operations("create")), 1)
         self.assertEqual(self.operations("comment"), [])
         self.assertTrue(self.issues[31]["body"].startswith(f"Fingerprint: {filed[0]['fingerprint']}\n"))
@@ -155,7 +162,7 @@ class WatchLightweightListsTest(unittest.TestCase):
         self.assertEqual([command[3] for command in self.operations("comment")], ["29"])
         self.assertEqual(self.issues[29]["body"], watch.observed(original, self.cfg.repo))
 
-    def test_newest_matching_filing_stops_before_unrelated_bodies(self) -> None:
+    def test_newest_matching_filing_wins_without_graphql_body_reads(self) -> None:
         self.failure()
         fingerprint = watch.fingerprint("lifecycle", "KeyError: 'state'")
         self.add_issue(30, f"Fingerprint: {fingerprint}\n")
@@ -163,11 +170,11 @@ class WatchLightweightListsTest(unittest.TestCase):
 
         watch.run_pass(self.cfg)
 
-        self.assertEqual([command[3] for command in self.operations("view")], ["30"])
+        self.assertEqual(self.operations("view"), [])
         self.assertEqual([command[3] for command in self.operations("comment")], ["30"])
         self.assertEqual(self.operations("create"), [])
 
-    def test_scan_continues_until_every_actionable_fingerprint_matches(self) -> None:
+    def test_multiple_actionable_fingerprints_share_rest_pages(self) -> None:
         first = self.failure()
         second = {**first, "reason": "TypeError: broken"}
         lifecycle.append(dispatch.EVENTS, second)
@@ -180,11 +187,12 @@ class WatchLightweightListsTest(unittest.TestCase):
 
         watch.run_pass(self.cfg)
 
-        self.assertEqual([command[3] for command in self.operations("view")], ["30", "29", "28"])
+        self.assertEqual(self.operations("view"), [])
+        self.assertEqual(len([call for call in self.calls if call[1] == "api"]), 1)
         self.assertEqual({command[3] for command in self.operations("comment")}, {"30", "28"})
         self.assertEqual(self.operations("create"), [])
 
-    def test_already_reported_fingerprint_does_not_extend_active_scan(self) -> None:
+    def test_already_reported_fingerprint_is_not_commented_again(self) -> None:
         first = self.failure()
         second = {**first, "reason": "TypeError: broken"}
         lifecycle.append(dispatch.EVENTS, second)
@@ -199,9 +207,32 @@ class WatchLightweightListsTest(unittest.TestCase):
 
         watch.run_pass(self.cfg)
 
-        self.assertEqual([command[3] for command in self.operations("view")], ["30"])
+        self.assertEqual(self.operations("view"), [])
         self.assertEqual([command[3] for command in self.operations("comment")], ["30"])
         self.assertEqual(self.operations("create"), [])
+
+    def test_rest_scan_is_capped_and_does_not_match_outside_selected_candidates(self) -> None:
+        for limit in (100, 101, 200):
+            with self.subTest(limit=limit), mock.patch.object(watch, "MAX_OPEN", limit):
+                self.issues.clear()
+                self.calls.clear()
+                for number in range(limit + 1):
+                    self.add_issue(number, f"Fingerprint: fp{number}\n")
+                # The provider may return a full page beyond the metadata selection.
+                found = watch.open_filings(self.cfg.watch_engine_repo)
+                self.assertEqual(set(found), {f"fp{number}" for number in range(limit)})
+                self.assertEqual(len([call for call in self.calls if call[1] == "api"]),
+                                 (limit + 99) // 100)
+                self.assertEqual(self.operations("view"), [])
+
+    def test_null_body_is_ignored_and_renamed_filing_still_matches(self) -> None:
+        self.add_issue(30, None)
+        self.add_issue(29, "Fingerprint: renamed\n", "Human title")
+        self.assertEqual(set(watch.open_filings(self.cfg.watch_engine_repo)), {"renamed"})
+
+    def test_empty_listing_does_not_fetch_rest_pages(self) -> None:
+        self.assertEqual(watch.open_filings(self.cfg.watch_engine_repo), {})
+        self.assertFalse(any(call[1] == "api" for call in self.calls))
 
 
 if __name__ == "__main__":

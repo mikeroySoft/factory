@@ -1,4 +1,4 @@
-"""Escape attribution reads selected closed-bug bodies over paginated REST."""
+"""Escape attribution reads only selected closed-bug bodies over REST."""
 
 from __future__ import annotations
 
@@ -24,12 +24,9 @@ class EscapeLightweightListsTest(unittest.TestCase):
                                         "--limit", "1000", "--json", "number,title,closedAt"))
                 return bugs
             if args[0] == "api":
-                self.assertEqual(args, ("api", "repos/acme/widgets/issues?state=closed&labels=bug&per_page=100",
-                                        "--paginate", "--slurp"))
-                return [
-                    [{"number": 9, "body": bodies[9]}, {"number": 99, "body": "Regressed-by: #99"}],
-                    [{"number": n, "body": bodies[n]} for n in (11, 12)],
-                ]
+                number = int(args[1].rsplit("/", 1)[1])
+                self.assertIn(number, bodies)
+                return {"number": number, "body": bodies[number], "state": "open", "labels": []}
             self.assertEqual(args, ("pr", "list", "--state", "merged", "--limit", "1000",
                                     "--json", "mergeCommit,closingIssuesReferences"))
             return []
@@ -53,8 +50,7 @@ class EscapeLightweightListsTest(unittest.TestCase):
         self.assertEqual((rows[2]["source"], rows[2]["status"], rows[2]["candidates"]),
                          ("blame", "unlinked", []))
         self.assertEqual([call for call in reads.call_args_list if call.args[0] == "api"], [
-            mock.call("api", "repos/acme/widgets/issues?state=closed&labels=bug&per_page=100",
-                      "--paginate", "--slurp"),
+            mock.call("api", f"repos/acme/widgets/issues/{number}") for number in (9, 11, 12)
         ])
         self.assertFalse(any(call.args[:2] == ("issue", "view") for call in reads.call_args_list))
         present.assert_called_once_with("fix11")
@@ -63,13 +59,14 @@ class EscapeLightweightListsTest(unittest.TestCase):
     def test_unlinked_bug_still_uses_declared_regression(self) -> None:
         bug = {"number": 9, "title": "bug 9", "closedAt": "2026-10-10T00:00:00Z"}
         with mock.patch.object(stats, "gh", side_effect=[
-                [bug], [[{"number": 9, "body": "Regressed-by: #5"}]], []]) as reads, \
+                [bug], [], {"number": 9, "body": "Regressed-by: #5", "state": "open", "labels": []}]) as reads, \
              mock.patch.object(stats, "agent_commits", return_value=[]):
             rows = stats.escapes()
         self.assertEqual((rows[0]["fixes"], rows[0]["source"], rows[0]["status"]),
                          ([], "declared", "candidates"))
         self.assertEqual(rows[0]["candidates"], [{"ticket": 5, "title": "", "lines": None, "paths": []}])
         self.assertFalse(any(call.args[:2] == ("issue", "view") for call in reads.call_args_list))
+        self.assertIn(mock.call("api", "repos/acme/widgets/issues/9"), reads.call_args_list)
 
     def test_empty_closed_bug_list_needs_no_issue_views_or_git_reads(self) -> None:
         with mock.patch.object(stats, "gh", return_value=[]) as reads, \

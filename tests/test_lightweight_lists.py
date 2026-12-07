@@ -48,7 +48,7 @@ class LightweightListsTest(unittest.TestCase):
             stats.collect_rows()
             stats.escapes()
             triage.list_needs_triage()
-            watch.open_filings(self.cfg.repo, {"active-fingerprint"})
+            watch.open_filings(self.cfg.repo)
         for args in calls:
             with self.subTest(args=args):
                 if args[:2] in (["issue", "list"], ["pr", "list"]):
