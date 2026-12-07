@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stdout
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -714,6 +715,88 @@ class HostClaimThrottleStop(unittest.TestCase):
         self.assertEqual(calls, [], "stopped heartbeat must not PATCH its claim")
         result = dispatch.run(["gh", "issue", "view", "7"])
         self.assertEqual(json.loads(result.stdout)["number"], 7)
+
+
+class HostClaimThrottleOwnership(unittest.TestCase):
+    setUp = GitHubRateLimits.setUp
+    sleep = GitHubRateLimits.sleep
+    rows = GitHubRateLimits.rows
+    receipt = GitHubRateLimits.receipt
+
+    def refresh_after_throttle(self, replacement_host):
+        dispatch.cfg.host_name = "tank"
+        dispatch.cfg.claim_ttl = "30s"
+        start = datetime(2026, 12, 7, tzinfo=UTC)
+        claim = dispatch.HostClaim(7, {"id": 42, "nonce": "original"})
+        original = {**claim.comment, "host": "tank", "created": start, "heartbeat": start}
+        claims = [original]
+        successful = []
+        attempts = []
+        waits = iter([False, False, False, True])
+
+        def now():
+            return start + timedelta(seconds=self.now - 100)
+
+        def wait(seconds):
+            if claim.stopped.is_set():
+                return True
+            stopped = next(waits)
+            if len(attempts) == 1 and seconds == 60:
+                self.sleep(seconds)
+                if replacement_host:
+                    claims.append({
+                        "id": 43, "nonce": "replacement", "host": replacement_host,
+                        "created": now(), "heartbeat": now(),
+                    })
+            return stopped
+
+        def patch(command, *args):
+            self.assertEqual(command[:5], [
+                "gh", "api", "repos/local/rate/issues/comments/42", "--method", "PATCH",
+            ])
+            attempts.append(command)
+            self.assertLessEqual(len(attempts), 2, "heartbeat retried without bound")
+            if len(attempts) == 1:
+                raise subprocess.CalledProcessError(
+                    1, command, "", "gh: secondary rate limit\nRetry-After: 60\n"
+                    "X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1060",
+                )
+            successful.append(command[-1])
+            claim.stopped.set()
+            return subprocess.CompletedProcess(command, 0, "{}", "")
+
+        with mock.patch.object(dispatch, "datetime", wraps=datetime) as clock, \
+                mock.patch.dict(dispatch._HOST_CLAIMS, {7: claim}, clear=True), \
+                mock.patch.object(dispatch, "host_claims", side_effect=lambda n: list(claims)), \
+                mock.patch.object(claim.stopped, "wait", side_effect=wait), \
+                mock.patch.object(dispatch, "_run", side_effect=patch), \
+                redirect_stdout(io.StringIO()):
+            clock.now.side_effect = lambda tz: now()
+            claim.heartbeat()
+            winner = dispatch.elected_host_claim(claims)
+
+        self.assertEqual(self.sleeps, [60])
+        self.receipt()
+        if replacement_host:
+            self.assertEqual(successful, [], "expired owner revived ahead of its replacement")
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(winner["nonce"], "replacement")
+        else:
+            self.assertEqual(successful, [
+                f"body=Factory claim: host=tank nonce=original at={now().isoformat()}",
+            ], "retried PATCH published the pre-throttle, expired timestamp")
+            self.assertEqual(len(attempts), 2)
+
+    def test_expired_heartbeat_rebuilds_timestamp_after_throttle(self):
+        self.refresh_after_throttle(None)
+
+    def test_expired_heartbeat_does_not_patch_after_replacement_during_throttle(self):
+        for host in ("tank", "ultron"):
+            with self.subTest(replacement_host=host):
+                self.events.unlink(missing_ok=True)
+                self.sleeps.clear()
+                self.now = 100.0
+                self.refresh_after_throttle(host)
 
 
 
