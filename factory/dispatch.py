@@ -880,7 +880,7 @@ def frontier() -> list[dict]:
             "--limit",
             "1000",
             "--json",
-            "number,title,body,labels,assignees,createdAt",
+            "number,title,labels,assignees,createdAt",
         ]
     )
     for issue in issues:
@@ -891,10 +891,14 @@ def frontier() -> list[dict]:
             issue["held"] = held
         elif issue["assignees"] and not (cfg.host_name and claims):
             issue["held"] = "assigned"
-        elif blockers := open_blockers(n, issue.get("body", "")):
-            issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
         else:
-            continue
+            # Only candidates surviving metadata admission need blockers and Plan bindings.
+            if "body" not in issue:
+                issue.update(gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "body"]))
+            if blockers := open_blockers(n, issue.get("body", "")):
+                issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
+            else:
+                continue
         log(f"#{n}: skipped ({issue['held']})")
     return issues
 
