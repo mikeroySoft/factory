@@ -24,8 +24,6 @@ class EscapeLightweightListsTest(unittest.TestCase):
                                         "--limit", "1000", "--json", "number,title,closedAt"))
                 return bugs
             if args[0] == "api":
-                if "?" in args[1]:
-                    return []  # Selected bugs have since reopened or lost their bug label.
                 number = int(args[1].rsplit("/", 1)[1])
                 self.assertIn(number, bodies)
                 return {"number": number, "body": bodies[number], "state": "open", "labels": []}
@@ -52,7 +50,7 @@ class EscapeLightweightListsTest(unittest.TestCase):
         self.assertEqual((rows[2]["source"], rows[2]["status"], rows[2]["candidates"]),
                          ("blame", "unlinked", []))
         self.assertEqual([call for call in reads.call_args_list
-                          if call.args[0] == "api" and "?" not in call.args[1]], [
+                          if call.args[0] == "api"], [
             mock.call("api", f"repos/acme/widgets/issues/{number}") for number in (9, 11, 12)
         ])
         self.assertFalse(any(call.args[:2] == ("issue", "view") for call in reads.call_args_list))
@@ -62,7 +60,7 @@ class EscapeLightweightListsTest(unittest.TestCase):
     def test_unlinked_bug_still_uses_declared_regression(self) -> None:
         bug = {"number": 9, "title": "bug 9", "closedAt": "2026-10-10T00:00:00Z"}
         with mock.patch.object(stats, "gh", side_effect=[
-                [bug], [], [], {"number": 9, "body": "Regressed-by: #5", "state": "open", "labels": []}]) as reads, \
+                [bug], [], {"number": 9, "body": "Regressed-by: #5", "state": "open", "labels": []}]) as reads, \
              mock.patch.object(stats, "agent_commits", return_value=[]):
             rows = stats.escapes()
         self.assertEqual((rows[0]["fixes"], rows[0]["source"], rows[0]["status"]),
@@ -79,26 +77,25 @@ class EscapeLightweightListsTest(unittest.TestCase):
                                       "--limit", "1000", "--json", "number,title,closedAt")
         commits.assert_not_called()
 
-    def test_closed_bug_body_reads_are_batched_and_bounded(self) -> None:
+    def test_closed_bug_body_reads_are_exactly_the_selected_ids(self) -> None:
         for count in (1, 99, 100, 101, 1000):
             with self.subTest(count=count):
                 bugs = [{"number": n, "title": f"bug {n}", "closedAt": "2026-10-10T00:00:00Z"}
                         for n in range(1, count + 1)]
-                pages = [
-                    [{"number": n, "body": f"Regressed-by: #{n + 1000}"}
-                     for n in range(start, min(start + 100, count + 1))]
-                    for start in range(1, count + 1, 100)
-                ]
+                selected = {bug["number"] for bug in bugs}
 
-                def gh(*args: str, bugs=bugs, pages=pages):
+                def gh(*args: str):
                     if args[:2] == ("issue", "list"):
+                        self.assertEqual(args[-2:], ("--json", "number,title,closedAt"))
                         return bugs
                     if args[:2] == ("pr", "list"):
                         return []
-                    prefix = "repos/acme/widgets/issues?state=closed&labels=bug&per_page=100&page="
                     self.assertEqual(args[0], "api")
-                    self.assertTrue(args[1].startswith(prefix), args)
-                    return pages[int(args[1].removeprefix(prefix)) - 1]
+                    self.assertEqual(len(args), 2)
+                    number = int(args[1].rsplit("/", 1)[1])
+                    self.assertIn(number, selected)
+                    self.assertEqual(args[1], f"repos/acme/widgets/issues/{number}")
+                    return {"number": number, "body": f"Regressed-by: #{number + 1000}"}
 
                 with mock.patch.object(stats, "gh", side_effect=gh) as reads, \
                      mock.patch.object(stats, "agent_commits", return_value=[]):
@@ -106,28 +103,37 @@ class EscapeLightweightListsTest(unittest.TestCase):
                 self.assertEqual([row["bug"] for row in rows], list(range(1, count + 1)))
                 self.assertEqual([row["candidates"][0]["ticket"] for row in rows],
                                  list(range(1001, count + 1001)))
-                self.assertEqual([call.args[1] for call in reads.call_args_list
-                                  if call.args[0] == "api"], [
-                    f"repos/acme/widgets/issues?state=closed&labels=bug&per_page=100&page={page}"
-                    for page in range(1, len(pages) + 1)
+                self.assertEqual([call for call in reads.call_args_list if call.args[0] == "api"], [
+                    mock.call("api", f"repos/acme/widgets/issues/{number}")
+                    for number in range(1, count + 1)
                 ])
 
-    def test_mixed_rest_page_falls_back_only_for_missing_selected_bug(self) -> None:
+    def test_sparse_selected_ids_never_read_outside_selected_bugs(self) -> None:
         bugs = [{"number": n, "title": f"bug {n}", "closedAt": "2026-10-10T00:00:00Z"}
-                for n in range(1, 101)]
-        page = [{"number": 101, "body": "Regressed-by: #999", "pull_request": {}}] + [
-            {"number": n, "body": None} for n in range(1, 100)
-        ]
-        with mock.patch.object(stats, "gh", side_effect=[
-                bugs, page, [], {"number": 100, "body": "Regressed-by: #5"}]) as reads, \
+                for n in (1000, 1)]
+        responses = {
+            "repos/acme/widgets/issues/1": {"number": 1, "body": None},
+            "repos/acme/widgets/issues/1000": {"number": 1000, "body": "Regressed-by: #5"},
+        }
+
+        def gh(*args: str):
+            if args[:2] == ("issue", "list"):
+                return bugs
+            if args[:2] == ("pr", "list"):
+                return []
+            self.assertEqual(args[0], "api")
+            self.assertEqual(len(args), 2)
+            self.assertIn(args[1], responses, "must not read bulk pages or unselected issue bodies")
+            return responses[args[1]]
+
+        with mock.patch.object(stats, "gh", side_effect=gh) as reads, \
              mock.patch.object(stats, "agent_commits", return_value=[]):
             rows = stats.escapes()
-        self.assertEqual(rows[-1]["candidates"],
+        self.assertEqual((rows[0]["bug"], rows[0]["status"], rows[0]["candidates"]), (1, "unlinked", []))
+        self.assertEqual(rows[1]["candidates"],
                          [{"ticket": 5, "title": "", "lines": None, "paths": []}])
-        self.assertEqual([row["bug"] for row in rows], list(range(1, 101)))
-        self.assertEqual([call for call in reads.call_args_list
-                          if call.args[0] == "api" and "?" not in call.args[1]],
-                         [mock.call("api", "repos/acme/widgets/issues/100")])
+        self.assertEqual([call for call in reads.call_args_list if call.args[0] == "api"],
+                         [mock.call("api", path) for path in responses])
 
 
 if __name__ == "__main__":

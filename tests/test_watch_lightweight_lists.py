@@ -21,6 +21,7 @@ class WatchLightweightListsTest(unittest.TestCase):
         dispatch.configure(self.cfg)
         self.issues: dict[int, dict] = {}
         self.calls: list[list[str]] = []
+        self.selected_numbers: list[int] = []
         for patch in (
             mock.patch.object(dispatch, "run", side_effect=self.github),
             mock.patch.object(watch, "failed_units", return_value=[]),
@@ -40,11 +41,11 @@ class WatchLightweightListsTest(unittest.TestCase):
         self.calls.append(command)
         if command[1] == "api":
             endpoint = command[2]
-            prefix = f"repos/{self.cfg.watch_engine_repo}/issues?state=open&labels=bug&per_page=100&page="
+            prefix = f"repos/{self.cfg.watch_engine_repo}/issues/"
             self.assertTrue(endpoint.startswith(prefix), command)
-            page = int(endpoint.removeprefix(prefix))
-            rows = [issue for issue in self.issues.values() if issue["state"] == "OPEN"]
-            return subprocess.CompletedProcess(command, 0, json.dumps(rows[(page - 1) * 100:page * 100]), "")
+            number = int(endpoint.removeprefix(prefix))
+            self.assertIn(number, self.selected_numbers, command)
+            return subprocess.CompletedProcess(command, 0, json.dumps(self.issues[number]), "")
         self.assertEqual(command[:2], ["gh", "issue"])
         self.assertEqual(command[command.index("--repo") + 1], self.cfg.watch_engine_repo)
         operation = command[2]
@@ -52,10 +53,14 @@ class WatchLightweightListsTest(unittest.TestCase):
         if operation in {"list", "view"}:
             fields = command[command.index("--json") + 1].split(",")
             if operation == "list":
+                self.assertEqual(fields, ["number"])
                 self.assertEqual(command[command.index("--state") + 1], "open")
                 self.assertEqual(command[command.index("--label") + 1], "bug")
                 self.assertEqual(command[command.index("--limit") + 1], str(watch.MAX_OPEN))
-                rows = [issue for issue in self.issues.values() if issue["state"] == "OPEN"][:watch.MAX_OPEN]
+                rows = [issue for issue in self.issues.values()
+                        if issue["state"] == "OPEN" and "pull_request" not in issue
+                        and issue.get("bug", True)][:watch.MAX_OPEN]
+                self.selected_numbers = [issue["number"] for issue in rows]
                 output = json.dumps([{field: issue[field] for field in fields} for issue in rows])
             else:
                 issue = self.issues[int(command[3])]
@@ -83,7 +88,7 @@ class WatchLightweightListsTest(unittest.TestCase):
     def operations(self, operation: str) -> list[list[str]]:
         return [command for command in self.calls if command[2] == operation]
 
-    def test_active_dedup_reads_bounded_rest_candidate_fingerprints(self) -> None:
+    def test_active_dedup_reads_only_selected_rest_candidate_fingerprints(self) -> None:
         self.failure()
         fingerprint = watch.fingerprint("lifecycle", "KeyError: 'state'")
         unrelated = f"A manually filed bug\nFingerprint: {fingerprint}\n"
@@ -99,7 +104,9 @@ class WatchLightweightListsTest(unittest.TestCase):
         self.assertEqual([command[command.index("--json") + 1]
                           for command in self.operations("list")], ["number"])
         self.assertEqual(self.operations("view"), [])
-        self.assertEqual(len([call for call in self.calls if call[1] == "api"]), 1)
+        self.assertEqual([call[2] for call in self.calls if call[1] == "api"], [
+            f"repos/{self.cfg.watch_engine_repo}/issues/{number}" for number in (30, 29, 28)
+        ])
         self.assertEqual([command[3] for command in self.operations("comment")], ["29"])
         self.assertEqual([command[3] for command in self.operations("edit")], ["29"])
         self.assertEqual(self.operations("create"), [])
@@ -174,7 +181,7 @@ class WatchLightweightListsTest(unittest.TestCase):
         self.assertEqual([command[3] for command in self.operations("comment")], ["30"])
         self.assertEqual(self.operations("create"), [])
 
-    def test_multiple_actionable_fingerprints_share_rest_pages(self) -> None:
+    def test_multiple_actionable_fingerprints_share_selected_body_reads(self) -> None:
         first = self.failure()
         second = {**first, "reason": "TypeError: broken"}
         lifecycle.append(dispatch.EVENTS, second)
@@ -188,7 +195,9 @@ class WatchLightweightListsTest(unittest.TestCase):
         watch.run_pass(self.cfg)
 
         self.assertEqual(self.operations("view"), [])
-        self.assertEqual(len([call for call in self.calls if call[1] == "api"]), 1)
+        self.assertEqual([call[2] for call in self.calls if call[1] == "api"], [
+            f"repos/{self.cfg.watch_engine_repo}/issues/{number}" for number in (30, 29, 28, 27)
+        ])
         self.assertEqual({command[3] for command in self.operations("comment")}, {"30", "28"})
         self.assertEqual(self.operations("create"), [])
 
@@ -211,82 +220,73 @@ class WatchLightweightListsTest(unittest.TestCase):
         self.assertEqual([command[3] for command in self.operations("comment")], ["30"])
         self.assertEqual(self.operations("create"), [])
 
-    def test_rest_scan_is_capped_and_does_not_match_outside_selected_candidates(self) -> None:
+    def test_body_reads_are_exactly_the_selected_candidates_at_boundaries(self) -> None:
         for limit in (100, 101, 200):
             with self.subTest(limit=limit), mock.patch.object(watch, "MAX_OPEN", limit):
                 self.issues.clear()
                 self.calls.clear()
-                for number in range(limit + 1):
+                for number in range(limit + 1, 0, -1):
                     self.add_issue(number, f"Fingerprint: fp{number}\n")
-                # The provider may return a full page beyond the metadata selection.
+                self.issues[limit]["body"] = f"Fingerprint: fp{limit + 1}\n"
                 found = watch.open_filings(self.cfg.watch_engine_repo)
-                self.assertEqual(set(found), {f"fp{number}" for number in range(limit)})
-                self.assertEqual(len([call for call in self.calls if call[1] == "api"]),
-                                 (limit + 99) // 100)
+                self.assertEqual(set(found), {f"fp{number}" for number in range(2, limit + 2)}
+                                 - {f"fp{limit}"})
+                self.assertEqual(found[f"fp{limit + 1}"]["number"], limit + 1)
+                self.assertEqual([call[2] for call in self.calls if call[1] == "api"], [
+                    f"repos/{self.cfg.watch_engine_repo}/issues/{number}"
+                    for number in range(limit + 1, 1, -1)
+                ])
                 self.assertEqual(self.operations("view"), [])
 
-    def test_null_body_is_ignored_and_renamed_filing_still_matches(self) -> None:
+    def test_null_and_empty_bodies_are_ignored_and_renamed_filing_still_matches(self) -> None:
         self.add_issue(30, None)
         self.add_issue(29, "Fingerprint: renamed\n", "Human title")
+        self.add_issue(28, "")
         self.assertEqual(set(watch.open_filings(self.cfg.watch_engine_repo)), {"renamed"})
 
-    def test_empty_listing_does_not_fetch_rest_pages(self) -> None:
+    def test_empty_listing_does_not_fetch_bodies(self) -> None:
         self.assertEqual(watch.open_filings(self.cfg.watch_engine_repo), {})
         self.assertFalse(any(call[1] == "api" for call in self.calls))
 
-    def test_mixed_issue_pr_boundary_reads_only_the_missing_selected_issue(self) -> None:
+    def test_mixed_issue_pr_boundary_reads_only_selected_issues(self) -> None:
         self.failure()
         fingerprint = watch.fingerprint("lifecycle", "KeyError: 'state'")
+        self.add_issue(201, f"Fingerprint: {fingerprint}\n")
+        self.issues[201]["pull_request"] = {}
         for number in range(200, 0, -1):
             self.add_issue(number, f"Fingerprint: unrelated-{number}\n")
         original = f"Fingerprint: {fingerprint}\n\nRenamed old filing\n"
         self.issues[1]["body"] = original
-        # REST includes this newer PR; issue list correctly excludes it.
-        rest_rows = [{"number": 201, "body": f"Fingerprint: {fingerprint}\n", "pull_request": {}}]
-        rest_rows.extend(self.issues.values())
+        self.issues[1]["title"] = "Human title"
 
-        def mixed_github(command: list[str], **kwargs):
-            if command[1] != "api":
-                return self.github(command, **kwargs)
-            self.calls.append(command)
-            endpoint = command[2]
-            if "?" in endpoint:
-                page = int(endpoint.rsplit("=", 1)[1])
-                result = rest_rows[(page - 1) * 100:page * 100]
-            else:
-                self.assertEqual(endpoint, f"repos/{self.cfg.watch_engine_repo}/issues/1")
-                result = self.issues[1]
-            return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+        watch.run_pass(self.cfg)
 
-        with mock.patch.object(dispatch, "run", side_effect=mixed_github):
-            watch.run_pass(self.cfg)
         self.assertEqual(self.operations("create"), [])
         self.assertEqual([command[3] for command in self.operations("comment")], ["1"])
         self.assertEqual(self.issues[1]["body"], watch.observed(original, self.cfg.repo))
         self.assertEqual([call[2] for call in self.calls if call[1] == "api"], [
-            f"repos/{self.cfg.watch_engine_repo}/issues?state=open&labels=bug&per_page=100&page=1",
-            f"repos/{self.cfg.watch_engine_repo}/issues?state=open&labels=bug&per_page=100&page=2",
-            f"repos/{self.cfg.watch_engine_repo}/issues/1",
+            f"repos/{self.cfg.watch_engine_repo}/issues/{number}" for number in range(200, 0, -1)
         ])
 
-    def test_partial_rest_page_does_not_discard_a_selected_renamed_issue(self) -> None:
-        self.add_issue(30, "Fingerprint: renamed\n", "Human title")
-        original = self.github
+    def test_selected_renamed_issue_is_read_after_state_or_label_changes(self) -> None:
+        for change in ({"state": "CLOSED"}, {"bug": False}):
+            with self.subTest(change=change):
+                self.calls.clear()
+                self.add_issue(30, "Fingerprint: renamed\n", "Human title")
+                original = self.github
 
-        def moved_issue(command: list[str], **kwargs):
-            if command[1] != "api":
-                return original(command, **kwargs)
-            self.calls.append(command)
-            result = [] if "?" in command[2] else self.issues[30]
-            return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+                def moved_issue(command: list[str], **kwargs):
+                    result = original(command, **kwargs)
+                    if command[1:3] == ["issue", "list"]:
+                        self.issues[30].update(change)
+                    return result
 
-        with mock.patch.object(dispatch, "run", side_effect=moved_issue):
-            found = watch.open_filings(self.cfg.watch_engine_repo)
-        self.assertEqual(found["renamed"]["number"], 30)
-        self.assertEqual([call[2] for call in self.calls if call[1] == "api"], [
-            f"repos/{self.cfg.watch_engine_repo}/issues?state=open&labels=bug&per_page=100&page=1",
-            f"repos/{self.cfg.watch_engine_repo}/issues/30",
-        ])
+                with mock.patch.object(dispatch, "run", side_effect=moved_issue):
+                    found = watch.open_filings(self.cfg.watch_engine_repo)
+                self.assertEqual(found["renamed"]["number"], 30)
+                self.assertEqual([call[2] for call in self.calls if call[1] == "api"], [
+                    f"repos/{self.cfg.watch_engine_repo}/issues/30",
+                ])
 
 
 if __name__ == "__main__":
