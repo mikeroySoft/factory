@@ -22,7 +22,7 @@ class DispatchJournalReadsTest(unittest.TestCase):
                                       manager_rounds=1, host_name=None, triage_host=None)
                 tickets = (761, 752, 747)
 
-                def rows(n, *, reason="original", request=None):
+                def rows(n, *, reason="original", request=None, root=root):
                     return [
                         {"event": "escalate", "ticket": n, "round": 2,
                          "packet": str(root / f"{n}.md"), "reason": reason,
@@ -38,17 +38,18 @@ class DispatchJournalReadsTest(unittest.TestCase):
                 opened, decoded = Counter(), Counter()
                 path_open, gzip_open, loads = Path.open, gzip.open, json.loads
 
-                def open_path(path, mode="r", *args, **kwargs):
+                def open_path(path, mode="r", *args, journal=journal, opened=opened,
+                              path_open=path_open, **kwargs):
                     if path == journal and mode == "rb":
                         opened[path.name] += 1
                     return path_open(path, mode, *args, **kwargs)
 
-                def open_gzip(path, mode="rb", *args, **kwargs):
+                def open_gzip(path, mode="rb", *args, opened=opened, gzip_open=gzip_open, **kwargs):
                     if mode == "rb":
                         opened[Path(path).name] += 1
                     return gzip_open(path, mode, *args, **kwargs)
 
-                def decode(data, *args, **kwargs):
+                def decode(data, *args, loads=loads, decoded=decoded, **kwargs):
                     value = loads(data, *args, **kwargs)
                     if isinstance(value, dict) and "probe" in value:
                         decoded[value["probe"]] += 1
@@ -56,7 +57,8 @@ class DispatchJournalReadsTest(unittest.TestCase):
 
                 observed = []
 
-                def observe(_cfg, n, escalation, **kwargs):
+                def observe(_cfg, n, escalation, *, root=root, journal=journal,
+                            observed=observed, **kwargs):
                     self.assertTrue(dispatch.lock_held(root / "locks" / f"{n}.lock"))
                     observed.append((n, escalation["reason"]))
                     if n == 761:
@@ -87,6 +89,74 @@ class DispatchJournalReadsTest(unittest.TestCase):
                                           "events.jsonl.2.gz": 1, "events.jsonl.8.gz": 1})
                 self.assertEqual(decoded, {f"{n}-original": 1 for n in (*tickets, 999)} |
                                  {"752-appended": 1})
+
+class JournalReadSessionTest(unittest.TestCase):
+    def test_committed_tails_and_independent_snapshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            path.write_bytes(b'{"n":1}\nnot-json\n[]\n{"n":2}')
+            with lifecycle.journal_read_session(path):
+                first = lifecycle.read_events(path)
+                self.assertEqual(first, [{"n": 1}])
+                # Completing a partial tail makes it visible exactly once.
+                with path.open("ab") as output:
+                    output.write(b'\n')
+                second = lifecycle.read_events(path)
+                self.assertEqual(second, [{"n": 1}, {"n": 2}])
+                self.assertEqual(first, [{"n": 1}])
+                with path.open("ab") as output:
+                    output.write(b'{"n":3}')
+                self.assertEqual(lifecycle.read_events(path), second)
+                # append() invalidates an uncommitted object instead of promoting it.
+                lifecycle.append(path, {"n": 4})
+                self.assertEqual(lifecycle.read_events(path), [{"n": 1}, {"n": 2}, {"n": 4}])
+
+    def test_missing_nested_journals_and_exception_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, other = Path(tmp) / "events.jsonl", Path(tmp) / "other.jsonl"
+            with lifecycle.journal_read_session(path):
+                self.assertEqual(lifecycle.read_events(path), [])
+                self.assertFalse(path.exists())
+                lifecycle.append(path, {"n": 1})
+                self.assertEqual(lifecycle.read_events(path), [{"n": 1}])
+                reader = lifecycle._READ_SESSION.get()
+                with self.assertRaisesRegex(RuntimeError, "interrupted"), \
+                     lifecycle.journal_read_session(path), \
+                     lifecycle.journal_read_session(other):
+                    lifecycle.append(other, {"other": True})
+                    self.assertEqual(lifecycle.read_events(other), [{"other": True}])
+                    nested = lifecycle._READ_SESSION.get()
+                    raise RuntimeError("interrupted")
+                self.assertTrue(nested.handle.closed)
+                self.assertIs(lifecycle._READ_SESSION.get(), reader)
+                lifecycle.append(path, {"n": 2})
+                self.assertEqual(lifecycle.read_events(path), [{"n": 1}, {"n": 2}])
+            self.assertTrue(reader.handle.closed)
+            lifecycle.append(path, {"n": 3})
+            self.assertEqual(lifecycle.read_events(path), [{"n": 1}, {"n": 2}, {"n": 3}])
+
+    def test_rotation_reuses_renumbered_archives_and_keeps_journal_order(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(lifecycle, "MAX_BYTES", 50), \
+             mock.patch.object(lifecycle, "RETENTION", 2):
+            path = Path(tmp) / "events.jsonl"
+            opened = Counter()
+            gzip_open = gzip.open
+
+            def open_archive(path, *args, **kwargs):
+                stat = Path(path).stat()
+                opened[(stat.st_ino, stat.st_size, stat.st_mtime_ns)] += 1
+                return gzip_open(path, *args, **kwargs)
+
+            with lifecycle.journal_read_session(path):
+                for n in range(12):
+                    lifecycle.append(path, {"n": n, "payload": "rotation"})
+                    with mock.patch.object(gzip, "open", side_effect=open_archive):
+                        self.assertEqual(lifecycle.read_events(path),
+                                         [{"n": i, "payload": "rotation"} for i in range(n + 1)])
+            self.assertTrue(opened)
+            self.assertEqual(set(opened.values()), {1})
+
 
 
 if __name__ == "__main__":
