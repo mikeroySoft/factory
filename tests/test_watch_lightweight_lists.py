@@ -275,7 +275,7 @@ class WatchLightweightListsTest(unittest.TestCase):
                 self.add_issue(30, "Fingerprint: renamed\n", "Human title")
                 original = self.github
 
-                def moved_issue(command: list[str], **kwargs):
+                def moved_issue(command: list[str], original=original, change=change, **kwargs):
                     result = original(command, **kwargs)
                     if command[1:3] == ["issue", "list"]:
                         self.issues[30].update(change)

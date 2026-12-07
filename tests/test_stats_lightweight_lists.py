@@ -84,7 +84,7 @@ class EscapeLightweightListsTest(unittest.TestCase):
                         for n in range(1, count + 1)]
                 selected = {bug["number"] for bug in bugs}
 
-                def gh(*args: str):
+                def gh(*args: str, bugs=bugs, selected=selected):
                     if args[:2] == ("issue", "list"):
                         self.assertEqual(args[-2:], ("--json", "number,title,closedAt"))
                         return bugs

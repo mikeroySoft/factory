@@ -80,7 +80,7 @@ class LightweightListsTest(unittest.TestCase):
                 views.clear()
                 routes.clear()
 
-                def github(args):
+                def github(args, present=present):
                     if args[1] == "list":
                         self.assert_metadata_list(args)
                         lists.append(args)
