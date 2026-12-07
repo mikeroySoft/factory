@@ -4,10 +4,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -801,6 +803,84 @@ class IntakeListThrottle(unittest.TestCase):
         self.assertEqual(lists[0], lists[1])
         self.assertEqual(lists[0][lists[0].index("--head") + 1], "agent/7")
         self.assertEqual(calls.count(["api", "rate_limit"]), 1)
+
+    def test_triage_command_returns_text_with_and_without_lifecycle(self):
+        from factory import triage
+
+        self.state.write_text("{}")
+        for recording in (False, True):
+            with self.subTest(recording=recording), \
+                    mock.patch.dict(triage.__dict__, cfg=dispatch.cfg), \
+                    lifecycle.scope(self.events, "triage") as execution:
+                output = triage.gh("issue", "list", execution=execution if recording else None)
+                self.assertEqual(output, "[]\n")
+        self.assertEqual(self.sleeps, [])
+
+    def test_triage_signal_failure_exits_without_retrying(self):
+        from factory import triage
+
+        (self.root / "bin/gh").write_text(
+            f"#!{sys.executable}\nimport os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n"
+        )
+        for recording in (False, True):
+            with self.subTest(recording=recording):
+                self.events.unlink(missing_ok=True)
+                with mock.patch.dict(triage.__dict__, cfg=dispatch.cfg), \
+                        mock.patch("sys.stderr", new=io.StringIO()), \
+                        self.assertRaises(SystemExit) as caught, \
+                        lifecycle.scope(self.events, "triage") as execution:
+                    triage.gh("issue", "list", execution=execution if recording else None)
+                self.assertEqual(caught.exception.code, 1)
+                self.assertEqual(self.sleeps, [])
+                self.assertFalse(any(row.get("event") == "github-rate-limit" for row in self.rows()))
+                if recording:
+                    result = next(row for row in self.rows() if row.get("kind") == "result")
+                    self.assertEqual(result["returncode"], -signal.SIGTERM)
+                    exit_row = next(row for row in self.rows() if row.get("kind") == "exit")
+                    self.assertEqual((exit_row["outcome"], exit_row["reason"]),
+                                     ("unknown", "github_command_failed"))
+
+    def test_triage_interruption_reaps_child_and_releases_lifecycle_ownership(self):
+        from factory import triage
+
+        (self.root / "bin/gh").write_text(
+            f"#!{sys.executable}\nimport time\ntime.sleep(30)\n"
+        )
+        children = []
+        popen = subprocess.Popen
+
+        def launch(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        def reap():
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate(timeout=2)
+
+        self.addCleanup(reap)
+        interrupt = KeyboardInterrupt("stop triage")
+        with mock.patch.dict(triage.__dict__, cfg=dispatch.cfg), \
+                mock.patch.object(subprocess, "_time", time.perf_counter), \
+                mock.patch.object(subprocess, "Popen", side_effect=launch), \
+                self.assertRaises(KeyboardInterrupt) as caught, \
+                lifecycle.scope(self.events, "triage") as execution:
+            register_child = execution.child
+
+            def interrupt_after_registration(pid):
+                register_child(pid)
+                raise interrupt
+
+            with mock.patch.object(execution, "child", side_effect=interrupt_after_registration):
+                triage.gh("issue", "list", execution=execution)
+        self.assertIs(caught.exception, interrupt)
+        self.assertEqual(len(children), 1)
+        self.assertEqual(children[0].returncode, -signal.SIGKILL)
+        exits = [row for row in self.rows() if row.get("kind") == "child_exit"]
+        self.assertEqual([row["child_process"]["pid"] for row in exits], [children[0].pid])
+        self.assertEqual(self.sleeps, [])
 
 
 if __name__ == "__main__":
