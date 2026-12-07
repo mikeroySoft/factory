@@ -1,8 +1,8 @@
 """Native macOS identity probes shared by lifecycle and passive runtime readers.
 
 Linux keeps its existing procfs readers. Probe failures are not evidence of death.
-The guarded Darwin path never spawns ps, lsof, sysctl, or ioreg. Lock-holder
-attribution has no non-spawning source here, so it is unknown unless a test
+The measured Darwin path never spawns commands; unmeasured ABIs use a bounded
+process-identity fallback. Lock-holder attribution is unknown unless a test
 installs a backend that supplies holders. A numeric ticket lock is not an
 admission count: passive capacity stays unavailable rather than zero.
 """
@@ -14,7 +14,7 @@ import os
 import sys
 import uuid
 
-from factory import darwin_observer
+from factory import darwin_observer, darwin_ps
 
 
 def darwin() -> bool:
@@ -154,7 +154,10 @@ def process(pid: int) -> dict:
     backend = darwin_observer.installed()
     if backend is not None:
         return backend.process(pid)
-    return darwin_observer.native_process(pid, boot_id())
+    boot = boot_id()
+    if darwin() and not darwin_observer.abi_supported():
+        return darwin_ps.process(pid, boot)
+    return darwin_observer.native_process(pid, boot)
 
 
 def process_state(identity: dict | None) -> str:
