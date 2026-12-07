@@ -232,5 +232,158 @@ class RefillRevisionTest(unittest.TestCase):
             self.assertEqual(open_blockers(5, ""), [])
 
 
+    def test_delayed_fairness_claim_carries_pick_order_into_the_next_pass(self):
+        from factory import schedule
+
+        self.real_wait = dispatch.wait
+        self.enterContext(patch.object(dispatch, "REFILL_TIMEOUT", 0.01))
+        dispatch.record("scheduling", fairness_session={})
+        for n in (7, 8, 9):
+            dispatch.record("claimed", ticket=n, priority="NEXT")
+        polls = 0
+
+        def work(issue, *_args):
+            n = issue["number"]
+            if n == 1:
+                self.started[n].set()
+                self.assertTrue(self.release[n].wait(2), "delayed claim never released")
+            dispatch.record("claimed", ticket=n, priority=None if n == 1 else "NEXT",
+                            admission_id=issue["_factory_admission_id"])
+            issue["_factory_admitted"].set()
+            self.started[n].set()
+            self.assertTrue(self.release[n].wait(2), "claimed worker never released")
+
+        def poll(pending, **_kwargs):
+            nonlocal polls
+            polls += 1
+            self.assertLessEqual(polls, 2, "pending claim stopped free-slot admission")
+            if polls == 1:
+                receipts = [r for r in lifecycle.read_events(dispatch.EVENTS)
+                            if r.get("reason") == "claim_pending"]
+                self.assertEqual([r["remaining"] for r in receipts], [3])
+                return set(), pending
+            for n in (2, 3, 4):
+                self.assertTrue(self.started[n].wait(1))
+            return self.complete(pending, 1, 2, 3, 4)
+
+        with patch.object(dispatch, "frontier", return_value=self.rows(1, 2, 3, 4)), \
+                patch.object(schedule, "priority",
+                             side_effect=lambda n, *_: (None if n in (1, 5) else "NEXT", "test")), \
+                patch.object(dispatch, "process_ticket", side_effect=work), \
+                patch.object(dispatch, "wait", side_effect=poll):
+            try:
+                dispatch.ticket_pass(1, False)
+            finally:
+                for release in self.release.values():
+                    release.set()
+            events = lifecycle.read_events(dispatch.EVENTS)
+            claims = [r["ticket"] for r in events if r.get("event") == "claimed"]
+            self.assertEqual(claims, [7, 8, 9, 2, 3, 4, 1])
+            streak = schedule.explicit_streak(events, session={})
+            self.assertEqual(streak, 3, "late unknown claim erased later explicit picks")
+            next_pass = schedule.plan(self.rows(5, 6), 1, repo=dispatch.REPO,
+                                      streak=streak, experiments=0)
+            self.assertEqual([r["number"] for r in next_pass["selected"]], [5])
+
+    def test_real_claim_receipt_links_to_its_admission_decision(self):
+        import sys
+        import threading
+        from factory import config
+
+        class Stop(BaseException):
+            pass
+
+        workers = config.Config(root=dispatch.ROOT, repo=dispatch.REPO,
+                                workers={"default": [sys.executable, "{prompt}"]})
+        admission_id = "00000000-0000-4000-8000-000000000001"
+        issue = {**self.rows(1)[0], "_factory_admission_id": admission_id,
+                 "_factory_admitted": threading.Event()}
+        fresh = {**issue, "state": "OPEN", "comments": [], "labels": [{"name": "ready-for-agent"}]}
+        done = subprocess.CompletedProcess([], 0, "abc123\n", "")
+        with patch.multiple(
+            dispatch, create=True, cfg=workers, MAX_ATTEMPTS=1, LOGS=workers.factory / "logs",
+            gh_json=lambda *_: fresh, run=lambda *_args, **_kwargs: done,
+            ensure_worktree=lambda *_args, **_kwargs: workers.factory / "wt-1",
+            agent_lease=lambda *_args, **_kwargs: "", sync_staged=lambda *_: None,
+            worker_round=unittest.mock.Mock(side_effect=Stop),
+        ), self.assertRaises(Stop):
+            dispatch.process_ticket(issue, 1, False)
+        claims = [r for r in lifecycle.read_events(dispatch.EVENTS) if r.get("event") == "claimed"]
+        self.assertEqual([r.get("admission_id") for r in claims], [admission_id])
+        self.assertTrue(issue["_factory_admitted"].is_set())
+        self.assertEqual(dispatch.active_tickets(), [])
+
+    def test_refill_drain_returns_to_poll_after_an_empty_attempt(self):
+        # A negated refill result must fail here, not consume the mutation timeout.
+        class Spin(BaseException):
+            pass
+
+        self.real_wait = dispatch.wait
+        record = dispatch.record
+        empty = 0
+        polls = 0
+
+        def receipt(event, **payload):
+            nonlocal empty
+            if payload.get("reason") == "frontier_empty":
+                empty += 1
+                if empty > 1:
+                    for release in self.release.values():
+                        release.set()
+                    raise Spin("refill repeated an empty attempt without polling")
+            return record(event, **payload)
+
+        def poll(pending, **_kwargs):
+            nonlocal polls, empty
+            polls += 1
+            if polls == 1:
+                empty = 0
+                return self.complete(pending, 1)
+            self.assertEqual(empty, 1)
+            return self.complete(pending, 2)
+
+        with patch.object(dispatch, "frontier", return_value=self.rows(1, 2)), \
+                patch.object(dispatch, "process_ticket", side_effect=self.work), \
+                patch.object(dispatch, "record", side_effect=receipt), \
+                patch.object(dispatch, "wait", side_effect=poll):
+            try:
+                dispatch.ticket_pass(1, False)
+            finally:
+                for release in self.release.values():
+                    release.set()
+        self.assertEqual(polls, 2)
+
+    def test_fairness_counts_only_claims_and_keeps_legacy_and_session_boundaries(self):
+        from factory import schedule
+
+        decisions = [
+            {"event": "decision", "stage": "admission", "decision_id": str(n)}
+            for n in range(4)
+        ]
+        claims = [
+            {"event": "claimed", "admission_id": "0", "priority": None},
+            {"event": "claimed", "admission_id": "1", "priority": "NEXT"},
+            {"event": "claimed", "admission_id": "2", "priority": None},
+            {"event": "claimed", "admission_id": "3", "priority": "NEXT"},
+        ]
+        # Late explicit and unknown claims must both retain their pick positions.
+        for order in ((3, 2, 1, 0), (0, 3, 2, 1), (2, 0, 1, 3)):
+            rows = decisions + [claims[n] for n in order]
+            self.assertEqual(schedule.explicit_streak(rows), 1)
+        # An unclaimed admission (even an unknown-priority fairness pick) is not a claim.
+        rows = decisions + [claims[1], claims[3]]
+        self.assertEqual(schedule.explicit_streak(rows), 2)
+        legacy = [{"event": "claimed", "priority": None},
+                  {"event": "claimed", "priority": "NOW"}]
+        self.assertEqual(schedule.explicit_streak(rows + legacy), 1)
+        session = {"engine_commit": "current"}
+        start = {"event": "scheduling", "fairness_session": session}
+        self.assertEqual(schedule.explicit_streak([start] + rows, session=session), 2)
+        restarted = [start] + rows + [
+            {"event": "scheduling", "fairness_session": {"engine_commit": "old"}},
+            *legacy, start, *legacy,
+        ]
+        self.assertEqual(schedule.explicit_streak(restarted, session=session), 1)
+
 if __name__ == "__main__":
     unittest.main()
