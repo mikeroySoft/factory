@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from factory import dispatch, lifecycle
+from factory.dispatch import open_blockers
 from tests import test_refill_failures as fixtures
 
 
@@ -200,6 +201,35 @@ class RefillRevisionTest(unittest.TestCase):
                  if r.get("event") == "scheduling" and r.get("explained")
                  and r["explained"][0]["ticket"] == 5]
         self.assertEqual([r["capacity"] for r in picks], [1])
+
+    def test_local_work_does_not_spend_the_next_github_read_timeout(self):
+        token = dispatch._REFILL_DEADLINE.set(101.0)
+        self.addCleanup(dispatch._REFILL_DEADLINE.reset, token)
+        self.clock = 170.0  # Local parsing between successful GitHub reads.
+
+        def command(cmd, *_args):
+            if _args[-1] < 50:
+                raise subprocess.TimeoutExpired(cmd, _args[-1])
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"state": "OPEN"}')
+
+        with patch.object(dispatch, "_run", side_effect=command):
+            self.assertEqual(dispatch.gh_json(["issue", "view", "5"])["state"], "OPEN")
+
+    def test_completed_github_read_does_not_spend_dependency_command_timeout(self):
+        token = dispatch._REFILL_DEADLINE.set(101.0)
+        self.addCleanup(dispatch._REFILL_DEADLINE.reset, token)
+
+        def command(cmd, *_args):
+            if cmd[1:3] == ["issue", "view"]:
+                self.clock += 45
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"state": "OPEN"}')
+            if _args[-1] < 50:
+                raise subprocess.TimeoutExpired(cmd, _args[-1])
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]")
+
+        with patch.object(dispatch, "_run", side_effect=command):
+            self.assertEqual(dispatch.gh_json(["issue", "view", "5"])["state"], "OPEN")
+            self.assertEqual(open_blockers(5, ""), [])
 
 
 if __name__ == "__main__":
