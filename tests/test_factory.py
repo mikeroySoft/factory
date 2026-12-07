@@ -213,12 +213,14 @@ esac
 ''' + body
             body = (
                 'response=$(\n' + body + '\n)\nstatus=$?\n'
-                'if [ "$status" -ne 0 ] || [ -n "$response" ]; then\n'
+                'if [ "$status" -ne 0 ]; then\n'
                 '  [ -z "$response" ] || printf "%s\\n" "$response"\n'
                 '  exit "$status"\nfi\n'
-                f'if response=$({shlex.quote(sys.executable)} '
+                'if [ "$1 $2" = "issue view" ] || [ "$1" = "api" ]; then\n'
+                f'  if defaults=$(printf "%s" "$response" | {shlex.quote(sys.executable)} '
                 f'{shlex.quote(str(ROOT / "tests" / "gh_helpers.py"))} "$@"); then\n'
-                '  printf "%s\\n" "$response"\nfi\nexit 0\n'
+                '    response=$defaults\n  fi\nfi\n'
+                '[ -z "$response" ] || printf "%s\\n" "$response"\nexit 0\n'
             )
         exe = bindir / name
         exe.write_text(f'#!/bin/sh\necho "$@" >> "{bindir / name}.log"\n{body}\n')

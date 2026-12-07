@@ -54,11 +54,33 @@ esac
                     result = subprocess.run([str(gh), *args], capture_output=True, text=True, check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout), expected)
+            for payload in ("not-json", "[]", '{"labels":null}', '{"labels" : [] }'):
+                stub_bin(Path(tmp), gh=f"printf '%s\\n' '{payload}'")
+                result = subprocess.run([str(gh), *labels], capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, payload + "\n")
             stub_bin(Path(tmp), gh="echo provider-unavailable >&2; exit 23")
             result = subprocess.run([str(gh), *timeline], capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 23)
             self.assertEqual(result.stdout, "")
             self.assertIn("provider-unavailable", result.stderr)
+
+    def test_broad_issue_fixture_gets_only_missing_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = Path(stub_bin(Path(tmp), gh="""echo '{"title":"Fixture","body":"Scope"}'""")) / "gh"
+            for fields, expected in (
+                ("labels", {"title": "Fixture", "body": "Scope", "labels": []}),
+                ("title,body", {"title": "Fixture", "body": "Scope"}),
+            ):
+                args = ["issue", "view", "7", "--repo", "acme/widgets", "--json", fields]
+                result = subprocess.run([str(gh), *args], capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), expected)
+        args = ["issue", "view", "7", "--repo", "acme/widgets", "--json", "labels"]
+        query = owner_state_json(return_value={"title": "Fixture"})
+        self.assertEqual(query(args), {"title": "Fixture", "labels": []})
+        explicit = {"labels": [{"name": "factory-held"}]}
+        self.assertIs(owner_state_json(return_value=explicit)(args), explicit)
 
     def test_owner_probes_do_not_consume_legacy_sequence(self):
         query = owner_state_json(side_effect=[{"number": 70}, ValueError("provider failed")])
