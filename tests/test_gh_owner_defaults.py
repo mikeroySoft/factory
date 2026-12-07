@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.gh_helpers import owner_state_default, owner_state_json
 from tests.test_factory import stub_bin
 from tests.test_host_claims import FakeGitHub
 
@@ -20,12 +21,39 @@ class OwnerDefaultsTest(unittest.TestCase):
             gh = Path(stub_bin(Path(tmp), gh="echo unsupported >&2; exit 1")) / "gh"
             for args, expected in ((labels, {"labels": []}), (timeline, [[]])):
                 with self.subTest(adapter="shell", args=args):
-                    result = subprocess.run([str(gh), *args], capture_output=True, text=True)
+                    result = subprocess.run([str(gh), *args], capture_output=True, text=True, check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout), expected)
             with self.subTest(adapter="in-process"):
                 self.assertEqual(github.json("tank", labels)["labels"], github.issue["labels"])
                 self.assertEqual(github.json("tank", timeline), [[]])
+
+            result = subprocess.run([str(gh), "pr", "view", "7"], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("unsupported", result.stderr)
+
+    def test_owner_probes_do_not_consume_legacy_sequence(self):
+        query = owner_state_json(side_effect=[{"number": 70}, ValueError("provider failed")])
+        self.assertEqual(query(["issue", "view", "7", "--repo", "acme/widgets", "--json", "labels"]),
+                         {"labels": []})
+        self.assertEqual(query(["api", "repos/acme/widgets/issues/7/timeline", "--paginate", "--slurp"]),
+                         [[]])
+        self.assertEqual(query(["pr", "view", "70"]), {"number": 70})
+        with self.assertRaisesRegex(ValueError, "provider failed"):
+            query(["pr", "view", "70"])
+
+    def test_only_exact_owner_reads_get_defaults(self):
+        for args in (
+            ["issue", "view", "7", "--repo", "acme/widgets", "--json", "labels,assignees"],
+            ["api", "repos/acme/widgets/issues/7/comments", "--paginate", "--slurp"],
+            ["api", "repos/acme/widgets/issues/7/timeline", "--method", "POST"],
+            ["api", "repos/acme/widgets/issues/7/timeline", "--paginate"],
+        ):
+            with self.subTest(args=args):
+                self.assertIs(owner_state_default(args), NotImplemented)
+        self.assertEqual(owner_state_json(return_value={"labels": ["explicit"]})(["issue", "view"]),
+                         {"labels": ["explicit"]})
+        self.assertEqual(owner_state_json(side_effect=lambda args: args)(["pr", "list"]), ["pr", "list"])
 
 
 if __name__ == "__main__":

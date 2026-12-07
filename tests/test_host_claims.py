@@ -18,6 +18,7 @@ from unittest import mock
 
 from factory import dispatch, lifecycle, triage
 from factory.config import Config
+from tests.gh_helpers import owner_state_default
 
 
 class FakeGitHub:
@@ -70,6 +71,8 @@ class FakeGitHub:
                 if host not in self.fresh_hosts:
                     self.fresh_hosts.add(host)
                     barrier = self.fresh_barrier
+            elif (default := owner_state_default(args)) is not NotImplemented:
+                result = default
             elif args[0] == "api":
                 endpoint = next(arg for arg in args if arg.startswith("repos/"))
                 if endpoint.endswith("/comments") and "--method" not in args:
@@ -168,6 +171,9 @@ class HostClaimRaceTest(unittest.TestCase):
         }
         for name, value in patches.items():
             self.enterContext(mock.patch.object(module, name, value))
+        # Handoff's timeline reader imports the canonical dispatch module.
+        self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=lambda args: self.github.json(host, args)))
+        self.enterContext(mock.patch.object(dispatch, "REPO", cfg.repo))
         # Pre-existing PRs in this harness represent completed attempts. Tests
         # of interruption publish their claim/PR after constructing the dispatcher.
         if self.github.open_prs and (owner := module.elected_host_claim(module.host_claims(7))) \

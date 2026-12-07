@@ -91,6 +91,9 @@ class LandHostTest(unittest.TestCase):
 
         self.enterContext(mock.patch.object(module, "run", side_effect=run))
         self.enterContext(mock.patch.object(module, "gh_json", side_effect=gh_json))
+        # Handoff's timeline reader imports the canonical dispatch module.
+        self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=gh_json))
+        self.enterContext(mock.patch.object(dispatch, "REPO", cfg.repo))
         return module
 
     def claim(self, host, *, age=0):
