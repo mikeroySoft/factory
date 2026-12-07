@@ -173,7 +173,7 @@ class HostClaimRaceTest(unittest.TestCase):
             self.enterContext(mock.patch.object(module, name, value))
         # Handoff's timeline reader imports the canonical dispatch module.
         self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=lambda args: self.github.json(host, args)))
-        self.enterContext(mock.patch.object(dispatch, "REPO", cfg.repo))
+        self.enterContext(mock.patch.object(dispatch, "REPO", cfg.repo, create=True))
         # Pre-existing PRs in this harness represent completed attempts. Tests
         # of interruption publish their claim/PR after constructing the dispatcher.
         if self.github.open_prs and (owner := module.elected_host_claim(module.host_claims(7))) \

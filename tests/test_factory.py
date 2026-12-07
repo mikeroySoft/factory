@@ -200,11 +200,7 @@ def stub_bin(tmp: Path, **scripts: str) -> str:
     bindir.mkdir(exist_ok=True)
     for name, body in scripts.items():
         if name == "gh":
-            body = (
-                f'if response=$({shlex.quote(sys.executable)} '
-                f'{shlex.quote(str(ROOT / "tests" / "gh_helpers.py"))} "$@"); then\n'
-                '  printf "%s\\n" "$response"\n  exit 0\nfi\n'
-            ) + '''
+            body = '''
 case "$*" in
   "api rate_limit")
     echo '{"resources":{"core":{"remaining":5000},"graphql":{"remaining":5000}}}'
@@ -215,6 +211,15 @@ case "$*" in
     exit 0;;
 esac
 ''' + body
+            body = (
+                'response=$(\n' + body + '\n)\nstatus=$?\n'
+                'if [ "$status" -ne 0 ] || [ -n "$response" ]; then\n'
+                '  [ -z "$response" ] || printf "%s\\n" "$response"\n'
+                '  exit "$status"\nfi\n'
+                f'if response=$({shlex.quote(sys.executable)} '
+                f'{shlex.quote(str(ROOT / "tests" / "gh_helpers.py"))} "$@"); then\n'
+                '  printf "%s\\n" "$response"\nfi\nexit 0\n'
+            )
         exe = bindir / name
         exe.write_text(f'#!/bin/sh\necho "$@" >> "{bindir / name}.log"\n{body}\n')
         exe.chmod(0o755)
@@ -2140,7 +2145,7 @@ PY
                     return original_run(cmd, *args, **kwargs)
 
                 def fake_github(args, pr=pr, issue=issue):
-                    if (response := owner_state_default(args)) is not NotImplemented:
+                    if args[0] == "api" and (response := owner_state_default(args)) is not NotImplemented:
                         return response
                     return pr if args[:2] == ["pr", "view"] else issue
 

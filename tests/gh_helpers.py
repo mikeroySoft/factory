@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 import re
 import sys
-from unittest import mock
+
+_UNSET = object()
 
 
 def owner_state_default(args):
@@ -17,11 +18,13 @@ def owner_state_default(args):
     return NotImplemented
 
 
-def owner_state_json(*, return_value=mock.DEFAULT, side_effect=mock.DEFAULT):
+def owner_state_json(*, return_value=_UNSET, side_effect=None):
     """Keep owner probes out of a legacy mock's response sequence."""
-    provider = mock.Mock(return_value=return_value)
-    if side_effect is not mock.DEFAULT:
-        provider.side_effect = side_effect
+    from unittest import mock
+
+    provider = mock.Mock(side_effect=side_effect)
+    if return_value is not _UNSET:
+        provider.return_value = return_value
 
     def query(args):
         response = owner_state_default(args)

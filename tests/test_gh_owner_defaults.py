@@ -18,7 +18,11 @@ class OwnerDefaultsTest(unittest.TestCase):
         timeline = ["api", "repos/acme/widgets/issues/7/timeline", "--paginate", "--slurp"]
         github = FakeGitHub()
         with tempfile.TemporaryDirectory() as tmp:
-            gh = Path(stub_bin(Path(tmp), gh="echo unsupported >&2; exit 1")) / "gh"
+            gh = Path(stub_bin(Path(tmp), gh='''
+case "$1 $2" in
+  "pr view") echo unsupported >&2; exit 1;;
+esac
+''')) / "gh"
             for args, expected in ((labels, {"labels": []}), (timeline, [[]])):
                 with self.subTest(adapter="shell", args=args):
                     result = subprocess.run([str(gh), *args], capture_output=True, text=True, check=False)
@@ -31,6 +35,30 @@ class OwnerDefaultsTest(unittest.TestCase):
             result = subprocess.run([str(gh), "pr", "view", "7"], capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 1)
             self.assertIn("unsupported", result.stderr)
+
+    def test_explicit_shell_owner_responses_and_errors_win(self):
+        labels = ["issue", "view", "7", "--repo", "acme/widgets", "--json", "labels"]
+        timeline = ["api", "repos/acme/widgets/issues/7/timeline", "--paginate", "--slurp"]
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = Path(stub_bin(Path(tmp), gh='''
+case "$1" in
+  issue) echo '{"labels":[{"name":"factory-held"}]}';;
+  api) echo '[[{"event":"commented","body":"Owner decision: hold"}]]';;
+esac
+''')) / "gh"
+            for args, expected in (
+                (labels, {"labels": [{"name": "factory-held"}]}),
+                (timeline, [[{"event": "commented", "body": "Owner decision: hold"}]]),
+            ):
+                with self.subTest(args=args):
+                    result = subprocess.run([str(gh), *args], capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), expected)
+            stub_bin(Path(tmp), gh="echo provider-unavailable >&2; exit 23")
+            result = subprocess.run([str(gh), *timeline], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 23)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("provider-unavailable", result.stderr)
 
     def test_owner_probes_do_not_consume_legacy_sequence(self):
         query = owner_state_json(side_effect=[{"number": 70}, ValueError("provider failed")])
