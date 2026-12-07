@@ -218,7 +218,7 @@ def stderr_tail(err: str | bytes | None) -> str:
 
 
 
-# Only refill ranking/claim admission inherits this deadline, never worker pipelines.
+# Refill GitHub reads renew this command/claim deadline, never worker pipelines.
 _REFILL_DEADLINE = contextvars.ContextVar("refill_deadline", default=None)
 REFILL_TIMEOUT = 60.0
 
@@ -301,8 +301,13 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
 
 
 def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
+    if _REFILL_DEADLINE.get() is not None:
+        _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
     out = run(["gh", *args], env=env).stdout
-    return json.loads(out)
+    result = json.loads(out)
+    if _REFILL_DEADLINE.get() is not None:
+        _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
+    return result
 
 
 # Held around every ticket pipeline's `git fetch` and `git push`: concurrent tickets share the
@@ -6102,6 +6107,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     previous_active = set(active)
     refresh_after = time.monotonic() + 60 * WATCH_POLL  # five minutes at the normal worker poll
     picked = set()  # a skipped or dry-run pick can still be in the frontier
+    local_experiments = set()  # Submitted experiments reserve their slot before the claimed row.
     pipelines = []
     pending = set()
     retry_after = 0.0
@@ -6124,12 +6130,19 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             remaining = MAX_ACTIVE - len(occupied)
             if remaining <= 0:
                 return
-            if refresh or released or time.monotonic() >= refresh_after:
+            refresh = refresh or bool(released) or time.monotonic() >= refresh_after
+            if refresh:
                 frontier_rows = frontier()
                 refresh_after = time.monotonic() + 60 * WATCH_POLL
-                experiments = schedule.active_experiments(lifecycle.read_events(EVENTS), occupied)
             if (deadline := _REFILL_DEADLINE.get()) is not None and time.monotonic() >= deadline:
                 raise TimeoutError("refill admission deadline exceeded")
+            if refresh:
+                experiments = (
+                    schedule.active_experiments(lifecycle.read_events(EVENTS), occupied - local_experiments)
+                    + len(local_experiments & occupied)
+                )
+                if deadline is not None:
+                    _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
             rows = [issue for issue in frontier_rows if issue["number"] not in picked
                     and issue["number"] not in active]
             if all(issue.get("held") for issue in rows):
@@ -6161,6 +6174,8 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         issue = decided["selected"][0]
         picked.add(issue["number"])
         streak, experiments = schedule.advance(streak, experiments, decided["explained"][0])
+        if schedule.is_experiment(issue):
+            local_experiments.add(issue["number"])
         # A fresh context copy per ticket: its scope parents to the dispatcher's, which
         # record("scheduling") has committed, so no thread flushes a shared lazy buffer.
         # The next pick is ranked only once this one is claimed (or gone).

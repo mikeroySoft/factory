@@ -1,6 +1,7 @@
 """#1160 review regressions: useful slow refreshes and pending experiments."""
 from __future__ import annotations
 
+import fcntl
 import json
 import subprocess
 import unittest
@@ -76,8 +77,8 @@ class RefillRevisionTest(unittest.TestCase):
             finally:
                 for release in self.release.values():
                     release.set()
-        self.assertGreater(self.clock - reads[1], dispatch.REFILL_TIMEOUT)
-        self.assertTrue(all(0 < value <= dispatch.REFILL_TIMEOUT for value in timeouts[13:]))
+        self.assertEqual(self.clock - reads[1], 126)
+        self.assertEqual(timeouts[13:], [60.0] * 7)
         self.assertFalse(any(r.get("reason") == "refill_failed"
                              for r in lifecycle.read_events(dispatch.EVENTS)))
 
@@ -134,6 +135,71 @@ class RefillRevisionTest(unittest.TestCase):
             finally:
                 for release in self.release.values():
                     release.set()
+
+    def test_expired_command_deadline_never_starts_a_process(self):
+        token = dispatch._REFILL_DEADLINE.set(99.5)
+        self.addCleanup(dispatch._REFILL_DEADLINE.reset, token)
+        with patch.object(dispatch, "_run") as command, \
+                self.assertRaisesRegex(TimeoutError, "refill admission deadline exceeded"):
+            dispatch.run(["gh", "api", "comments"])
+        command.assert_not_called()
+
+    def test_backoff_and_retry_count_external_lock_and_unclaimed_future_once(self):
+        self.real_wait = dispatch.wait
+        reads, receipts = [], []
+        polls = 0
+        holder = self.enterContext(dispatch.ticket_lock(7).open("w"))
+
+        def frontier():
+            reads.append(self.clock)
+            if len(reads) == 2:
+                raise subprocess.CalledProcessError(1, ["gh", "issue", "list"], stderr="offline")
+            return self.rows(1, 2, 3, 4) if len(reads) == 1 else self.rows(5, 6)
+
+        def work(issue, *args):
+            if issue["number"] != 4:
+                return self.work(issue, *args)
+            issue["_factory_admitted"].set()
+            self.started[4].set()
+            if not self.release[4].wait(2):
+                raise AssertionError("unclaimed worker never released")
+
+        def poll(pending, **_kwargs):
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                completed, pending = self.complete(pending, 1, 2)
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return completed, pending
+            if polls == 2:
+                self.clock = 100.005
+                return set(), pending
+            if polls == 3:
+                receipts.extend(r for r in lifecycle.read_events(dispatch.EVENTS)
+                                if r.get("event") == "scheduling")
+                self.clock = 100.01
+                return set(), pending
+            self.assertTrue(self.started[5].wait(1))
+            self.assertFalse(self.started[6].is_set())
+            return self.complete(pending, 3, 4, 5)
+
+        with patch.object(dispatch, "frontier", side_effect=frontier), \
+                patch.object(dispatch, "process_ticket", side_effect=work), \
+                patch.object(dispatch, "wait", side_effect=poll):
+            try:
+                dispatch.ticket_pass(1, False)
+            finally:
+                for release in self.release.values():
+                    release.set()
+        self.assertEqual(reads, [100.0, 100.0, 100.01])
+        failures = [r for r in receipts if r.get("reason") == "refill_failed"]
+        backoffs = [r for r in receipts if r.get("reason") == "refill_backoff"]
+        self.assertEqual([r["remaining"] for r in failures], [1])
+        self.assertEqual([r["remaining"] for r in backoffs], [1])
+        picks = [r for r in lifecycle.read_events(dispatch.EVENTS)
+                 if r.get("event") == "scheduling" and r.get("explained")
+                 and r["explained"][0]["ticket"] == 5]
+        self.assertEqual([r["capacity"] for r in picks], [1])
 
 
 if __name__ == "__main__":
