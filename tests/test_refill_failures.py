@@ -177,6 +177,15 @@ class RefillFailureTest(unittest.TestCase):
         self.exercise_failure(fail, reason="github_rate_limit",
                               probe_error=OSError("rate-limit endpoint unavailable"))
 
+    def test_hung_rate_limit_reset_lookup_does_not_abort_refill(self):
+        def fail():
+            raise subprocess.CalledProcessError(
+                1, ["gh", "issue", "list"], stderr="GraphQL: API rate limit already exceeded",
+            )
+
+        self.exercise_failure(fail, reason="github_rate_limit",
+                              probe_error=subprocess.TimeoutExpired(["gh", "api", "rate_limit"], 1))
+
     def test_refill_commands_share_a_deadline_and_preserve_shorter_timeouts(self):
         token = dispatch._REFILL_DEADLINE.set(101.0)
         self.addCleanup(dispatch._REFILL_DEADLINE.reset, token)

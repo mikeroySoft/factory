@@ -6212,7 +6212,7 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
                     if resets:
                         reset_at = max(resets)
                         retry_after = max(retry_after, time.monotonic() + reset_at - time.time())
-                except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError) as probe_error:
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as probe_error:
                     detail += f"; reset lookup failed: {stderr_tail(str(probe_error))}"
             active = active_tickets()
             occupied = set(active) | {n for n, future in pipelines if not future.done()}
