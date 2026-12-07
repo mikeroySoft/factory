@@ -45,17 +45,19 @@ class ResourceAttributionTest(unittest.TestCase):
                 self.assertEqual(lifecycle._lock_holders(identity), [os.getpid()])
 
     def test_fdinfo_parser_keeps_only_matching_flock_owners(self) -> None:
-        lock = {"device": os.makedev(8, 1), "inode": 123}
+        lock = {"device": os.makedev(0xab, 0xcd), "inode": 123}
         lines = [
             "pos:\t0",
-            "1: POSIX ADVISORY WRITE 99 08:01:123 0 EOF",
-            "2: -> FLOCK ADVISORY WRITE 98 08:01:123 0 EOF",
-            "lock:\t3: FLOCK ADVISORY WRITE 97 08:02:123 0 EOF",
-            "lock:\t4: FLOCK ADVISORY WRITE 96 09:01:123 0 EOF",
-            "lock:\t5: FLOCK ADVISORY WRITE 95 08:01:124 0 EOF",
-            "lock:\t6: FLOCK ADVISORY WRITE 20 08:01:123 0 EOF",
-            "lock:\t7: FLOCK ADVISORY READ 10 08:01:123 0 EOF",
-            "lock:\t8: FLOCK ADVISORY READ 10 08:01:123 0 EOF",
+            "1: POSIX ADVISORY WRITE 99 ab:cd:123 0 EOF",
+            "2: -> FLOCK ADVISORY WRITE 98 ab:cd:123 0 EOF",
+            "lock:\t3: FLOCK ADVISORY WRITE 97 ab:ce:123 0 EOF",
+            "lock:\t4: FLOCK ADVISORY WRITE 96 ac:cd:123 0 EOF",
+            "lock:\t5: FLOCK ADVISORY WRITE 95 ab:cd:124 0 EOF",
+            "lock:\t6: FLOCK ADVISORY WRITE 20 ab:cd:123 0 EOF",
+            "lock:\t7: FLOCK ADVISORY READ 10 ab:cd:123 0 EOF",
+            "lock:\t8: FLOCK ADVISORY READ 10 ab:cd:123 0 EOF",
+            "lock:\t9: FLOCK ADVISORY WRITE 94 ab:cd:123 0",
+            "lock:\t10: FLOCK ADVISORY WRITE 93 ab:cd:123 0 EOF extra",
         ]
         self.assertEqual(lifecycle._flock_holders(lock, lines), [10, 20])
 
@@ -78,3 +80,38 @@ class ResourceAttributionTest(unittest.TestCase):
 
         with patch.object(Path, "read_text", read):
             case.test_live_old_holder_cannot_own_external_replacement_during_release_gap()
+
+    def test_unreadable_or_malformed_global_table_is_unattributed(self) -> None:
+        lock = {"device": os.makedev(8, 1), "inode": 123}
+        with patch.object(platform_identity, "darwin", return_value=False):
+            with patch.object(Path, "read_text", side_effect=PermissionError("restricted")):
+                self.assertIsNone(lifecycle._lock_holders(lock))
+            with patch.object(Path, "read_text", return_value="1: FLOCK ADVISORY WRITE 7 zz:01:123 0 EOF"):
+                self.assertIsNone(lifecycle._lock_holders(lock))
+
+    def test_closed_descriptor_does_not_hide_another_holder(self) -> None:
+        lock = {"device": os.makedev(8, 1), "inode": 123}
+        process = Path("/proc/123")
+        info = process / "fdinfo"
+        directories = {
+            Path("/proc"): [Path("/proc/self"), Path("/proc/99999999"), process],
+            info: [info / "closed", info / "reused", info / "held"],
+        }
+
+        def iterdir(path):
+            if path not in directories:
+                raise FileNotFoundError(path)  # a process exited during the scan
+            return iter(directories[path])
+
+        def read(path, *args, **kwargs):
+            if path == Path("/proc/locks"):
+                return ""
+            if path.name == "closed":
+                raise FileNotFoundError(path)
+            if path.name == "reused":
+                return "lock:\t1: FLOCK ADVISORY WRITE bad invalid 0 EOF"
+            return "lock:\t1: FLOCK ADVISORY WRITE 123 08:01:123 0 EOF"
+
+        with patch.object(platform_identity, "darwin", return_value=False), \
+                patch.object(Path, "iterdir", iterdir), patch.object(Path, "read_text", read):
+            self.assertEqual(lifecycle._lock_holders(lock), [123])

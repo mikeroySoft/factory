@@ -438,7 +438,7 @@ def _flock_holders(lock: dict, lines) -> list[int]:
     holders = set()
     for line in lines:
         fields = line.removeprefix("lock:").split()
-        if len(fields) < 8 or fields[1] != "FLOCK":
+        if len(fields) != 8 or fields[1] != "FLOCK":
             continue  # Blocked lines have "->" here; POSIX locks are not our flock.
         major, minor, inode = fields[5].split(":")
         if (int(major, 16), int(minor, 16), int(inode)) == (
@@ -455,7 +455,7 @@ def _lock_holders(lock: dict) -> list[int] | None:
         return platform_identity.lock_holders(lock)
     try:
         holders = _flock_holders(lock, Path("/proc/locks").read_text().splitlines())
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError):
         return None
     if holders:
         return holders
@@ -467,14 +467,10 @@ def _lock_holders(lock: dict) -> list[int] | None:
         if not process.name.isdecimal():
             continue
         try:
-            for descriptor in (process / "fd").iterdir():
+            for descriptor in (process / "fdinfo").iterdir():
                 try:
-                    stat = descriptor.stat()
-                    if (stat.st_dev, stat.st_ino) != (lock["device"], lock["inode"]):
-                        continue
-                    lines = (process / "fdinfo" / descriptor.name).read_text().splitlines()
-                    holders.update(_flock_holders(lock, lines))
-                except (OSError, ValueError, IndexError):
+                    holders.update(_flock_holders(lock, descriptor.read_text().splitlines()))
+                except (OSError, ValueError):
                     continue  # A descriptor can close or be reused while inspecting it.
         except OSError:
             continue  # An exiting or inaccessible process has no readable fd evidence.
