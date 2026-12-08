@@ -44,6 +44,12 @@ class WorkspaceTerminationTest(unittest.TestCase):
             self.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # Darwin may still expose the killed, orphaned descendant as a
+            # zombie. Verify every process this fixture created is dead.
+            self.wait_until_dead(proc.pid)
+            if hasattr(self, "pidfile") and self.pidfile.exists():
+                self.wait_until_dead(int(self.pidfile.read_text()))
         proc.wait(timeout=3)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
