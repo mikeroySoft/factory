@@ -321,22 +321,24 @@ class SwiftBugGateTest(unittest.TestCase):
         for declarations in (f"{first}\n{second}", f"#if os(Linux)\n{first}\n#else\n{second}\n#endif"):
             source = f"@Suite struct Boundaries {{\n{declarations}\n}}\n"
             for replacement in ("", first.replace("value > 0", "true")):
-                with self.subTest(declarations=declarations, replacement=replacement):
-                    with repository() as (repo, _):
-                        (repo / TEST_PATH).write_text(source)
-                        snapshot(repo, "existing overloads")
-                        base = git(repo, "rev-parse", "HEAD")
-                        records, error = gate._tests_at("HEAD")
-                        self.assertEqual(error, "")
-                        self.assertEqual(len(records), 2)
-                        self.assertTrue(all(
-                            gate._matches_test_id("Boundaries.boundary", r) for r in records.values()
-                        ))
-                        (repo / TEST_PATH).write_text(source.replace(first, replacement))
-                        snapshot(repo, "weaken or delete first overload")
-                        passed, detail = gate.check_existing_tests(base)
-                        self.assertFalse(passed, detail)
-                        self.assertIn("Boundaries.boundary", detail)
+                with (
+                    self.subTest(declarations=declarations, replacement=replacement),
+                    repository() as (repo, _),
+                ):
+                    (repo / TEST_PATH).write_text(source)
+                    snapshot(repo, "existing overloads")
+                    base = git(repo, "rev-parse", "HEAD")
+                    records, error = gate._tests_at("HEAD")
+                    self.assertEqual(error, "")
+                    self.assertEqual(len(records), 2)
+                    self.assertTrue(all(
+                        gate._matches_test_id("Boundaries.boundary", r) for r in records.values()
+                    ))
+                    (repo / TEST_PATH).write_text(source.replace(first, replacement))
+                    snapshot(repo, "weaken or delete first overload")
+                    passed, detail = gate.check_existing_tests(base)
+                    self.assertFalse(passed, detail)
+                    self.assertIn("Boundaries.boundary", detail)
 
     def test_compilation_guard_placement_and_branch_changes_are_protected(self):
         test = "@Test func boundary() { #expect(expired()) }\n"
