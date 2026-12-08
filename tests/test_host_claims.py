@@ -18,7 +18,7 @@ from unittest import mock
 
 from factory import dispatch, lifecycle, triage
 from factory.config import Config
-from tests.gh_helpers import owner_state_default
+from tests.gh_helpers import owner_state_default, owner_state_json
 
 
 class FakeGitHub:
@@ -138,6 +138,9 @@ class HostClaimRaceTest(unittest.TestCase):
         self.github = FakeGitHub()
         self.launched = []
         self.enterContext(mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}))
+        # Handoff's timeline reader is shared by the cloned dispatch modules.
+        self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=AssertionError)))
+        self.enterContext(mock.patch.object(dispatch, "REPO", "local/claims", create=True))
 
     def dispatcher(self, host, claim_ttl="2h"):
         # Separate module state and lock directories model independent host processes.
@@ -171,9 +174,6 @@ class HostClaimRaceTest(unittest.TestCase):
         }
         for name, value in patches.items():
             self.enterContext(mock.patch.object(module, name, value))
-        # Handoff's timeline reader imports the canonical dispatch module.
-        self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=lambda args: self.github.json(host, args)))
-        self.enterContext(mock.patch.object(dispatch, "REPO", cfg.repo, create=True))
         # Pre-existing PRs in this harness represent completed attempts. Tests
         # of interruption publish their claim/PR after constructing the dispatcher.
         if self.github.open_prs and (owner := module.elected_host_claim(module.host_claims(7))) \
