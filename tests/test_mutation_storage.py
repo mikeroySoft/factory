@@ -13,7 +13,6 @@ from unittest import mock
 from scripts import mutation
 from tests.test_mutation_proof import RunnerHarness, TestOutcome, fake_runner, outcome
 
-
 STORAGE_ERROR = "OSError: [Errno 28] No space left on device: '/tmp/result'\n"
 STORAGE_REPORT = (
     "======================================================================\n"

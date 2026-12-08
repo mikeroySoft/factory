@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,38 @@ from pathlib import Path
 
 MIN_FREE_BYTES = 1024**3
 MIN_FREE_INODES = 10_000
+
+
+class RunnerStorageLow(RuntimeError):
+    """A gate could not produce product evidence because runner storage is full."""
+
+
+def storage_diagnostic(output: str | bytes | None) -> str | None:
+    """Find real storage diagnostics, excluding assertion messages quoting reports."""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    # unittest prints all ERROR sections before FAIL sections. Nothing nested in a
+    # failure's assertion message can introduce another top-level ERROR section.
+    output = re.split(r"(?m)^={70}\nFAIL: [^\n]+\n-{70}\n", output or "", maxsplit=1)[0]
+    assertion = False
+    for line in output.splitlines():
+        if re.fullmatch(r"_{3,} .+ _{3,}", line):
+            assertion = False  # a new pytest item, not a quoted unittest separator
+        line = re.sub(r"^E\s+", "", line)
+        if line.startswith("AssertionError:"):
+            assertion = True
+        if assertion or re.match(r"(?i)^(?:warning|warn|expected)\b", line) or re.match(
+            r"^[^\n]+:\d+:\s*\w*Warning:", line,
+        ):
+            continue
+        if re.match(r"^(?:OSError|IOError): \[Errno 28\]", line) or (
+            re.match(r"^(?:ENOSPC|runner_storage_low)\b", line)
+        ) or (
+            re.match(r"^[^\s:'\"]+:", line)
+            and re.search(r"(?i)no space left on device|\bENOSPC\b|\bos error 28\b", line)
+        ):
+            return line
+    return None
 
 
 def _within(value: str, root: Path) -> bool:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import itertools
 import os
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import test_risk_merge as risk_tests
+
 from factory import config, dispatch, learn, lifecycle, manage, runner
 from tests.test_refresh_conflict import FakeGitHub, build_fork, git
 
@@ -40,7 +42,7 @@ class StorageRecoveryTest(unittest.TestCase):
                             and "--remove-assignee" in command for command in commands))
         self.assertFalse(any(flag == "--add-label" and label == config.LABEL_HUMAN
                              for command in commands
-                             for flag, label in zip(command, command[1:])))
+                             for flag, label in itertools.pairwise(command)))
         self.assertEqual(self.events("review-rework"), [])
         self.assertEqual(self.events("risk-requeue"), [])
 
@@ -86,7 +88,26 @@ class StorageRecoveryTest(unittest.TestCase):
             dispatch.run_gate(self.wt, 7, timeout=1)
         decision.assert_not_called()
 
-    def test_worker_gate_storage_requeues_without_attempt_or_escalation(self):
+    def test_gate_timeout_reads_stdout_but_preserves_an_ordinary_timeout(self):
+        for output, expected in (
+            ("OSError: [Errno 28] No space left on device", runner.RunnerStorageLow),
+            ("check still running", subprocess.TimeoutExpired),
+        ):
+            with self.subTest(output=output):
+                timeout = subprocess.TimeoutExpired(["gate"], 1, output=output, stderr="")
+
+                def command(args, _timeout=timeout, **kwargs):
+                    if "gate" in args:
+                        raise _timeout
+                    return self.command_result(args, **kwargs)
+
+                self.command.side_effect = command
+                with self.assertRaises(expected) as caught:
+                    dispatch.run_gate(self.wt, 7, timeout=1)
+                if expected is subprocess.TimeoutExpired:
+                    self.assertIs(caught.exception, timeout)
+
+    def test_worker_gate_runner_storage_low_requeues_without_attempt_or_escalation(self):
         self.worker.side_effect = self.storage_error()
         dispatch.process_ticket(self.issue, 1, False, forced=True)
         self.assert_requeued()

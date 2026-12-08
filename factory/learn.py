@@ -1323,6 +1323,9 @@ def run(
                 cfg, branch, edit, f"{branch}: update {LESSONS_NAME}", pr_body,
                 review_candidate=enabled,
             )
+        except (dispatch.runner.RunnerStorageLow, OSError) as exc:
+            dispatch.defer_runner_storage(None, exc)
+            return None
         except ValueError as exc:
             if not enabled:
                 raise
@@ -1331,10 +1334,14 @@ def run(
         else:
             print(f"opened a {LABEL_CHORE} PR from {branch}")
     if keep_curate:
-        curated = curate(
-            cfg, diff, tickets, notes_md,
-            evaluations.get("curate") if enabled else None,
-        )
+        try:
+            curated = curate(
+                cfg, diff, tickets, notes_md,
+                evaluations.get("curate") if enabled else None,
+            )
+        except (dispatch.runner.RunnerStorageLow, OSError) as exc:
+            dispatch.defer_runner_storage(None, exc)
+            return None
     elif diff and enabled:
         reason = evaluations["curate"]["reason"]
         curated = f"rejected: {reason}"
@@ -1674,6 +1681,9 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
             return
         try:
             _gate_pr_head(cfg, branch, head)
+        except (dispatch.runner.RunnerStorageLow, OSError) as exc:
+            dispatch.defer_runner_storage(None, exc)
+            return
         except Exception:
             _promotion_blocked(events, n, branch, head, "gate failed", False)
             raise
@@ -1712,6 +1722,9 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
         if not dry_run:
             try:
                 refresh(cfg, n, branch, head)
+            except (dispatch.runner.RunnerStorageLow, OSError) as exc:
+                dispatch.defer_runner_storage(None, exc)
+                return
             except Exception:
                 _promotion_blocked(events, n, branch, head, "refresh failed", False)
                 raise
@@ -1778,6 +1791,9 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
                 dispatch.log(f"PR #{n}: refreshing {branch} after strict-base merge refusal")
                 try:
                     refresh(cfg, n, branch, head)
+                except (dispatch.runner.RunnerStorageLow, OSError) as exc:
+                    dispatch.defer_runner_storage(None, exc)
+                    return
                 except Exception:
                     _promotion_blocked(events, n, branch, head, reason, False)
                     raise

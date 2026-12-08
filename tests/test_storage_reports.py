@@ -107,9 +107,9 @@ class StorageReportBoundariesTest(unittest.TestCase):
     def test_timed_out_storage_output_is_infrastructure(self) -> None:
         # Use the subprocess boundary directly so the timeout stays local to this check.
         from factory import runner
-        with mock.patch.object(gate_module, "CHECK_TIMEOUT", 0.1):
-            with self.assertRaises(runner.RunnerStorageLow):
-                gate_module.timed([sys.executable, "-c", (
-                    "import time; print('OSError: [Errno 28] No space left on device', flush=True); "
-                    "time.sleep(10)"
-                )])
+        with mock.patch.object(gate_module, "CHECK_TIMEOUT", 0.1), \
+                self.assertRaises(runner.RunnerStorageLow):
+            gate_module.timed([sys.executable, "-c", (
+                "import time; print('OSError: [Errno 28] No space left on device', flush=True); "
+                "time.sleep(10)"
+            )])
