@@ -38,8 +38,9 @@ class StorageRecoveryTest(unittest.TestCase):
         commands = [call.args[0] for call in self.command.call_args_list]
         self.assertTrue(any(command[:3] == ["gh", "issue", "edit"]
                             and "--remove-assignee" in command for command in commands))
-        self.assertFalse(any("--add-label" in command and config.LABEL_HUMAN in command
-                             for command in commands))
+        self.assertFalse(any(flag == "--add-label" and label == config.LABEL_HUMAN
+                             for command in commands
+                             for flag, label in zip(command, command[1:])))
         self.assertEqual(self.events("review-rework"), [])
         self.assertEqual(self.events("risk-requeue"), [])
 
@@ -56,6 +57,34 @@ class StorageRecoveryTest(unittest.TestCase):
         self.assertIs(type(caught.exception), runner.RunnerStorageLow)
         decision.assert_not_called()
         self.assertFalse((self.wt / ".factory" / "gate-report-7.md").exists())
+
+    def test_preclaim_storage_failure_does_not_release_an_unowned_ticket(self):
+        for seam in ("journal_enter", "preflight"):
+            with self.subTest(seam=seam):
+                target, method = (
+                    (lifecycle.Execution, "_append") if seam == "journal_enter"
+                    else (runner, "preflight")
+                )
+                with mock.patch.object(target, method, side_effect=OSError(errno.ENOSPC, "full")):
+                    dispatch.process_ticket(self.issue, 1, False, forced=True)
+                commands = [call.args[0] for call in self.command.call_args_list]
+                self.assertFalse(any("--remove-assignee" in command for command in commands))
+                self.escalate.assert_not_called()
+                self.assertEqual(self.events("attempt"), [])
+
+    def test_gate_timeout_keeps_storage_output_out_of_product_decisions(self):
+        def command(args, **kwargs):
+            if "gate" in args:
+                raise subprocess.TimeoutExpired(
+                    args, 1, output=b"", stderr=b"OSError: [Errno 28] No space left on device",
+                )
+            return self.command_result(args, **kwargs)
+
+        self.command.side_effect = command
+        decision = self.patch(dispatch, "_record_gate_decision")
+        with self.assertRaises(runner.RunnerStorageLow):
+            dispatch.run_gate(self.wt, 7, timeout=1)
+        decision.assert_not_called()
 
     def test_worker_gate_storage_requeues_without_attempt_or_escalation(self):
         self.worker.side_effect = self.storage_error()
@@ -148,10 +177,27 @@ class StorageRecoveryTest(unittest.TestCase):
     def test_learn_chore_storage_does_not_publish_or_reject_candidate(self):
         self.patch(dispatch, "run_gate", side_effect=self.storage_error())
         publish = self.patch(dispatch, "push_and_pr")
-        learn.chore_pr(self.cfg, "agent/lessons-storage", lambda wt: ["lesson"], "lesson", "body")
+        with self.assertRaisesRegex(RuntimeError, "No space left on device"):
+            learn.chore_pr(self.cfg, "agent/lessons-storage", lambda wt: ["lesson"], "lesson", "body")
         publish.assert_not_called()
         self.assertEqual(self.events("gate"), [])
         self.assertEqual(self.events("learn-candidate-review"), [])
+        self.assertEqual(self.events("escalate"), [])
+
+    def test_learn_run_defers_without_claiming_a_pr_was_published(self):
+        self.cfg.manager = ["manager"]
+        self.patch(learn, "evidence", return_value=([7], "evidence"))
+        self.patch(learn, "propose", return_value=(["lesson"], None))
+        self.patch(learn, "lessons_content", return_value="lesson")
+        self.patch(learn, "chore_pr", side_effect=self.storage_error())
+        decision = self.patch(learn, "record_learn_decision")
+        with mock.patch("builtins.print") as output:
+            result = learn.run(self.cfg, evaluate=False)
+        self.assertIsNone(result)
+        self.assertFalse(any("opened a" in str(call) for call in output.call_args_list))
+        self.assertEqual(self.events("learn"), [])
+        self.assertEqual(self.events("learn-candidate-review"), [])
+        decision.assert_not_called()
         self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
 
     def test_learn_promotion_storage_does_not_permanently_block_the_head(self):

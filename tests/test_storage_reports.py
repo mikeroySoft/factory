@@ -51,6 +51,16 @@ class StorageReportBoundariesTest(unittest.TestCase):
                 code, report, _ = self.run_check(source)
                 self.assertEqual(code, expected, report)
 
+    def test_product_failure_with_expected_python_storage_warning(self) -> None:
+        code, report, _ = self.run_check(
+            "import warnings\n"
+            "warnings.warn('OSError: [Errno 28] No space left on device')\n"
+            "raise AssertionError('ordinary product regression')\n"
+        )
+        self.assertEqual(code, 1, report)
+        self.assertIn("- test: FAIL", report)
+        self.assertNotIn("runner_storage_low", report)
+
     def test_nested_summary_does_not_end_outer_assertion(self) -> None:
         nested = (
             '=' * 70 + '\nERROR: test_inner (inner.Check.test_inner)\n' + '-' * 70
