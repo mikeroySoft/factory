@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 GH = '#!' + sys.executable + '''
 import json, os, sys
 from pathlib import Path
+from tests.gh_helpers import owner_state_default
 p = Path(os.environ['BINDING_STATE'])
 s = json.loads(p.read_text())
 a = sys.argv[1:]
@@ -67,6 +68,8 @@ elif a[:2] == ['issue', 'edit']:
     p.write_text(json.dumps(s))
 elif a[:2] == ['issue', 'comment']:
     print('https://github.com/acme/widgets/issues/' + a[2] + '#issuecomment-100')
+elif (response := owner_state_default(a)) is not NotImplemented:
+    print(json.dumps(response))
 else:
     sys.exit('unexpected external operation: ' + repr(a))
 '''

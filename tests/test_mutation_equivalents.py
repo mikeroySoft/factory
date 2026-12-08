@@ -18,6 +18,7 @@ from typing import ClassVar
 from unittest import mock
 
 from scripts import mutation
+from tests.mutation_cli_helpers import run_mutation_cli
 
 
 class TestOutcome(Enum):
@@ -214,7 +215,7 @@ class MutationEquivalentsTest(unittest.TestCase):
 
             def run(entries, expected, label):
                 (root / "reviewed.json").write_text(json.dumps(entries))
-                result = subprocess.run(
+                result = run_mutation_cli(
                     command, cwd=root, env=os.environ | {"TMPDIR": tmp},
                     capture_output=True, text=True, timeout=90, check=False,
                 )
