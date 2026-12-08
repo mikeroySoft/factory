@@ -2554,6 +2554,18 @@ def escalate(
         log=str(log_path) if log_path else None, packet=str(packet), round=round_number,
         **evidence,
     )
+    if code == "gate_failed":
+        report = wt / ".factory" / f"gate-report-{n}.md"
+        if report.exists():
+            header = report.read_text().partition("\n## Host toolchain")[0]
+            match = re.search(r"(?m)^Parked test: (.+)$", header)
+            if match:
+                parked = json.loads(match[1])
+                gated_head = refreshed_head or run(
+                    ["git", "rev-parse", "HEAD"], cwd=wt, check=False,
+                ).stdout.strip()
+                if parked["head"] == gated_head:
+                    record("parked-test", ticket=n, **parked)
     _ESCALATED.add(n)
     claims = host_claims(n) if cfg.host_name and release_claim else []
     elected = elected_host_claim(claims)
@@ -4362,6 +4374,88 @@ def _generation_rows(n: int) -> list[dict]:
     return generation.current(lifecycle.read_events(EVENTS), n).rows
 
 
+def requeue_parked_tests(dry_run: bool) -> None:
+    """Release sole-test failures on an exact main-file change; reconcile partial writes."""
+    parked = {}
+    for row in lifecycle.read_events(EVENTS):
+        n = row.get("ticket")
+        if row.get("event") in {"attempt", "escalate", "generation", "merged", "test-requeue"}:
+            parked.pop(n, None)
+        elif row.get("event") == "parked-test":
+            parked[n] = row
+        elif row.get("event") == "test-requeue-pending" and n in parked:
+            parked[n] = {**parked[n], "changed_main": row["changed_main"]}
+    if not parked:
+        return
+    run(["git", "fetch", "origin", cfg.main], cwd=ROOT)
+    for n, failure in parked.items():
+        with ticket_lock(n).open("w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            latest = next((
+                row for row in reversed(_generation_rows(n))
+                if row.get("event") in {
+                    "attempt", "escalate", "parked-test", "merged", "test-requeue",
+                }
+            ), {})
+            if latest.get("event") != "parked-test" or latest.get("head") != failure["head"]:
+                continue
+            try:
+                issue = gh_json(["issue", "view", str(n), "--repo", REPO,
+                                 "--json", "state,labels,assignees"])
+                labels = {label["name"] for label in issue.get("labels", [])}
+                pins = {label.removeprefix("host:") for label in labels if label.startswith("host:")}
+                if (
+                    issue.get("state") != "OPEN" or "factory-held" in labels or "initiative" in labels
+                    or (pins and cfg.host_name not in pins)
+                    or (cfg.host_name and live_host_claims(host_claims(n)))
+                    or (LABEL_HUMAN not in labels and not (
+                        failure.get("changed_main") and LABEL_AGENT in labels
+                    ))
+                ):
+                    continue
+                if run(["git", "merge-base", "--is-ancestor", failure["main"], f"origin/{cfg.main}"],
+                       cwd=ROOT, check=False).returncode:
+                    continue
+                changed = failure.get("changed_main")
+                if not changed:
+                    changed = run([
+                        "git", "log", "--first-parent", "--format=%H", "-1",
+                        f"{failure['main']}..origin/{cfg.main}", "--", f":(literal){failure['path']}",
+                    ], cwd=ROOT).stdout.strip()
+                if not changed:
+                    continue
+                if dry_run:
+                    log(f"#{n}: would requeue {failure['test']} after {cfg.main} commit {changed}")
+                    continue
+                if not failure.get("changed_main"):
+                    record("test-requeue-pending", ticket=n, changed_main=changed)
+                marker = f"<!-- factory-test-requeue {n} {failure['head']} {changed} -->"
+                pages = gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--paginate", "--slurp"])
+                comments = [comment for page in pages for comment in page]
+                if not any(marker in (comment.get("body") or "") for comment in comments):
+                    posted = run([
+                        "gh", "issue", "comment", str(n), "--repo", REPO, "--body",
+                        (f"Factory requeue: `{failure['test']}` in `{failure['path']}` changed on "
+                         f"`{cfg.main}` in commit `{changed}`. Retrying without charging a round.\n\n{marker}"),
+                    ], check=False)
+                    if posted.returncode:
+                        continue  # reconcile ambiguous writes from provider comments on the next pass
+                edited = run([
+                    "gh", "issue", "edit", str(n), "--repo", REPO,
+                    "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+                    "--remove-assignee", "@me",
+                ], check=False)
+                if edited.returncode:
+                    continue
+                record("test-requeue", ticket=n, test=failure["test"], path=failure["path"],
+                       main=changed, head=failure["head"])
+            except (OSError, subprocess.SubprocessError) as exc:
+                log(f"#{n}: test recovery unavailable; retry next pass ({type(exc).__name__})")
+
+
 def _review_rounds_used(n: int) -> int:
     return sum(row.get("event") in {"review-rework", "risk-requeue"} for row in _generation_rows(n))
 
@@ -4377,7 +4471,15 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
     # A read right after this pass's own escalation relabel may still show the old labels.
     if LABEL_AGENT not in labels or LABEL_HUMAN in labels or n in _ESCALATED:
         return True
-    opened = generation.owner_requeue(lifecycle.read_events(EVENTS), n)
+    events = lifecycle.read_events(EVENTS)
+    opened = generation.owner_requeue(events, n)
+    if opened is not None and opened["source"] == "label":
+        release = next((
+            row for row in reversed(events) if row.get("ticket") == n
+            and row.get("event") in {"escalate", "test-requeue-pending", "test-requeue"}
+        ), {})
+        if release.get("event") in {"test-requeue-pending", "test-requeue"}:
+            opened = None  # automatic recovery must not reset the generation's round budgets
     if any(label.startswith("host:") for label in labels):
         try:
             def shared_rows(endpoint: str) -> list[dict]:
@@ -4453,13 +4555,20 @@ def refresh_requeue_context(n: int) -> str:
         event for event in lifecycle.read_events(EVENTS)
         if event.get("ticket") == n
         and event.get("event") in {
-            "attempt", "conflict-requeue", "gate-requeue", "risk-requeue",
+            "attempt", "conflict-requeue", "gate-requeue", "risk-requeue", "test-requeue",
             "review-rework",
         }
     ]
     if not rows or rows[-1]["event"] == "attempt":
         return ""
     event = rows[-1]
+    if event["event"] == "test-requeue":
+        return (
+            f"## Test file changed on {cfg.main}\n\n"
+            f"`{event['test']}` in `{event['path']}` changed at `{event['main']}`. "
+            f"Run `git fetch origin && git rebase origin/{cfg.main}` before retrying the gate. "
+            "Keep the existing implementation; resolve conflicts within the ticket's scope.\n\n"
+        )
     if event["event"] == "review-rework":
         return (
             f"## Reviewer findings, round {event['round']} (carried from the previous pass)\n\n"
@@ -4503,8 +4612,8 @@ def refresh_requeue_context(n: int) -> str:
     )
 
 
-def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
-    """Refresh, gate, push, and independently review the resulting immutable head."""
+def refresh_pr_branch(n: int, pr: int, carries_upstream: bool, *, waiting: bool = False) -> bool:
+    """Shared refresh/gate/push; waiting tickets retain their state, not their approval."""
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
     if target.get("baseRefName") != cfg.main:
         log(f"PR #{pr}: targets {target.get('baseRefName')!r}, not {cfg.main!r}; not refreshing")
@@ -4763,6 +4872,8 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         "refreshed", ticket=n, pr=pr, head=head, gate="PASS",
         gate_head=head, actual_head=head, clean=True, gate_rerun=gate_rerun,
     )
+    if waiting:
+        return True
     record_risk(wt, n, head)
     tier, _ = risk_for_head(n, head)
     if tier == "High":
@@ -4894,8 +5005,82 @@ def land_pass(dry_run: bool) -> None:
             execution.resource("released", lock_path, scope="repository")
 
 
+def refresh_waiting_prs(prs: list[dict], dry_run: bool) -> set[int]:
+    """Refresh waiting same-repository ticket PRs under the existing per-ticket lock."""
+    waiting = set()
+    for pr in prs:
+        match = re.fullmatch(r"agent/(\d+)", pr["headRefName"])
+        if not match or pr.get("isCrossRepository") is not False:
+            continue
+        n, number = int(match[1]), pr["number"]
+        issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "state,labels"])
+        labels = {label["name"] for label in issue.get("labels", [])}
+        if LABEL_HUMAN not in labels:
+            continue
+        waiting.add(number)
+        if (
+            issue.get("state") != "OPEN" or pr["isDraft"]
+            or "factory-held" in labels or "initiative" in labels
+            or "factory-held" in {label["name"] for label in pr["labels"]}
+            or pr.get("baseRefName") != cfg.main
+        ):
+            continue
+        if cfg.host_name is not None:
+            elected = elected_host_claim(host_claims(n))
+            if elected is not None and elected["host"] != cfg.host_name:
+                continue
+        with ticket_lock(n).open("w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "state,labels"])
+            labels = {label["name"] for label in issue.get("labels", [])}
+            if (
+                issue.get("state") != "OPEN" or LABEL_HUMAN not in labels
+                or "factory-held" in labels or "initiative" in labels
+            ):
+                continue
+            fresh = gh_json(["pr", "view", str(number), "--repo", REPO, "--json",
+                             "state,headRefName,headRefOid,baseRefName,isDraft,labels,isCrossRepository"])
+            if (
+                fresh.get("state") != "OPEN" or fresh.get("headRefName") != f"agent/{n}"
+                or fresh.get("isCrossRepository") is not False or fresh.get("isDraft")
+                or fresh.get("baseRefName") != cfg.main
+                or fresh.get("headRefOid") != pr.get("headRefOid")
+                or "factory-held" in {label["name"] for label in fresh.get("labels", [])}
+            ):
+                continue
+            if FACTORY_APPROVED in {label["name"] for label in fresh["labels"]} and any(
+                row.get("event") == "approved" and row.get("ticket") == n
+                and row.get("pr") == number and row.get("head") == fresh["headRefOid"]
+                for row in lifecycle.read_events(EVENTS)
+            ):
+                waiting.discard(number)  # approved heads use normal refresh, review and reapproval
+                continue
+            behind = gh_json(["api", f"repos/{REPO}/compare/{cfg.main}...{fresh['headRefOid']}"])["behind_by"]
+            if not behind:
+                continue
+            if dry_run:
+                log(f"PR #{number}: would refresh while waiting (behind {cfg.main})")
+                continue
+            run(["git", "fetch", "origin", cfg.main, f"agent/{n}"], cwd=ROOT)
+            carries_upstream = False
+            if UPSTREAM is not None:
+                run(["git", "fetch", UPSTREAM, cfg.main], cwd=ROOT)
+                common = run(["git", "merge-base", f"origin/agent/{n}", f"{UPSTREAM}/{cfg.main}"],
+                             cwd=ROOT).stdout.strip()
+                carries_upstream = run(
+                    ["git", "merge-base", "--is-ancestor", common, f"origin/{cfg.main}"],
+                    cwd=ROOT, check=False,
+                ).returncode != 0
+            refresh_pr_branch(n, number, carries_upstream, waiting=True)
+    return waiting
+
+
 def merge_pass_locked(dry_run: bool) -> None:
     """Ticket PR merge stage; `factory learn` PRs in the same listing go to `learn.promote_pass` first."""
+    requeue_parked_tests(dry_run)
     prs = gh_json(
         [
             "pr",
@@ -4907,7 +5092,7 @@ def merge_pass_locked(dry_run: bool) -> None:
             "--limit",
             "1000",
             "--json",
-            "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
+            "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision,isCrossRepository",
         ]
     )
     if len(prs) > 999:
@@ -4920,10 +5105,11 @@ def merge_pass_locked(dry_run: bool) -> None:
         promote_pass(prs, dry_run)
     except Exception as exc:  # noqa: BLE001 - a lessons merge failure never blocks ticket merges
         log(f"promotion: failed ({type(exc).__name__}: {exc})")
+    waiting = refresh_waiting_prs(prs, dry_run)
     candidates = []
     for pr in prs:
         m = re.fullmatch(r"agent/(\d+)", pr["headRefName"])
-        if not m or pr["isDraft"]:
+        if not m or pr["isDraft"] or pr.get("isCrossRepository") is True or pr["number"] in waiting:
             continue
         if pr.get("baseRefName") != cfg.main:
             log(f"PR #{pr['number']}: targets {pr.get('baseRefName')!r}, not {cfg.main!r}; not merging")
@@ -6069,6 +6255,10 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     An interrupt (Ctrl-C) stops every in-flight pipeline first, as it stopped the one before #579.
     """
     from factory import schedule
+
+    # Recovery consumes this worker host's journal even when another host owns landing.
+    if cfg.host_name is not None and cfg.land_host is not None and cfg.host_name != cfg.land_host:
+        requeue_parked_tests(dry_run)
 
     with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True) as execution:
         active = active_tickets()

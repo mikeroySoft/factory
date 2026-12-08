@@ -493,12 +493,55 @@ def failed_test_ids(output: str) -> list[str]:
     for line in output.splitlines():
         match = re.match(r"^(?:FAIL|ERROR): \S+ \(([^()\s]+)\)", line)
         if match is None:
-            match = re.match(r"^FAILED ([^\s]+::[^\s]+)(?:\s+-|\s*$)", line)
+            match = re.match(r"^FAILED ([^\s\[]+::[^\s\[]+(?:\[.*?\])?)(?:\s+-|\s*$)", line)
         if match is None:
             match = re.match(r"^---- ([^\s]+) stdout ----$", line)
         if match is not None and match[1] not in found:
             found.append(match[1])
     return found
+
+
+def sole_failed_test(results: list[tuple[str, str, str]], main: str, head: str) -> dict | None:
+    """Only a complete single-test failure can be recovered when its main file changes."""
+    failures = [output for _, status, output in results if status == "FAIL"]
+    if len(failures) != 1:
+        return None
+    output = failures[0]
+    ids = failed_test_ids(output)
+    if len(ids) != 1 or "check timed out" in output or "unittest result record unavailable" in output:
+        return None
+    summaries = re.findall(r"(?m)^FAILED \(([^()\n]+)\)$", output)
+    if summaries:
+        if len(summaries) != 1:
+            return None
+        counts = {key.strip(): int(value) for key, value in
+                  re.findall(r"([a-z ]+)=(\d+)", summaries[0])}
+        if sum(counts.get(key, 0) for key in ("failures", "errors", "unexpected successes")) != 1:
+            return None
+    else:
+        summaries = re.findall(
+            r"(?m)^(?:=+\s*)?(\d+ failed[^\n]*|test result: FAILED\.[^\n]*)$", output)
+        if len(summaries) != 1 or sum(
+            int(count) for count in re.findall(r"(\d+) (?:failed|errors?)\b", summaries[0])
+        ) != 1:
+            return None
+    tests, error = _tests_at(head)
+    if error:
+        return None
+    identity = ids[0].split("[", 1)[0]
+    paths = {
+        test["path"] for test in tests.values()
+        if _matches_test_id(identity, test) or (
+            test["language"] == "python"
+            and any(alias.endswith("." + identity) for alias in test["aliases"])
+        )
+    }
+    if len(paths) != 1:
+        return None
+    path = paths.pop()
+    if timed(["git", "cat-file", "-e", f"{main}:{path}"]).returncode:
+        return None
+    return {"test": ids[0], "path": path, "main": main, "head": head}
 
 
 def changed_paths(base: str) -> list[str]:
@@ -1284,9 +1327,13 @@ def execute(args: argparse.Namespace, execution) -> int:
     if LEAK_RE is None:
         skip.add("leak-scan")
     audit = []  # the reviewed protected transition this run actually verified and exempted
+    main = None
 
     if args.tier == "attempt":
         head = timed(["git", "rev-parse", "--verify", "-q", "HEAD"]).stdout.strip() or "unavailable"
+        resolved_main = timed(["git", "rev-parse", "--verify", "-q", f"origin/{cfg.main}^{{commit}}"])
+        if resolved_main.returncode == 0:
+            main = resolved_main.stdout.strip()
         if not args.protected_override:
             passed, reason, detail = check_protected_paths(
                 args.base, args.upstream, args.add_only_override,
@@ -1471,10 +1518,12 @@ def execute(args: argparse.Namespace, execution) -> int:
     # Gate-written, above every check output: the dispatcher reads proof status only here.
     proof_lines = [f"Mutation proof: {name} {status.split()[0]}{binding}"
                    for name, (status, binding) in proofs.items()]
+    parked = sole_failed_test(results, main, head) if main and head else None
     lines = [
         "# Gate report" if args.tier == "attempt" else f"# Gate report ({args.tier} tier)", "",
         *([f"Head SHA: {head}", ""] if head is not None else []),
         *([*proof_lines, ""] if proof_lines else []),
+        *([f"Parked test: {json.dumps(parked)}", ""] if parked else []),
         *[f"Mutation slot wait: {name} {waited:.3f}s" for name, waited in slot_waits.items()],
         "## Host toolchain",
         f"ROCm: {host['rocm']}", f"Kernel: {host['kernel']}", f"amdgpu: {host['amdgpu']}", "",
