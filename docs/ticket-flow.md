@@ -147,6 +147,19 @@ flowchart TB
   class REPORTER,HUMAN,CI,UPSTREAM,EXTPR out
 ```
 
+## Bug reproduction
+
+`bug-repro` supports Python (pytest/unittest), Rust, and SwiftPM tests under a
+package's `Tests/` directory: XCTest `test…` methods and Swift Testing `@Test`
+functions, including parameterized functions and `@Suite` members.
+The handoff's `Repro test:` names the test, such as
+`HomeMedicineCardTests.hiddenAfter24h` or
+`packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`.
+Swift repros reuse the matching configured `swift test` check and its wrapper,
+with a `--filter` for the declared function. All supported languages require
+red at the test-introduction commit and green at HEAD; existing-test function
+protection also covers Swift. See [the gate contract](../README.md).
+
 ## Owner requeues
 
 The human `RFH` to `RFA` edge opens a ticket generation (`dispatch.observe_owner_requeue`,

@@ -970,19 +970,123 @@ def _rust_tests(path: str, source: str) -> dict[str, dict]:
     return found
 
 
+_SWIFT_TOKEN = re.compile(
+    r'//[^\n]*|/\*|(?P<hashes>\#*)(?P<quote>"""|")(?:\\.|(?!'
+    r'(?P=quote)(?P=hashes)).)*?(?P=quote)(?P=hashes)|'
+    r'`[^`]+`|[^\W\d]\w*|[^\s]', re.DOTALL,
+)
+_SWIFT_COMMENT = re.compile(r"/\*|\*/")
+
+
+def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
+    """Scan Swift declarations, retaining attributes and enclosing type headers for protection."""
+    tokens = []
+    cursor = 0
+    while match := _SWIFT_TOKEN.search(source, cursor):
+        cursor = match.end()
+        if match.group() == "/*":
+            depth = 1
+            while depth and (comment := _SWIFT_COMMENT.search(source, cursor)):
+                depth += 1 if comment.group() == "/*" else -1
+                cursor = comment.end()
+        elif not match.group().startswith("//") and match.group("quote") is None:
+            tokens.append((match.group().strip("`"), match.start(), match.end()))
+    pairs, stack = {}, []
+    for i, (token, _, _) in enumerate(tokens):
+        if token in {"(", "[", "{"}:
+            stack.append(i)
+        elif token in {")", "]", "}"} and stack:
+            start = stack.pop()
+            pairs[start] = i
+
+    found = {}
+    # File-level compilation guards can disable otherwise unchanged test declarations.
+    guards = "".join(re.findall(r"(?m)^[ \t]*#(?:if|elseif|else|endif)\b[^\n]*", source))
+
+    def visit(start: int, stop: int, parents=(), enclosing="", xctest=False) -> None:
+        i = start
+        declaration = start
+        attributes = set()
+        while i < stop:
+            token = tokens[i][0]
+            if token == "@" and i + 1 < stop:
+                attributes.add(tokens[i + 1][0])
+                i += 2
+                while i + 1 < stop and tokens[i][0] == ".":
+                    attributes.add(tokens[i + 1][0])
+                    i += 2
+                if i < stop and tokens[i][0] == "(" and i in pairs:
+                    i = pairs[i] + 1
+                continue
+            if token in {"public", "private", "fileprivate", "internal", "open", "final",
+                         "static", "nonisolated", "mutating", "override", "required",
+                         "convenience", "dynamic", "indirect"}:
+                i += 1
+                continue
+            if token in {"class", "struct", "enum", "actor", "extension", "func"} and i + 1 < stop:
+                name = tokens[i + 1][0]
+                brace = i + 2
+                while brace < stop and tokens[brace][0] not in {"{", ";", "}"}:
+                    brace = pairs.get(brace, brace) + 1
+                end = pairs.get(brace)
+                if end is not None:
+                    beginning = tokens[declaration][1]
+                    header = source[beginning:tokens[brace][2]]
+                    qualified = ".".join((*parents, name))
+                    if token != "func":
+                        visit(
+                            brace + 1, end, (*parents, name), enclosing + header,
+                            any(t[0] == "XCTestCase" for t in tokens[i + 2:brace]),
+                        )
+                    elif "Test" in attributes or (xctest and name.startswith("test")):
+                        found[f"swift:{path}:{qualified}"] = {
+                            "source": guards + enclosing + source[beginning:tokens[end][2]],
+                            "aliases": {qualified, f"{package}::{qualified}"},
+                            "language": "swift",
+                            "display": f"{path}:{qualified}",
+                            "path": path,
+                            "package": package,
+                            "qualified": qualified,
+                        }
+                    i = end + 1
+                    declaration = i
+                    attributes.clear()
+                    continue
+            i = pairs.get(i, i) + 1
+            declaration = i
+            attributes.clear()
+
+    visit(0, len(tokens))
+    return found
+
+
 def _tests_at(ref: str) -> tuple[dict[str, dict], str]:
     listing = timed(["git", "ls-tree", "-r", "--name-only", "-z", ref])
     if listing.returncode:
         return {}, listing.stdout + listing.stderr
     found = {}
+    paths = set(listing.stdout.split("\0"))
     for path in listing.stdout.split("\0"):
-        if not path.endswith((".py", ".rs")):
+        if not path.endswith((".py", ".rs", ".swift")):
             continue
+        package = None
+        if path.endswith(".swift"):
+            package = next((
+                str(parent.parent) for parent in Path(path).parents
+                if parent.name == "Tests" and str(parent.parent / "Package.swift") in paths
+            ), None)
+            if package is None:
+                continue
         blob = timed(["git", "show", f"{ref}:{path}"])
         if blob.returncode:
             return {}, blob.stdout + blob.stderr
         try:
-            tests = _python_tests(path, blob.stdout) if path.endswith(".py") else _rust_tests(path, blob.stdout)
+            if path.endswith(".py"):
+                tests = _python_tests(path, blob.stdout)
+            elif path.endswith(".swift"):
+                tests = _swift_tests(path, blob.stdout, package)
+            else:
+                tests = _rust_tests(path, blob.stdout)
         except SyntaxError:
             continue
         found.update(tests)
@@ -1028,6 +1132,42 @@ raise SystemExit(not result.wasSuccessful())
 
 def _repro_command(test_id: str, record: dict) -> tuple[list[str], bool]:
     language = record["language"]
+    if language == "swift":
+        # SwiftPM uses Module.Suite/function (including parameter labels for Swift Testing).
+        parents, _, name = record["qualified"].rpartition(".")
+        selector = f"{parents}/{name}" if parents else name
+        selector = rf"(?:^|[./]){re.escape(selector)}(?:\(|$)"
+        package = record["package"]
+        candidates = []
+        for check in cfg.checks:
+            if "swift" not in check.run:
+                continue
+            swift = check.run.index("swift")
+            if check.run[swift + 1:swift + 2] != ["test"]:
+                continue
+            command = []
+            arguments = iter(check.run)
+            for arg in arguments:
+                if arg in {"--filter", "--specifier"}:
+                    next(arguments, None)
+                elif not arg.startswith(("--filter=", "--specifier=")):
+                    command.append(arg)
+            explicit = next((
+                command[i + 1] if arg == "--package-path" and i + 1 < len(command)
+                else arg.split("=", 1)[1]
+                for i, arg in enumerate(command)
+                if arg == "--package-path" or arg.startswith("--package-path=")
+            ), None)
+            if explicit is not None and str(Path(explicit)) != package:
+                continue
+            wrapped = package in command[:swift]
+            if explicit is None and not wrapped and package != ".":
+                command += ["--package-path", package]
+            candidates.append((explicit is not None or wrapped, command, check))
+        if candidates:
+            _, command, check = max(candidates, key=lambda candidate: candidate[0])
+            return [*command, "--filter", selector], check.name in GPU_CHECKS
+        return ["swift", "test", "--package-path", package, "--filter", selector], False
     for check in cfg.checks:
         if language == "python" and "pytest" in check.run:
             selector = next(alias for alias in record["aliases"] if "::" in alias)
