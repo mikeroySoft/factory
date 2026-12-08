@@ -26,6 +26,7 @@ class DarwinPsScanTest(unittest.TestCase):
         self.enterContext(patch.object(platform_identity, "boot_id", return_value=BOOT))
         self.enterContext(patch.object(platform_identity, "host_id", return_value="host"))
         self.enterContext(patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}))
+        self.enterContext(patch.object(darwin_observer, "_resume", {}))
         self.enterContext(patch.object(darwin_observer, "_lib", side_effect=AssertionError("unmeasured ABI")))
         self.reply = subprocess.CompletedProcess([], 0, f"{START} 1 {os.getuid()} S\n", "")
         self.probe = self.enterContext(patch("subprocess.run", return_value=self.reply))
@@ -76,7 +77,7 @@ class DarwinPsScanTest(unittest.TestCase):
     def test_unrelated_or_unreadable_context_never_proves_activity(self):
         for blob in (None, b"truncated", procargs({"schema_version": 1, "execution_ids": ["unrelated"]})):
             with self.subTest(blob=blob):
-                observed = self.observe(lambda dispatcher, worker: blob)
+                observed = self.observe(lambda dispatcher, worker, blob=blob: blob)
                 self.assertEqual({row["state"] for row in observed}, {"unknown"})
                 self.assertTrue(all(not row["evidence"]["descendants"] for row in observed))
 
@@ -94,3 +95,42 @@ class DarwinPsScanTest(unittest.TestCase):
                 "schema_version": 1, "execution_ids": worker.execution_ids}))
         self.assertEqual({row["state"] for row in observed}, {"unknown"})
         self.assertTrue(all(not row["evidence"]["descendants"] for row in observed))
+
+    def test_missing_boot_or_invalid_uid_does_not_spawn(self):
+        for uids, boot in (({os.getuid()}, None), ({True, -1, "501"}, BOOT)):
+            with self.subTest(uids=uids, boot=boot), \
+                    patch.object(platform_identity, "boot_id", return_value=boot):
+                self.assertEqual(darwin_observer.scan(lifecycle.CONTEXT_ENV, uids),
+                                 ({}, {}, set(), False))
+        self.probe.assert_not_called()
+
+    def test_failed_table_or_sysctl_probe_cannot_claim_complete_scan(self):
+        for reply in (
+            subprocess.CompletedProcess([], 1, "", ""),
+            subprocess.CompletedProcess([], 0, "", "warning"),
+        ):
+            with self.subTest(reply=reply):
+                self.probe.return_value = reply
+                self.assertEqual(darwin_observer.scan(lifecycle.CONTEXT_ENV, {os.getuid()}),
+                                 ({}, {}, set(), False))
+        self.probe.return_value = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(darwin_observer, "_sysctl_lib", return_value=object()), \
+                patch.object(darwin_observer, "_argmax", return_value=None):
+            self.assertEqual(darwin_observer.scan(lifecycle.CONTEXT_ENV, {os.getuid()}),
+                             ({}, {}, set(), False))
+
+    def test_unmeasured_context_parser_rejects_argv_and_duplicate_tags(self):
+        tag = {"schema_version": 1, "execution_ids": ["worker"]}
+        prefix = lifecycle.CONTEXT_ENV.encode() + b"="
+        payload = prefix + json.dumps(tag).encode() + b"\0"
+        for body in (
+            struct.pack("<i", 1) + b"/python\0\0" + payload + b"HOME=/tmp\0",
+            procargs(tag) + payload,
+            procargs({"schema_version": 1, "execution_ids": [42]}),
+            procargs(tag)[:-1],
+        ):
+            with self.subTest(body=body):
+                kind, context = darwin_observer.classify_procargs(
+                    body, capacity=4096, context_env=lifecycle.CONTEXT_ENV, aligned=False)
+                self.assertNotEqual(kind, "tagged")
+                self.assertIsNone(context)

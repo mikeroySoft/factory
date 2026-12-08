@@ -114,7 +114,8 @@ def scan(context_env: str, uids=(), origins=()):
     if backend is not None:
         return backend.scan()
     if not abi_supported():
-        return {}, {}, set(), False
+        from factory import darwin_ps
+        return darwin_ps.scan(context_env, uids, origins)
     return _native_scan(context_env, uids, origins)
 
 
@@ -138,14 +139,14 @@ def native_process(pid: int, boot_id: str | None) -> dict:
     return _public(second, boot_id)
 
 
-def classify_procargs(data: bytes, *, capacity: int, context_env: str):
+def classify_procargs(data: bytes, *, capacity: int, context_env: str, aligned: bool = True):
     """('tagged', dict) | ('absent', None) | ('unknown', None)."""
     if not isinstance(data, (bytes, bytearray)) or capacity <= 0 or capacity > ARGMAX_CAP:
         return "unknown", None
     if len(data) >= capacity or len(data) < 4:
         return "unknown", None
     try:
-        kind, value = _parse_procargs(bytes(data), context_env.encode("ascii") + b"=")
+        kind, value = _parse_procargs(bytes(data), context_env.encode("ascii") + b"=", aligned=aligned)
     except RecursionError:
         return "unknown", None
     if kind == "tagged":
@@ -192,7 +193,7 @@ def _public(info: dict, boot_id: str) -> dict:
     }
 
 
-def _parse_procargs(buf: bytes, prefix: bytes):
+def _parse_procargs(buf: bytes, prefix: bytes, *, aligned: bool = True):
     argc = struct.unpack_from("<i", buf, 0)[0]
     if argc < 0 or argc > ARGC_MAX:
         return "malformed", None
@@ -200,10 +201,17 @@ def _parse_procargs(buf: bytes, prefix: bytes):
     if end < 0:
         return "malformed", None
     path_with_nul = end - 4 + 1
-    pad = procargs_padding(path_with_nul)
-    argv_at = end + 1 + pad
-    if argv_at > len(buf) or buf[end + 1:argv_at] != b"\x00" * pad:
-        return "malformed", None
+    if aligned:
+        pad = procargs_padding(path_with_nul)
+        argv_at = end + 1 + pad
+        if argv_at > len(buf) or buf[end + 1:argv_at] != b"\x00" * pad:
+            return "malformed", None
+    else:
+        # KERN_PROCARGS2 contains a variable NUL pad after the executable path.
+        # Do not assume the measured receipt's alignment on an unmeasured ABI.
+        argv_at = end + 1
+        while argv_at < len(buf) and buf[argv_at] == 0:
+            argv_at += 1
     pos = argv_at
     for _ in range(argc):
         if pos >= len(buf):
@@ -253,7 +261,7 @@ def _symbol(lib, name):
 
 
 def _lib():
-    global _libproc, _libc
+    global _libproc
     if not abi_supported():
         raise OSError("unsupported darwin ABI")
     if _libproc is None:
@@ -269,6 +277,12 @@ def _lib():
         listpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
         listpids.restype = ctypes.c_int
         _libproc = lib
+    return _libproc, _sysctl_lib()
+
+
+def _sysctl_lib():
+    """Public sysctl interface; independent of the private proc_bsdinfo layout."""
+    global _libc
     if _libc is None:
         name = ctypes.util.find_library("System") or ctypes.util.find_library("c")
         if not name:
@@ -282,7 +296,7 @@ def _lib():
                            ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
         sysctl.restype = ctypes.c_int
         _libc = libc
-    return _libproc, _libc
+    return _libc
 
 
 def _bsdinfo(pid: int, lib=None) -> dict:
