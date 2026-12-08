@@ -1,0 +1,96 @@
+"""Unsupported Darwin ABIs still attribute tagged, reparented descendants."""
+import json
+import os
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from factory import darwin_observer, darwin_ps, lifecycle, platform_identity
+from tests.test_darwin_ps import BOOT, START, TICKS
+
+
+def procargs(context):
+    return (struct.pack("<i", 2) + b"/usr/bin/python\0\0python\0-c\0"
+            + lifecycle.CONTEXT_ENV.encode() + b"=" + json.dumps(context).encode() + b"\0")
+
+
+class DarwinPsScanTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(platform_identity.sys, "platform", "darwin"))
+        self.enterContext(patch.object(darwin_observer, "installed", return_value=None))
+        self.enterContext(patch.object(darwin_observer.platform, "machine", return_value="arm64"))
+        self.enterContext(patch.object(darwin_observer.platform, "mac_ver", return_value=("26.7.2", (), "")))
+        self.enterContext(patch.object(platform_identity, "boot_id", return_value=BOOT))
+        self.enterContext(patch.object(platform_identity, "host_id", return_value="host"))
+        self.enterContext(patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}))
+        self.enterContext(patch.object(darwin_observer, "_lib", side_effect=AssertionError("unmeasured ABI")))
+        self.reply = subprocess.CompletedProcess([], 0, f"{START} 1 {os.getuid()} S\n", "")
+        self.probe = self.enterContext(patch("subprocess.run", return_value=self.reply))
+
+    def pair(self, path):
+        dispatcher = lifecycle.Execution(path, "dispatcher", dispatcher=True)
+        dispatcher.process = {**dispatcher.process, "pid": 424242}
+        dispatcher.emit("enter")
+        token = lifecycle._CURRENT.set(dispatcher)
+        try:
+            worker = lifecycle.Execution(path, "worker")
+        finally:
+            lifecycle._CURRENT.reset(token)
+        worker.process = {**worker.process, "pid": 424243}
+        worker.emit("enter")
+        worker.emit("child_start", child_process={**worker.process, "pid": 424244})
+        worker.emit("child_exit", child_process={**worker.process, "pid": 424244})
+        return dispatcher, worker
+
+    def observe(self, context):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            dispatcher, worker = self.pair(path)
+            tag = context(dispatcher, worker)
+            output = f"424245 {START} 1 {os.getuid()} S\n"
+            def probe(argv, **kwargs):
+                if "-axo" in argv:
+                    return subprocess.CompletedProcess(argv, 0, output, "")
+                if argv[-1] in {"424242", "424243"}:
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+                return self.reply
+            self.probe.side_effect = probe
+            # Public sysctl context reads do not depend on proc_bsdinfo layout.
+            with patch.object(darwin_observer, "_sysctl_lib", return_value=object(), create=True), \
+                    patch.object(darwin_observer, "_argmax", return_value=4096), \
+                    patch.object(darwin_observer, "_procargs", return_value=tag):
+                return lifecycle.observe(path)
+
+    def test_macos_26_7_2_tagged_grandchild_keeps_dead_ancestors_active(self):
+        observed = self.observe(lambda dispatcher, worker: procargs({
+            "schema_version": 1, "execution_ids": worker.execution_ids}))
+        self.assertEqual({row["stage"]: row["state"] for row in observed},
+                         {"dispatcher": "active", "worker": "active"})
+        for row in observed:
+            self.assertEqual([p["pid"] for p in row["evidence"]["descendants"]], [424245])
+            self.assertEqual(row["evidence"]["descendants"][0]["start_ticks"], TICKS)
+
+    def test_unrelated_or_unreadable_context_never_proves_activity(self):
+        for blob in (None, b"truncated", procargs({"schema_version": 1, "execution_ids": ["unrelated"]})):
+            with self.subTest(blob=blob):
+                observed = self.observe(lambda dispatcher, worker: blob)
+                self.assertEqual({row["state"] for row in observed}, {"unknown"})
+                self.assertTrue(all(not row["evidence"]["descendants"] for row in observed))
+
+    def test_unknown_abi_scan_probe_failure_is_incomplete_not_empty_success(self):
+        self.probe.side_effect = PermissionError("ps unavailable")
+        self.assertEqual(darwin_observer.scan(lifecycle.CONTEXT_ENV, {os.getuid()}, []),
+                         ({}, {}, set(), False))
+
+    def test_reused_pid_during_context_read_does_not_attribute_a_tag(self):
+        original = darwin_ps.process
+        def changed(pid, boot):
+            return {**original(pid, boot), "start_ticks": TICKS + 1}
+        with patch.object(darwin_ps, "process", side_effect=changed):
+            observed = self.observe(lambda dispatcher, worker: procargs({
+                "schema_version": 1, "execution_ids": worker.execution_ids}))
+        self.assertEqual({row["state"] for row in observed}, {"unknown"})
+        self.assertTrue(all(not row["evidence"]["descendants"] for row in observed))
