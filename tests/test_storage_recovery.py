@@ -150,6 +150,20 @@ class StorageRecoveryTest(unittest.TestCase):
         self.assert_requeued()
         self.assertEqual(released_contexts, [None])
 
+    def test_nonstorage_restore_errors_keep_their_original_classification(self):
+        for error in (
+            OSError(errno.EIO, "I/O error"),
+            subprocess.CalledProcessError(128, ["git", "update-ref"], stderr="permission denied"),
+        ):
+            with self.subTest(error=error), \
+                    mock.patch.object(dispatch, "record") as record:
+                with self.assertRaises(type(error)) as caught:
+                    dispatch.defer_runner_storage(
+                        7, self.storage_error(), restore=mock.Mock(side_effect=error),
+                    )
+                self.assertIs(caught.exception, error)
+                record.assert_not_called()
+
     def test_local_enospc_requeues_before_dispatcher_error_escalation(self):
         self.worker.side_effect = OSError(errno.ENOSPC, "No space left on device")
         dispatch.process_ticket(self.issue, 1, False, forced=True)

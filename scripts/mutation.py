@@ -90,8 +90,12 @@ def storage_diagnostic(output: str | bytes | None) -> str | None:
     output = re.split(r"(?m)^={70}\nFAIL: [^\n]+\n-{70}\n", output or "", maxsplit=1)[0]
     assertion = False
     for line in output.splitlines():
-        if re.fullmatch(r"_{3,} .+ _{3,}", line):
-            assertion = False  # a new pytest item, not a quoted unittest separator
+        if re.fullmatch(r"_{3,} .+ _{3,}", line) or line in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            # Real chain markers are unprefixed; pytest assertion text keeps its E prefix.
+            assertion = False
         line = re.sub(r"^E\s+", "", line)
         if line.startswith("AssertionError:"):
             assertion = True

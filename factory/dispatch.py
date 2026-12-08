@@ -2304,7 +2304,17 @@ def defer_runner_storage(n: int | None, error: Exception, *, restore=None) -> No
 
     def recover() -> None:
         if restore is not None:
-            restore()
+            try:
+                restore()
+            except (OSError, subprocess.CalledProcessError) as exc:
+                if isinstance(exc, OSError):
+                    if exc.errno != errno.ENOSPC:
+                        raise
+                elif not (runner.storage_diagnostic(exc.stdout) or runner.storage_diagnostic(exc.stderr)):
+                    raise
+                # Restoration preserves the candidate before resetting. Leave it intact
+                # if storage cannot hold the evidence ref, but still release the claim.
+                log(f"runner_storage_low: PR head restoration deferred; worktree retained: {exc}")
         try:
             record("runner-infra", **({"ticket": n} if n is not None else {}),
                    reason="runner_storage_low", detail=stderr_tail(str(error)))

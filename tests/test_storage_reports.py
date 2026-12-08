@@ -1,6 +1,8 @@
 """Storage failures are host infrastructure, not product feedback."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -104,6 +106,20 @@ class StorageReportBoundariesTest(unittest.TestCase):
                     self.assertEqual(code, 75, report)
                     self.assertIn("- test: INFRA (runner_storage_low)", report)
 
+    def test_pytest_quoted_exception_chain_remains_product_failure(self) -> None:
+        for marker in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            with self.subTest(marker=marker):
+                quoted = (
+                    f"E   AssertionError: unexpected report:\nE   {marker}\n"
+                    "E   OSError: [Errno 28] No space left on device"
+                )
+                code, report, _ = self.run_check(f"print({quoted!r}); raise SystemExit(1)\n")
+                self.assertEqual(code, 1, report)
+                self.assertIn("- test: FAIL", report)
+
     def test_builtin_subprocess_storage_error_returns_infrastructure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = repo_with_test(Path(directory))
@@ -117,7 +133,8 @@ class StorageReportBoundariesTest(unittest.TestCase):
                 with mock.patch.object(gate_module.config, "load", return_value=configuration), \
                         mock.patch.object(gate_module, "toolchain", return_value={
                             "rocm": "unavailable", "kernel": "test", "amdgpu": "unavailable",
-                        }), mock.patch.object(gate_module.subprocess, "Popen", return_value=proc):
+                        }), mock.patch.object(gate_module.subprocess, "Popen", return_value=proc), \
+                        contextlib.redirect_stdout(io.StringIO()):
                     code = gate_module.main(["--report", ".factory/storage.md"])
                 report = (repo / ".factory/storage.md").read_text()
             finally:

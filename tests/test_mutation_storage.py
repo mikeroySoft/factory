@@ -93,6 +93,21 @@ class MutationStorageTest(RunnerHarness):
                 ))
                 self.assert_storage(code, output)
 
+    def test_pytest_quoted_exception_chain_remains_a_killed_assertion(self):
+        for marker in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            with self.subTest(marker=marker):
+                report = (
+                    f"E   AssertionError: unexpected report:\nE   {marker}\n"
+                    "E   OSError: [Errno 28] No space left on device"
+                )
+                code, output = self.execute(result=outcome(TestOutcome.KILLED, report))
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.record()["counts"]["killed"], 1)
+                self.assertNotIn("runner_storage_low", output)
+
     def test_baseline_completed_storage_output_is_infrastructure(self):
         code, output = self.execute(baseline=subprocess.CompletedProcess([], 1, STORAGE_REPORT, ""))
         self.assert_storage(code, output)
