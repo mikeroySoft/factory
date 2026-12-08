@@ -1129,6 +1129,11 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
    names the Plan baseline sha256 it was ranked against.
+   If an admission read fails while sibling pipelines run, the scheduler journals
+   `admission_error` and `retry_in_seconds` in a `scheduling` row immediately,
+   then retries with exponential backoff from the worker poll up to five minutes.
+   A retry refreshes the frontier; it does not wait for PR proofs or change their
+   limits. With no running sibling, an admission failure still fails the pass.
    `--dry-run` logs the same plan and writes nothing.
    Capacity, locks and
    dependencies are never overridden. The dispatcher then re-reads the issue

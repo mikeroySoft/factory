@@ -6153,16 +6153,43 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         admitted.wait()
         return future
 
+    retry_after = 0.0
+    retry_delay = WATCH_POLL
+    retry_refresh = False
+
+    def admit_while_running(refresh: bool = False):
+        nonlocal retry_after, retry_delay, retry_refresh
+        retry_refresh |= refresh
+        if time.monotonic() < retry_after:
+            return
+        try:
+            future = admit(refresh=retry_refresh)
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            if dry_run or not any(not future.done() for _, future in pipelines):
+                raise
+            # Do not enter executor shutdown behind a long gate merely because
+            # one frontier read failed. Keep polling capacity and retry the read.
+            retry_refresh = True
+            retry_after = time.monotonic() + retry_delay
+            detail = stderr_tail(str(exc))
+            log(f"admission failed ({detail}); retrying in {retry_delay:g}s while tickets run")
+            record("scheduling", admission_error=detail, retry_in_seconds=retry_delay,
+                   fairness_session=session)
+            retry_delay = min(retry_delay * 2, 300)
+            return
+        retry_after, retry_delay, retry_refresh = 0.0, WATCH_POLL, False
+        return future
+
     pool = ThreadPoolExecutor(max_workers=MAX_ACTIVE)
     try:
         for _ in range(capacity):
-            if not admit():
+            if not admit_while_running():
                 break
         while pending and not dry_run:
             completed, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
             if pending:
                 refresh = bool(completed)
-                while admit(refresh=refresh):
+                while admit_while_running(refresh=refresh):
                     refresh = False
         pool.shutdown()  # wait for every pipeline here, where a Ctrl-C is handled below
     except BaseException as error:
