@@ -563,11 +563,13 @@ missing metric.
 
 Each CLI `triage`, `dispatch` and `watch` invocation also prints a `[pass-profile]`
 JSON summary to stderr: stage wall time, self CPU, waited-for child CPU, and total
-CPU (seconds). `FACTORY_PASS_PROFILE=1` adds `gh` call and physical full-journal
-read counts and their wall/CPU costs. Child CPU covers subprocess work, including
-the passive runtime reader used by watch; detailed operation counters describe
-the instrumented GitHub and lifecycle journal calls in the stage process.
-Concurrent operation CPU intervals can overlap; use stage totals for pass cost.
+CPU (seconds). `FACTORY_PASS_PROFILE=1` adds `gh` call and physical journal-read
+counts and their wall/CPU costs, including full lifecycle reads and bounded
+runtime-reader reads in child processes. Children inherit a temporary operation
+sink; their operation CPU is attributed to `child_cpu_seconds`, not self CPU.
+The sink is removed after the stage. Runtime JSON stdout is unchanged.
+Concurrent operation intervals can overlap; use stage totals for pass cost,
+not the sum of operation costs.
 
 For a repeatable offline idle workload on the current host:
 

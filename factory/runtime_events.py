@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from factory import lifecycle, platform_identity
+from factory import lifecycle, pass_profile, platform_identity
 
 BYTE_LIMIT = 1024 * 1024
 EVENT_LIMIT = 512
@@ -276,6 +276,7 @@ def _valid_json(value) -> bool:
     return True
 
 
+@pass_profile.journal_read()
 def _journal(path: Path, errors: list) -> tuple[list, dict, list]:
     history = {"source": "events.jsonl", "status": "empty", "start_at": None, "end_at": None,
                "complete": True, "truncated": False, "gaps": [], "bytes_read": 0,

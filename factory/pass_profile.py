@@ -5,11 +5,13 @@ import json
 import os
 import resource
 import sys
+import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 _DETAIL_ENV = "FACTORY_PASS_PROFILE"
+_CHILD_ENV = "FACTORY_PASS_PROFILE_OPERATIONS"
 # ponytail: one stage owns a CLI process; use a recorder registry if stages are ever embedded concurrently.
 _ACTIVE: _Recorder | None = None
 _LAST: dict | None = None
@@ -82,23 +84,37 @@ def stage(name: str, *, detailed: bool | None = None, emit: bool = True):
     global _ACTIVE
     with _STATE_LOCK:
         previous, _ACTIVE = _ACTIVE, recorder
-    try:
-        yield recorder
-    finally:
-        summary = recorder.summary()
-        global _LAST
-        with _STATE_LOCK:
-            _ACTIVE = previous
-            _LAST = summary
-        if emit:
-            print("[pass-profile] " + json.dumps(summary, separators=(",", ":")), file=sys.stderr)
+    with (tempfile.NamedTemporaryFile(mode="r+", prefix="factory-pass-profile-")
+          if detailed else nullcontext()) as child_metrics:
+        previous_sink = os.environ.get(_CHILD_ENV)
+        if child_metrics is not None:
+            os.environ[_CHILD_ENV] = child_metrics.name
+        try:
+            yield recorder
+        finally:
+            if child_metrics is not None:
+                if previous_sink is None:
+                    os.environ.pop(_CHILD_ENV, None)
+                else:
+                    os.environ[_CHILD_ENV] = previous_sink
+                for line in child_metrics:
+                    name, wall, self_cpu, child_cpu = json.loads(line)
+                    recorder.add(name, wall, 0.0, self_cpu + child_cpu)
+            summary = recorder.summary()
+            global _LAST
+            with _STATE_LOCK:
+                _ACTIVE = previous
+                _LAST = summary
+            if emit:
+                print("[pass-profile] " + json.dumps(summary, separators=(",", ":")), file=sys.stderr)
 
 
 @contextmanager
 def _measure(name: str):
     with _STATE_LOCK:
         recorder = _ACTIVE
-    if recorder is None or not recorder.detailed:
+    sink = os.environ.get(_CHILD_ENV) if recorder is None else None
+    if (recorder is None and sink is None) or (recorder is not None and not recorder.detailed):
         yield
         return
     wall = time.perf_counter()
@@ -107,12 +123,21 @@ def _measure(name: str):
     try:
         yield
     finally:
-        recorder.add(
+        values = (
             name,
             time.perf_counter() - wall,
             _cpu(resource.RUSAGE_SELF) - self_cpu,
             _cpu(resource.RUSAGE_CHILDREN) - child_cpu,
         )
+        if recorder is not None:
+            recorder.add(*values)
+        else:
+            # One append per operation keeps concurrent child reports separate.
+            fd = os.open(sink, os.O_WRONLY | os.O_APPEND)
+            try:
+                os.write(fd, (json.dumps(values) + "\n").encode())
+            finally:
+                os.close(fd)
 
 
 def gh_call():
@@ -123,7 +148,7 @@ def gh_call():
 
 
 def journal_read():
-    """Context for one physical full-journal read (cache hits stay outside it)."""
+    """Context for one physical journal read, full or bounded (not a cache hit)."""
     return _measure("journal")
 
 
