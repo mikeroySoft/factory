@@ -366,3 +366,76 @@ class MainTestRequeueTest(unittest.TestCase):
         self.assertEqual(code, 0, out + report)
         self.assertIn("- test: PASS", report)
         self.assertEqual((self.wt / "feature.txt").read_text(), "retained implementation\n")
+
+
+class SoleFailedTestEvidenceTest(unittest.TestCase):
+    test_id = "test_known.Known.test_bad"
+    path = "tests/test_known.py"
+    source = "class Known:\n    def test_bad(self): assert False\n"
+    failure = f"FAIL: test_bad ({test_id})\n"
+
+    def classify(self, output, *, paths=None, tree_error="", main_exists=True):
+        tests = {}
+        for path in paths if paths is not None else [self.path]:
+            tests.update(factory_gate._python_tests(path, self.source))
+        with (
+            mock.patch.object(factory_gate, "_tests_at", return_value=(tests, tree_error)),
+            mock.patch.object(factory_gate, "timed", return_value=subprocess.CompletedProcess(
+                [], 0 if main_exists else 1, "", "")),
+        ):
+            return factory_gate.sole_failed_test(
+                [("test", "FAIL", output)], "main-commit", "head-commit")
+
+    def test_only_complete_single_failure_evidence_is_recoverable(self):
+        pytest_failure = "FAILED tests/test_known.py::Known::test_bad - AssertionError\n"
+        cases = {
+            "unittest failure": (self.failure + "FAILED (failures=1)\n", self.test_id),
+            "unittest error": (
+                f"ERROR: test_bad ({self.test_id})\nFAILED (errors=1)\n", self.test_id),
+            "pytest failure": (pytest_failure + "1 failed in 0.1s\n",
+                               "tests/test_known.py::Known::test_bad"),
+            "missing unittest summary": (self.failure, None),
+            "incomplete unittest summary": (self.failure + "FAILED (failures=\n", None),
+            "zero unittest failures": (self.failure + "FAILED (failures=0)\n", None),
+            "unexpected success and failure": (
+                self.failure + "FAILED (failures=1, unexpected successes=1)\n", None),
+            "multiple unittest summaries": (
+                self.failure + "FAILED (failures=1)\nFAILED (failures=1)\n", None),
+            "missing failed id": ("FAILED (failures=1)\n", None),
+            "multiple failed ids": (
+                self.failure + "FAIL: test_other (test_known.Known.test_other)\n"
+                "FAILED (failures=2)\n", None),
+            "multiple ids despite sole summary": (
+                self.failure + "FAIL: test_other (test_known.Known.test_other)\n"
+                "FAILED (failures=1)\n", None),
+            "missing pytest summary": (pytest_failure, None),
+            "incomplete pytest summary": (pytest_failure + "1 fail", None),
+            "pytest failure and collection error": (
+                pytest_failure + "1 failed, 1 error in 0.1s\n", None),
+            "multiple pytest summaries": (
+                pytest_failure + "1 failed in 0.1s\n1 failed in 0.2s\n", None),
+            "timed out after summary": (
+                self.failure + "FAILED (failures=1)\ncheck timed out\n", None),
+            "missing result record after summary": (
+                self.failure + "FAILED (failures=1)\nunittest result record unavailable\n", None),
+        }
+        for name, (output, test_id) in cases.items():
+            with self.subTest(name=name):
+                expected = None if test_id is None else {
+                    "test": test_id, "path": self.path,
+                    "main": "main-commit", "head": "head-commit",
+                }
+                self.assertEqual(self.classify(output), expected)
+
+    def test_recovery_requires_an_unambiguous_test_in_an_existing_main_file(self):
+        output = self.failure + "FAILED (failures=1)\n"
+        cases = {
+            "unmapped test": {"paths": ["tests/test_other.py"]},
+            "ambiguous discovery module": {
+                "paths": ["tests/unit/test_known.py", "tests/integration/test_known.py"]},
+            "unreadable head tree": {"tree_error": "missing git object"},
+            "test added only on branch": {"main_exists": False},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name=name):
+                self.assertIsNone(self.classify(output, **kwargs))

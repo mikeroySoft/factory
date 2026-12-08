@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -170,6 +171,84 @@ class WaitingRefreshTest(unittest.TestCase):
     def test_fresh_head_drift_is_not_refreshed(self) -> None:
         self.assert_fresh_refused({"headRefOid": self.main_head})
 
+    def test_fresh_held_pr_is_not_refreshed(self) -> None:
+        self.assert_fresh_refused({
+            "labels": [{"name": config.LABEL_APPROVED}, {"name": "factory-held"}],
+        })
+
+    def test_fresh_draft_pr_is_not_refreshed(self) -> None:
+        self.assert_fresh_refused({"isDraft": True})
+
+    def test_fresh_wrong_base_pr_is_not_refreshed(self) -> None:
+        self.assert_fresh_refused({"baseRefName": "release"})
+
+    def test_issue_label_changes_before_lock_leave_waiting_pr_untouched(self) -> None:
+        original_query = self.github.gh_json
+        for labels in (
+            {"chore"},
+            self.waiting_labels | {"factory-held"},
+            self.waiting_labels | {"initiative"},
+        ):
+            with self.subTest(labels=labels):
+                self.github.issue_labels = self.waiting_labels.copy()
+                reads = 0
+
+                def query(args):
+                    nonlocal reads
+                    if args[:2] == ["issue", "view"]:
+                        reads += 1
+                        if reads == 2:
+                            self.github.issue_labels = labels.copy()
+                    return original_query(args)
+
+                with mock.patch.object(dispatch, "gh_json", side_effect=query):
+                    dispatch.merge_pass_locked(False)
+
+                self.assertEqual(reads, 2)
+                self.assertEqual(self.github.issue_labels, labels)
+                self.assert_untouched()
+
+    def test_issue_closed_before_lock_leaves_waiting_pr_untouched(self) -> None:
+        original_issue = self.github.issue
+        reads = 0
+        state = "OPEN"
+
+        def issue():
+            nonlocal reads, state
+            reads += 1
+            if reads == 2:
+                state = "CLOSED"
+            return {**original_issue(), "state": state}
+
+        with mock.patch.object(self.github, "issue", side_effect=issue):
+            dispatch.merge_pass_locked(False)
+            self.assertEqual(self.github.issue()["state"], "CLOSED")
+        self.assertEqual(self.github.issue_labels, self.waiting_labels)
+        self.assert_untouched()
+
+    def test_invalid_fresh_pr_does_not_block_later_waiting_sibling(self) -> None:
+        git(self.origin, "branch", "agent/8", self.old_head)
+        invalid = {**self.github.pr(), "number": 101, "headRefName": "agent/8"}
+        original_query = self.github.gh_json
+
+        def query(args):
+            if args[:2] == ["pr", "list"]:
+                return [invalid, self.github.pr()]
+            if args[:3] == ["pr", "view", "101"]:
+                return {**invalid, "isDraft": True}
+            if args[:3] == ["issue", "view", "8"]:
+                return {**self.github.issue(), "number": 8}
+            return original_query(args)
+
+        with mock.patch.object(dispatch, "gh_json", side_effect=query):
+            dispatch.merge_pass_locked(False)
+
+        self.assertEqual(git(self.origin, "rev-parse", "agent/8"), self.old_head)
+        self.assertFalse(any(
+            cmd[1:4] == ["pr", "edit", "101"] for cmd in self.github.calls
+        ))
+        self.assert_refreshed()
+
     def make_up_to_date(self) -> None:
         git(self.origin, "checkout", "-q", "agent/9")
         git(self.origin, "rebase", "main")
@@ -253,6 +332,20 @@ class WaitingRefreshTest(unittest.TestCase):
         with mock.patch.object(dispatch, "host_claims", return_value=[]):
             dispatch.merge_pass_locked(False)
         self.assert_refreshed()
+
+    def test_elected_foreign_claim_blocks_waiting_refresh_even_after_expiry(self) -> None:
+        dispatch.cfg.host_name = "tank"
+        dispatch.cfg.land_host = "tank"
+        now = dispatch.datetime.now(dispatch.UTC)
+        for age in (0, dispatch.cfg.claim_ttl_seconds * 2):
+            with self.subTest(age=age):
+                heartbeat = now - timedelta(seconds=age)
+                claim = {"id": 123, "host": "ultron", "created": heartbeat,
+                         "heartbeat": heartbeat}
+                with mock.patch.object(dispatch, "host_claims", return_value=[claim]):
+                    dispatch.merge_pass_locked(False)
+                self.assertEqual(self.github.issue_labels, self.waiting_labels)
+                self.assert_untouched()
 
     def test_active_ticket_is_untouched(self) -> None:
         with dispatch.ticket_lock(9).open("w") as lock:
