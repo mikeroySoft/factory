@@ -193,7 +193,7 @@ class WaitingRefreshTest(unittest.TestCase):
                 self.github.issue_labels = self.waiting_labels.copy()
                 reads = 0
 
-                def query(args):
+                def query(args, labels=labels):
                     nonlocal reads
                     if args[:2] == ["issue", "view"]:
                         reads += 1
