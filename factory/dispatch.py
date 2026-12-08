@@ -233,7 +233,7 @@ def run(
     A failed checked command logs its redacted stderr tail, then raises as before.
     """
     try:
-        context = pass_profile.gh_call() if cmd and Path(cmd[0]).name == "gh" else nullcontext()
+        context = pass_profile.gh_call() if cmd and os.path.basename(cmd[0]) == "gh" else nullcontext()
         with context:
             return _run(cmd, cwd, check, stdout, stderr, env, timeout)
     except subprocess.CalledProcessError as exc:

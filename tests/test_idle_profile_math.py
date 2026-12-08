@@ -65,7 +65,11 @@ class IdleProfileMathTest(unittest.TestCase):
             "count": 0, "wall_seconds": 0, "self_cpu_seconds": 0,
             "child_cpu_seconds": 0, "total_cpu_seconds": 0,
         })
-        self.assertEqual(summary["total_cpu_seconds"], 67)
+        self.assertEqual(
+            [summary[key] for key in ("wall_seconds", "self_cpu_seconds",
+                                     "child_cpu_seconds", "total_cpu_seconds")],
+            [18, 29, 38, 67],
+        )
         with pass_profile.stage("watch", detailed=True, emit=False):
             pass
         summary = pass_profile.take_last()

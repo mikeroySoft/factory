@@ -75,6 +75,21 @@ class IdleGhAdaptersTest(unittest.TestCase):
         self.assertEqual(issues, [{"number": 8, "title": "résumé"}])
         self.assert_gh_count(2)
 
+    def test_stats_global_flags_still_select_the_configured_repository(self) -> None:
+        self.executable('''
+            import json, sys
+            args = sys.argv[1:]
+            repositories = [args[index + 1] for index, arg in enumerate(args)
+                            if arg in ('-R', '--repo')]
+            # gh uses the last repository flag; stats must retain its configured scope.
+            number = 8 if repositories[-1] == 'fixture/adapters' else 99
+            print(json.dumps([{'number': number}]))
+        ''')
+        with pass_profile.stage("stats", detailed=True, emit=False):
+            result = stats.gh("-R", "outside/repo", "issue", "list", "--json", "number")
+        self.assertEqual(result, [{"number": 8}])
+        self.assert_gh_count(1)
+
     def test_stats_failure_reports_text_and_preserves_exit_status(self) -> None:
         self.executable('''
             import sys
