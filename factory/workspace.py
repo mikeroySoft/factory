@@ -640,26 +640,26 @@ class Workspace:
     @staticmethod
     def _terminate(proc: subprocess.Popen) -> None:
         group = proc.pid
-        try:
-            os.killpg(group, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            os.killpg(group, 0)
-        except ProcessLookupError:
-            return
-        try:
-            os.killpg(group, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            pass
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(group, signum)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                # Darwin reports EPERM for a group containing only zombies.
+                # Reap our leader, but only accept a now-absent group: an
+                # exited leader does not prove its descendants have stopped.
+                proc.poll()
+                try:
+                    os.killpg(group, 0)
+                except ProcessLookupError:
+                    break
+                raise
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        proc.poll()
 
     def _run_json(
         self,

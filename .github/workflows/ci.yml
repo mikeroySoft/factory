@@ -4,7 +4,33 @@
 name: ci
 on: [push, pull_request]
 jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@v6
+      - run: python -m pip install '.[atlas]'
+      - name: Install mounted trace test browser
+        run: |
+          npm install -g agent-browser@0.45.0
+          agent-browser install
+      - name: Warm uv cache for the mutation group
+        run: |
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/uv-warm-env" uv sync --frozen --no-managed-python --python "$(python -c 'import sys; print(sys.executable)')" --group mutation
+      - name: Portable import smoke and suites with skip accounting
+        run: python scripts/ci_portable.py
+
   gate:
+    needs: macos
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,3 +48,8 @@ jobs:
           UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/uv-warm-env" uv sync --frozen --no-managed-python --python "$(python -c 'import sys; print(sys.executable)')" --group mutation
       - run: python -m unittest discover -s tests
       - run: python -m unittest discover -s tests/pr_tier
+      - name: Require macOS
+        if: ${{ always() }}
+        env:
+          MACOS_RESULT: ${{ needs.macos.result }}
+        run: python scripts/ci_portable.py --require-macos

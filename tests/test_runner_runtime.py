@@ -452,6 +452,7 @@ class RunnerRuntimeTest(unittest.TestCase):
                 self.assertIs(self.users(root, {"7001": files}), False)
                 self.assertIs(self.users(root, {"7001": files, "7003": live}), True)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux only: /proc process-name encoding (#571)")
     @unittest.skipUnless(sys.platform == "linux", "Linux /proc process-name encoding")
     def test_non_utf8_process_name_preserves_only_confirmed_live_review_users(self):
         from factory import runner
