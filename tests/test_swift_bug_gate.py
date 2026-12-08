@@ -252,7 +252,8 @@ class SwiftBugGateTest(unittest.TestCase):
             gate.cfg.checks = [config.Check(name="root", run=["swift", "test"])]
             command, _ = gate._repro_command("./::Outer.Inner.boundary", record)
             self.assertEqual(command[:-2], ["swift", "test"])
-            self.assertRegex("RootTests.Outer.Inner/boundary(value:)", command[-1])
+            self.assertRegex("RootTests.Outer/Inner/boundary(value:)/Nested.swift:4:9", command[-1])
+            self.assertNotRegex("RootTests.Outer.Inner/boundary(value:)", command[-1])
 
     def test_existing_filters_cannot_select_an_unrelated_passing_test(self):
         with repository() as (repo, _):
@@ -280,3 +281,92 @@ class SwiftBugGateTest(unittest.TestCase):
             passed, detail = gate.check_existing_tests(base)
             self.assertFalse(passed)
             self.assertIn("modified", detail)
+
+    def test_indirect_and_extension_xctests_are_discovered_and_protected(self):
+        inherited = "func testInherited() { XCTAssertTrue(expired()) }"
+        extension = "func testInExtension() { XCTAssertTrue(expired()) }"
+        source = (
+            f"final class LegacyTests: ProjectTestCase {{ {inherited} }}\n"
+            f"extension LegacyTests {{ {extension} }}\n"
+        )
+        for method in (inherited, extension):
+            for replacement in ("", method.replace("expired()", "true")):
+                with self.subTest(method=method, replacement=replacement), repository() as (repo, _):
+                    (repo / TEST_PATH).write_text(source)
+                    snapshot(repo, "existing inherited and extension tests")
+                    base = git(repo, "rev-parse", "HEAD")
+                    records, error = gate._tests_at("HEAD")
+                    self.assertEqual(error, "")
+                    self.assertEqual(
+                        {r["qualified"] for r in records.values()},
+                        {"LegacyTests.testInherited", "LegacyTests.testInExtension"},
+                    )
+                    for record in records.values():
+                        test_id = f"{PACKAGE}::{record['qualified']}"
+                        flags = dispatch.gate_flags(None, {"bug"}, "", f"Repro test: {test_id}")
+                        self.assertTrue(gate._matches_test_id(flags["repro_test"], record))
+                        command, _ = gate._repro_command(test_id, record)
+                        self.assertRegex(
+                            "KitTests." + record["qualified"].replace(".", "/"), command[-1],
+                        )
+                    (repo / TEST_PATH).write_text(source.replace(method, replacement))
+                    snapshot(repo, "weaken or delete XCTest")
+                    passed, detail = gate.check_existing_tests(base)
+                    self.assertFalse(passed, detail)
+                    self.assertIn("LegacyTests.test", detail)
+
+    def test_overloads_and_conditional_duplicates_cannot_overwrite_protection(self):
+        first = "@Test(arguments: [1]) func boundary(value: Int) { #expect(value > 0) }"
+        second = '@Test(arguments: ["a"]) func boundary(value: String) { #expect(!value.isEmpty) }'
+        for declarations in (f"{first}\n{second}", f"#if os(Linux)\n{first}\n#else\n{second}\n#endif"):
+            source = f"@Suite struct Boundaries {{\n{declarations}\n}}\n"
+            for replacement in ("", first.replace("value > 0", "true")):
+                with self.subTest(declarations=declarations, replacement=replacement):
+                    with repository() as (repo, _):
+                        (repo / TEST_PATH).write_text(source)
+                        snapshot(repo, "existing overloads")
+                        base = git(repo, "rev-parse", "HEAD")
+                        records, error = gate._tests_at("HEAD")
+                        self.assertEqual(error, "")
+                        self.assertEqual(len(records), 2)
+                        self.assertTrue(all(
+                            gate._matches_test_id("Boundaries.boundary", r) for r in records.values()
+                        ))
+                        (repo / TEST_PATH).write_text(source.replace(first, replacement))
+                        snapshot(repo, "weaken or delete first overload")
+                        passed, detail = gate.check_existing_tests(base)
+                        self.assertFalse(passed, detail)
+                        self.assertIn("Boundaries.boundary", detail)
+
+    def test_compilation_guard_placement_and_branch_changes_are_protected(self):
+        test = "@Test func boundary() { #expect(expired()) }\n"
+        for before, after in (
+            ("#if false\nlet unused = 0\n#endif\n" + test,
+             "#if false\nlet unused = 0\n" + test + "#endif\n"),
+            ("#if os(Linux)\n#elseif os(macOS)\n" + test + "#else\n#endif\n",
+             "#if os(Linux)\n#elseif os(macOS)\n#else\n" + test + "#endif\n"),
+            ("#if os(Linux)\n#if DEBUG\n#endif\n" + test + "#endif\n",
+             "#if os(Linux)\n#if DEBUG\n" + test + "#endif\n#endif\n"),
+        ):
+            with self.subTest(before=before), repository() as (repo, _):
+                (repo / TEST_PATH).write_text(before)
+                snapshot(repo, "existing guarded test")
+                base = git(repo, "rev-parse", "HEAD")
+                (repo / TEST_PATH).write_text(after)
+                snapshot(repo, "move unchanged test across directive")
+                passed, detail = gate.check_existing_tests(base)
+                self.assertFalse(passed, detail)
+                self.assertIn("boundary: modified", detail)
+
+    def test_adding_unrelated_guarded_tests_keeps_existing_tests_unchanged(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(SOURCE)
+            snapshot(repo, "existing Swift tests")
+            base = git(repo, "rev-parse", "HEAD")
+            (repo / TEST_PATH).write_text(
+                "#if os(Linux)\n@Test func linuxOnly() { #expect(true) }\n"
+                "#elseif os(macOS)\n@Test func macOnly() { #expect(true) }\n#endif\n"
+                + SOURCE
+            )
+            snapshot(repo, "add independent guarded tests")
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
