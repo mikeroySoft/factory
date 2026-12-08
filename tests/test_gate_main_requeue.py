@@ -153,6 +153,34 @@ class MainTestRequeueTest(unittest.TestCase):
         self.assertIn("rebase", dispatch.refresh_requeue_context(9))
         self.assertEqual((self.wt / "feature.txt").read_text(), "retained implementation\n")
 
+    def assert_worker_host_recovers(self, pinned):
+        self.park()
+        changed = self.advance(self.test_path, "# fixed on main\n")
+        self.cfg.host_name = "ultron"
+        self.cfg.land_host = "tank"
+        if pinned:
+            self.github.issue_labels.add("host:ultron")
+        with (
+            mock.patch.object(dispatch, "host_claims", return_value=[]),
+            mock.patch.object(dispatch, "active_tickets", return_value=list(range(dispatch.MAX_ACTIVE))),
+            mock.patch.object(dispatch, "sync_pass") as sync,
+        ):
+            dispatch.land_pass(False)
+            dispatch.ticket_pass(1, False)
+        sync.assert_not_called()
+        self.assertIn(config.LABEL_AGENT, self.github.issue_labels)
+        self.assertNotIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertIn(changed, self.recovery_comments()[0])
+        self.assertEqual(len(self.rows("test-requeue")), 1)
+        self.assertEqual(self.rows("generation"), [])
+        self.assertEqual(self.rows("manage"), [])
+
+    def test_non_land_worker_recovers_its_local_unpinned_parked_ticket(self):
+        self.assert_worker_host_recovers(pinned=False)
+
+    def test_non_land_worker_recovers_its_local_host_pinned_parked_ticket(self):
+        self.assert_worker_host_recovers(pinned=True)
+
     def test_test_plus_another_failure_stays_parked(self):
         self.park(extra_failure=True)
         self.advance(self.test_path, "# fixed\n")

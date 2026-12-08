@@ -211,6 +211,49 @@ class WaitingRefreshTest(unittest.TestCase):
         self.assertEqual(len(self.events("manage")), 1)
         self.assertEqual(self.events("refreshed"), [])
 
+    def test_behind_main_manager_fix_approval_is_reviewed_again_then_merges(self) -> None:
+        dispatch.record("manage", ticket=9, decision="FIX", round=1)
+        dispatch.record("approved", ticket=9, pr=102, head=self.old_head,
+                        gate_head=self.old_head, review_head=self.old_head)
+
+        def reviewed(_wt, n, _report, head):
+            dispatch.record("review", ticket=n, head=head, actual_head=head,
+                            verdict="APPROVE", accepted=True)
+            return "APPROVE", "fresh independent approval"
+
+        def approved(n, head):
+            self.github.pr_labels.add(config.LABEL_APPROVED)
+            dispatch.record("approved", ticket=n, pr=102, head=head,
+                            gate_head=head, review_head=head)
+            return True
+
+        self.review.side_effect = reviewed
+        self.approve.side_effect = approved
+        dispatch.merge_pass_locked(False)
+
+        refreshed = self.github.head()
+        self.assertNotEqual(refreshed, self.old_head)
+        self.assertEqual([row["head"] for row in self.events("approved")],
+                         [self.old_head, refreshed])
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertFalse(self.github.merged)
+        dispatch.merge_pass_locked(False)
+        self.assertTrue(self.github.merged)
+        self.assertEqual(self.events("merged")[0]["head"], refreshed)
+        self.assertEqual(self.github.issue_labels, self.waiting_labels)
+        self.assertEqual(self.github.assignees, self.initial_assignees)
+        self.assertEqual(len(self.events("manage")), 1)
+        self.escalate.assert_not_called()
+
+    def test_land_host_refreshes_waiting_pr_pinned_to_worker_host(self) -> None:
+        dispatch.cfg.host_name = "tank"
+        dispatch.cfg.land_host = "tank"
+        self.waiting_labels.add("host:ultron")
+        self.github.issue_labels = self.waiting_labels.copy()
+        with mock.patch.object(dispatch, "host_claims", return_value=[]):
+            dispatch.merge_pass_locked(False)
+        self.assert_refreshed()
+
     def test_active_ticket_is_untouched(self) -> None:
         with dispatch.ticket_lock(9).open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
