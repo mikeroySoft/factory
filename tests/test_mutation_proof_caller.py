@@ -65,6 +65,7 @@ def real_runner(sampled=([SPEC], 1)):
         with mock.patch.dict(os.environ, child.kwargs["env"], clear=True), \
                 mock.patch.dict(sys.modules, modules), \
                 mock.patch.object(mutation, "WORKERS", 1), \
+                mock.patch.object(mutation, "available_memory", return_value=(None, "fixture")), \
                 mock.patch.object(mutation, "sample", return_value=sampled), \
                 mock.patch.object(mutation.subprocess, "run", process), \
                 contextlib.redirect_stdout(out):

@@ -62,6 +62,8 @@ BASE = "origin/main"  # without a gate-named base (report-only and unopted runs)
 SEED = 197
 RESERVE = 60  # seconds kept for cleanup after the one deadline
 WORKERS = os.cpu_count() or 1
+# Budget for one full suite, including its subprocesses; an estimate, not measured RSS.
+MEMORY_PER_COPY = 4 * 1024**3
 COPY_IGNORE = shutil.ignore_patterns(".git", ".venv", ".factory", "__pycache__", ".ruff_cache")
 PROOF_ENV = "FACTORY_MUTATION_PROOF"
 PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the gate's resolved caller base commit
@@ -69,6 +71,56 @@ PROOF_PROTOCOL = "factory-mutation-proof"
 PROOF_VERSION = 1
 PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_survivors",
                 "not_started", "cut_short", "broken")
+
+
+def usable_cores() -> tuple[int, str]:
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            return max(1, min(WORKERS, len(os.sched_getaffinity(0)))), "sched_getaffinity"
+        except OSError:
+            pass
+    return WORKERS, "os.cpu_count() or 1 (affinity unavailable; fallback)"
+
+
+def available_memory() -> tuple[int | None, str]:
+    """Reclaimable RAM, excluding swap and Darwin compressed/wired pages."""
+    try:
+        if sys.platform == "linux":
+            text = Path("/proc/meminfo").read_text()
+            match = re.search(r"^MemAvailable:\s+(\d+)\s+kB$", text, re.MULTILINE)
+            if match:
+                return int(match[1]) * 1024, "/proc/meminfo MemAvailable"
+        elif sys.platform == "darwin":
+            text = subprocess.check_output(["vm_stat"], text=True, timeout=5)
+            page = re.search(r"page size of (\d+) bytes", text)
+            pages = [re.search(rf"^Pages {kind}:\s+(\d+)\.", text, re.MULTILINE)
+                     for kind in ("free", "inactive", "speculative")]
+            if page and all(pages):
+                return int(page[1]) * sum(int(p[1]) for p in pages), (
+                    "vm_stat free+inactive+speculative")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None, "available memory unreadable/unsupported; fallback to cores"
+
+
+def worker_count(mutants: int) -> tuple[int, str]:
+    cores, core_source = usable_cores()
+    memory, memory_source = available_memory()
+    bounds = {"cores": max(1, cores)}
+    detail = f"cores: {cores} ({core_source}); memory: {memory} bytes ({memory_source})"
+    if memory is not None:
+        bounds["memory"] = max(1, memory // MEMORY_PER_COPY)
+    detail += f"; per-copy estimate: {MEMORY_PER_COPY} bytes"
+    cap = os.environ.get("FACTORY_MUTATION_MAX_WORKERS")
+    if cap is not None:
+        detail += f"; FACTORY_MUTATION_MAX_WORKERS={cap!r}"
+        try:
+            bounds["cap"] = max(1, int(cap))
+        except ValueError:
+            detail += " invalid/empty, using cpu_count and resource bounds"
+    bounds["mutants"] = max(1, mutants)
+    winner = min(bounds, key=bounds.get)
+    return bounds[winner], f"{detail}; mutants: {mutants}; bound: {winner}"
 
 
 def proof_record(*, mode: str, status: str, reason: str, exit_code: int,
@@ -665,17 +717,9 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                            planned=len(mutations), not_started=len(mutations))
             return 1
 
-        workers = WORKERS
-        worker_source = f"os.cpu_count() or 1 = {WORKERS}"
-        cap = os.environ.get("FACTORY_MUTATION_MAX_WORKERS")
-        if cap is not None:
-            worker_source += f"; FACTORY_MUTATION_MAX_WORKERS={cap!r}"
-            try:
-                workers = min(workers, max(1, int(cap)))
-            except ValueError:
-                worker_source += " invalid/empty, using cpu_count"
-        workers = max(1, min(workers, len(mutations)))
-        print(f"workers: {workers} (source: {worker_source}; mutants: {len(mutations)})")
+        workers, worker_source = worker_count(len(mutations))
+        print(f"workers: {workers} (source: os.cpu_count() or 1 = {WORKERS}; "
+              f"{worker_source}; mutants: {len(mutations)})")
         copies = [scratch / f"copy{i}" for i in range(workers)]
         for copy in copies:
             # Isolate Git metadata, but overlay current files rather than checking out HEAD:

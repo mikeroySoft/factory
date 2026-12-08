@@ -96,6 +96,7 @@ class MutationBudgetTest(unittest.TestCase):
             with contextlib.chdir(root), mock.patch.dict(sys.modules, modules), \
                     mock.patch.object(mutation.time, "monotonic", side_effect=lambda: now[0]), \
                     mock.patch.object(mutation, "WORKERS", 1), \
+                    mock.patch.object(mutation, "available_memory", return_value=(None, "fixture")), \
                     mock.patch.object(mutation, "gate_timeout", return_value=180), \
                     mock.patch.object(mutation, "changed_lines", return_value={"factory/example.py": {1, 2, 3, 4}}), \
                     mock.patch.object(mutation, "sample", return_value=(specs, 4)), \

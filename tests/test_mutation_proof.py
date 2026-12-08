@@ -90,6 +90,7 @@ def fake_runner(result, *, clock=None, baseline_returncode: int = 0, sampled=([S
              else contextlib.nullcontext())
     with mock.patch.dict(sys.modules, modules), timer, \
             mock.patch.object(mutation, "WORKERS", 1), \
+            mock.patch.object(mutation, "available_memory", return_value=(None, "fixture")), \
             mock.patch.object(mutation, "gate_timeout", return_value=61 if clock else 1200), \
             mock.patch.object(mutation, "sample", return_value=sampled), \
             mock.patch.object(mutation.subprocess, "run", process):

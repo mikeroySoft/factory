@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Mutation workers now use the lower of usable cores and available RAM divided by a documented 4 GiB per-suite-copy estimate, retaining the environment and mutant-count caps. The worker log reports inputs, limiting bound and resource-probe fallback (#1186).
 - Per-pass GitHub issue and PR lists omit bodies and comments; body-dependent stages, including watch dedup and escape attribution, read bodies only for selected issue IDs. Exact-head landing checks remain live (#1153).
 - `factory plan drift` reads a valid pinned ticket baseline when no local admission has been recorded, rather than falsely reporting `invalid_binding`. Retained admitted snapshots still take precedence; missing or malformed bindings still fail (#636).
 - Dispatch's post-PR manager and human-handoff scans reuse one journal read per pass, including gzip history, while observing mid-pass appends under the existing locks (#1163).

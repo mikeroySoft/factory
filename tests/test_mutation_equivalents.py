@@ -63,6 +63,7 @@ class MutationEquivalentsTest(unittest.TestCase):
                     mock.patch.object(mutation, "changed_lines", return_value={spec.module_path.as_posix(): {1}} if changed else {}), \
                     mock.patch.object(mutation, "sample", return_value=([spec] if sampled else [], hot)), \
                     mock.patch.object(mutation, "WORKERS", 1), \
+                    mock.patch.object(mutation, "available_memory", return_value=(None, "fixture")), \
                     mock.patch.object(mutation.shutil, "copytree"), \
                     mock.patch.object(mutation.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "")), \
                     mock.patch.object(mutation, "gate_timeout", return_value=61), timer, \

@@ -179,6 +179,7 @@ def producer_boundaries(log: dict, *, root: Path, head: str, baseline=None, corr
                "cosmic_ray.work_item": cosmic.work_item}
     with mock.patch.dict(sys.modules, modules), \
             mock.patch.object(mutation, "WORKERS", workers), \
+            mock.patch.object(mutation, "available_memory", return_value=(None, "fixture")), \
             mock.patch.object(mutation.shutil, "copytree", copytree), \
             mock.patch.object(mutation.subprocess, "run", process):
         yield log

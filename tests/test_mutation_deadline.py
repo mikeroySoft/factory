@@ -70,6 +70,7 @@ class MutationDeadlineTest(unittest.TestCase):
             output = io.StringIO()
             with contextlib.chdir(root), mock.patch.dict(sys.modules, modules), timer, \
                     mock.patch.object(mutation, "WORKERS", 1), \
+                    mock.patch.object(mutation, "available_memory", return_value=(None, "fixture")), \
                     mock.patch.object(mutation, "gate_timeout", return_value=61), \
                     mock.patch.object(
                         mutation, "changed_lines", return_value={"factory/example.py": {1}},

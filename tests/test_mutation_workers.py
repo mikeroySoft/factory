@@ -59,6 +59,10 @@ class MutationWorkersTest(unittest.TestCase):
         output = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.dict(sys.modules, modules), \
+                mock.patch.object(runner, "available_memory", return_value=(
+                    256 * 1024**3, "injected ample memory")), \
+                mock.patch.object(runner, "usable_cores", return_value=(
+                    runner.WORKERS, "injected cores")), \
                 mock.patch.object(runner, "changed_lines", return_value={
                     "factory/example.py": set(range(1, count + 1)),
                 }), \

@@ -124,6 +124,7 @@ def clocked_runner(seen: dict, *, sample_cost: float = 0.0, clone_cost: float = 
                 mock.patch.dict(sys.modules, modules), \
                 mock.patch.object(mutation.time, "monotonic", clock), \
                 mock.patch.object(mutation, "WORKERS", 1), \
+                mock.patch.object(mutation, "available_memory", return_value=(None, "fixture")), \
                 mock.patch.object(mutation, "sample", sample), \
                 mock.patch.object(mutation.subprocess, "run", process), \
                 contextlib.redirect_stdout(out):
