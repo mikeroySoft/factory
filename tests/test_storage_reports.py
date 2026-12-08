@@ -83,6 +83,27 @@ class StorageReportBoundariesTest(unittest.TestCase):
                 code, report, _ = self.run_check(source + "unittest.main()\n")
                 self.assertEqual(code, 75 if genuine else 1, report)
 
+    def test_chained_cleanup_storage_error_is_infrastructure(self) -> None:
+        for cause in ("", " from original"):
+            for unittest_report in (False, True):
+                with self.subTest(cause=cause, unittest_report=unittest_report):
+                    body = (
+                        "try:\n"
+                        "    raise AssertionError('ordinary product regression')\n"
+                        "except AssertionError as original:\n"
+                        f"    raise OSError(28, 'No space left on device'){cause}\n"
+                    )
+                    if unittest_report:
+                        body = (
+                            "import unittest\nclass Check(unittest.TestCase):\n"
+                            "    def test_cleanup(self):\n"
+                            + "".join("        " + line + "\n" for line in body.splitlines())
+                            + "unittest.main()\n"
+                        )
+                    code, report, _ = self.run_check(body)
+                    self.assertEqual(code, 75, report)
+                    self.assertIn("- test: INFRA (runner_storage_low)", report)
+
     def test_builtin_subprocess_storage_error_returns_infrastructure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = repo_with_test(Path(directory))

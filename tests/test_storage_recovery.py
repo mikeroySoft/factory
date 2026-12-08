@@ -274,6 +274,66 @@ class RefreshStorageRecoveryTest(unittest.TestCase):
             self.assertFalse(any(row.get("event") in {"escalate", "gate-requeue", "risk-requeue"}
                                  for row in rows))
 
+    def test_persistent_storage_failure_during_restore_still_releases_claim(self):
+        for operation in ("update-ref", "fetch", "reset"):
+            for local_error in (False, True):
+                with self.subTest(operation=operation, local_error=local_error), \
+                        tempfile.TemporaryDirectory() as directory:
+                    root, origin = build_fork(Path(directory))
+                    git(origin, "checkout", "-qb", "agent/9")
+                    (origin / "agent.txt").write_text("agent\n")
+                    git(origin, "add", "-A")
+                    git(origin, "commit", "-qm", "agent")
+                    git(origin, "checkout", "-q", "main")
+                    (origin / "main.txt").write_text("main\n")
+                    git(origin, "add", "-A")
+                    git(origin, "commit", "-qm", "main")
+                    dispatch.configure(config.Config(root, "acme/widgets"))
+                    github = FakeGitHub(origin, dispatch.run)
+                    remote_head = github.head()
+                    failed_head = []
+                    restore_attempts = []
+                    release_contexts = []
+
+                    def gate(wt, *args, _heads=failed_head, **kwargs):
+                        _heads.append(git(wt, "rev-parse", "HEAD"))
+                        raise runner.RunnerStorageLow("ENOSPC")
+
+                    def command(args, _operation=operation, _local_error=local_error,
+                                _heads=failed_head, _attempts=restore_attempts,
+                                _contexts=release_contexts, _github=github, **kwargs):
+                        if _heads and args[:2] == ["git", _operation]:
+                            _attempts.append(args)
+                            if _local_error:
+                                raise OSError(errno.ENOSPC, "No space left on device")
+                            raise subprocess.CalledProcessError(
+                                128, args, stderr="fatal: No space left on device",
+                            )
+                        if "--remove-assignee" in args:
+                            _contexts.append(lifecycle.current())
+                        return _github.run(args, **kwargs)
+
+                    with mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}), \
+                            mock.patch.multiple(dispatch, gh_json=github.gh_json, run=command), \
+                            mock.patch.object(dispatch, "run_gate", side_effect=gate), \
+                            mock.patch.object(dispatch, "record", side_effect=OSError(
+                                errno.ENOSPC, "journal remains full",
+                            )):
+                        self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
+                    self.assertEqual(len(restore_attempts), 1)
+                    self.assertEqual(release_contexts, [None])
+                    self.assertEqual(github.assignees, [])
+                    self.assertIn(config.LABEL_AGENT, github.issue_labels)
+                    self.assertNotIn(config.LABEL_HUMAN, github.issue_labels)
+                    self.assertNotIn(config.LABEL_APPROVED, github.pr_labels)
+                    self.assertEqual(github.head(), remote_head)
+                    wt = root / ".factory" / "wt-9"
+                    self.assertNotEqual(failed_head, [remote_head])
+                    self.assertEqual(git(wt, "rev-parse", "HEAD"), failed_head[0])
+                    if operation != "update-ref":
+                        evidence = f"refs/factory-evidence/9-refreshed-{failed_head[0][:12]}"
+                        self.assertEqual(git(wt, "rev-parse", evidence), failed_head[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,6 +82,17 @@ class MutationStorageTest(RunnerHarness):
         code, output = self.execute(source="raise OSError(28, 'No space left on device')")
         self.assert_storage(code, output)
 
+    def test_chained_cleanup_storage_error_is_not_a_killed_mutant(self):
+        for cause in ("", " from original"):
+            with self.subTest(cause=cause):
+                code, output = self.execute(source=(
+                    "try:\n"
+                    "    raise AssertionError('ordinary product regression')\n"
+                    "except AssertionError as original:\n"
+                    f"    raise OSError(28, 'No space left on device'){cause}\n"
+                ))
+                self.assert_storage(code, output)
+
     def test_baseline_completed_storage_output_is_infrastructure(self):
         code, output = self.execute(baseline=subprocess.CompletedProcess([], 1, STORAGE_REPORT, ""))
         self.assert_storage(code, output)
