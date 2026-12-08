@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bug reproduction and existing-test protection support SwiftPM XCTest and Swift Testing functions, including parameterized tests. Swift repros reuse the package's configured Swift check and wrapper with a function filter (#1185).
 - Per-pass GitHub issue and PR lists omit bodies and comments; body-dependent stages, including watch dedup and escape attribution, read bodies only for selected issue IDs. Exact-head landing checks remain live (#1153).
 - `factory plan drift` reads a valid pinned ticket baseline when no local admission has been recorded, rather than falsely reporting `invalid_binding`. Retained admitted snapshots still take precedence; missing or malformed bindings still fail (#636).
 - Dispatch's post-PR manager and human-handoff scans reuse one journal read per pass, including gzip history, while observing mid-pass appends under the existing locks (#1163).
