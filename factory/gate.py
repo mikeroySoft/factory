@@ -971,26 +971,37 @@ def _rust_tests(path: str, source: str) -> dict[str, dict]:
 
 
 _SWIFT_TOKEN = re.compile(
+    r'(?P<guard>^[ \t]*#(?P<guard_kind>if|elseif|else|endif)\b[^\n]*)|'
     r'//[^\n]*|/\*|(?P<hashes>\#*)(?P<quote>"""|")(?:\\.|(?!'
     r'(?P=quote)(?P=hashes)).)*?(?P=quote)(?P=hashes)|'
-    r'`[^`]+`|[^\W\d]\w*|[^\s]', re.DOTALL,
+    r'`[^`]+`|[^\W\d]\w*|[^\s]', re.DOTALL | re.MULTILINE,
 )
 _SWIFT_COMMENT = re.compile(r"/\*|\*/")
 
 
 def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
     """Scan Swift declarations, retaining attributes and enclosing type headers for protection."""
-    tokens = []
+    tokens, guards, guard_sources = [], [], []
     cursor = 0
     while match := _SWIFT_TOKEN.search(source, cursor):
         cursor = match.end()
-        if match.group() == "/*":
+        if directive := match.group("guard"):
+            kind = match.group("guard_kind")
+            if kind == "if":
+                guards.append(directive + "\n")
+            elif guards:
+                if kind == "endif":
+                    guards.pop()
+                else:
+                    guards[-1] += directive + "\n"
+        elif match.group() == "/*":
             depth = 1
             while depth and (comment := _SWIFT_COMMENT.search(source, cursor)):
                 depth += 1 if comment.group() == "/*" else -1
                 cursor = comment.end()
         elif not match.group().startswith("//") and match.group("quote") is None:
             tokens.append((match.group().strip("`"), match.start(), match.end()))
+            guard_sources.append("".join(guards))
     pairs, stack = {}, []
     for i, (token, _, _) in enumerate(tokens):
         if token in {"(", "[", "{"}:
@@ -999,9 +1010,7 @@ def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
             start = stack.pop()
             pairs[start] = i
 
-    found = {}
-    # File-level compilation guards can disable otherwise unchanged test declarations.
-    guards = "".join(re.findall(r"(?m)^[ \t]*#(?:if|elseif|else|endif)\b[^\n]*", source))
+    found, occurrences = {}, {}
 
     def visit(start: int, stop: int, parents=(), enclosing="", xctest=False) -> None:
         i = start
@@ -1036,11 +1045,13 @@ def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
                     if token != "func":
                         visit(
                             brace + 1, end, (*parents, name), enclosing + header,
-                            any(t[0] == "XCTestCase" for t in tokens[i + 2:brace]),
+                            token in {"class", "extension"},
                         )
                     elif "Test" in attributes or (xctest and name.startswith("test")):
-                        found[f"swift:{path}:{qualified}"] = {
-                            "source": guards + enclosing + source[beginning:tokens[end][2]],
+                        occurrence = occurrences.get(qualified, 0)
+                        occurrences[qualified] = occurrence + 1
+                        found[f"swift:{path}:{qualified}:{occurrence}"] = {
+                            "source": guard_sources[i] + enclosing + source[beginning:tokens[end][2]],
                             "aliases": {qualified, f"{package}::{qualified}"},
                             "language": "swift",
                             "display": f"{path}:{qualified}",
@@ -1133,10 +1144,8 @@ raise SystemExit(not result.wasSuccessful())
 def _repro_command(test_id: str, record: dict) -> tuple[list[str], bool]:
     language = record["language"]
     if language == "swift":
-        # SwiftPM uses Module.Suite/function (including parameter labels for Swift Testing).
-        parents, _, name = record["qualified"].rpartition(".")
-        selector = f"{parents}/{name}" if parents else name
-        selector = rf"(?:^|[./]){re.escape(selector)}(?:\(|$)"
+        # Swift Testing separates nested suites and the function with slashes.
+        selector = rf"(?:^|[./]){re.escape(record['qualified'].replace('.', '/'))}(?:\(|$)"
         package = record["package"]
         candidates = []
         for check in cfg.checks:
