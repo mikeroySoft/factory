@@ -1,0 +1,230 @@
+"""Swift bug repro discovery/protection works without a Swift toolchain on the gate host."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest import mock
+
+from factory import config, dispatch, gate
+
+PACKAGE = "packages/Kit"
+TEST_PATH = f"{PACKAGE}/Tests/KitTests/CardTests.swift"
+SOURCE = '''import XCTest
+import Testing
+
+final class LegacyTests: XCTestCase {
+    func testExpired() async throws {
+        XCTAssertTrue(expired())
+        let braces = #"{ not a body }"#
+    }
+    func helper() {}
+}
+
+@Suite("Card { lifetime }")
+struct HomeMedicineCardTests {
+    @Test
+    func hiddenAfter24h() { #expect(expired()) }
+
+    @Test(
+        "dose boundaries",
+        arguments: [23, 24, 25]
+    )
+    func boundary(hours: Int) async throws {
+        #expect(expired(hours))
+    }
+}
+
+@Test func topLevel() { #expect(expired()) }
+// @Test func commentedOut() {}
+/* outer /* nested */ @Test func notATest() {} */
+let example = """
+@Test func stringNotATest() { }
+"""
+'''
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def snapshot(repo: Path, message: str) -> None:
+    git(repo, "add", ".")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", message)
+
+
+@contextmanager
+def repository():
+    with tempfile.TemporaryDirectory() as directory:
+        repo = Path(directory)
+        git(repo, "init", "-qb", "main")
+        git(repo, "remote", "add", "origin", "git@github.com:acme/widgets.git")
+        git(repo, "config", "user.name", "Test")
+        git(repo, "config", "user.email", "test@example.com")
+        path = repo / TEST_PATH
+        path.parent.mkdir(parents=True)
+        (repo / PACKAGE / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+        (repo / ".factory.toml").write_text(
+            '[[gate.check]]\nname = "swift-tests"\n'
+            f'run = [{sys.executable!r}, "scripts/gate-env.py", "{PACKAGE}", "swift", "test"]\n'
+            'exclusive = true\n'
+        )
+        scripts = repo / "scripts"
+        scripts.mkdir()
+        # Runs in both real git checkouts; validates the configured wrapper and Swift selection.
+        (scripts / "gate-env.py").write_text(
+            "import re, sys\nfrom pathlib import Path\n"
+            f"assert sys.argv[1:4] == [{PACKAGE!r}, 'swift', 'test'], sys.argv\n"
+            "assert sys.argv[4] == '--filter', sys.argv\n"
+            "assert re.search(sys.argv[5], 'KitTests.HomeMedicineCardTests/hiddenAfter24h()')\n"
+            "state = Path(sys.argv[1], 'value.txt').read_text()\n"
+            "print('error: missing API' if state == 'compile-error' else state)\n"
+            "raise SystemExit(0 if state == 'green' else 1)\n"
+        )
+        (repo / PACKAGE / "value.txt").write_text("red")
+        snapshot(repo, "base")
+        base = git(repo, "rev-parse", "HEAD")
+        previous = Path.cwd()
+        os.chdir(repo)
+        try:
+            with mock.patch.multiple(
+                gate, cfg=mock.DEFAULT, GPU_LOCK=mock.DEFAULT, LEAK_RE=mock.DEFAULT,
+                GPU_CHECKS=mock.DEFAULT, CHECK_TIMEOUT=mock.DEFAULT, create=True,
+            ):
+                gate.configure(config.load(repo))
+                yield repo, base
+        finally:
+            os.chdir(previous)
+
+
+class SwiftBugGateTest(unittest.TestCase):
+    def test_discovers_swiftpm_xctest_and_testing_handoff_ids(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(SOURCE)
+            # Swift outside a manifest-owned Tests directory is not a test.
+            (repo / PACKAGE / "Sources").mkdir()
+            (repo / PACKAGE / "Sources" / "Example.swift").write_text(SOURCE)
+            (repo / "Tests").mkdir()
+            (repo / "Tests" / "NotAPackage.swift").write_text(SOURCE)
+            snapshot(repo, "Swift tests")
+            records, error = gate._tests_at("HEAD")
+            self.assertEqual(error, "")
+            self.assertEqual(
+                {record["qualified"] for record in records.values()},
+                {"LegacyTests.testExpired", "HomeMedicineCardTests.hiddenAfter24h",
+                 "HomeMedicineCardTests.boundary", "topLevel"},
+            )
+            for test_id in ("LegacyTests.testExpired", "HomeMedicineCardTests.hiddenAfter24h",
+                            "HomeMedicineCardTests.boundary", "topLevel"):
+                for alias in (test_id, f"{PACKAGE}::{test_id}"):
+                    flags = dispatch.gate_flags(None, {"bug"}, "", f"Repro test: {alias}")
+                    matches = [r for r in records.values()
+                               if gate._matches_test_id(flags["repro_test"], r)]
+                    self.assertEqual(len(matches), 1, alias)
+                    self.assertEqual(matches[0]["package"], PACKAGE)
+
+    def test_swift_runner_keeps_matching_check_prefix_and_exclusivity(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(SOURCE)
+            snapshot(repo, "Swift tests")
+            records, _ = gate._tests_at("HEAD")
+            self.assertTrue(records, "Swift tests were not discovered")
+            for record in records.values():
+                command, exclusive = gate._repro_command(record["qualified"], record)
+                self.assertEqual(command[:-2], gate.cfg.checks[0].run)
+                self.assertEqual(command[-2], "--filter")
+                selector = record["qualified"].replace(".", "/")
+                self.assertRegex(f"KitTests.{selector}()", command[-1])
+                self.assertNotRegex(f"KitTests.{selector}Extra()", command[-1])
+                self.assertTrue(exclusive)
+                self.assertNotIn("cargo", command)
+                self.assertEqual(
+                    gate._repro_command(f"{PACKAGE}::{record['qualified']}", record),
+                    (command, exclusive),
+                )
+            record = next(iter(records.values()))
+            gate.cfg.checks = [config.Check(name="other", run=["swift", "test", "--package-path=other"]),
+                               config.Check(name="correct", run=["swift", "test", "--package-path", PACKAGE])]
+            command, exclusive = gate._repro_command(record["qualified"], record)
+            self.assertEqual(command[:-2], gate.cfg.checks[1].run)
+            self.assertFalse(exclusive)
+            gate.cfg.checks = []
+            command, exclusive = gate._repro_command(record["qualified"], record)
+            self.assertEqual(command[:4], ["swift", "test", "--package-path", PACKAGE])
+            self.assertFalse(exclusive)
+
+    def test_swift_reproduction_preserves_before_and_head_verdicts(self):
+        for before, after, expected in (
+            ("red", "green", [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", "PASS")]),
+            ("compile-error", "green", [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", "PASS")]),
+            ("green", "green", [("bug-repro-before", "FAIL")]),
+            ("red", "red", [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", "FAIL")]),
+        ):
+            with self.subTest(before=before, after=after), repository() as (repo, base):
+                (repo / PACKAGE / "value.txt").write_text(before)
+                (repo / TEST_PATH).write_text(SOURCE)
+                snapshot(repo, "test first")
+                (repo / PACKAGE / "value.txt").write_text(after)
+                (repo / "fix.txt").write_text("fix commit")
+                snapshot(repo, "fix")
+                # Resource admission is covered elsewhere; this fixture exercises the real runner.
+                gate.GPU_CHECKS = set()
+                results = gate.check_bug_reproduction(base, "HomeMedicineCardTests.hiddenAfter24h", None)
+                self.assertEqual([(n, s) for n, s, _ in results], expected, results)
+
+    def test_swift_timeout_and_worktree_failure_are_not_red(self):
+        for ran, code in ((True, 124), (False, 1)):
+            with self.subTest(ran=ran, code=code), repository() as (repo, base):
+                (repo / TEST_PATH).write_text(SOURCE)
+                snapshot(repo, "test first")
+                (repo / "fix.txt").write_text("fix commit")
+                snapshot(repo, "fix")
+                gate.GPU_CHECKS = set()
+                proc = subprocess.CompletedProcess([], code, "failure", "")
+                with mock.patch.object(gate, "_run_at", return_value=(proc, ran)):
+                    result = gate.check_bug_reproduction(base, "HomeMedicineCardTests.hiddenAfter24h", None)
+                self.assertEqual(result, [("bug-repro-before", "FAIL", "failure")])
+
+    def test_existing_swift_functions_and_enclosing_suite_are_protected(self):
+        for original, replacement in (
+            ("XCTAssertTrue(expired())", "XCTAssertTrue(true)"),
+            ("    func testExpired() async throws {\n        XCTAssertTrue(expired())\n"
+             '        let braces = #"{ not a body }"#\n    }\n', ""),
+            ("#expect(expired(hours))", "#expect(true)"),
+            ("@Test\n    func hiddenAfter24h() { #expect(expired()) }", ""),
+            ('@Suite("Card { lifetime }")', '@Suite(.disabled("hide failure"))'),
+            ('arguments: [23, 24, 25]', 'arguments: [23]'),
+            ("final class LegacyTests: XCTestCase", "final class LegacyTests"),
+        ):
+            with self.subTest(replacement=replacement), repository() as (repo, _):
+                (repo / TEST_PATH).write_text(SOURCE)
+                snapshot(repo, "existing tests")
+                base = git(repo, "rev-parse", "HEAD")
+                (repo / TEST_PATH).write_text(SOURCE.replace(original, replacement))
+                snapshot(repo, "change test")
+                passed, detail = gate.check_existing_tests(base)
+                self.assertFalse(passed, detail)
+                self.assertIn(TEST_PATH, detail)
+                self.assertTrue(gate.check_existing_tests(base, frozenset({TEST_PATH}))[0])
+
+    def test_changed_or_deleted_repro_still_fails_at_head(self):
+        for source, diagnostic in (("", "is missing at HEAD"),
+                                   (SOURCE.replace("#expect(expired())", "#expect(true)"),
+                                    "reproduction test changed at HEAD")):
+            with self.subTest(diagnostic=diagnostic), repository() as (repo, base):
+                (repo / TEST_PATH).write_text(SOURCE)
+                snapshot(repo, "test first")
+                (repo / TEST_PATH).write_text(source)
+                (repo / PACKAGE / "value.txt").write_text("green")
+                snapshot(repo, "remove or weaken repro")
+                gate.GPU_CHECKS = set()
+                results = gate.check_bug_reproduction(base, "HomeMedicineCardTests.hiddenAfter24h", None)
+                self.assertEqual([(n, s) for n, s, _ in results],
+                                 [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", "FAIL")])
+                self.assertIn(diagnostic, results[-1][2])
