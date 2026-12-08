@@ -1,0 +1,105 @@
+"""Storage failures are host infrastructure, not product feedback."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from factory import gate as gate_module
+from tests.test_gate import gate, repo_with_test
+
+
+class StorageReportBoundariesTest(unittest.TestCase):
+    def run_check(self, source: str) -> tuple[int, str, list[dict]]:
+        with tempfile.TemporaryDirectory() as directory:
+            command = json.dumps([sys.executable, "check.py"])
+            repo = repo_with_test(Path(directory), f'[[gate.check]]\nname="test"\nrun={command}\n')
+            (repo / "check.py").write_text(source)
+            code, output, report = gate(repo)
+            rows = [json.loads(line) for line in (repo / ".factory/events.jsonl").read_text().splitlines()]
+            self.assertIn("report:", output)
+            return code, report, rows
+
+    def test_completed_storage_error_is_infrastructure_not_product_failure(self) -> None:
+        code, report, rows = self.run_check(
+            "import unittest\n"
+            "class Check(unittest.TestCase):\n"
+            "    def test_storage(self):\n"
+            "        raise OSError(28, 'No space left on device')\n"
+            "unittest.main()\n"
+        )
+        self.assertEqual(code, 75, report)
+        self.assertIn("- test: INFRA (runner_storage_low)", report)
+        self.assertNotIn(": FAIL", report)
+        terminal = [row for row in rows if row.get("stage") == "gate" and row.get("kind") == "exit"][-1]
+        self.assertEqual((terminal["outcome"], terminal["reason"]), ("unknown", "runner_storage_low"))
+
+    def test_gate_distinguishes_storage_diagnostics_from_expected_warning_output(self) -> None:
+        cases = [
+            ("print('warning: expected OSError: [Errno 28] No space left on device')\n", 0),
+            ("print('AssertionError: expected ENOSPC, got success'); raise SystemExit(1)\n", 1),
+            ("print('E       OSError: [Errno 28] No space left on device'); raise SystemExit(1)\n", 75),
+            ("print('fatal: cannot create temporary file: No space left on device'); raise SystemExit(1)\n", 75),
+            ("print('error: cannot allocate file (os error 28)'); raise SystemExit(1)\n", 75),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                code, report, _ = self.run_check(source)
+                self.assertEqual(code, expected, report)
+
+    def test_nested_summary_does_not_end_outer_assertion(self) -> None:
+        nested = (
+            '=' * 70 + '\nERROR: test_inner (inner.Check.test_inner)\n' + '-' * 70
+            + '\nTraceback (most recent call last):\nOSError: [Errno 28] No space left on device\n'
+            + '-' * 70 + '\nRan 1 test in 0.001s\n\nFAILED (errors=1)\n'
+        )
+        for genuine in (False, True):
+            with self.subTest(genuine=genuine):
+                source = (
+                    "import unittest\n"
+                    "class Check(unittest.TestCase):\n"
+                    "    def test_quoted(self):\n"
+                    f"        self.fail({nested!r})\n"
+                )
+                if genuine:
+                    source += (
+                        "    def test_storage(self):\n"
+                        "        raise OSError(28, 'No space left on device')\n"
+                    )
+                code, report, _ = self.run_check(source + "unittest.main()\n")
+                self.assertEqual(code, 75 if genuine else 1, report)
+
+    def test_builtin_subprocess_storage_error_returns_infrastructure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = repo_with_test(Path(directory))
+            previous = Path.cwd()
+            try:
+                configuration = gate_module.config.load(repo)
+                os.chdir(repo)
+                proc = mock.Mock(pid=123, returncode=1)
+                proc.communicate.return_value = ("fatal: No space left on device", None)
+                proc.poll.return_value = 1
+                with mock.patch.object(gate_module.config, "load", return_value=configuration), \
+                        mock.patch.object(gate_module, "toolchain", return_value={
+                            "rocm": "unavailable", "kernel": "test", "amdgpu": "unavailable",
+                        }), mock.patch.object(gate_module.subprocess, "Popen", return_value=proc):
+                    code = gate_module.main(["--report", ".factory/storage.md"])
+                report = (repo / ".factory/storage.md").read_text()
+            finally:
+                os.chdir(previous)
+            self.assertEqual(code, 75, report)
+            self.assertIn("runner_storage_low", report)
+
+    def test_timed_out_storage_output_is_infrastructure(self) -> None:
+        # Use the subprocess boundary directly so the timeout stays local to this check.
+        from factory import runner
+        with mock.patch.object(gate_module, "CHECK_TIMEOUT", 0.1):
+            with self.assertRaises(runner.RunnerStorageLow):
+                gate_module.timed([sys.executable, "-c", (
+                    "import time; print('OSError: [Errno 28] No space left on device', flush=True); "
+                    "time.sleep(10)"
+                )])

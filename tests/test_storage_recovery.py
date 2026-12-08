@@ -1,0 +1,212 @@
+"""Storage exhaustion defers orchestration without producing ticket failures."""
+from __future__ import annotations
+
+import errno
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import test_risk_merge as risk_tests
+from factory import config, dispatch, learn, lifecycle, manage, runner
+from tests.test_refresh_conflict import FakeGitHub, build_fork, git
+
+
+class StorageRecoveryTest(unittest.TestCase):
+    patch = risk_tests.HighPipelineBoundaryTest.patch
+    github = risk_tests.HighPipelineBoundaryTest.github
+    command_result = risk_tests.HighPipelineBoundaryTest.command_result
+    work = risk_tests.HighPipelineBoundaryTest.work
+
+    def setUp(self):
+        risk_tests.HighPipelineBoundaryTest.setUp(self)
+        self.patch(runner, "preflight", return_value=None)
+        self.stack.enter_context(mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}))
+
+    def storage_error(self):
+        return getattr(runner, "RunnerStorageLow", RuntimeError)(
+            "OSError: [Errno 28] No space left on device"
+        )
+
+    def events(self, name):
+        return [row for row in lifecycle.read_events(dispatch.EVENTS) if row.get("event") == name]
+
+    def assert_requeued(self):
+        self.escalate.assert_not_called()
+        commands = [call.args[0] for call in self.command.call_args_list]
+        self.assertTrue(any(command[:3] == ["gh", "issue", "edit"]
+                            and "--remove-assignee" in command for command in commands))
+        self.assertFalse(any("--add-label" in command and config.LABEL_HUMAN in command
+                             for command in commands))
+        self.assertEqual(self.events("review-rework"), [])
+        self.assertEqual(self.events("risk-requeue"), [])
+
+    def test_exit_75_raises_before_any_product_gate_decision_or_report_write(self):
+        def command(args, **kwargs):
+            if "gate" in args:
+                return subprocess.CompletedProcess(args, 75, "", "runner_storage_low: ENOSPC")
+            return self.command_result(args, **kwargs)
+
+        self.command.side_effect = command
+        decision = self.patch(dispatch, "_record_gate_decision")
+        with self.assertRaisesRegex(RuntimeError, "runner_storage_low|ENOSPC") as caught:
+            dispatch.run_gate(self.wt, 7)
+        self.assertIs(type(caught.exception), runner.RunnerStorageLow)
+        decision.assert_not_called()
+        self.assertFalse((self.wt / ".factory" / "gate-report-7.md").exists())
+
+    def test_worker_gate_storage_requeues_without_attempt_or_escalation(self):
+        self.worker.side_effect = self.storage_error()
+        dispatch.process_ticket(self.issue, 1, False, forced=True)
+        self.assert_requeued()
+        self.assertEqual(self.events("attempt"), [])
+        self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
+
+    def test_requeue_survives_full_journal_and_runs_outside_child_lifecycle(self):
+        exhausted = False
+        real_append = lifecycle.Execution._append
+        real_record = dispatch.record
+        released_contexts = []
+
+        def work(*args, **kwargs):
+            nonlocal exhausted
+            exhausted = True
+            raise self.storage_error()
+
+        def append(execution, rows):
+            if exhausted:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_append(execution, rows)
+
+        def record(*args, **kwargs):
+            if exhausted:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_record(*args, **kwargs)
+
+        def command(args, **kwargs):
+            if "--remove-assignee" in args:
+                released_contexts.append(lifecycle.current())
+                if lifecycle.current() is not None:
+                    raise OSError(errno.ENOSPC, "child lifecycle cannot write")
+            return self.command_result(args, **kwargs)
+
+        self.worker.side_effect = work
+        self.command.side_effect = command
+        self.patch(dispatch, "record", side_effect=record)
+        self.patch(lifecycle.Execution, "_append", new=append)
+        dispatch.process_ticket(self.issue, 1, False, forced=True)
+        self.assert_requeued()
+        self.assertEqual(released_contexts, [None])
+
+    def test_local_enospc_requeues_before_dispatcher_error_escalation(self):
+        self.worker.side_effect = OSError(errno.ENOSPC, "No space left on device")
+        dispatch.process_ticket(self.issue, 1, False, forced=True)
+        self.assert_requeued()
+        self.assertEqual(self.events("attempt"), [])
+
+    def test_high_pr_storage_is_not_disagreement_or_review_rework(self):
+        self.patch(dispatch, "run_gate", side_effect=self.storage_error())
+        reviewer = self.patch(dispatch, "review")
+        dispatch.process_ticket(self.issue, 1, False, forced=True)
+        self.assert_requeued()
+        reviewer.assert_not_called()
+        self.assertEqual(self.events("risk-check"), [])
+
+    def test_manager_fix_storage_requeues_without_failed_fix_outcome(self):
+        self.issue["labels"] = [{"name": config.LABEL_HUMAN}]
+        packet = self.root / "packet.md"
+        packet.write_text("repair")
+        self.worker.side_effect = self.storage_error()
+        manage.apply_fix(7, self.issue, {"worker": "default", "guidance": "repair"}, packet)
+        self.assert_requeued()
+        commands = [call.args[0] for call in self.command.call_args_list]
+        self.assertTrue(any("--remove-label" in command and config.LABEL_HUMAN in command
+                            and "--add-label" in command and config.LABEL_AGENT in command
+                            for command in commands))
+        self.assertFalse(any(row.get("chosen") == "FIX_FAILED" for row in self.events("decision")))
+
+    def test_sync_storage_defers_without_filing_a_failed_product_ticket(self):
+        self.patch(dispatch, "UPSTREAM", new="upstream")
+        self.patch(dispatch, "open_sync_issue", return_value=None)
+        self.patch(dispatch, "merge_upstream_rev", return_value=subprocess.CompletedProcess([], 0, "", ""))
+        self.patch(dispatch, "run_gate", side_effect=self.storage_error())
+        publish = self.patch(dispatch, "sync_issue")
+
+        def command(args, **kwargs):
+            if args[:2] == ["git", "merge-base"]:
+                return subprocess.CompletedProcess(args, 1, "", "")
+            return self.command_result(args, **kwargs)
+
+        self.command.side_effect = command
+        dispatch.sync_pass(False)
+        publish.assert_not_called()
+        self.assertEqual(self.events("attempt"), [])
+        self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
+
+    def test_learn_chore_storage_does_not_publish_or_reject_candidate(self):
+        self.patch(dispatch, "run_gate", side_effect=self.storage_error())
+        publish = self.patch(dispatch, "push_and_pr")
+        learn.chore_pr(self.cfg, "agent/lessons-storage", lambda wt: ["lesson"], "lesson", "body")
+        publish.assert_not_called()
+        self.assertEqual(self.events("gate"), [])
+        self.assertEqual(self.events("learn-candidate-review"), [])
+        self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
+
+    def test_learn_promotion_storage_does_not_permanently_block_the_head(self):
+        branch = "agent/lessons-storage"
+        pr = {**self.pr, "headRefName": branch}
+        events = [{"event": "review-result", "pr": 70, "head": risk_tests.HEAD, "verdict": "APPROVE"}]
+        self.patch(learn, "_gate_pr_head", side_effect=self.storage_error())
+        learn.promote(self.cfg, pr, events, False)
+        self.assertEqual(self.events("promotion-blocked"), [])
+        self.assertFalse(any(call.args[0][:3] == ["gh", "pr", "merge"]
+                             for call in self.command.call_args_list))
+
+
+class RefreshStorageRecoveryTest(unittest.TestCase):
+    def test_refresh_restores_live_remote_head_before_requeue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, origin = build_fork(Path(directory))
+            git(origin, "checkout", "-qb", "agent/9")
+            (origin / "agent.txt").write_text("agent\n")
+            git(origin, "add", "-A")
+            git(origin, "commit", "-qm", "agent")
+            git(origin, "checkout", "-q", "main")
+            (origin / "main.txt").write_text("main\n")
+            git(origin, "add", "-A")
+            git(origin, "commit", "-qm", "main")
+            dispatch.configure(config.Config(root, "acme/widgets"))
+            github = FakeGitHub(origin, dispatch.run)
+            remote_head = github.head()
+            restored_at_release = []
+            failed_head = []
+
+            def gate(*args, **kwargs):
+                failed_head.append(git(args[0], "rev-parse", "HEAD"))
+                raise getattr(runner, "RunnerStorageLow", RuntimeError)("ENOSPC")
+
+            def command(args, **kwargs):
+                if "--remove-assignee" in args:
+                    restored_at_release.append(git(root / ".factory" / "wt-9", "rev-parse", "HEAD"))
+                return github.run(args, **kwargs)
+
+            with mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}), \
+                    mock.patch.multiple(dispatch, gh_json=github.gh_json, run=command), \
+                    mock.patch.object(dispatch, "run_gate", side_effect=gate):
+                self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
+            self.assertNotEqual(failed_head, [remote_head])
+            self.assertEqual(restored_at_release, [remote_head])
+            self.assertEqual(github.head(), remote_head)
+            self.assertEqual(github.assignees, [])
+            self.assertIn(config.LABEL_AGENT, github.issue_labels)
+            self.assertNotIn(config.LABEL_HUMAN, github.issue_labels)
+            self.assertNotIn(config.LABEL_APPROVED, github.pr_labels)
+            rows = lifecycle.read_events(dispatch.EVENTS)
+            self.assertFalse(any(row.get("event") in {"escalate", "gate-requeue", "risk-requeue"}
+                                 for row in rows))
+
+
+if __name__ == "__main__":
+    unittest.main()
