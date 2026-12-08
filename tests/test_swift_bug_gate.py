@@ -194,8 +194,8 @@ class SwiftBugGateTest(unittest.TestCase):
     def test_existing_swift_functions_and_enclosing_suite_are_protected(self):
         for original, replacement in (
             ("XCTAssertTrue(expired())", "XCTAssertTrue(true)"),
-            ("    func testExpired() async throws {\n        XCTAssertTrue(expired())\n"
-             '        let braces = #"{ not a body }"#\n    }\n', ""),
+            (("    func testExpired() async throws {\n        XCTAssertTrue(expired())\n"
+              '        let braces = #"{ not a body }"#\n    }\n'), ""),
             ("#expect(expired(hours))", "#expect(true)"),
             ("@Test\n    func hiddenAfter24h() { #expect(expired()) }", ""),
             ('@Suite("Card { lifetime }")', '@Suite(.disabled("hide failure"))'),
@@ -228,3 +228,55 @@ class SwiftBugGateTest(unittest.TestCase):
                 self.assertEqual([(n, s) for n, s, _ in results],
                                  [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", "FAIL")])
                 self.assertIn(diagnostic, results[-1][2])
+
+    def test_root_package_nested_suites_and_module_qualified_attributes(self):
+        with repository() as (repo, base):
+            (repo / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+            path = repo / "Tests" / "RootTests" / "Nested.swift"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "@Testing.Suite struct Outer {\n"
+                "    @Suite struct Inner {\n"
+                "        @Testing.Test(arguments: [1, 2])\n"
+                "        func boundary(value: Int) { #expect(value > 0) }\n"
+                "    }\n}\n"
+            )
+            snapshot(repo, "root package tests")
+            self.assertEqual(gate._tests_at(base), ({}, ""))
+            records, error = gate._tests_at("HEAD")
+            self.assertEqual(error, "")
+            self.assertEqual(len(records), 1)
+            record = next(iter(records.values()))
+            self.assertEqual(record["qualified"], "Outer.Inner.boundary")
+            self.assertEqual(record["package"], ".")
+            gate.cfg.checks = [config.Check(name="root", run=["swift", "test"])]
+            command, _ = gate._repro_command("./::Outer.Inner.boundary", record)
+            self.assertEqual(command[:-2], ["swift", "test"])
+            self.assertRegex("RootTests.Outer.Inner/boundary(value:)", command[-1])
+
+    def test_existing_filters_cannot_select_an_unrelated_passing_test(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(SOURCE)
+            snapshot(repo, "Swift tests")
+            records, _ = gate._tests_at("HEAD")
+            self.assertTrue(records)
+            record = next(iter(records.values()))
+            gate.cfg.checks = [config.Check(
+                name="filtered", run=["swift", "test", "--package-path", PACKAGE,
+                                      "--filter", "unrelated", "--filter=other", "--parallel"],
+            )]
+            command, _ = gate._repro_command(record["qualified"], record)
+            self.assertEqual(
+                command[:-2], ["swift", "test", "--package-path", PACKAGE, "--parallel"],
+            )
+
+    def test_compilation_guard_changes_cannot_disable_existing_tests(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(SOURCE)
+            snapshot(repo, "Swift tests")
+            base = git(repo, "rev-parse", "HEAD")
+            (repo / TEST_PATH).write_text("#if false\n" + SOURCE + "\n#endif\n")
+            snapshot(repo, "disable tests")
+            passed, detail = gate.check_existing_tests(base)
+            self.assertFalse(passed)
+            self.assertIn("modified", detail)
