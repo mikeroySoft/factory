@@ -134,3 +134,103 @@ class DarwinPsScanTest(unittest.TestCase):
                     body, capacity=4096, context_env=lifecycle.CONTEXT_ENV, aligned=False)
                 self.assertNotEqual(kind, "tagged")
                 self.assertIsNone(context)
+
+    def scan_table(self, output, *, status=0, tagged=True):
+        def probe(argv, **kwargs):
+            if "-axo" in argv:
+                return subprocess.CompletedProcess(argv, status, output, "")
+            row = next(line.split(maxsplit=1)[1] for line in output.splitlines()
+                       if line.split()[0] == argv[-1])
+            return subprocess.CompletedProcess(argv, 0, row, "")
+        self.probe.side_effect = probe
+        blob = procargs({"schema_version": 1, "execution_ids": ["worker"]})
+        if not tagged:
+            blob = blob.replace(lifecycle.CONTEXT_ENV.encode(), b"OTHER")
+        with patch.object(darwin_observer, "_sysctl_lib", return_value=object()), \
+                patch.object(darwin_observer, "_argmax", return_value=4096), \
+                patch.object(darwin_observer, "_procargs", return_value=blob):
+            return darwin_observer.scan(lifecycle.CONTEXT_ENV, {0})
+
+    def test_scan_accepts_epoch_root_and_zero_parent(self):
+        processes, contexts, unknown, complete = self.scan_table(
+            "42 Thu Jan  1 00:00:00 1970 0 0 S\n")
+        self.assertEqual(processes, {42: {
+            "pid": 42, "boot_id": BOOT, "start_ticks": 0, "pid_namespace": "darwin",
+            "ppid": 0, "uid": 0, "state": "S"}})
+        self.assertEqual(contexts, {42: {"schema_version": 1, "execution_ids": ["worker"]}})
+        self.assertEqual(unknown, set())
+        self.assertTrue(complete)
+
+    def test_malformed_table_rows_preserve_later_positive_evidence_but_not_completeness(self):
+        valid = f"42 {START} 1 0 S\n"
+        for invalid in (
+            f"0 {START} 1 0 S\n",
+            f"41 {START} -1 0 S\n",
+            f"41 {START} 1 -1 S\n",
+            "41 Wed Dec 31 23:59:59 1969 1 0 S\n",
+            f"41 {START} 1 0 ?\n",
+            f"41 {START} 1 0 S extra\n",
+            f"41 {START} 1 0\n",
+        ):
+            with self.subTest(row=invalid):
+                processes, contexts, unknown, complete = self.scan_table(invalid + valid, tagged=False)
+                self.assertEqual(set(processes), {42})
+                self.assertEqual(contexts, {})
+                self.assertEqual(unknown, set())
+                self.assertFalse(complete)
+
+    def test_scan_identity_limit_preserves_positive_but_partial_evidence(self):
+        with patch.object(darwin_observer, "SCAN_IDENTITY_LIMIT", 1):
+            processes, contexts, _, complete = self.scan_table(
+                f"42 {START} 1 0 S\n43 {START} 1 0 S\n")
+        self.assertEqual(set(processes), {42})
+        self.assertEqual(set(contexts), {42})
+        self.assertFalse(complete)
+
+    def test_scan_deadline_expires_during_table_or_context_reads(self):
+        for ticks, retained in (
+            ([100, 103], set()),
+            ([100, 100, 100, 103], {42, 43}),
+        ):
+            with self.subTest(ticks=ticks), \
+                    patch.object(darwin_ps.time, "monotonic", side_effect=ticks):
+                processes, contexts, unknown, complete = self.scan_table(
+                    f"42 {START} 1 0 S\n43 {START} 1 0 S\n")
+                self.assertEqual(set(processes), retained)
+                self.assertEqual(contexts, {})
+                self.assertEqual(unknown, set())
+                self.assertFalse(complete)
+
+    def test_scan_context_budget_continues_to_previously_unread_process(self):
+        with patch.object(darwin_observer, "SCAN_CONTEXT_LIMIT", 1), \
+                patch.object(darwin_observer, "SCAN_CONTINUATION_RESERVE", 0):
+            first = self.scan_table(f"42 {START} 1 0 S\n43 {START} 1 0 S\n")
+            second = self.scan_table(f"42 {START} 1 0 S\n43 {START} 1 0 S\n")
+        self.assertEqual(set(first[1]), {43})
+        self.assertEqual(set(second[1]), {42})
+        self.assertFalse(first[3])
+        self.assertFalse(second[3])
+
+    def test_signal_killed_table_probe_cannot_supply_positive_evidence(self):
+        self.assertEqual(self.scan_table(f"42 {START} 1 0 S\n", status=-9),
+                         ({}, {}, set(), False))
+
+    def test_zombie_or_changed_parent_or_uid_cannot_revalidate_tagged_descendant(self):
+        original = darwin_ps.process
+        for changed in ({"state": "Z"}, {"ppid": 2}, {"uid": 1}):
+            with self.subTest(changed=changed), \
+                    patch.object(darwin_ps, "process", side_effect=lambda pid, boot, changed=changed: {
+                        **original(pid, boot), **changed}):
+                processes, contexts, _, complete = self.scan_table(f"42 {START} 1 0 S\n")
+                self.assertEqual(processes, {})
+                self.assertEqual(contexts, {})
+                self.assertFalse(complete)
+
+    def test_scan_limit_above_small_integer_cache_still_bounds_evidence(self):
+        output = "".join(f"{pid} {START} 1 0 S\n" for pid in range(1, 4098))
+        with patch.object(darwin_observer, "SCAN_IDENTITY_LIMIT", 4096):
+            processes, contexts, unknown, complete = self.scan_table(output, tagged=False)
+        self.assertEqual(set(processes), set(range(1, 4097)))
+        self.assertEqual(contexts, {})
+        self.assertEqual(unknown, set())
+        self.assertFalse(complete)
