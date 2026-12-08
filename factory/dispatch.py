@@ -5025,9 +5025,6 @@ def refresh_waiting_prs(prs: list[dict], dry_run: bool) -> set[int]:
             or pr.get("baseRefName") != cfg.main
         ):
             continue
-        pins = {label.removeprefix("host:") for label in labels if label.startswith("host:")}
-        if pins and cfg.host_name not in pins:
-            continue
         if cfg.host_name is not None:
             elected = elected_host_claim(host_claims(n))
             if elected is not None and elected["host"] != cfg.host_name:
@@ -5054,14 +5051,15 @@ def refresh_waiting_prs(prs: list[dict], dry_run: bool) -> set[int]:
                 or "factory-held" in {label["name"] for label in fresh.get("labels", [])}
             ):
                 continue
+            if FACTORY_APPROVED in {label["name"] for label in fresh["labels"]} and any(
+                row.get("event") == "approved" and row.get("ticket") == n
+                and row.get("pr") == number and row.get("head") == fresh["headRefOid"]
+                for row in lifecycle.read_events(EVENTS)
+            ):
+                waiting.discard(number)  # approved heads use normal refresh, review and reapproval
+                continue
             behind = gh_json(["api", f"repos/{REPO}/compare/{cfg.main}...{fresh['headRefOid']}"])["behind_by"]
             if not behind:
-                if any(
-                    row.get("event") == "approved" and row.get("ticket") == n
-                    and row.get("pr") == number and row.get("head") == fresh["headRefOid"]
-                    for row in lifecycle.read_events(EVENTS)
-                ):
-                    waiting.discard(number)  # manager-FIX approvals still reach normal eligibility
                 continue
             if dry_run:
                 log(f"PR #{number}: would refresh while waiting (behind {cfg.main})")
@@ -6257,6 +6255,10 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
     An interrupt (Ctrl-C) stops every in-flight pipeline first, as it stopped the one before #579.
     """
     from factory import schedule
+
+    # Recovery consumes this worker host's journal even when another host owns landing.
+    if cfg.host_name is not None and cfg.land_host is not None and cfg.host_name != cfg.land_host:
+        requeue_parked_tests(dry_run)
 
     with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True) as execution:
         active = active_tickets()
