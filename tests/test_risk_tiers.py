@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, lifecycle, risk
+from tests.gh_helpers import owner_state_json
 
 
 def git(repo: Path, *args: str) -> str:
@@ -200,7 +201,7 @@ class TrustPathRiskTest(unittest.TestCase):
         with mock.patch.multiple(dispatch, cfg=cfg, REPO=cfg.repo, create=True,
                                  EVENTS=self.repo / ".factory/events.jsonl"), \
                 mock.patch.object(dispatch.lifecycle, "read_events") as read_events, \
-                mock.patch.object(dispatch, "gh_json", return_value=pr), \
+                mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(return_value=pr)), \
                 mock.patch.object(dispatch, "run", return_value=subprocess.CompletedProcess(
                     [], 0, "", "",
                 )) as run, \
