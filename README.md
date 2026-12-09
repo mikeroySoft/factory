@@ -1109,7 +1109,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    `NOW`/`NEXT`/`THEN`/`LATER` line of the ticket's own pinned Plan baseline that
    names it, tiers in that order, then unknown priority (no baseline or no tier
    line), oldest ticket first within a class. After three consecutive
-   explicit-priority claims (`claimed` rows carry `priority`), the oldest
+   explicit-priority claims (`claimed` rows carry `priority` and `admission_id`), the oldest
    eligible unknown-priority ticket is admitted instead only when no eligible,
    unclaimed NOW ticket remains. The streak carries across ordinary passes of
    the same active timer and engine revision, but resets after timer pause/resume
@@ -1129,22 +1129,39 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
    names the Plan baseline sha256 it was ranked against.
+   Free-capacity attempts with no pick also journal `remaining`, `active`,
+   `explained` and `reason` (`frontier_empty` or `no_selection`).
    `--dry-run` logs the same plan and writes nothing.
    Capacity, locks and
    dependencies are never overridden. The dispatcher then re-reads the issue
    (search-backed listings lag), assigns itself, takes a per-ticket `flock`,
    and creates the worktree `.factory/wt-<n>` on branch `agent/<n>`. Picks are
-   ranked and claimed one at a time, in order, so `claimed` rows follow pick
-   order; once a pick's `claimed` row is written the next pick is ranked while
-   it works. Each ticket runs its pipeline in its own thread with its own
+   ranked one at a time, normally waiting for each pick's `claimed` row before
+   ranking again. If that wait expires, later picks can claim first; persisted
+   fairness counts actual claims in their linked admission-decision order,
+   not completion order. Legacy claims without that link retain journal order.
+   Initial admissions and later refills bound each GitHub read and
+   claim wait to 60 seconds; successful reads renew the deadline, so a frontier
+   with many slow but individually bounded dependency reads can still finish.
+   A claim wait that expires journals `claim_pending`; its unfinished pipeline
+   retains its capacity and experiment reservation until it exits.
+   Each ticket runs its pipeline in its own thread with its own
    worktree and lock, so up to `max_active` tickets (counting external live locks
    and unfinished local pipelines once each) work at once. Refill checks run
    when a pipeline finishes or on the worker poll (5 s); once all pipelines
    finish, the pass ends. Dry runs plan only the initial capacity.
-   A failing ticket does not stop the others, and a ranking error for the next
-   pick does not stop tickets already claimed. Every ticket failure is logged at
-   the end; the pass then raises its own ranking error, else the first failed
-   pick's. On Ctrl-C each in-flight ticket runs nothing further: within one
+   Admission failures log immediately while siblings keep running, journal
+   `refill_failed` with a redacted `detail`, and retry on the first refill tick
+   after one worker-poll backoff. Rate-limit failures instead journal
+   `github_rate_limit`, the Unix reset time `reset_at` (null if unavailable),
+   and wait until both that reset and the poll backoff have elapsed.
+   Failure rows carry `remaining` and `active`; `retry_at` is a monotonic-clock
+   deadline, not a Unix timestamp. Free-capacity ticks during the wait journal
+   `refill_backoff` and `retry_at`. Retries refresh the frontier and consume no
+   ticket strike. Worker and gate limits are unchanged.
+   A failing ticket does not stop the others. Every ticket failure is logged at
+   the end; the pass then raises the first failed pick's exception.
+   On Ctrl-C each in-flight ticket runs nothing further: within one
    worker poll (5 s) its worker process group gets SIGTERM (SIGKILL after 10 s),
    its lock is released, then the pass exits. Ticket `git fetch` and `git push`
    commands run one at a time, and every dispatcher log line from a ticket is
