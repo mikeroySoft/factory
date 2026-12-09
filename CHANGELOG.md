@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Admission failures, including initial picks after siblings start, are logged and journaled immediately, then retried after backoff or GitHub's rate-limit reset without a ticket strike. GitHub reads (including single-host dependency reads) and claim waits are bounded to 60 seconds without rejecting a refresh merely for its aggregate read duration; pending experiment picks retain their slot across refreshes. Delayed claims retain admission-order fairness across passes. Free-capacity attempts remain visible even when no ticket is selected. Worker and gate limits are unchanged (#1160).
 - Per-pass GitHub issue and PR lists omit bodies and comments; body-dependent stages, including watch dedup and escape attribution, read bodies only for selected issue IDs. Exact-head landing checks remain live (#1153).
 - `factory plan drift` reads a valid pinned ticket baseline when no local admission has been recorded, rather than falsely reporting `invalid_binding`. Retained admitted snapshots still take precedence; missing or malformed bindings still fail (#636).
 - Dispatch's post-PR manager and human-handoff scans reuse one journal read per pass, including gzip history, while observing mid-pass appends under the existing locks (#1163).
