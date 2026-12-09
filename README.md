@@ -940,16 +940,20 @@ fallback = "mikeroysoft-grok"
 ```
 
 Per-repository host overrides use `[repo."owner/name".bot_owners]` and its
-`roles` subtable. Tickets keep `**Decision owner**` followed by `Factory PM`;
-`Decision owner: Factory PM` on its own line is also accepted when bot settings
-are configured; malformed inline values are ignored. Role names are case-sensitive.
+`roles` subtable. Tickets accept the two-line `**Decision owner**` followed by
+the owner, or the inline `**Decision owner**: X`, with or without bot settings.
+`**Decision owner**:` followed by the owner on the next line is also accepted.
+Use `Factory PM` as the owner for the host-configured role above.
+The unbolded `Decision owner: Factory PM` on its own line is accepted only when
+bot settings are configured; malformed unbolded inline values are ignored.
+Role names are case-sensitive.
 The mapping is checked before login syntax. With bot settings, unknown bare role
 names (letters, digits, spaces and hyphens, starting with a letter) log a warning
 and route to the required bot `fallback`, even if the name could be a login.
 Use `@login` or `@org/team` for explicit destinations on these hosts. Unknown names
 are recorded in public routing provenance. Empty, multiline or malformed bold
-sections remain invalid. Without host bot settings, inline declarations are ignored
-and existing bold-section explicit-login/team routing is unchanged.
+sections remain invalid. Without host bot settings, unbolded inline declarations
+are ignored; bold-section and bold inline explicit-login/team routing remain available.
 
 Role targets and the fallback accept only the vetted non-human account
 `mikeroysoft-grok`; adding another account requires extending
