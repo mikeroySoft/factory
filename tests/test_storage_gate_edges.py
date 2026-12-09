@@ -36,9 +36,11 @@ class StorageGateEdgesTest(unittest.TestCase):
         stack.enter_context(mock.patch.object(gate, "toolchain", return_value={
             "rocm": "unavailable", "kernel": "test", "amdgpu": "unavailable",
         }))
-        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
 
     def invoke(self, *args):
+        self.output.seek(0)
+        self.output.truncate()
         return gate.main(["--report", str(self.report), *args])
 
     def exits(self, stage):
@@ -172,6 +174,7 @@ class StorageGateEdgesTest(unittest.TestCase):
                 self.assertEqual(self.invoke(), 75)
                 self.assertEqual(run.call_count, 1)
                 report = self.report.read_text()
+                self.assertIn("gate INFRA: runner_storage_low\n", self.output.getvalue())
                 self.assertIn("- allocate: INFRA (runner_storage_low)", report)
                 self.assertIn("cannot allocate", report)
                 self.assertNotIn("- later:", report)
@@ -197,6 +200,8 @@ class StorageGateEdgesTest(unittest.TestCase):
             with self.subTest(passed=passed, output=output), \
                     mock.patch.object(gate, "run", return_value=(passed, output)):
                 self.assertEqual(self.invoke("--tier", json.loads('"pr"')), 0 if passed else 1)
+                self.assertIn("gate PASS\n" if passed else "gate FAIL: allocation-audit\n",
+                              self.output.getvalue())
                 report = self.report.read_text()
                 self.assertIn(f"- allocation-audit: {'PASS' if passed else 'FAIL'}", report)
                 if output:
@@ -205,16 +210,74 @@ class StorageGateEdgesTest(unittest.TestCase):
                 else:
                     self.assertNotIn("## allocation-audit", report)
 
-    def test_pr_proof_preserves_value_equal_passing_status_and_findings(self):
+    def test_pr_proof_preserves_value_equal_status_and_findings(self):
         self.cfg.checks = [config.Check(
             "mutation", ["mutation"], when="pr", proof=config.MUTATION_PROOF,
         )]
-        with mock.patch.object(gate, "run_mutation_proof", return_value=(
-            True, "audit finding\nmutation proof: exact-head completion",
-            json.loads('"PASS"'), " bound-head",
-        )):
-            self.assertEqual(self.invoke("--tier", json.loads('"pr"'), "--mutation-proof"), 0)
+        for status in ("PASS", "FAIL"):
+            passed = status == "PASS"
+            binding = " bound-head" if passed else ""
+            with self.subTest(status=status), mock.patch.object(gate, "run_mutation_proof", return_value=(
+                passed, "audit finding\nmutation proof: exact-head completion",
+                json.loads(json.dumps(status)), binding,
+            )):
+                self.assertEqual(self.invoke("--tier", json.loads('"pr"'), "--mutation-proof"),
+                                 0 if passed else 1)
+                report = self.report.read_text()
+                self.assertIn(f"Mutation proof: mutation {status}{binding}", report)
+                self.assertIn("## mutation " + ("output" if passed else "failure")
+                              + "\n```\naudit finding\n```", report)
+                self.assertIn("mutation proof: exact-head completion", report)
+                self.assertIn("gate PASS\n" if passed else "gate FAIL: mutation\n", self.output.getvalue())
+
+    def test_passing_non_pr_output_is_not_reported_as_findings(self):
+        for tier in ("attempt", "release"):
+            self.cfg.checks = [config.Check("audit", ["audit"], when=tier)]
+            with self.subTest(tier=tier), \
+                    mock.patch.object(gate, "timed", return_value=subprocess.CompletedProcess([], 0, "head", "")), \
+                    mock.patch.object(gate, "check_protected_paths", return_value=(True, "", "")), \
+                    mock.patch.object(gate, "check_conflict_markers", return_value=(True, "")), \
+                    mock.patch.object(gate, "run", return_value=(True, "successful audit\n")):
+                self.assertEqual(self.invoke("--tier", tier), 0)
+                self.assertIn("- audit: PASS", self.report.read_text())
+                self.assertNotIn("successful audit", self.report.read_text())
+                self.assertIn("gate PASS\n", self.output.getvalue())
+
+    def test_pr_skipped_mutation_payload_is_not_a_passing_finding(self):
+        self.cfg.checks = [config.Check("mutation", ["mutation"], when="pr")]
+        with mock.patch.object(gate, "run", return_value=(True, "no mutable files\n")):
+            self.assertEqual(self.invoke("--tier", "pr", "--blocking-mutation"), 0)
         report = self.report.read_text()
-        self.assertIn("Mutation proof: mutation PASS bound-head", report)
-        self.assertIn("## mutation output\n```\naudit finding\n```", report)
-        self.assertIn("mutation proof: exact-head completion", report)
+        self.assertIn("- mutation: SKIP (no changed factory code)", report)
+        self.assertNotIn("## mutation output", report)
+
+    def test_infrastructure_report_creates_missing_ancestors(self):
+        self.report = self.root / "missing" / "ancestors" / "gate.md"
+        with mock.patch.object(gate, "execute", side_effect=runner.RunnerStorageLow("allocation failed")):
+            self.assertEqual(self.invoke(), 75)
+        self.assertIn("runner_storage_low", self.report.read_text())
+        self.assertIn("gate INFRA: runner_storage_low\n", self.output.getvalue())
+
+    def test_timeout_prefers_drained_output_and_falls_back_only_when_empty(self):
+        diagnostic = "OSError: [Errno 28] No space left on device"
+        for drained, retained, storage in (
+            (diagnostic, "obsolete output", True),
+            ("", diagnostic, True),
+            ("ordinary failure", diagnostic, False),
+        ):
+            with self.subTest(drained=drained, retained=retained):
+                process = mock.Mock(pid=123, returncode=-9)
+                process.communicate.side_effect = [
+                    subprocess.TimeoutExpired(["check"], 1, output=retained), (drained, None),
+                ]
+                with mock.patch.object(gate.subprocess, "Popen", return_value=process), \
+                        mock.patch.object(gate.os, "killpg"):
+                    if storage:
+                        with self.assertRaises(runner.RunnerStorageLow) as caught:
+                            gate.timed(["check"])
+                        self.assertEqual(str(caught.exception), diagnostic)
+                    else:
+                        result = gate.timed(["check"])
+                        self.assertEqual(result.returncode, 124)
+                        self.assertIn(drained, result.stdout)
+                        self.assertNotIn(diagnostic, result.stdout)

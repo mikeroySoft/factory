@@ -89,16 +89,16 @@ class StorageOrchestrationEdgesTest(unittest.TestCase):
                 self.command.reset_mock()
                 fetches = []
 
-                def github(args):
+                def github(args, _trigger=trigger):
                     if args[0] == "api" and "/compare/" in args[1]:
-                        return {"behind_by": int(trigger == "behind"), "files": []}
+                        return {"behind_by": int(_trigger == "behind"), "files": []}
                     return self.github(args)
 
-                def command(args, **kwargs):
+                def command(args, _fetches=fetches, **kwargs):
                     if args[:3] == ["gh", "pr", "merge"]:
                         raise subprocess.CalledProcessError(1, args, stderr="head not up to date")
                     if args[:3] == ["git", "fetch", "origin"]:
-                        fetches.append(args)
+                        _fetches.append(args)
                         raise OSError(errno.ENOSPC, "refresh fetch full")
                     return self.command_result(args, **kwargs)
 
