@@ -10,11 +10,13 @@ import unittest
 from pathlib import Path
 
 from factory import __version__, lifecycle
+from tests.gh_helpers import owner_state_json
 from tests.venv_helpers import create_venv
 
 GH = '''#!/usr/bin/env python3
 import json, os, subprocess, sys
 from pathlib import Path
+from tests.gh_helpers import owner_state_default
 p = Path(os.environ["SMOKE_STATE"])
 s = json.loads(p.read_text())
 a = sys.argv[1:]
@@ -60,6 +62,8 @@ elif a[0] == "api" and "/rules/branches/" in a[1]:
     print("[[]]")
 elif a[0] == "api" and "/compare/" in a[1]:
     print(json.dumps({"behind_by": 0}))
+elif (response := owner_state_default(a)) is not NotImplemented:
+    print(json.dumps(response))
 elif a[:2] not in (["issue", "edit"], ["issue", "comment"], ["pr", "edit"], ["pr", "comment"]):
     raise SystemExit("Unexpected external operation: " + repr(a))
 '''
@@ -1055,7 +1059,8 @@ class LocalCLI(unittest.TestCase):
         pr = {"state": "OPEN", "headRefName": "agent/7", "headRefOid": head,
               "baseRefName": "main", "reviewDecision": ""}
         with mock.patch.dict(os.environ, self.env), \
-                mock.patch.object(dispatch, "gh_json", side_effect=lambda a: pr if a[:2] == ["pr", "view"] else issue), \
+                mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(
+                    side_effect=lambda a: pr if a[:2] == ["pr", "view"] else issue)), \
                 mock.patch.object(dispatch, "push_agent", return_value=head), \
                 mock.patch.object(dispatch, "pr_comment"), \
                 mock.patch.object(dispatch, "approve_pr", return_value=True) as approve, \

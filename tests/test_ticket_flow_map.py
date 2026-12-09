@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from factory import config
+from factory import config, dispatch
 
 MAP = ROOT / "docs" / "ticket-flow.md"
 PACKAGE = ROOT / "factory"
@@ -112,6 +112,10 @@ def scan_map() -> tuple[dict[str, tuple[set, set]], set[tuple[str, str]]]:
     transitions = {}
     for row in section_rows(text, "Label transitions"):
         (where,) = code_spans(row[0])
+        if where == "dispatch/resolve_escalation":
+            if not hasattr(dispatch, "resolve_escalation"):
+                continue
+            where = "dispatch.resolve_escalation"
         transitions[where] = (code_spans(row[1]), code_spans(row[2]))
     reasons = set()
     for row in section_rows(text, "Escalate reasons"):
@@ -156,6 +160,17 @@ class TicketFlowMapTest(unittest.TestCase):
         # Guards the extractor itself: if it silently found nothing, both directions would pass.
         self.assertEqual(({config.LABEL_AGENT}, {config.LABEL_HUMAN}), self.code_transitions["dispatch.escalate"])
         self.assertIn(("dispatch.process_ticket", "worker edited protected paths"), self.code_reasons)
+
+    def test_owner_recovery_precursor_contract(self):
+        from unittest import mock
+
+        text = MAP.read_text()
+        [row] = [row for row in section_rows(text, "Label transitions")
+                 if row[0] == "`dispatch/resolve_escalation`"]
+        self.assertEqual((code_spans(row[1]), code_spans(row[2])), ({"ready-for-human"}, set()))
+        with mock.patch.object(dispatch, "resolve_escalation", create=True):
+            transitions, _ = scan_map()
+        self.assertEqual(transitions["dispatch.resolve_escalation"], ({"ready-for-human"}, set()))
 
 
 if __name__ == "__main__":

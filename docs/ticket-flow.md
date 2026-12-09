@@ -197,6 +197,9 @@ CLOSE do not add an error to the exit.
 One row per function that edits labels (`--add-label`, `--remove-label`, or
 `--label` on `gh ... create`). `*` is a label chosen at runtime.
 
+The `dispatch/resolve_escalation` row is the #488 precursor contract: `/` marks
+a transition indexed now and checked against its implementation once #488 lands.
+
 | Code | Removes | Adds | Path |
 |------|---------|------|------|
 | `decisions._approve` | — | `factory-approved` | Human approve step; withdrawn again if the PR changed while labelling |
@@ -211,6 +214,7 @@ One row per function that edits labels (`--add-label`, `--remove-label`, or
 | `dispatch.merge_pass_locked` | `factory-approved` | — | CI fail, or cancel after steps ran; missing approval evidence; journaled REQUEST_CHANGES or REVISE |
 | `dispatch.push_and_pr` | — | `*` | Caller's PR label; ticket PRs pass none |
 | `dispatch.refresh_pr_branch` | `factory-approved`, `ready-for-human` | `ready-for-agent` | Behind main: approval withdrawn before refresh; eligible conflict and repeated-gate requeues restore agent flow |
+| `dispatch/resolve_escalation` | `ready-for-human` | — | Successful autonomous recovery clears the escalation and posts its resolution; no second label edit when the caller already cleared it |
 | `dispatch.review_intake_pass` | — | `ready-for-human` | New issue for an unresolved opted-in PR review |
 | `dispatch.sync_issue` | — | `ready-for-agent` | New sync ticket for new upstream commits; its `agent/N` candidate carries the merge and gate evidence |
 | `learn.promote` | — | `factory-approved` | `factory learn` PR (lessons, curate, revert-lessons) with head-bound gate PASS, reviewer APPROVE and green CI, then squash merge (`learn.promote_pass` runs it per PR); lessons/curate merges open a `promotion-open` that `learn.decide_promotions` keeps or reverts |
@@ -233,6 +237,8 @@ model and run a new worker attempt.
 | Code | Reason | Edge |
 |------|--------|------|
 | `dispatch.escalate` | ``worker killed by {} (budget_exceeded) before gate; last gate passed; worktree kept at {}`` | Budget-killed worker after the current generation's last passing gate → escalate (`budget`, not `gate_failed`) |
+| `dispatch.observe_owner_requeue` | ``shared requeue decision unavailable: {}; refusing to resume`` | Shared owner intent could not be read or validated → escalate before starting work; preserve unreadable host claims |
+| `dispatch.process_ticket` | ``shared requeue decision unavailable: {}; refusing to resume`` | Bound-host admission cannot read shared claim/decision comments → escalate rather than resume a kept checkout |
 | `dispatch.process_ticket` | ``worker edited protected paths`` | worker round → escalate |
 | `dispatch.process_ticket` | ``worker removed or changed existing tests`` | worker round → escalate (add-only or protected-tests check; the escalation detail names the check and clearing label) |
 | `dispatch.process_ticket` | ``wall-clock budget ({} min) exceeded`` | worker round → escalate |

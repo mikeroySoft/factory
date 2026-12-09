@@ -152,10 +152,10 @@ class ConcurrentPassTest(unittest.TestCase):
         self.assertEqual(schedule.explicit_streak(rows), serial)
 
     def worker_pass(self, child: str, second_rank):
-        """One pass whose single pick runs the real `run_worker` on `child` inside a real ticket
-        lock; the main thread's second `schedule.plan()` call (ranking pick 2) runs `second_rank`
-        once the child has written its pid. Returns (the pass's exception, seconds it took to
-        return after that call, the child's pid, `run_worker`'s result)."""
+        """Run pick 1's real worker under a ticket lock; fail or interrupt ranking pick 2.
+        Ordinary failures retry and admit pick 2 without starting another child.
+        Returns (the pass's exception, seconds since the failed ranking, child's pid, results).
+        """
         x, y = ticket(3, "2026-01-03T00:00:00Z"), ticket(1, "2026-01-01T00:00:00Z", body="unbound")
         pidfile, wt = self.cfg.root / "child.pid", self.cfg.root / "wt"
         wt.mkdir()
@@ -165,7 +165,7 @@ class ConcurrentPassTest(unittest.TestCase):
 
         def rank(*args, **kwargs):
             calls.append(len(calls))
-            if len(calls) == 1:
+            if len(calls) != 2:
                 return plan(*args, **kwargs)
             for _ in range(int(WAIT / 0.01)):
                 if pidfile.exists() and pidfile.read_text():
@@ -179,6 +179,9 @@ class ConcurrentPassTest(unittest.TestCase):
             with lifecycle.scope(self.events, "ticket", ticket=n), dispatch.ticket_lock(n).open("w") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 issue["_factory_admitted"].set()
+                if n == 1:
+                    result["refilled"] = time.monotonic()
+                    return
                 result["worker"] = dispatch.run_worker(
                     [sys.executable, "-c", child, str(pidfile)], wt, self.cfg.root / "worker.log",
                     self.cfg.root / "handoff.md",
@@ -202,8 +205,12 @@ class ConcurrentPassTest(unittest.TestCase):
             except (KeyboardInterrupt, RuntimeError) as raised:
                 error = raised
         took = time.monotonic() - since["at"]
-        frontier.assert_called_once_with()
-        self.assertEqual(len(calls), 2, "the pass never ranked a second pick")
+        if isinstance(error, KeyboardInterrupt):
+            frontier.assert_called_once_with()
+            self.assertEqual(len(calls), 2, "the interrupt retried admission")
+        else:
+            self.assertGreaterEqual(frontier.call_count, 2, "the retry did not refresh the frontier")
+            self.assertGreaterEqual(len(calls), 3, "the failed ranking stopped admission")
         return error, took, int(pidfile.read_text()), result
 
     def test_interrupt_stops_in_flight_pipelines(self):
@@ -230,12 +237,32 @@ class ConcurrentPassTest(unittest.TestCase):
         def ranking_failed():
             raise RuntimeError("ranking unavailable")
 
-        logged = []
-        with patch.object(dispatch, "log", logged.append):
+        logged, failures = [], []
+
+        def log(message):
+            logged.append(message)
+            if message.startswith("refill admission failed:"):
+                failures.append(time.monotonic())
+                self.assertEqual(dispatch.active_tickets(), [3],
+                                 "the ranking error surfaced only after the sibling finished")
+
+        with patch.object(dispatch, "log", side_effect=log):
             error, _, _, result = self.worker_pass(child, ranking_failed)
-        self.assertEqual(repr(error), "RuntimeError('ranking unavailable')",
-                         "the pass must raise its own ranking failure")
-        self.assertEqual(result, {"worker": (3, None), "after": 0}, "a ranking failure cut short pick 1")
+        self.assertIsInstance(error, TicketFailed, "a recovered ranking error masked pick 1's failure")
+        self.assertEqual(str(error), "#3 worker exited 3")
+        self.assertEqual(result["worker"], (3, None), "a ranking failure cut short pick 1")
+        self.assertEqual(result["after"], 0, "pick 1 stopped after its worker")
+        self.assertEqual(len(failures), 1, "the recovered ranking failed again")
+        self.assertGreaterEqual(result["refilled"] - failures[0], dispatch.WATCH_POLL)
+        self.assertLess(result["refilled"] - failures[0], WAIT, "admission did not retry promptly")
+        rows = lifecycle.read_events(self.events)
+        failed = [r for r in rows if r.get("reason") == "refill_failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["detail"], "ranking unavailable")
+        self.assertEqual(failed[0]["remaining"], 1)
+        self.assertTrue(any(r.get("event") == "scheduling" and any(
+            e["ticket"] == 1 and e["decision"] == "selected" for e in r.get("explained", [])
+        ) for r in rows), "the retry did not journal pick 2's admission")
         self.assertIn("#3: pipeline raised TicketFailed('#3 worker exited 3')", logged,
                       "pick 1's failure vanished behind the ranking failure")
         self.assertEqual(dispatch.active_tickets(), [], "a ticket lock outlived its pipeline")

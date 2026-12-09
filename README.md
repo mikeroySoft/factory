@@ -336,12 +336,17 @@ context budget. The complete accepted evidence remains in the journal.
 `factory plan baseline N` is read-only and returns a proposed object under the
 schema-1 response's top-level `baseline` key. `factory plan drift TICKET` is
 also read-only: it loads the latest accepted `plan-bound` evidence before
-querying the live initiative and writes `status`, `baseline`, `observed`,
-`changed_sections`, `proposed_question`, and `attribution` under the top-level
-`drift` key. Status is `unchanged`, `changed`, or `unavailable`; changed results
-name only the relevant sections, while unavailable results retain the accepted
-snapshot and set `observed` to null. Attribution is always `unknown`, never
-guessed from the current issue author when plan history is unavailable.
+querying the live initiative. Without a retained admission, it reads and validates
+the complete ticket body's pinned Plan baseline instead; this does not admit work
+or write an acceptance event. Missing or malformed baselines still fail. Merely
+appearing in an initiative's links or Plan does not create an immutable baseline.
+Retained admissions take precedence over later ticket edits.
+The command writes `status`, `baseline`, `observed`, `changed_sections`,
+`proposed_question`, and `attribution` under the top-level `drift` key. Status is
+`unchanged`, `changed`, or `unavailable`; changed results name only the relevant
+sections, while unavailable results retain the baseline and set `observed` to null.
+Attribution is always `unknown`, never guessed from the current issue author when
+plan history is unavailable.
 
 To rebaseline, generate a fresh proposal after the initiative edit, have a
 human review and replace the ticket's fenced baseline, then send that ticket
@@ -397,6 +402,7 @@ landed on its own, and partial progress needs its own reviewed PR.
 | Command | What one invocation does |
 |---|---|
 | `factory claims --supported` | Prints exactly `host-claims 1` and exits 0 for District's multi-host capability check. Works offline outside a repository; bare or other arguments exit 2. |
+| `factory drain-check` | Admit a scheduled pass unless District is draining the host: exits 0 to run, 1 to skip. Installed as `ExecCondition` ahead of `factory triage` in pass timers; no GitHub or journal writes. |
 | `factory triage` | Labels every `needs-triage` issue via the local model: `ready-for-agent` (with an agent brief), `needs-info` (with the question), `ready-for-human`, or `wontfix-proposal` (proposal comment and label; a human closes). An issue unchanged since its last triage comment is skipped. After two consecutive unparseable model decisions, it comments once, records `triage_stalled`, and keeps the issue for retry. `--dry-run`, `--issue N`, `--replay a,b,c`. |
 | `factory triage-probe` | Sends `GET <triage base>/models` with a three-second timeout. A 503 `Loading model` response is alive. After three consecutive failures it restarts `[triage].service` at most once per 15 minutes; failures and restarts are lifecycle-journaled. With no service configured it reports only. |
 | `factory dispatch` | One stateless pass: fetch and detach the main checkout at `origin/<main>` before `.factory.toml` is read (a root with tracked or untracked changes outside `.factory/` exits 1 with a `root_dirty` dispatcher exit row naming the paths and does nothing, even when its config does not load) → upstream sync (stage a sync ticket) → merge stage (at most one PR) → review-only PR intake → manager → claim up to `max_active` tickets, worked concurrently → worker plan → worker → gate → PR → review → up to `review_rounds` bounces. `--ticket N` forces one issue; `--dry-run` prints the plan from the checkout as it is. |
@@ -420,6 +426,8 @@ landed on its own, and partial progress needs its own reviewed PR.
 | `factory plan route N --reason <requirements\|implementation\|ci\|unknown> [--path P]... --json` | Read-only schema 1 JSON naming the human who owns a decision on ticket N; nothing is assigned, labelled or commented. JSON is also the default when `--json` is omitted. Priority: a `**Decision owner**` section in the ticket body (human override, wins on every recomputation), the canonical `Initiative: #N` (or legacy `Programme: #N`) initiative's Owner, or the initiative's own Owner when routing that initiative (requirements only), `[collaboration.reasons]`, `[collaboration.components]` exact repo-relative path prefixes against the given `--path`s (implementation only; `src/auth` matches `src/auth/x.py`, never `src/authentication/`), then `[collaboration].fallback`. `route.status` is `selected`, `candidates` (paths span prefixes with different owners), `unassigned` (reason `unknown`, no `--path` for implementation, or nothing configured) or `invalid` (malformed declared owner; `@org/team` on a user-owned repository). `route.revision` ties the answer to the `.factory.toml` commit and issue `updated_at`; `route.provenance` lists every step. Owner syntax is checked, membership is not: an unreadable repository record leaves `verification: unknown`. Without a `[collaboration]` section only ticket sources apply. |
 | `factory plan baseline N` / `factory plan drift TICKET` | Read-only schema 1 JSON for proposing a complete immutable initiative baseline or comparing a ticket's latest accepted baseline with the live complete source. Results are under top-level `baseline` or `drift`; neither command edits issues, rebaselines work, or grants execution authority. |
 | `factory doctor` / `init` / `install` | Onboarding, above. |
+| `factory chat` | Read-only Factory Manager console, [below](#read-only-factory-manager-console-factory-chat). |
+| `factory codebase` | Builds the commit-pinned history behind the dashboard's Codebase view, [below](#codebase-history). |
 
 Skill health comes from the same persisted worker transcripts: `factory score`
 journals each `read` of `skill://<name>` or `*/SKILL.md` as an idempotent
@@ -856,6 +864,13 @@ events one projected, bounded page at a time, so either host can requeue, large 
 payloads do not block preparation, and later manager failures do not hide the pin.
 Unpinned tickets stay unpinned; unavailable history refuses preparation.
 
+Host-pinned requeues publish a `Factory requeue decision:` comment before changing
+labels. The bound host reads all shared comments and the issue timeline to match the
+decision to its author's `ready-for-agent` transition, even without a local escalation
+record. Each decision opens at most one local generation; later label transitions do
+not replay it. Unreadable or malformed shared intent escalates before a worker starts,
+rather than falling back to resume.
+
 `requeue_agent` takes an optional `intent`. With `resume` (the default, and what a
 plain relabel means), the branch, worktree and refresh context are kept. Before
 reusing a worktree (or its local branch), dispatch fetches origin and explicitly
@@ -1098,7 +1113,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    `NOW`/`NEXT`/`THEN`/`LATER` line of the ticket's own pinned Plan baseline that
    names it, tiers in that order, then unknown priority (no baseline or no tier
    line), oldest ticket first within a class. After three consecutive
-   explicit-priority claims (`claimed` rows carry `priority`), the oldest
+   explicit-priority claims (`claimed` rows carry `priority` and `admission_id`), the oldest
    eligible unknown-priority ticket is admitted instead only when no eligible,
    unclaimed NOW ticket remains. The streak carries across ordinary passes of
    the same active timer and engine revision, but resets after timer pause/resume
@@ -1118,22 +1133,39 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
    names the Plan baseline sha256 it was ranked against.
+   Free-capacity attempts with no pick also journal `remaining`, `active`,
+   `explained` and `reason` (`frontier_empty` or `no_selection`).
    `--dry-run` logs the same plan and writes nothing.
    Capacity, locks and
    dependencies are never overridden. The dispatcher then re-reads the issue
    (search-backed listings lag), assigns itself, takes a per-ticket `flock`,
    and creates the worktree `.factory/wt-<n>` on branch `agent/<n>`. Picks are
-   ranked and claimed one at a time, in order, so `claimed` rows follow pick
-   order; once a pick's `claimed` row is written the next pick is ranked while
-   it works. Each ticket runs its pipeline in its own thread with its own
+   ranked one at a time, normally waiting for each pick's `claimed` row before
+   ranking again. If that wait expires, later picks can claim first; persisted
+   fairness counts actual claims in their linked admission-decision order,
+   not completion order. Legacy claims without that link retain journal order.
+   Initial admissions and later refills bound each GitHub read and
+   claim wait to 60 seconds; successful reads renew the deadline, so a frontier
+   with many slow but individually bounded dependency reads can still finish.
+   A claim wait that expires journals `claim_pending`; its unfinished pipeline
+   retains its capacity and experiment reservation until it exits.
+   Each ticket runs its pipeline in its own thread with its own
    worktree and lock, so up to `max_active` tickets (counting external live locks
    and unfinished local pipelines once each) work at once. Refill checks run
    when a pipeline finishes or on the worker poll (5 s); once all pipelines
    finish, the pass ends. Dry runs plan only the initial capacity.
-   A failing ticket does not stop the others, and a ranking error for the next
-   pick does not stop tickets already claimed. Every ticket failure is logged at
-   the end; the pass then raises its own ranking error, else the first failed
-   pick's. On Ctrl-C each in-flight ticket runs nothing further: within one
+   Admission failures log immediately while siblings keep running, journal
+   `refill_failed` with a redacted `detail`, and retry on the first refill tick
+   after one worker-poll backoff. Rate-limit failures instead journal
+   `github_rate_limit`, the Unix reset time `reset_at` (null if unavailable),
+   and wait until both that reset and the poll backoff have elapsed.
+   Failure rows carry `remaining` and `active`; `retry_at` is a monotonic-clock
+   deadline, not a Unix timestamp. Free-capacity ticks during the wait journal
+   `refill_backoff` and `retry_at`. Retries refresh the frontier and consume no
+   ticket strike. Worker and gate limits are unchanged.
+   A failing ticket does not stop the others. Every ticket failure is logged at
+   the end; the pass then raises the first failed pick's exception.
+   On Ctrl-C each in-flight ticket runs nothing further: within one
    worker poll (5 s) its worker process group gets SIGTERM (SIGKILL after 10 s),
    its lock is released, then the pass exits. Ticket `git fetch` and `git push`
    commands run one at a time, and every dispatcher log line from a ticket is
@@ -1333,7 +1365,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    |---|---|---|
    | Low | `docs/**`; Markdown except `AGENTS.md`/`REVIEW.md`; additions-only `tests/**`; `.factory-lessons.md`; note files under `experiments/**`; additions guarded by a newly added default-off flag | Skip `when = "pr"` checks and run one review. A `REVISE` switches the PR to the Medium loop. |
    | Medium | Every path not matched by Low or High | Normal pr-tier checks and bounded review loop. |
-   | High | `.github/**`; `factory/release.py`, `promotion.py`, `onboard.py`, `templates/ci.yml`; `factory/dispatch.py`, `gate.py`, `manage.py`, `decisions.py`, `config.py`, `risk.py`; `.factory.toml`; `factory-bands.toml` | Normal gate and primary review, a second reviewer on a model distinct from both the primary reviewer and worker, and blocking mutation checks on changed `factory/*.py` lines. |
+   | High | `.github/**`; `factory/release.py`, `promotion.py`, `onboard.py`, `templates/ci.yml`; `factory/dispatch.py`, `gate.py`, `manage.py`, `decisions.py`, `config.py`, `risk.py`, `mutation_scope.py`; `scripts/mutation.py`; `mutation-equivalents.json`; `.factory.toml`; `factory-bands.toml` | Normal gate and primary review, a second reviewer on a model distinct from both the primary reviewer and worker, and blocking mutation checks on changed `factory/*.py` lines. |
 
    Default-off code qualifies as Low only for wholly added Python module-level
    guards and new literal-false flag declarations, with no unguarded executable
@@ -1980,8 +2012,9 @@ completion = 0.0
 ```
 
 Labels (`needs-review`, `needs-viability`, `needs-triage`, `needs-info`,
-`ready-for-agent`, `ready-for-human`, `factory-approved`, `chore`, `initiative`,
-`experiment`)
+`ready-for-agent`, `ready-for-human`, `factory-approved`, `chore`,
+`factory-protected-override`, `factory-add-only-override`, `wontfix-proposal`,
+`initiative`, `experiment`, `host`)
 and the `agent/<n>` branch scheme are fixed conventions; `factory init` creates
 the labels. `needs-review` opts a PR into direction viability and dispatch's review-only intake;
 `needs-viability` opts an issue into viability before triage.
@@ -2087,8 +2120,7 @@ branches, or merge state.
 
   Theme choices persist in this browser: Cyberpunk, GPUFlo, District, Factory,
   ROCm, Porcelain, Sandstone, Slate and Forest. Motion respects reduced-motion
-  preferences. The [completion plan](docs/outcome-control-plan.md) records
-  qualification and cutover separately from source implementation.
+  preferences.
 - **Spend**: the *Spend* KPI and each ticket's attempts tab total worker+gate
   wall clock from `events.jsonl`, plus dollars when the worker reports them
   (a `[workers.<label>] usage` profile or `cost_pattern`).
@@ -2908,7 +2940,7 @@ execution sequence; `dispatcher.latest_transition` uses physical order.
 Event common keys/types are F01 above. Supported kinds are `enter`, `exit`,
 `handoff`, `child_start`, `child_exit`, `check`, `result`, `timeout`,
 `lock_acquired`, `lock_released`, `resource_requested`, `wait`, `wait_end`,
-`resource_observation`, `scheduling_observation`, and `warning`. Kind-specific optional
+`resource_observation`, `scheduling_observation`, `toolchain`, and `warning`. Kind-specific optional
 fields are `handoff_id`, `wait_event_id`, `acquisition_id` (identity strings,
 nullable where F01/F02 permits); `blocking`, `parsed`, `timed_out`, `reconciled`,
 `passed` (booleans); `returncode`, `timeout_seconds` (integers); `check` (bounded
@@ -3563,7 +3595,7 @@ detection is heuristic: a heavily rewritten move can appear as deletion/addition
 The small relationship diagram shows up to four neighbors; all resolved
 relationships for the selection remain in the evidence list.
 
-Design and acceptance criteria: [codebase history plan](docs/codebase-history-plan.md).
+Boundaries and non-goals: [decisions](docs/decisions.md).
 
 ## Architecture
 
@@ -3587,8 +3619,6 @@ repository's extracted architecture. The authenticated `/api/ticket-flow` reads
 bounded, cached local documentation; it never dispatches work or locks the pipeline.
 The same Markdown source is included in installed wheels. Source links are pinned
 only when the reference revision is verified; otherwise links are marked unavailable.
-
-Operator and agent guide: [docs/guide/index.md](docs/guide/index.md).
 
 ## License
 
