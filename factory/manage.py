@@ -688,10 +688,13 @@ def viability_pass(dry_run: bool = False) -> None:
     if not cfg.manager:
         return
     # A shared issue-number lock also serializes PRs, which share GitHub's namespace.
-    for kind, label in (("pr", LABEL_REVIEW), ("issue", LABEL_VIABILITY)):
-        issues = (dispatch.list_issues(label, "number,title,labels") if kind == "issue" else
-                  dispatch.gh_json([kind, "list", "--repo", cfg.repo, "--state", "open", "--label", label,
-                                    "--json", "number,title,labels", "--limit", "1000"]))
+    for kind, label, issues in (
+        ("pr", LABEL_REVIEW, dispatch.gh_json([
+            "pr", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_REVIEW,
+            "--json", "number,title,labels", "--limit", "1000",
+        ])),
+        ("issue", LABEL_VIABILITY, dispatch.list_issues(LABEL_VIABILITY, "number,title,labels")),
+    ):
         for candidate in issues:
             labels = {item["name"] for item in candidate.get("labels", [])}
             if label not in labels or labels & VIABILITY_BLOCKED:

@@ -3870,13 +3870,16 @@ def sync_issue(tip: str, count: str, staged: str, evidence: str) -> int:
         ]
     ).stdout
     url = out.strip().splitlines()[-1]
-    n = int(url.rstrip("/").rsplit("/", 1)[-1])
+    return int(url.rstrip("/").split("/")[-1])
+
+
+def _discover_sync_issue(n: int) -> None:
+    """Expose a newly staged sync ticket only after its branch and journal exist."""
     session = _ISSUE_LIST_SESSION.get()
     if session is not None and REPO in session["issues"]:
         session["issues"][REPO].append(
             gh_json(["issue", "view", str(n), "--repo", REPO, "--json", _ISSUE_METADATA])
         )
-    return n
 
 
 def merge_upstream_rev(wt: Path, rev: str, label: str, count: str) -> subprocess.CompletedProcess[str]:
@@ -3999,6 +4002,7 @@ def sync_pass(dry_run: bool) -> None:
                 (wt_n / ".factory" / f"gate-report-{n}.md").write_text(report)
             record("attempt", ticket=n, attempt=0, gate=gate, head=head, actual_head=head, clean=True)
             sync_record(ticket=n, upstream=tip, commits=count, result="staged", head=head, gate=gate)
+            _discover_sync_issue(n)
             execution.reason = "upstream_staged"
             log(f"upstream sync: staged {count} commit(s) at {tip[:12]} as #{n} (agent/{n} at {head[:12]}, gate {gate or 'not run: merge conflict'})")
     finally:

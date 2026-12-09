@@ -467,6 +467,7 @@ class LightweightListsTest(unittest.TestCase):
                 )), dispatch.issue_list_session():
             self.assertEqual(dispatch.list_issues(config.LABEL_AGENT, "number"), [])
             self.assertEqual(dispatch.sync_issue("a" * 40, "1", "staged", "gate passed"), 7)
+            dispatch._discover_sync_issue(7)
             self.assertEqual(dispatch.list_issues(config.LABEL_AGENT, "number"), [{"number": 7}])
             self.assertEqual(dispatch.open_sync_issue(), 7)
         self.assertEqual(sum(args[:2] == ["issue", "list"] for args in calls), 1)
@@ -474,6 +475,7 @@ class LightweightListsTest(unittest.TestCase):
     def test_sync_metadata_failure_preserves_staged_branch_and_upstream_enforcement(self):
         from tests.test_factory import build_fork, git
 
+        (self.cfg.root / "fork").mkdir()
         root, origin, upstream = build_fork(self.cfg.root / "fork")
         (upstream / "new.txt").write_text("upstream change\n")
         git(upstream, "add", "new.txt")
@@ -502,16 +504,15 @@ class LightweightListsTest(unittest.TestCase):
             with patch.object(dispatch, "run", side_effect=run), \
                     patch.object(dispatch, "gh_json", side_effect=github), \
                     patch.object(dispatch, "run_gate", return_value=(True, "upstream gate passed")), \
-                    dispatch.issue_list_session():
-                with self.assertRaises(subprocess.CalledProcessError):
-                    dispatch.sync_pass(False)
+                    dispatch.issue_list_session(), self.assertRaises(subprocess.CalledProcessError):
+                dispatch.sync_pass(False)
             wt = cfg.factory / "wt-42"
             self.assertTrue(wt.is_dir(), "discovery failure must not discard the sync candidate")
             self.assertEqual(git(wt, "branch", "--show-current"), "agent/42")
             head = git(wt, "rev-parse", "HEAD")
             sync = dispatch.sync_event(42)
             self.assertEqual(sync["upstream"], tip)
-            self.assertEqual(dispatch.gate_flags([], "", sync=sync)["upstream"], [tip, head])
+            self.assertEqual(dispatch.gate_flags(sync, set())["upstream"], [tip, head])
             self.assertEqual(dispatch.sync_staged(42, wt), ("upstream gate passed", head))
             self.assertEqual(git(origin, "rev-parse", "main"), main)
             self.assertFalse((cfg.factory / "wt-upstream").exists())
