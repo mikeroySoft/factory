@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import contextvars
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -2312,6 +2313,51 @@ def commit_leftovers(wt: Path, n: int, title: str) -> None:
         run(["git", "commit", *flags, "-m", f"agent/{n}: {title}"], cwd=wt)
 
 
+def defer_runner_storage(n: int | None, error: Exception, *, restore=None) -> None:
+    """Retry infrastructure exhaustion even when the journal and child tracking cannot write."""
+    if isinstance(error, OSError) and error.errno != errno.ENOSPC:
+        raise error
+    execution = lifecycle.current()
+    if execution is not None:
+        execution.outcome, execution.reason = "mechanism_failure", "runner_storage_low"
+
+    def recover() -> None:
+        if restore is not None:
+            try:
+                restore()
+            except (OSError, subprocess.CalledProcessError) as exc:
+                if isinstance(exc, OSError):
+                    if exc.errno != errno.ENOSPC:
+                        raise
+                elif not (runner.storage_diagnostic(exc.stdout) or runner.storage_diagnostic(exc.stderr)):
+                    raise
+                # Restoration preserves the candidate before resetting. Leave it intact
+                # if storage cannot hold the evidence ref, but still release the claim.
+                log(f"runner_storage_low: PR head restoration deferred; worktree retained: {exc}")
+        try:
+            record("runner-infra", **({"ticket": n} if n is not None else {}),
+                   reason="runner_storage_low", detail=stderr_tail(str(error)))
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC:
+                raise
+        log(f"runner_storage_low: {error}; retry next pass")
+        if n is not None:
+            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+                    assignee_last=True, check=True)
+
+    # Recovery commands must not emit lifecycle handoff/child rows on a full filesystem.
+    contextvars.Context().run(recover)
+
+
+@contextmanager
+def runner_storage_recovery(n: int | None = None, *, claimed=None):
+    try:
+        yield
+    except (runner.RunnerStorageLow, OSError) as exc:
+        defer_runner_storage(n if claimed is None or claimed() else None, exc)
+
+
+
 def run_gate(
     wt: Path, n: int | str, skip: str = "", protected_override: bool = False,
     test_override: bool = False, add_only_override: bool = False,
@@ -2365,7 +2411,15 @@ def run_gate(
         cmd.append("--mutation-proof")
     if mutation_duration is not None:  # as given: the gate's parser is the one validation point
         cmd.append(f"--mutation-duration={mutation_duration}")
-    proc = run(cmd, cwd=wt, check=False, timeout=timeout)
+    try:
+        proc = run(cmd, cwd=wt, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        diagnostic = runner.storage_diagnostic(exc.stdout) or runner.storage_diagnostic(exc.stderr)
+        if diagnostic:
+            raise runner.RunnerStorageLow(diagnostic) from exc
+        raise
+    if proc.returncode == 75:
+        raise runner.RunnerStorageLow((proc.stdout + proc.stderr).strip() or "runner_storage_low")
     if report.exists():
         text = report.read_text()
         ok = proc.returncode == 0
@@ -2410,10 +2464,19 @@ def retry_gate_fixups(
         try:
             proc = run(argv, cwd=wt, check=False, timeout=cfg.check_timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                raise
+            if isinstance(exc, subprocess.TimeoutExpired):
+                diagnostic = runner.storage_diagnostic(exc.stdout) or runner.storage_diagnostic(exc.stderr)
+                if diagnostic:
+                    raise runner.RunnerStorageLow(diagnostic) from exc
             notes.append(f"- `{shlex.join(argv)}` ran: {stderr_tail(str(exc))}")
             return finish(False, report, head)
         notes.append(f"- `{shlex.join(argv)}` ran: exit {proc.returncode}")
         if proc.returncode:
+            diagnostic = runner.storage_diagnostic(proc.stdout) or runner.storage_diagnostic(proc.stderr)
+            if diagnostic:
+                raise runner.RunnerStorageLow(diagnostic)
             notes.append(stderr_tail(proc.stdout + proc.stderr))
             return finish(False, report, head)
     actual = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
@@ -3929,7 +3992,7 @@ def sync_pass(dry_run: bool) -> None:
         ["git", "worktree", "add", "--detach", str(wt), f"origin/{cfg.main}"], cwd=ROOT
     )
     try:
-        with lifecycle.scope(EVENTS, "upstream-sync") as execution:
+        with runner_storage_recovery(), lifecycle.scope(EVENTS, "upstream-sync") as execution:
             gate = report = None
             merge = merge_upstream_rev(wt, f"{UPSTREAM}/{cfg.main}", tip, count)
             if merge.returncode == 0:
@@ -4660,7 +4723,11 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         handoff.read_text() if handoff.exists() else "",
         comments=issue.get("comments"),
     )
-    ok, report = run_gate(wt, n, **flags)
+    try:
+        ok, report = run_gate(wt, n, **flags)
+    except (runner.RunnerStorageLow, OSError) as exc:
+        defer_runner_storage(n, exc, restore=lambda: restore_pr_head(head))
+        return False
     reports = [report]
     gate_rerun = False
     actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
@@ -4673,7 +4740,11 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         ok = False
         report += "\n\nGate evidence rejected: worktree was not clean for the gated commit."
     if not ok and evidence_clean and "- protected-paths: FAIL" in report:
-        ok, report, head = retry_gate_fixups(wt, n, report, head, **flags)
+        try:
+            ok, report, head = retry_gate_fixups(wt, n, report, head, **flags)
+        except (runner.RunnerStorageLow, OSError) as exc:
+            defer_runner_storage(n, exc, restore=lambda: restore_pr_head(head))
+            return False
         reports = [report]
         if not ok:
             _changed_files, unrelated = _refresh_failure_scope(wt, n, reports)
@@ -4690,7 +4761,11 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             return False
     if not ok and evidence_clean:
         first_report = report
-        ok, report = run_gate(wt, n, **flags)
+        try:
+            ok, report = run_gate(wt, n, **flags)
+        except (runner.RunnerStorageLow, OSError) as exc:
+            defer_runner_storage(n, exc, restore=lambda: restore_pr_head(head))
+            return False
         gate_rerun = True
         actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
         after_status = run(status_cmd, cwd=wt).stdout.strip()
@@ -4702,7 +4777,11 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             ok = False
             report += "\n\nGate evidence rejected: worktree was not clean for the gated commit."
         if not ok and rerun_clean and cfg.fixups:
-            ok, report, head = retry_gate_fixups(wt, n, report, head, **flags)
+            try:
+                ok, report, head = retry_gate_fixups(wt, n, report, head, **flags)
+            except (runner.RunnerStorageLow, OSError) as exc:
+                defer_runner_storage(n, exc, restore=lambda: restore_pr_head(head))
+                return False
             actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
             after_status = run(status_cmd, cwd=wt).stdout.strip()
             rerun_clean = actual_head == head and not after_status
@@ -4785,7 +4864,11 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
     record_risk(wt, n, head)
     tier, _ = risk_for_head(n, head)
     if tier == "High":
-        verdict, findings, pr_failed = pr_gate_and_review(wt, n, report, head, {})
+        try:
+            verdict, findings, pr_failed = pr_gate_and_review(wt, n, report, head, {})
+        except (runner.RunnerStorageLow, OSError) as exc:
+            defer_runner_storage(n, exc, restore=lambda: restore_pr_head(head))
+            return False
         if cfg.fixups:
             head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     else:
@@ -5631,7 +5714,12 @@ def process_ticket(
         )
         return
 
-    with lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
+    claimed = False  # storage recovery must not release an unowned ticket during admission
+    completed = False  # held PRs and manager waits finish this pipeline without an approved row
+    # Final journal writes must not undo an approval or a completed human handoff.
+    with runner_storage_recovery(
+        n, claimed=lambda: claimed and not completed and execution.outcome not in {"approved", "project_escalation"},
+    ), lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
         if failure := runner.preflight(ROOT):
             record("runner-infra", ticket=n, **failure)
             execution.outcome, execution.reason = "mechanism_failure", failure["reason"]
@@ -5648,7 +5736,6 @@ def process_ticket(
             lock_fd.close()
             return
 
-        claimed = False  # once True, nothing may leave this block without releasing the ticket
         host_claim = None
         try:
             execution.resource("acquired", lock_path, scope="repository")
@@ -6015,6 +6102,7 @@ def process_ticket(
             elif verdict != "APPROVE":
                 escalate(n, f"REVISE verdict after {cfg.review_rounds} review round(s)", logfile, code="review_revise")
             elif approve_pr(n, gate_head):
+                completed = True
                 log(f"#{n}: done (approved at {gate_head[:12]})")
             else:
                 escalate(n, "approval evidence, head, or human review state changed before approval", logfile,
@@ -6040,11 +6128,18 @@ def process_ticket(
             unclaim(n)
             return False
         except Exception as exc:
+            if isinstance(exc, runner.RunnerStorageLow) or (
+                isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+            ):
+                if not completed and execution.outcome not in {"approved", "project_escalation"}:
+                    execution.outcome, execution.reason = "mechanism_failure", "runner_storage_low"
+                raise
             # A crash after the claim strands the ticket assigned + ready-for-agent, which every
             # later pass skips forever; hand it back to a human first, worktree intact, then
             # still surface the crash.
             if claimed:
                 escalate(n, f"dispatcher error: {exc!r}; worktree kept at {wt}", None, code="dispatcher_error")
+                completed = True
                 execution.outcome, execution.reason = "unknown", f"{type(exc).__name__}: {exc}"
             raise
         finally:
