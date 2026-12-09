@@ -185,6 +185,30 @@ class TicketFinalizationStorageTest(unittest.TestCase):
                 self.assertEqual(self.issue["assignees"], [])
                 self.assert_no_storage_requeue()
 
+    def test_storage_failure_after_completed_held_pr_does_not_reclassify_exit(self):
+        self.reviews(("APPROVE", "APPROVE"))
+        self.pr["labels"] = [{"name": "factory-held"}]
+        original_log = dispatch.log
+        failures = []
+
+        def log(message):
+            if ": done (approved at " in message:
+                failures.append(message)
+                raise OSError(errno.ENOSPC, "completion log full")
+            return original_log(message)
+
+        with mock.patch.object(dispatch, "log", side_effect=log):
+            dispatch.process_ticket(self.issue, 1, False, forced=True)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(self.issue["assignees"], [{"login": "factory-bot"}])
+        self.assert_no_storage_requeue()
+        self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
+        exits = [row for row in self.events("lifecycle")
+                 if row.get("stage") == "ticket" and row.get("kind") == "exit"]
+        self.assertEqual(exits[-1]["outcome"], "unknown")
+        self.assertNotEqual(exits[-1]["reason"], "runner_storage_low")
+        self.escalate.assert_not_called()
+
 
 class GateFixupStorageTest(unittest.TestCase):
     def setUp(self):
