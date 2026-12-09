@@ -215,7 +215,9 @@ class RefreshConflictTest(unittest.TestCase):
             self.assertIn(config.LABEL_AGENT, self.github.issue_labels)
             self.assertEqual(self.github.assignees, [])
             self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
-            self.assertFalse(any(cmd[1:3] == ["issue", "comment"] for cmd in self.github.calls))
+            notes = [cmd for cmd in self.github.calls if cmd[1:3] == ["issue", "comment"]]
+            self.assertEqual(len(notes), 1)
+            self.assertIn("resolved the escalation without a human: requeued", notes[0][-1])
             [requeue] = self.events("conflict-requeue")
             self.assertEqual((requeue["head"], requeue["files"], requeue["round"]),
                              (self.approved_head, ["shared.txt"], 1))

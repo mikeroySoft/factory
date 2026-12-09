@@ -208,7 +208,7 @@ class OwnerStateTest(unittest.TestCase):
         query = self.query
 
         def unreadable(args):
-            if args[:2] == ["issue", "view"] and args[-1] != "labels":
+            if args[0] == "api" and any("/timeline" in arg for arg in args):
                 raise subprocess.CalledProcessError(1, ["gh"])
             return query(args)
 
@@ -266,6 +266,14 @@ class OwnerStateTest(unittest.TestCase):
         manage.apply(7, stale, "RETRY", "Try the fix.", None, Path("unused"))
         self.assert_quiet({config.LABEL_AGENT, "priority", "factory-held"})
 
+    def test_manager_resolve_unreadable_owner_state_prevents_all_pr_actions(self):
+        with mock.patch.object(dispatch, "gh_json", side_effect=subprocess.CalledProcessError(1, ["gh"])) as query:
+            manage.apply(7, {"title": "Already fixed"}, "RESOLVE", "Shipped.", None, Path("unused"))
+        self.assertEqual(query.call_args_list, [mock.call(
+            ["issue", "view", "7", "--repo", dispatch.REPO, "--json", "labels"],
+        )])
+        self.assertEqual(self.commands, [])
+
     def test_held_terminal_escalation_posts_no_handoff(self):
         self.labels = {config.LABEL_HUMAN, "priority"}
         packet = dispatch.FACTORY / "escalations" / "7.md"
@@ -280,3 +288,30 @@ class OwnerStateTest(unittest.TestCase):
             handoff.handoff_pass()
         self.assertEqual(self.comments, [])
         self.assertIn("factory-held", self.labels)
+
+    def test_newer_owner_hold_prevents_review_reapproval(self):
+        self.hold()
+        self.assertTrue(dispatch.approve_pr(7, HEAD))
+        self.assertEqual(self.comments, [])
+        self.assertFalse(any(cmd[:3] == ["gh", "pr", "edit"] for cmd in self.commands))
+        self.assertFalse(any(row.get("event") == "approved"
+                             for row in lifecycle.read_events(dispatch.EVENTS)))
+
+    def test_owner_decision_before_requeue_preserves_labels(self):
+        self.labels = {config.LABEL_HUMAN, "priority"}
+        self.owner_comment("Owner decision (Michael): leave this for manual work.")
+        dispatch._record_rework(7, HEAD, "Required fix", deferred=True)
+        self.assertEqual(self.labels, {config.LABEL_HUMAN, "priority"})
+        self.assertEqual(self.comments, [])
+
+    def test_timezone_offsets_are_compared_as_instants(self):
+        self.owner_comment(at="2026-10-30T09:30:00-07:00")
+        self.escalate()
+        self.assert_quiet({config.LABEL_AGENT, "priority"})
+
+    def test_missing_hold_timestamp_fails_closed_before_merge(self):
+        self.approve()
+        self.labels.add("factory-held")
+        dispatch.merge_pass_locked(False)
+        self.assertFalse(self.merged)
+        self.assertEqual(self.comments, [])
