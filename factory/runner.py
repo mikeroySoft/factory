@@ -31,34 +31,31 @@ def storage_diagnostic(output: str | bytes | None) -> str | None:
         r"(?:.*^-{70}\nRan \d+ tests? in [^\n]+\n\nFAILED \([^\n]+\)\n?|.*\Z)",
         "", output or "",
     )
-    assertion = False
-    lines = output.splitlines()
-    for index, line in enumerate(lines):
-        if re.fullmatch(r"_{3,} .+ _{3,}", line) or (
-            line in (
-                "During handling of the above exception, another exception occurred:",
-                "The above exception was the direct cause of the following exception:",
-            )
-            and index > 0 and not lines[index - 1]
-            and index + 2 < len(lines) and not lines[index + 1]
-            and lines[index + 2] == "Traceback (most recent call last):"
-        ):
-            # A marker quoted in an assertion is not itself an exception chain.
-            assertion = False
-        line = re.sub(r"^E\s+", "", line)
-        if line.startswith("AssertionError:"):
-            assertion = True
-        if assertion or re.match(r"(?i)^(?:warning|warn|expected)\b", line) or (
-            re.match(r"^[^\n]+:\d+:\s*\w*Warning:", line)
-        ):
-            continue
-        if re.match(r"^(?:OSError|IOError): \[Errno 28\]", line) or (
-            re.match(r"^(?:ENOSPC|runner_storage_low)\b", line)
-        ) or (
-            re.match(r"^[^\s:'\"]+:", line)
-            and re.search(r"(?i)no space left on device|\bENOSPC\b|\bos error 28\b", line)
-        ):
-            return line
+    # Only complete traceback framing starts a new chain; markers in assertion
+    # messages remain suppressed. Pytest headings also start independent reports.
+    for section in re.split(
+        r"(?m)^_{3,} .+ _{3,}$|\n\n(?:"
+        r"During handling of the above exception, another exception occurred:|"
+        r"The above exception was the direct cause of the following exception:)\n\n"
+        r"(?=Traceback \(most recent call last\):\n)",
+        output,
+    ):
+        assertion = False
+        for line in section.splitlines():
+            line = re.sub(r"^E\s+", "", line)
+            if line.startswith("AssertionError:"):
+                assertion = True
+            if assertion or re.match(r"(?i)^(?:warning|warn|expected)\b", line) or (
+                re.match(r"^[^\n]+:\d+:\s*\w*Warning:", line)
+            ):
+                continue
+            if re.match(r"^(?:OSError|IOError): \[Errno 28\]", line) or (
+                re.match(r"^(?:ENOSPC|runner_storage_low)\b", line)
+            ) or (
+                re.match(r"^[^\s:'\"]+:", line)
+                and re.search(r"(?i)no space left on device|\bENOSPC\b|\bos error 28\b", line)
+            ):
+                return line
     return None
 
 
