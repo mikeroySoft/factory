@@ -871,7 +871,7 @@ def owner_checkpoint(n: int) -> str:
     """The claim, not a later worker/review result, bounds an in-flight owner's decisions."""
     rows = generation.current(lifecycle.read_events(EVENTS), n).rows
     return next((row["at"] for row in reversed(rows) if row.get("event") == "claimed"),
-                "1970-01-01T00:00:00Z")
+                rows[0]["at"] if rows else "1970-01-01T00:00:00Z")
 
 
 def _owner_comment(item: dict) -> bool:
@@ -976,7 +976,8 @@ def unclaim(
         return False
     if owned is not None:
         delete_host_claim(n, owned)
-    if "--remove-label" in label_args and LABEL_HUMAN in label_args:
+    if any(flag == "--remove-label" and label == LABEL_HUMAN
+           for flag, label in zip(label_args[::2], label_args[1::2])):
         resolve_escalation(n, labels, resolution, cleared=True)
     return True
 
@@ -5410,7 +5411,12 @@ def merge_pass_locked(dry_run: bool) -> None:
                 )
             owner_labels = owner_state(n, approval_at, merging=True)
             if owner_labels is not None:
-                resolve_escalation(n, owner_labels, f"merged PR #{pr_num} at {head}")
+                try:
+                    resolve_escalation(n, owner_labels, f"merged PR #{pr_num} at {head}")
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    record("escalation-resolution-deferred", ticket=n, pr=pr_num, head=head,
+                           reason=str(exc))
+                    log(f"#{n}: merged, but escalation resolution failed ({exc})")
             execution.outcome = "merged"
             log(f"PR #{pr_num}: merged into {cfg.main} ({method[2:]}, ticket #{n})")
             cleanup_after_merge(n, head)
