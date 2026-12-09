@@ -1,7 +1,7 @@
 """Deterministic quality gate for agent worktrees.
 
-Runs from a worktree root. Exit 0 = all checks pass, 1 = any failure.
-Writes a short Markdown report (PASS/FAIL per check + failure excerpts).
+Runs from a worktree root. Exit 0 = pass, 1 = failure, 75 = runner storage unavailable.
+Writes a short Markdown report (PASS/FAIL/INFRA per check + diagnostic excerpts).
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextvars
+import errno
 import fcntl
 import fnmatch
 import json
@@ -109,19 +110,31 @@ def timed(
         execution.child(proc.pid)
     try:
         out, _ = proc.communicate(timeout=limit)
+        if proc.returncode and (
+            proc.returncode == 75 or (detail := runner.storage_diagnostic(out))
+        ):
+            if execution:
+                execution.outcome, execution.reason = "unknown", "runner_storage_low"
+            raise runner.RunnerStorageLow(out if proc.returncode == 75 else detail)
         if execution:
             execution.emit("result", command=cmd, returncode=proc.returncode, timed_out=False)
             if proc.returncode < 0:
                 execution.outcome = "unknown"
                 execution.reason = "check_terminated_by_signal"
         return subprocess.CompletedProcess(cmd, proc.returncode, out, "")
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         if execution:
             execution.outcome = "unknown"
             execution.reason = "check_timeout"
             execution.emit("timeout", command=cmd, timeout_seconds=limit)
         os.killpg(proc.pid, signal.SIGKILL)
         out, _ = proc.communicate()
+        if not out:
+            out = exc.output
+        if detail := runner.storage_diagnostic(out):
+            if execution:
+                execution.outcome, execution.reason = "unknown", "runner_storage_low"
+            raise runner.RunnerStorageLow(detail) from None
         if execution:
             execution.emit("result", command=cmd, returncode=proc.returncode, timed_out=True)
         return subprocess.CompletedProcess(
@@ -320,12 +333,16 @@ def _provision_trusted_uv_environment(
     )
     try:
         out, _ = proc.communicate(timeout=CHECK_TIMEOUT)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+        out, _ = proc.communicate()
+        if detail := runner.storage_diagnostic(out or exc.output):
+            raise runner.RunnerStorageLow(detail) from None
         raise mutation_scope.ScopeError(
             "trusted mutation environment provisioning timed out"
         ) from None
+    if proc.returncode and (detail := runner.storage_diagnostic(out)):
+        raise runner.RunnerStorageLow(detail)
     if proc.returncode != 0:
         detail = (out or "").strip() or f"exit {proc.returncode}"
         raise mutation_scope.ScopeError(
@@ -1241,16 +1258,38 @@ def main(argv: list[str]) -> int:
     args.protected_transition_base = transition_bases[0] if transition_bases else None
     configure(config.load())
     previous_tmpdir = os.environ.get("TMPDIR")
-    with runner.temp_root("gate") as tmpdir:
-        os.environ["TMPDIR"] = tmpdir
+    try:
+        with runner.temp_root("gate") as tmpdir:
+            os.environ["TMPDIR"] = tmpdir
+            try:
+                with lifecycle.scope(cfg.factory / "events.jsonl", "gate") as execution:
+                    try:
+                        return execute(args, execution)
+                    except (runner.RunnerStorageLow, OSError) as exc:
+                        if isinstance(exc, OSError) and exc.errno != errno.ENOSPC:
+                            raise
+                        execution.outcome, execution.reason = "unknown", "runner_storage_low"
+                        raise
+            finally:
+                if previous_tmpdir is None:
+                    os.environ.pop("TMPDIR", None)
+                else:
+                    os.environ["TMPDIR"] = previous_tmpdir
+    except (runner.RunnerStorageLow, OSError) as exc:
+        if isinstance(exc, OSError) and exc.errno != errno.ENOSPC:
+            raise
+        report = Path(args.report)
         try:
-            with lifecycle.scope(cfg.factory / "events.jsonl", "gate") as execution:
-                return execute(args, execution)
-        finally:
-            if previous_tmpdir is None:
-                os.environ.pop("TMPDIR", None)
-            else:
-                os.environ["TMPDIR"] = previous_tmpdir
+            report.parent.mkdir(parents=True, exist_ok=True)
+            report.write_text(
+                "# Gate report\n\n- infrastructure: INFRA (runner_storage_low)\n\n"
+                f"```\n{exc}\n```\n"
+            )
+        except OSError as write_error:
+            if write_error.errno != errno.ENOSPC:
+                raise
+        print(f"report: {report}\ngate INFRA: runner_storage_low\n{exc}")
+        return 75
 
 
 def toolchain() -> dict[str, str]:
@@ -1450,7 +1489,15 @@ def execute(args: argparse.Namespace, execution) -> int:
                 cfg.factory / "events.jsonl", "gate-check", lock=GPU_LOCK if gpu_lock else None
             ) as check:
                 check.emit("check", check=name)
-                passed, output = fn()
+                try:
+                    passed, output = fn()
+                except (runner.RunnerStorageLow, OSError) as exc:
+                    if isinstance(exc, OSError) and exc.errno != errno.ENOSPC:
+                        raise
+                    check.outcome, check.reason = "unknown", "runner_storage_low"
+                    results.append((name, "INFRA (runner_storage_low)", str(exc)))
+                    outcome, reason = "unknown", "runner_storage_low"
+                    break
                 if not passed and check.outcome == "completed":
                     check.outcome = "product_feedback"
                     check.reason = "check_failed"
@@ -1494,7 +1541,9 @@ def execute(args: argparse.Namespace, execution) -> int:
             lines += ["", f"## {name} test evidence", "```", *evidence, "```"]
         # pr-tier checks may be report-only (exit 0, findings on stdout); the reviewer sees
         # them only through this report, so keep their output when they pass too.
-        if status == "FAIL" or (args.tier == "pr" and status == "PASS" and output.strip()):
+        if status == "FAIL" or status.startswith("INFRA") or (
+            args.tier == "pr" and status == "PASS" and output.strip()
+        ):
             tail = "\n".join(output.splitlines()[-TAIL_LINES:])
             lines += ["", f"## {name} {'failure' if status == 'FAIL' else 'output'}", "```", tail, "```"]
     report = Path(args.report)
@@ -1502,8 +1551,11 @@ def execute(args: argparse.Namespace, execution) -> int:
     report.write_text("\n".join(lines) + "\n")
 
     failed = [name for name, status, _ in results if status == "FAIL"]
-    summary = "gate FAIL: " + ", ".join(failed) if failed else "gate PASS"
+    summary = (
+        "gate INFRA: runner_storage_low" if reason == "runner_storage_low"
+        else "gate FAIL: " + ", ".join(failed) if failed else "gate PASS"
+    )
     print(f"report: {report}")
     print(summary)
     execution.outcome, execution.reason = outcome, reason
-    return 1 if failed else 0
+    return 75 if reason == "runner_storage_low" else 1 if failed else 0
