@@ -867,14 +867,13 @@ CI_KINDS = ("check_run", "commit_status")
 def apply_fix(n: int, issue: dict, data: dict, packet: Path, **decided: object) -> None:
     """Execute a journaled FIX. One that finds no healthy worker is a host defect (#662): it
     stays pending for `resume_fix`, never a spent or failed decision."""
-    try:
-        apply(n, issue, "FIX", "", data, packet)
-    except dispatch.WorkerUnavailable as exc:
-        dispatch.record("manage-pending", ticket=n, decision="FIX", worker=data["worker"],
-                        guidance=data["guidance"], packet=str(packet), reason=str(exc), **decided)
-        raise
-    except (dispatch.runner.RunnerStorageLow, OSError) as exc:
-        dispatch.defer_runner_storage(n, exc)
+    with dispatch.runner_storage_recovery(n):
+        try:
+            apply(n, issue, "FIX", "", data, packet)
+        except dispatch.WorkerUnavailable as exc:
+            dispatch.record("manage-pending", ticket=n, decision="FIX", worker=data["worker"],
+                            guidance=data["guidance"], packet=str(packet), reason=str(exc), **decided)
+            raise
 
 
 pending_fix = handoff.pending_fix
