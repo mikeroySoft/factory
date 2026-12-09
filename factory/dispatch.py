@@ -2447,10 +2447,17 @@ def retry_gate_fixups(
         except (OSError, subprocess.TimeoutExpired) as exc:
             if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
                 raise
+            if isinstance(exc, subprocess.TimeoutExpired):
+                diagnostic = runner.storage_diagnostic(exc.stdout) or runner.storage_diagnostic(exc.stderr)
+                if diagnostic:
+                    raise runner.RunnerStorageLow(diagnostic) from exc
             notes.append(f"- `{shlex.join(argv)}` ran: {stderr_tail(str(exc))}")
             return finish(False, report, head)
         notes.append(f"- `{shlex.join(argv)}` ran: exit {proc.returncode}")
         if proc.returncode:
+            diagnostic = runner.storage_diagnostic(proc.stdout) or runner.storage_diagnostic(proc.stderr)
+            if diagnostic:
+                raise runner.RunnerStorageLow(diagnostic)
             notes.append(stderr_tail(proc.stdout + proc.stderr))
             return finish(False, report, head)
     actual = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
@@ -5689,7 +5696,10 @@ def process_ticket(
         return
 
     claimed = False  # storage recovery must not release an unowned ticket during admission
-    with runner_storage_recovery(n, claimed=lambda: claimed), lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
+    # Final journal writes must not undo an approval or a completed human handoff.
+    with runner_storage_recovery(
+        n, claimed=lambda: claimed and execution.outcome not in {"approved", "project_escalation"},
+    ), lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
         if failure := runner.preflight(ROOT):
             record("runner-infra", ticket=n, **failure)
             execution.outcome, execution.reason = "mechanism_failure", failure["reason"]
