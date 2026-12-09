@@ -353,9 +353,9 @@ class LightweightListsTest(unittest.TestCase):
         self.assertEqual(second[-1]["number"], 1)
         self.assertNotIn("held", second[0])
         with patch.object(dispatch, "gh_json", return_value=rows[:2]), \
-                patch.object(dispatch.sys, "maxsize", 2), dispatch.issue_list_session():
-            with self.assertRaisesRegex(RuntimeError, "saturat"):
-                dispatch.list_issues(config.LABEL_HUMAN, "number")
+                patch.object(dispatch.sys, "maxsize", 2), dispatch.issue_list_session(), \
+                self.assertRaisesRegex(RuntimeError, "saturat"):
+            dispatch.list_issues(config.LABEL_HUMAN, "number")
 
     def test_refill_revalidates_body_revision_without_relisting(self):
         revision, body = "v1", "Blocked by: #99"
@@ -382,3 +382,67 @@ class LightweightListsTest(unittest.TestCase):
             self.assertEqual(dispatch.frontier()[0]["held"], "blocked by #99")
         self.assertEqual(len(lists), 1)
         self.assertEqual(body_reads, ["Blocked by: #99", "", "Blocked by: #99"])
+
+    def test_discovery_body_cache_preserves_priority_and_expires_with_pass(self):
+        from factory import schedule
+        from tests.test_schedule import REPO, ticket
+
+        candidates = [ticket(1, "2025-01-01", body="unbound"), ticket(3, "2026-01-01")]
+        for row in candidates:
+            row["labels"].append({"name": config.LABEL_AGENT})
+        body_reads = []
+
+        def github(args):
+            if args[:2] == ["issue", "list"]:
+                fields = args[args.index("--json") + 1].split(",")
+                return [{k: v for k, v in row.items() if k in fields} for row in candidates]
+            row = next(row for row in candidates if row["number"] == int(args[2]))
+            fields = args[args.index("--json") + 1].split(",")
+            if "body" in fields:
+                body_reads.append(row["number"])
+            return {k: v for k, v in {**row, "updatedAt": "v1"}.items() if k in fields}
+
+        expected = schedule.plan(candidates, 1, repo=REPO, streak=0, experiments=0)
+        with patch.object(dispatch, "gh_json", side_effect=github), \
+                patch.object(dispatch, "open_blockers", return_value=[]):
+            for _ in range(2):
+                with dispatch.issue_list_session():
+                    for _ in range(2):
+                        actual = schedule.plan(dispatch.frontier(), 1, repo=REPO, streak=0, experiments=0)
+                        self.assertEqual(actual["explained"], expected["explained"])
+        self.assertEqual(body_reads, [1, 3, 1, 3])
+
+    def test_stats_reuses_open_discovery_and_still_reads_selected_details(self):
+        rows = [
+            {"number": n, "title": str(n), "labels": [{"name": label}], "assignees": []}
+            for n, label in ((2, config.LABEL_HUMAN), (3, config.LABEL_AGENT))
+        ]
+        reads = []
+
+        def gh(*args):
+            reads.append(args)
+            if args[:2] == ("pr", "list"):
+                return []
+            if args[:2] == ("issue", "view"):
+                n = int(args[2])
+                return {"number": n, "title": str(n), "state": "OPEN", "comments": [],
+                        "createdAt": "2026-01-01T00:00:00Z", "closedAt": None}
+            self.assertEqual(args[0], "api")
+            return []
+
+        with patch.object(dispatch, "gh_json", return_value=rows) as listing, \
+                patch.object(stats, "REPOSITORY", self.cfg.repo), \
+                patch.object(stats, "gh", side_effect=gh), \
+                patch.object(stats, "audit_by_ticket", return_value={}), \
+                patch.object(stats, "dispatcher_login", return_value=""), \
+                dispatch.issue_list_session():
+            dispatch.list_issues(config.LABEL_AGENT, "number")
+            result = stats.collect_rows()
+        self.assertEqual([(row["ticket"], row["state"]) for row in result], [(2, "escalated"), (3, "queued")])
+        listing.assert_called_once()
+        self.assertEqual({int(args[2]) for args in reads if args[:2] == ("issue", "view")}, {2, 3})
+        self.assertFalse(any(args[:2] == ("issue", "list") for args in reads))
+
+    def test_shared_discovery_does_not_cache_live_merge_state(self):
+        with dispatch.issue_list_session():
+            self.test_merge_rechecks_live_head_labels_and_checks_instead_of_list_metadata()
