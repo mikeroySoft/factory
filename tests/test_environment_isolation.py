@@ -13,6 +13,54 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class EnvironmentIsolationTest(unittest.TestCase):
+    def test_user_site_dependencies_remain_importable_in_children(self):
+        # Use the base interpreter: venvs normally disable the user site that CI uses.
+        python = sys._base_executable
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            probe = base / "test_user_site_probe.py"
+            probe.write_text(
+                "import subprocess, sys, unittest\n"
+                "import factory_user_site_probe\n"
+                "class Probe(unittest.TestCase):\n"
+                " def test_child_import(self):\n"
+                "  self.assertEqual(factory_user_site_probe.VALUE, 1192)\n"
+                "  child = subprocess.run([sys.executable, '-c',\n"
+                "   'import factory_user_site_probe; print(factory_user_site_probe.VALUE)'],\n"
+                "   capture_output=True, text=True)\n"
+                "  self.assertEqual(child.returncode, 0, child.stderr)\n"
+                "  self.assertEqual(child.stdout.strip(), '1192')\n"
+            )
+            for explicit_base in (False, True):
+                env = os.environ | {
+                    "HOME": str(base / "home"),
+                    "XDG_CONFIG_HOME": str(base / "xdg"),
+                    "PYTHONPATH": os.pathsep.join((str(ROOT), str(base))),
+                }
+                env.pop("PYTHONNOUSERSITE", None)
+                env.pop("PYTHONUSERBASE", None)
+                if explicit_base:
+                    env["PYTHONUSERBASE"] = str(base / "custom-user-base")
+                site_dir = subprocess.run(
+                    [python, "-c", "import site; print(site.getusersitepackages())"],
+                    cwd=base, env=env, capture_output=True, text=True, check=True,
+                ).stdout.strip()
+                site_dir = Path(site_dir)
+                site_dir.mkdir(parents=True, exist_ok=True)
+                (site_dir / "factory_user_site_probe.py").write_text("VALUE = 1192\n")
+                for entry in (
+                    ["-m", "unittest", probe.stem],
+                    ["-c", "import tests, unittest; "
+                     "suite = unittest.defaultTestLoader.loadTestsFromName('test_user_site_probe'); "
+                     "raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())"],
+                ):
+                    with self.subTest(explicit_base=explicit_base, entry=entry):
+                        proc = subprocess.run(
+                            [python, *entry], cwd=base, env=env,
+                            capture_output=True, text=True, check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     def test_poisoned_host_is_hidden_in_test_processes(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
