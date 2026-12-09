@@ -75,6 +75,8 @@ else:
 '''
 # Use the test runner's interpreter; the retained shebang below becomes a comment.
 GH = f'#!{sys.executable}\n' + GH
+# Shared discovery has no label filter; retain labelled fixture behavior too.
+GH = GH.replace("if flag('--label') in", "if flag('--label') is None or flag('--label') in")
 WORKER = '''import json, os, subprocess, sys
 from pathlib import Path
 prompt = Path(sys.argv[1])

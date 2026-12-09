@@ -314,6 +314,65 @@ def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
     return json.loads(_gh_read(["gh", *args], env=env).stdout)
 
 
+_ISSUE_LIST_SESSION = contextvars.ContextVar("issue_list_session", default=None)
+_ISSUE_METADATA = "number,title,labels,assignees,createdAt"
+
+
+@contextmanager
+def issue_list_session():
+    """Share discovery only: admission, comments and PR eligibility stay live."""
+    token = _ISSUE_LIST_SESSION.set({"issues": {}, "bodies": {}})
+    try:
+        yield
+    finally:
+        _ISSUE_LIST_SESSION.reset(token)
+
+
+def list_issues(label: str | None, fields: str, *, repo: str | None = None, read=None) -> list[dict]:
+    """gh paginates to exhaustion; never silently accept a saturated discovery."""
+    repo = repo or REPO
+    read = read or gh_json
+    session = _ISSUE_LIST_SESSION.get()
+    shared = session is not None
+    limit = sys.maxsize if shared or label is None else 1000
+    if not shared or repo not in session["issues"]:
+        args = ["issue", "list", "--repo", repo, "--state", "open"]
+        if label is not None and not shared:
+            args += ["--label", label]
+        args += ["--limit", str(limit), "--json", _ISSUE_METADATA if shared else fields]
+        rows = read(args)
+        if len(rows) >= limit:
+            raise RuntimeError("issue discovery saturated; refusing incomplete results")
+        if not shared:
+            return rows
+        session["issues"][repo] = rows
+    return [
+        {key: row[key] for key in fields.split(",") if key in row}
+        for row in session["issues"][repo]
+        if label is None or any(item["name"] == label for item in row.get("labels", []))
+    ]
+
+
+def selection_body(issue: dict) -> str:
+    """Reuse bodies only while a live updatedAt read confirms their revision."""
+    n = issue["number"]
+    session = _ISSUE_LIST_SESSION.get()
+    if session is None:
+        if "body" not in issue:
+            issue.update(gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "body"]))
+        return issue.get("body", "")
+    cached = session["bodies"].get(n)
+    if cached is not None:
+        fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "updatedAt"])
+        if fresh.get("updatedAt") == cached[0]:
+            return cached[1]
+    fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "body,updatedAt"])
+    body = fresh.get("body") or ""
+    if fresh.get("updatedAt"):
+        session["bodies"][n] = (fresh["updatedAt"], body)
+    return body
+
+
 # Held around every ticket pipeline's `git fetch` and `git push`: concurrent tickets share the
 # repo's remote-tracking refs (refs/remotes/origin/*), both commands update them, and git fails
 # on a held ref lock instead of waiting (#579).
@@ -886,22 +945,7 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
 
 def frontier() -> list[dict]:
     """Open `ready-for-agent` issues; an ineligible one carries `held` naming why, never ranked."""
-    issues = gh_json(
-        [
-            "issue",
-            "list",
-            "--repo",
-            REPO,
-            "--state",
-            "open",
-            "--label",
-            LABEL_AGENT,
-            "--limit",
-            "1000",
-            "--json",
-            "number,title,labels,assignees,createdAt",
-        ]
-    )
+    issues = list_issues(LABEL_AGENT, "number,title,labels,assignees,createdAt")
     for issue in issues:
         n = issue["number"]
         if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
@@ -912,8 +956,7 @@ def frontier() -> list[dict]:
             issue["held"] = "assigned"
         else:
             # Only candidates surviving metadata admission need blockers and Plan bindings.
-            if "body" not in issue:
-                issue.update(gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "body"]))
+            issue["body"] = selection_body(issue)
             if blockers := open_blockers(n, issue.get("body", "")):
                 issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
             else:
@@ -3692,20 +3735,7 @@ def open_sync_issue() -> int | None:
     #35/#36/#37 are the same conflict opened three times. The list endpoint is
     read-through, so the title match below is authoritative.
     """
-    issues = gh_json(
-        [
-            "issue",
-            "list",
-            "--repo",
-            REPO,
-            "--state",
-            "open",
-            "--limit",
-            "200",
-            "--json",
-            "number,title",
-        ]
-    )
+    issues = list_issues(None, "number,title")
     for issue in issues:
         if issue["title"].startswith(SYNC_TITLE):
             return issue["number"]
@@ -3840,7 +3870,16 @@ def sync_issue(tip: str, count: str, staged: str, evidence: str) -> int:
         ]
     ).stdout
     url = out.strip().splitlines()[-1]
-    return int(url.rstrip("/").rsplit("/", 1)[-1])
+    return int(url.rstrip("/").split("/")[-1])
+
+
+def _discover_sync_issue(n: int) -> None:
+    """Expose a newly staged sync ticket only after its branch and journal exist."""
+    session = _ISSUE_LIST_SESSION.get()
+    if session is not None and REPO in session["issues"]:
+        session["issues"][REPO].append(
+            gh_json(["issue", "view", str(n), "--repo", REPO, "--json", _ISSUE_METADATA])
+        )
 
 
 def merge_upstream_rev(wt: Path, rev: str, label: str, count: str) -> subprocess.CompletedProcess[str]:
@@ -3963,6 +4002,7 @@ def sync_pass(dry_run: bool) -> None:
                 (wt_n / ".factory" / f"gate-report-{n}.md").write_text(report)
             record("attempt", ticket=n, attempt=0, gate=gate, head=head, actual_head=head, clean=True)
             sync_record(ticket=n, upstream=tip, commits=count, result="staged", head=head, gate=gate)
+            _discover_sync_issue(n)
             execution.reason = "upstream_staged"
             log(f"upstream sync: staged {count} commit(s) at {tip[:12]} as #{n} (agent/{n} at {head[:12]}, gate {gate or 'not run: merge conflict'})")
     finally:
@@ -6371,7 +6411,7 @@ def main(argv: list[str]) -> int:
     with nullcontext() if args.dry_run else lifecycle.scope(
         EVENTS, "dispatcher", dispatcher=True, lazy=True,
         engine_version=__version__, engine_commit=installed,
-    ):
+    ), issue_list_session():
         if (preflight := github_preflight(args.dry_run)) is not None:
             return preflight
         if stale:
