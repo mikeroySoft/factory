@@ -12,6 +12,7 @@ carries it. The eval signal is the dashboard's first-gate pass rate before and a
 from __future__ import annotations
 
 import argparse
+import errno
 import fnmatch
 import json
 import re
@@ -1681,10 +1682,12 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
             return
         try:
             _gate_pr_head(cfg, branch, head)
-        except (dispatch.runner.RunnerStorageLow, OSError) as exc:
-            dispatch.defer_runner_storage(None, exc)
-            return
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, dispatch.runner.RunnerStorageLow) or (
+                isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+            ):
+                dispatch.defer_runner_storage(None, exc)
+                return
             _promotion_blocked(events, n, branch, head, "gate failed", False)
             raise
     elif gates[-1].get("gate") != "PASS":
@@ -1722,10 +1725,12 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
         if not dry_run:
             try:
                 refresh(cfg, n, branch, head)
-            except (dispatch.runner.RunnerStorageLow, OSError) as exc:
-                dispatch.defer_runner_storage(None, exc)
-                return
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, dispatch.runner.RunnerStorageLow) or (
+                    isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+                ):
+                    dispatch.defer_runner_storage(None, exc)
+                    return
                 _promotion_blocked(events, n, branch, head, "refresh failed", False)
                 raise
         return
@@ -1791,10 +1796,12 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
                 dispatch.log(f"PR #{n}: refreshing {branch} after strict-base merge refusal")
                 try:
                     refresh(cfg, n, branch, head)
-                except (dispatch.runner.RunnerStorageLow, OSError) as exc:
-                    dispatch.defer_runner_storage(None, exc)
-                    return
-                except Exception:
+                except Exception as exc:
+                    if isinstance(exc, dispatch.runner.RunnerStorageLow) or (
+                        isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+                    ):
+                        dispatch.defer_runner_storage(None, exc)
+                        return
                     _promotion_blocked(events, n, branch, head, reason, False)
                     raise
                 return
