@@ -50,9 +50,11 @@ class EnvironmentIsolationTest(unittest.TestCase):
                 (site_dir / "factory_user_site_probe.py").write_text("VALUE = 1192\n")
                 for entry in (
                     ["-m", "unittest", probe.stem],
-                    ["-c", "import tests, unittest; "
-                     "suite = unittest.defaultTestLoader.loadTestsFromName('test_user_site_probe'); "
-                     "raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())"],
+                    ["-c", (
+                        "import tests, unittest; "
+                        "suite = unittest.defaultTestLoader.loadTestsFromName('test_user_site_probe'); "
+                        "raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())"
+                    )],
                 ):
                     with self.subTest(explicit_base=explicit_base, entry=entry):
                         proc = subprocess.run(

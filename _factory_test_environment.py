@@ -1,6 +1,7 @@
 """Process-local test sandbox; child commands inherit it unless a fixture overrides it."""
 import atexit
 import os
+import site
 import tempfile
 from pathlib import Path
 
@@ -8,6 +9,8 @@ from pathlib import Path
 os.environ.setdefault(
     "UV_CACHE_DIR", str(Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "uv"),
 )
+# Keep pip --user dependencies importable in children after redirecting HOME.
+os.environ.setdefault("PYTHONUSERBASE", site.getuserbase())
 _home = tempfile.TemporaryDirectory(prefix="factory-test-home-")
 atexit.register(_home.cleanup)
 root = Path(_home.name)
