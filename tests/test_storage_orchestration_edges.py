@@ -4,6 +4,7 @@ from __future__ import annotations
 import errno
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from enum import IntEnum
@@ -24,6 +25,93 @@ class StorageOrchestrationEdgesTest(unittest.TestCase):
     setUp = storage_tests.StorageRecoveryTest.setUp
     storage_error = storage_tests.StorageRecoveryTest.storage_error
     events = storage_tests.StorageRecoveryTest.events
+
+    def test_recovery_public_keywords_release_the_claim(self):
+        dispatch.defer_runner_storage(n=7, error=self.storage_error())
+        with dispatch.runner_storage_recovery(n=7):
+            raise OSError(errno.ENOSPC, "full")
+        releases = [call for call in self.command.call_args_list
+                    if "--remove-assignee" in call.args[0]]
+        self.assertEqual(len(releases), 2)
+        self.assertTrue(all(call.kwargs["check"] for call in releases))
+        self.assertEqual([row["ticket"] for row in self.events("runner-infra")], [7, 7])
+
+    def test_gate_nonzero_subprocess_reaches_storage_classification(self):
+        def command(args, **kwargs):
+            if "gate" in args:
+                return subprocess.run(
+                    [sys.executable, "-c", "import sys; sys.stderr.write('disk full'); sys.exit(75)"],
+                    check=kwargs.get("check", True), capture_output=True, text=True,
+                )
+            return self.command_result(args, **kwargs)
+
+        self.command.side_effect = command
+        with self.assertRaises(runner.RunnerStorageLow) as caught:
+            dispatch.run_gate(self.wt, 7)
+        self.assertEqual(str(caught.exception), "disk full")
+        self.assertFalse((self.wt / ".factory" / "gate-report-7.md").exists())
+
+    def test_curate_patch_write_storage_failure_is_deferred(self):
+        self.cfg.manager = ["manager"]
+        self.patch(learn, "evidence", return_value=([7], "evidence"))
+        self.patch(learn, "propose", return_value=([], "diff"))
+        self.patch(learn, "evaluate_candidates", return_value={
+            "curate": {"status": "kept", "reason": ""},
+        })
+        self.patch(learn, "lessons_content", return_value="")
+        write_text = Path.write_text
+        failed_paths = []
+
+        def write(path, *args, **kwargs):
+            if path.suffix == ".patch":
+                failed_paths.append(path)
+                raise OSError(errno.ENOSPC, "curate patch full")
+            return write_text(path, *args, **kwargs)
+
+        publish = self.patch(dispatch, "push_and_pr")
+        with mock.patch.object(Path, "write_text", new=write), mock.patch("builtins.print"):
+            self.assertIsNone(learn.run(self.cfg, evaluate=True))
+        self.assertEqual(len(failed_paths), 1)
+        publish.assert_not_called()
+        self.assertEqual(self.events("learn"), [])
+        self.assertEqual(self.events("gate"), [])
+        self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
+
+    def test_promotion_raw_storage_failure_in_refresh_does_not_block_head(self):
+        branch = "agent/lessons-storage"
+        pr = {**self.pr, "headRefName": branch}
+        events = [
+            {"event": "review-result", "pr": 70, "head": pr["headRefOid"], "verdict": "APPROVE"},
+            {"event": "gate", "branch": branch, "head": pr["headRefOid"], "gate": "PASS"},
+        ]
+        for trigger in ("behind", "strict_base"):
+            with self.subTest(trigger=trigger):
+                self.command.reset_mock()
+                fetches = []
+
+                def github(args):
+                    if args[0] == "api" and "/compare/" in args[1]:
+                        return {"behind_by": int(trigger == "behind"), "files": []}
+                    return self.github(args)
+
+                def command(args, **kwargs):
+                    if args[:3] == ["gh", "pr", "merge"]:
+                        raise subprocess.CalledProcessError(1, args, stderr="head not up to date")
+                    if args[:3] == ["git", "fetch", "origin"]:
+                        fetches.append(args)
+                        raise OSError(errno.ENOSPC, "refresh fetch full")
+                    return self.command_result(args, **kwargs)
+
+                self.command.side_effect = command
+                with mock.patch.object(dispatch, "gh_json", side_effect=github):
+                    self.assertIsNone(learn.promote(self.cfg, pr, events, False))
+                self.assertEqual(len(fetches), 1)
+                self.assertEqual(self.events("promotion-blocked"), [])
+                self.assertEqual(self.events("approved"), [])
+                self.assertEqual(self.events("merged"), [])
+                self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
+                self.assertFalse(any(call.args[0][:2] == ["git", "push"]
+                                     for call in self.command.call_args_list))
 
     def test_restore_preserves_nonstorage_errors_on_both_sides_of_enospc(self):
         for number in (errno.EIO, errno.ENOTEMPTY):
