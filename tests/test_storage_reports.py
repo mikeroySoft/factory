@@ -151,3 +151,72 @@ class StorageReportBoundariesTest(unittest.TestCase):
                 "import time; print('OSError: [Errno 28] No space left on device', flush=True); "
                 "time.sleep(10)"
             )])
+
+    def test_finally_storage_error_after_failing_unittest_report_is_infrastructure(self) -> None:
+        nested = (
+            "=" * 70 + "\nERROR: test_inner (inner.Check.test_inner)\n" + "-" * 70
+            + "\nTraceback (most recent call last):\nOSError: [Errno 28] quoted\n"
+            + "-" * 70 + "\nRan 1 test in 0.001s\n\nFAILED (errors=1)\n"
+        )
+        for message in ("ordinary product regression", nested):
+            with self.subTest(message=message):
+                code, report, _ = self.run_check(
+                    "import unittest\n"
+                    "class Check(unittest.TestCase):\n"
+                    "    def test_value(self):\n"
+                    f"        self.fail({message!r})\n"
+                    "try:\n"
+                    "    unittest.main()\n"
+                    "finally:\n"
+                    "    raise OSError(28, 'No space left on device')\n"
+                )
+                self.assertEqual(code, 75, report)
+                self.assertIn("- test: INFRA (runner_storage_low)", report)
+
+    def test_unprefixed_quoted_chain_remains_product_failure(self) -> None:
+        for marker in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            for unittest_report in (False, True):
+                with self.subTest(marker=marker, unittest_report=unittest_report):
+                    quoted = f"unexpected report:\n\n{marker}\n\nOSError: [Errno 28] quoted"
+                    source = f"raise AssertionError({quoted!r})\n"
+                    if unittest_report:
+                        source = (
+                            "import unittest\nclass Check(unittest.TestCase):\n"
+                            "    def test_value(self):\n"
+                            "        " + source + "unittest.main()\n"
+                        )
+                    code, report, _ = self.run_check(source)
+                    self.assertEqual(code, 1, report)
+                    self.assertIn("- test: FAIL", report)
+                    self.assertNotIn("runner_storage_low", report)
+
+    def test_errno_diagnostic_does_not_require_platform_message_or_other_prefix(self) -> None:
+        code, report, _ = self.run_check(
+            "print('IOError: [Errno 28] exhausted capacity'); raise SystemExit(1)\n"
+        )
+        self.assertEqual(code, 75, report)
+        self.assertIn("- test: INFRA (runner_storage_low)", report)
+
+    def test_classifier_accepts_bytes_and_none_and_excludes_expected_diagnostics(self) -> None:
+        from factory import runner
+        cases = [
+            (None, None),
+            (b"", None),
+            (b"\xff\nIOError: [Errno 28] exhausted capacity\n",
+             "IOError: [Errno 28] exhausted capacity"),
+            ("ENOSPC: scratch allocation failed\n", "ENOSPC: scratch allocation failed"),
+            ("runner_storage_low: scratch allocation failed\n",
+             "runner_storage_low: scratch allocation failed"),
+            ("warning: ENOSPC expected\nWARN: No space left on device\n"
+             "expected: os error 28\ncheck.py:8: ResourceWarning: ENOSPC\n", None),
+            ("E   OSError: [Errno 28] exhausted capacity\n",
+             "OSError: [Errno 28] exhausted capacity"),
+            ("OSError: [Errno 2] missing file\n"
+             "AssertionError: expected failure\nOSError: [Errno 28] quoted\n", None),
+        ]
+        for output, expected in cases:
+            with self.subTest(output=output):
+                self.assertEqual(runner.storage_diagnostic(output), expected)

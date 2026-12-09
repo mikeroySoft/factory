@@ -213,3 +213,65 @@ class MutationStorageTest(RunnerHarness):
             popen.return_value.__enter__.return_value = process
             state, output = mutation.mutant_tests("python -m unittest", 1)
         self.assertEqual((state, output), (TestOutcome.KILLED, "timeout"))
+
+    def test_finally_storage_error_after_failing_unittest_report_is_infrastructure(self):
+        for message in ("ordinary product regression", STORAGE_REPORT):
+            with self.subTest(message=message):
+                source = (
+                    "import unittest\n"
+                    "class Example(unittest.TestCase):\n"
+                    "    def test_value(self):\n"
+                    f"        self.fail({message!r})\n"
+                    "try:\n"
+                    "    unittest.main()\n"
+                    "finally:\n"
+                    "    raise OSError(28, 'No space left on device')\n"
+                )
+                code, output = self.execute(source=source)
+                self.assert_storage(code, output)
+
+    def test_unprefixed_quoted_chain_remains_a_killed_assertion(self):
+        for marker in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            for unittest_report in (False, True):
+                with self.subTest(marker=marker, unittest_report=unittest_report):
+                    quoted = f"unexpected report:\n\n{marker}\n\nOSError: [Errno 28] quoted"
+                    source = f"raise AssertionError({quoted!r})\n"
+                    if unittest_report:
+                        source = (
+                            "import unittest\nclass Example(unittest.TestCase):\n"
+                            "    def test_value(self):\n"
+                            "        " + source + "unittest.main()\n"
+                        )
+                    code, output = self.execute(source=source)
+                    self.assertEqual(code, 0, output)
+                    self.assertEqual(self.record()["counts"]["killed"], 1)
+                    self.assertNotIn("runner_storage_low", output)
+
+    def test_errno_diagnostic_does_not_require_platform_message_or_other_prefix(self):
+        code, output = self.execute(
+            source="print('IOError: [Errno 28] exhausted capacity'); raise SystemExit(1)",
+        )
+        self.assert_storage(code, output)
+
+    def test_classifier_accepts_bytes_and_none_and_excludes_expected_diagnostics(self):
+        cases = [
+            (None, None),
+            (b"", None),
+            (b"\xff\nIOError: [Errno 28] exhausted capacity\n",
+             "IOError: [Errno 28] exhausted capacity"),
+            ("ENOSPC: scratch allocation failed\n", "ENOSPC: scratch allocation failed"),
+            ("runner_storage_low: scratch allocation failed\n",
+             "runner_storage_low: scratch allocation failed"),
+            ("warning: ENOSPC expected\nWARN: No space left on device\n"
+             "expected: os error 28\ncheck.py:8: ResourceWarning: ENOSPC\n", None),
+            ("E   OSError: [Errno 28] exhausted capacity\n",
+             "OSError: [Errno 28] exhausted capacity"),
+            ("OSError: [Errno 2] missing file\n"
+             "AssertionError: expected failure\nOSError: [Errno 28] quoted\n", None),
+        ]
+        for output, expected in cases:
+            with self.subTest(output=output):
+                self.assertEqual(mutation.storage_diagnostic(output), expected)
