@@ -1541,7 +1541,7 @@ def execute(args: argparse.Namespace, execution) -> int:
             lines += ["", f"## {name} test evidence", "```", *evidence, "```"]
         # pr-tier checks may be report-only (exit 0, findings on stdout); the reviewer sees
         # them only through this report, so keep their output when they pass too.
-        if status == "FAIL" or status.startswith("INFRA") or (
+        if status.startswith(("FAIL", "INFRA")) or (
             args.tier == "pr" and status == "PASS" and output.strip()
         ):
             tail = "\n".join(output.splitlines()[-TAIL_LINES:])
