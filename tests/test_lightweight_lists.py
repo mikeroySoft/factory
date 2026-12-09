@@ -534,6 +534,9 @@ class LightweightListsTest(unittest.TestCase):
             self.assertEqual(dispatch.list_issues(label=None, fields="number"), rows)
             with self.assertRaisesRegex(RuntimeError, "saturat"):
                 dispatch.list_issues(config.LABEL_HUMAN, "number")
+        with patch.object(dispatch, "gh_json", return_value=rows[:1000]), \
+                self.assertRaisesRegex(RuntimeError, "saturat"):
+            dispatch.list_issues(config.LABEL_HUMAN, "number")
         for count in (1000, 1001):
             with self.subTest(count=count), \
                     patch.object(dispatch.sys, "maxsize", int("1000")), \
