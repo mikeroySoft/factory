@@ -325,3 +325,74 @@ class MutationStorageTest(RunnerHarness):
                     self.assertEqual(code, 0, output)
                     self.assertEqual(self.record()["counts"]["killed"], 1)
                     self.assertNotIn("runner_storage_low", output)
+
+    def test_sequential_unittest_reports_keep_later_storage_error(self):
+        source = (
+            "import unittest\n"
+            "class First(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            "        self.fail('ordinary product regression')\n"
+            "class Second(unittest.TestCase):\n"
+            "    def test_storage(self):\n"
+            "        raise OSError(28, 'No space left on device')\n"
+            "runner = unittest.TextTestRunner()\n"
+            "runner.run(unittest.defaultTestLoader.loadTestsFromTestCase(First))\n"
+            "runner.run(unittest.defaultTestLoader.loadTestsFromTestCase(Second))\n"
+            "raise SystemExit(1)\n"
+        )
+        code, output = self.execute(source=source)
+        self.assert_storage(code, output)
+
+    def test_pytest_long_cleanup_chain_is_infrastructure(self):
+        for marker in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            with self.subTest(marker=marker):
+                report = (
+                    "_________________________________ test_cleanup _________________________________\n\n"
+                    "    def test_cleanup():\n"
+                    "        try:\n"
+                    ">           raise AssertionError('ordinary product regression')\n"
+                    "E           AssertionError: ordinary product regression\n\n"
+                    "test_cleanup.py:3: AssertionError\n\n"
+                    f"{marker}\n\n"
+                    "    def test_cleanup():\n"
+                    "        try:\n"
+                    "            raise AssertionError('ordinary product regression')\n"
+                    "        except AssertionError:\n"
+                    ">           raise OSError(28, 'No space left on device')\n"
+                    "E           OSError: [Errno 28] No space left on device\n\n"
+                    "test_cleanup.py:5: OSError\n"
+                )
+                self.assertIsNotNone(mutation.storage_diagnostic(report))
+                code, output = self.execute(result=outcome(TestOutcome.KILLED, report))
+                self.assert_storage(code, output)
+
+    def test_bare_assertion_quoting_complete_traceback_chain_remains_killed(self):
+        for marker in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            with self.subTest(marker=marker):
+                message = (
+                    "Traceback (most recent call last):\n"
+                    '  File "inner.py", line 2, in check\n'
+                    "AssertionError: nested regression\n\n"
+                    f"{marker}\n\n"
+                    "Traceback (most recent call last):\n"
+                    '  File "inner.py", line 4, in cleanup\n'
+                    "OSError: [Errno 28] quoted"
+                )
+                code, output = self.execute(source=f"raise AssertionError({message!r})\n")
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.record()["counts"]["killed"], 1)
+                self.assertNotIn("runner_storage_low", output)
+
+    def test_expected_warning_does_not_hide_later_genuine_diagnostic(self):
+        report = "warning: expected ENOSPC\nOSError: [Errno 28] exhausted capacity\n"
+        self.assertEqual(
+            mutation.storage_diagnostic(report), "OSError: [Errno 28] exhausted capacity",
+        )
+        code, output = self.execute(result=outcome(TestOutcome.KILLED, report))
+        self.assert_storage(code, output)

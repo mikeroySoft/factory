@@ -270,3 +270,92 @@ class StorageReportBoundariesTest(unittest.TestCase):
                     self.assertEqual(code, 1, report)
                     self.assertIn("- test: FAIL", report)
                     self.assertNotIn("runner_storage_low", report)
+
+    def test_sequential_unittest_reports_keep_later_storage_error(self) -> None:
+        from factory import runner
+        import subprocess
+
+        source = (
+            "import unittest\n"
+            "class First(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            "        self.fail('ordinary product regression')\n"
+            "class Second(unittest.TestCase):\n"
+            "    def test_storage(self):\n"
+            "        raise OSError(28, 'No space left on device')\n"
+            "runner = unittest.TextTestRunner()\n"
+            "runner.run(unittest.defaultTestLoader.loadTestsFromTestCase(First))\n"
+            "runner.run(unittest.defaultTestLoader.loadTestsFromTestCase(Second))\n"
+            "raise SystemExit(1)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True)
+        self.assertIsNotNone(runner.storage_diagnostic(proc.stderr))
+        code, report, _ = self.run_check(source)
+        self.assertEqual(code, 75, report)
+        self.assertIn("- test: INFRA (runner_storage_low)", report)
+
+    def test_pytest_long_cleanup_chain_is_infrastructure(self) -> None:
+        from factory import runner
+
+        for marker in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            with self.subTest(marker=marker):
+                # pytest's default --tb=long has source excerpts, not Traceback headers.
+                output = (
+                    "_________________________________ test_cleanup _________________________________\n\n"
+                    "    def test_cleanup():\n"
+                    "        try:\n"
+                    ">           raise AssertionError('ordinary product regression')\n"
+                    "E           AssertionError: ordinary product regression\n\n"
+                    "test_cleanup.py:3: AssertionError\n\n"
+                    f"{marker}\n\n"
+                    "    def test_cleanup():\n"
+                    "        try:\n"
+                    "            raise AssertionError('ordinary product regression')\n"
+                    "        except AssertionError:\n"
+                    ">           raise OSError(28, 'No space left on device')\n"
+                    "E           OSError: [Errno 28] No space left on device\n\n"
+                    "test_cleanup.py:5: OSError\n"
+                )
+                self.assertIsNotNone(runner.storage_diagnostic(output))
+                code, report, _ = self.run_check(f"print({output!r}); raise SystemExit(1)\n")
+                self.assertEqual(code, 75, report)
+                self.assertIn("- test: INFRA (runner_storage_low)", report)
+
+    def test_bare_assertion_quoting_complete_traceback_chain_is_product_failure(self) -> None:
+        from factory import runner
+        import subprocess
+
+        for marker in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            with self.subTest(marker=marker):
+                message = (
+                    "Traceback (most recent call last):\n"
+                    '  File "inner.py", line 2, in check\n'
+                    "AssertionError: nested regression\n\n"
+                    f"{marker}\n\n"
+                    "Traceback (most recent call last):\n"
+                    '  File "inner.py", line 4, in cleanup\n'
+                    "OSError: [Errno 28] quoted"
+                )
+                source = f"raise AssertionError({message!r})\n"
+                proc = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True)
+                self.assertIsNone(runner.storage_diagnostic(proc.stderr))
+                code, report, _ = self.run_check(source)
+                self.assertEqual(code, 1, report)
+                self.assertIn("- test: FAIL", report)
+                self.assertNotIn("runner_storage_low", report)
+
+    def test_expected_warning_does_not_hide_later_genuine_diagnostic(self) -> None:
+        from factory import runner
+
+        output = "warning: expected ENOSPC\nOSError: [Errno 28] exhausted capacity\n"
+        self.assertEqual(
+            runner.storage_diagnostic(output), "OSError: [Errno 28] exhausted capacity",
+        )
+        code, report, _ = self.run_check(f"print({output!r}); raise SystemExit(1)\n")
+        self.assertEqual(code, 75, report)
