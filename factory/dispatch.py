@@ -282,6 +282,8 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
         try:
             execution.child(proc.pid)
             out, err = proc.communicate(timeout=timeout)
+            if proc.returncode == 0 and _TERMINAL_COMMAND.get():
+                _RUNNER_STORAGE_COMPLETED.set(True)
         except BaseException:
             # Preserve subprocess.run's kill/reap behavior on normal exceptions.
             proc.kill()
@@ -879,11 +881,11 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
             local.stop()
     assignee = ["--remove-assignee", "@me"] if not claims or owned is not None else []
     args = [*label_args, *assignee] if assignee_last else [*assignee, *label_args]
-    if args and run(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
+    human_transition = any(flag == "--add-label" and label == LABEL_HUMAN
+                           for flag, label in zip(label_args[::2], label_args[1::2]))
+    command = _run_terminal_transition if human_transition else run
+    if args and command(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
         return
-    if any(flag == "--add-label" and label == LABEL_HUMAN
-           for flag, label in zip(label_args[::2], label_args[1::2])):
-        _RUNNER_STORAGE_COMPLETED.set(True)
     if owned is not None:
         delete_host_claim(n, owned)
 
@@ -2353,6 +2355,18 @@ def defer_runner_storage(n: int | None, error: Exception, *, restore=None) -> No
 
 
 _RUNNER_STORAGE_COMPLETED = contextvars.ContextVar("runner_storage_completed", default=False)
+_TERMINAL_COMMAND = contextvars.ContextVar("terminal_command", default=False)
+
+
+def _run_terminal_transition(cmd, **kwargs):
+    token = _TERMINAL_COMMAND.set(True)
+    try:
+        result = run(cmd, **kwargs)
+        if result.returncode == 0:
+            _RUNNER_STORAGE_COMPLETED.set(True)
+        return result
+    finally:
+        _TERMINAL_COMMAND.reset(token)
 
 
 @contextmanager
@@ -2655,9 +2669,8 @@ def escalate(
         unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
     else:
         # Admission failed before ownership was readable: route to a human, retain claims.
-        run(["gh", "issue", "edit", str(n), "--repo", REPO,
-             "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN])
-        _RUNNER_STORAGE_COMPLETED.set(True)
+        _run_terminal_transition(["gh", "issue", "edit", str(n), "--repo", REPO,
+                                  "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN])
     body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
     if elected:
         first, _, rest = body.partition("\n")
