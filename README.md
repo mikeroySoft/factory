@@ -474,7 +474,9 @@ claim leaves the pass result in the local journal without overwriting owner stat
 Unreadable state defers writes. Landing uses the same read against the exact-head
 approval: only a newer hold or owner do-not-merge decision vetoes it, not a stale
 `ready-for-human` label. Autonomous approval, requeue and merge clear that human
-gate and post one line explaining how Factory resolved the escalation.
+gate and post one line explaining how Factory resolved the escalation. Failed or
+uncertain note publication is journaled and reconciled on later landing passes,
+including after the ticket has closed, without reposting an existing note.
 
 PR [#573](https://github.com/mikeroySoft/factory/pull/573)'s successful `gate`
 runs [125588773738](https://github.com/mikeroySoft/factory/actions/runs/41536267505/job/125588773738)

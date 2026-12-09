@@ -937,21 +937,76 @@ def owner_state(n: int, since: str | None = None, *, merging: bool = False) -> s
     return labels
 
 
+def _pending_escalation_resolutions() -> list[dict]:
+    pending = {}
+    for row in lifecycle.read_events(EVENTS):
+        token = row.get("token")
+        if row.get("event") == "escalation-resolution":
+            pending[token] = dict(row)
+        elif row.get("event") == "escalation-resolution-cleared" and token in pending:
+            pending[token]["cleared"] = True
+        elif row.get("event") == "comment" and row.get("kind") == "escalation-resolved":
+            pending.pop(token, None)
+    return list(pending.values())
+
+
 def resolve_escalation(n: int, labels: set[str], how: str, *, cleared: bool = False) -> None:
-    """A successful autonomous transition explains the human gate it actually cleared."""
-    if LABEL_HUMAN not in labels:
-        return
-    try:
-        if not cleared:
-            run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-label", LABEL_HUMAN])
-            cleared = True
-        posted = run(["gh", "issue", "comment", str(n), "--repo", REPO, "--body",
-                      f"Factory resolved the escalation without a human: {how}."])
-    except (OSError, subprocess.CalledProcessError) as exc:
-        record("escalation-resolution-deferred", ticket=n, resolution=how, cleared=cleared, reason=str(exc))
-        log(f"#{n}: escalation resolution failed ({exc})")
-        return
-    comment_receipt(n, "escalation-resolved", posted.stdout)
+    """Persist publication before clearing the human gate; reconcile uncertain writes by token."""
+    from factory.handoff import timeline
+
+    locks = FACTORY / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / f"escalation-resolution-{n}.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        intent = next((row for row in _pending_escalation_resolutions() if row["ticket"] == n), None)
+        retry = intent is not None
+        if intent is None:
+            if LABEL_HUMAN not in labels:
+                return
+            intent = {"ticket": n, "token": str(uuid.uuid4()), "resolution": how,
+                      "cleared": cleared}
+            record("escalation-resolution", **intent)
+        token, how, cleared = intent["token"], intent["resolution"], intent["cleared"]
+        body = (f"Factory resolved the escalation without a human: {how}.\n\n"
+                f"<!-- factory-escalation-resolution {token} -->")
+        try:
+            if retry:
+                items = timeline(n)
+                if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                    raise ValueError("invalid escalation-resolution timeline")
+                found = next((item for item in items if item.get("event") == "commented"
+                              and item.get("body") == body and type(item.get("id")) is int), None)
+                if found:
+                    record("comment", ticket=n, kind="escalation-resolved", token=token,
+                           comment=found["id"], url=found.get("html_url"), reconciled=True)
+                    return
+                if not cleared:
+                    labels = owner_state(n)
+                    if labels is None:
+                        return
+            if not cleared:
+                if LABEL_HUMAN in labels:
+                    run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-label", LABEL_HUMAN])
+                cleared = True
+                record("escalation-resolution-cleared", ticket=n, token=token)
+            posted = run(["gh", "issue", "comment", str(n), "--repo", REPO, "--body", body])
+            if comment_receipt(n, "escalation-resolved", posted.stdout, token=token):
+                return
+            reason = "comment receipt missing"
+        except (OSError, subprocess.CalledProcessError, ValueError, TypeError, KeyError) as exc:
+            reason = str(exc)
+        record("escalation-resolution-deferred", ticket=n, token=token, resolution=how,
+               cleared=cleared, reason=reason)
+        log(f"#{n}: escalation resolution deferred ({reason})")
+
+
+def reconcile_escalation_resolutions() -> None:
+    """Retry journaled notes, even after the issue closed and its PR left the landing queue."""
+    for intent in _pending_escalation_resolutions():
+        resolve_escalation(intent["ticket"], set(), intent["resolution"])
 
 
 def unclaim(
@@ -962,12 +1017,13 @@ def unclaim(
     labels = owner_state(n) if label_args else set()
     if labels is None:
         return False
-    claims = host_claims(n) if cfg.host_name else []
-    owned = owned_host_claim(n, claims)
-    if cfg.host_name and any(
+    releasing = any(
         flag == "--add-label" and label == LABEL_AGENT
         for flag, label in zip(label_args[::2], label_args[1::2])
-    ) and (elected := elected_host_claim(claims)):
+    )
+    claims = host_claims(n) if cfg.host_name else []
+    owned = owned_host_claim(n, claims)
+    if cfg.host_name and releasing and (elected := elected_host_claim(claims)):
         context = refresh_requeue_context(n)
         gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                  "-f", f"body=Factory requeue: nonce={elected['nonce']}\n{context}"])
@@ -978,8 +1034,18 @@ def unclaim(
             local.stop()
     assignee = ["--remove-assignee", "@me"] if not claims or owned is not None else []
     args = [*label_args, *assignee] if assignee_last else [*assignee, *label_args]
-    if args and run(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
-        return False
+    release_id = uuid.uuid4().hex if releasing else None
+    if release_id:
+        record("factory-release", ticket=n, release_id=release_id)
+    try:
+        if args and run(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
+            if release_id:
+                record("factory-release-refused", ticket=n, release_id=release_id)
+            return False
+    except (OSError, subprocess.CalledProcessError):
+        if release_id:
+            record("factory-release-refused", ticket=n, release_id=release_id)
+        raise
     if owned is not None:
         delete_host_claim(n, owned)
     if any(flag == "--remove-label" and label == LABEL_HUMAN
@@ -3913,11 +3979,12 @@ def sync_staged(n: int, wt: Path) -> tuple[str, str] | None:
 
 def defer_mutation_proof(n: int, head: str, source: str) -> None:
     """Requeue a raced base proof without charging worker or review budgets."""
-    record("mutation-proof-wait", ticket=n, head=head, source=source)
-    unclaim(
+    record("mutation-proof-wait", ticket=n, head=head, source=source, release_pending=True)
+    if not unclaim(
         n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
         assignee_last=True, check=True,
-    )
+    ):
+        return
     log(f"#{n}: mutation proof base moved during {source}; retrying next pass")
 
 
@@ -4557,7 +4624,7 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
 def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
     record(
         "review-rework", ticket=n, head=head, round=_review_rounds_used(n) + 1,
-        findings=findings, deferred=deferred,
+        findings=findings, deferred=deferred, release_pending=deferred,
     )
     if deferred:
         unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
@@ -4742,11 +4809,13 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             return False
         record_merge_decision(
             n, pr, "conflict-requeue",
-            f"{verb} onto moved {cfg.main} conflicted; requeued to a worker",
+            f"{verb} onto moved {cfg.main} conflicted; worker requeue requested",
             remote_head, remote_head, [],
         )
-        record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb, files=conflicts, round=rounds + 1)
-        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+        record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb,
+               files=conflicts, round=rounds + 1, release_pending=True)
+        if not unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True):
+            return False
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
@@ -4867,15 +4936,16 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             remote_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
             record_merge_decision(
                 n, pr, "gate-requeue",
-                f"gate failed twice after {verb} onto moved {cfg.main}; requeued to a worker",
+                f"gate failed twice after {verb} onto moved {cfg.main}; worker requeue requested",
                 remote_head, remote_head, [],
             )
             record(
                 "gate-requeue", ticket=n, pr=pr, head=remote_head, verb=verb,
                 reports=reports, changed_files=changed_files, unrelated=unrelated, round=rounds + 1,
-                refreshed_head=head, evidence_ref=evidence_ref,
+                refreshed_head=head, evidence_ref=evidence_ref, release_pending=True,
             )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+            if not unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True):
+                return False
             log(f"#{n}: PR #{pr} gate failed twice after {verb} onto {cfg.main}; requeued to a worker")
             return False
     if not ok:
@@ -4943,9 +5013,10 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             rounds = sum(event.get("event") == "risk-requeue" for event in _generation_rows(n))
             record(
                 "risk-requeue", ticket=n, pr=pr, head=head,
-                packet=state["packet"], round=rounds + 1,
+                packet=state["packet"], round=rounds + 1, release_pending=True,
             )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+            if not unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True):
+                return False
             log(f"#{n}: PR #{pr} High-risk checks disagreed after refresh; requeued to a worker")
             return False
         withdraw(
@@ -5030,6 +5101,8 @@ def land_pass(dry_run: bool) -> None:
 
 def merge_pass_locked(dry_run: bool) -> None:
     """Ticket PR merge stage; `factory learn` PRs in the same listing go to `learn.promote_pass` first."""
+    if not dry_run:
+        reconcile_escalation_resolutions()
     prs = gh_json(
         [
             "pr",

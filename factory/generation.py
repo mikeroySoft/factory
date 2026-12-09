@@ -6,10 +6,11 @@ dispatcher's round counters recorded after that row belong to it; earlier rows s
 history. A ticket with no `generation` row is in the legacy generation 0, which spans its
 whole journal, so budgets count exactly as they did before generations existed.
 
-A factory requeue never opens a generation. The factory journals each of its own releases
-before it relabels the ticket, so an escalation followed by none of those rows was
-released by a human. A worktree belongs to the generation's attempts; whether work starts
-fresh is the generation's `intent`, never whether a worktree or branch survived.
+A factory requeue never opens a generation. Guarded releases are journaled before the
+label edit; a refused edit cancels its receipt, while an interrupted edit may have applied.
+Legacy requeue rows still imply release, but new intent rows await an explicit receipt.
+A worktree belongs to the generation's attempts; whether work starts fresh is the
+generation's `intent`, never whether a worktree or branch survived.
 """
 from __future__ import annotations
 
@@ -19,10 +20,9 @@ from dataclasses import dataclass
 
 INTENTS = ("resume", "fresh")
 SHARED_PREFIX = "Factory requeue decision: "
-# `manage.apply` relabels the ticket ready-for-agent after these decisions; their `manage`
-# row is journaled before the edit.
+# `manage.apply` can relabel the ticket ready-for-agent after these decisions.
 RELEASING_DECISIONS = frozenset({"RETRY", "REWRITE", "AUTHORIZE", "ROUTE"})
-# The dispatcher journals these immediately before it relabels the ticket ready-for-agent.
+# Legacy dispatcher rows implied release; new rows mark their intent as pending.
 REQUEUE_EVENTS = frozenset({"conflict-requeue", "gate-requeue", "risk-requeue", "mutation-proof-wait"})
 # Statuses of a guarded `requeue_agent` decision whose label edit may have happened.
 _APPLIED = frozenset({"success", "partial", "uncertain"})
@@ -63,11 +63,11 @@ def current(events: list[dict], n: int) -> Generation:
 
 def _factory_release(row: dict) -> bool:
     kind = row.get("event")
-    return (
+    return kind == "factory-release" or (not row.get("release_pending") and (
         kind in REQUEUE_EVENTS
         or (kind == "review-rework" and row.get("deferred") is True)
         or (kind == "manage" and not row.get("pr") and row.get("decision") in RELEASING_DECISIONS)
-    )
+    ))
 
 
 def _owner_decision(row: dict) -> bool:
@@ -96,9 +96,13 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
     )
     if escalation is None:
         return None
+    refused = {row["release_id"] for row in rows if row.get("event") == "factory-release-refused"}
     release = None
     for row in rows[escalation + 1:]:
-        if row.get("event") == "generation" or _factory_release(row) or _owner_decision(row):
+        if (
+            row.get("event") == "generation" or _owner_decision(row)
+            or (_factory_release(row) and row.get("release_id") not in refused)
+        ):
             release = row
     if release is not None and not _owner_decision(release):
         return None

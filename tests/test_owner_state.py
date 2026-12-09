@@ -1,6 +1,7 @@
 """Owner decisions win over stale dispatcher work; recovery clears only its own human gate."""
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 import unittest
@@ -438,3 +439,300 @@ class OwnerStateTest(unittest.TestCase):
                 self.assertEqual(len(deferred), expected)
                 self.assertEqual(deferred[-1]["cleared"], action == "comment")
                 self.assertFalse(any(row.get("kind") == "escalation-resolved" for row in rows))
+
+    def test_generation_checkpoint_precedes_later_unclaimed_results(self):
+        lifecycle.append(dispatch.EVENTS, {
+            "event": "generation", "ticket": 7, "generation": 1, "intent": "resume",
+            "at": "2026-10-30T16:30:00Z",
+        })
+        lifecycle.append(dispatch.EVENTS, {
+            "event": "claimed", "ticket": 7, "at": "2026-10-30T16:45:00Z",
+        })
+        lifecycle.append(dispatch.EVENTS, {
+            "event": "generation", "ticket": 7, "generation": 2, "intent": "resume", "at": APPROVAL,
+        })
+        lifecycle.append(dispatch.EVENTS, {"event": "attempt", "ticket": 7, "at": LATER})
+        self.owner_comment(at="2026-10-30T17:30:00Z")
+        self.escalate()
+        self.assert_quiet({config.LABEL_AGENT, "priority"})
+
+    def test_latest_claim_checkpoint_survives_json_roundtrip_and_later_results(self):
+        lifecycle.append(dispatch.EVENTS, {"event": "claimed", "ticket": 7, "at": APPROVAL})
+        lifecycle.append(dispatch.EVENTS, {"event": "attempt", "ticket": 7, "at": LATER})
+        self.owner_comment(at="2026-10-30T16:30:00Z")
+        self.escalate()
+        self.assertEqual(self.labels, {config.LABEL_HUMAN, "priority"})
+        self.assertFalse(self.assigned)
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("Factory dispatcher escalating:", self.comments[0])
+
+    def test_only_comment_events_can_convey_owner_decisions(self):
+        for event in ("assigned", "labeled", "edited", "renamed", "unlabeled"):
+            with self.subTest(event=event):
+                self.timeline = [json.loads(json.dumps({
+                    "event": event, "body": "Owner decision (Michael): hold.",
+                    "created_at": LATER, "user": {"login": "acme"}, "author_association": "OWNER",
+                }))]
+                self.assertEqual(dispatch.owner_state(7), self.labels)
+        self.timeline[0]["event"] = json.loads('"commented"')
+        self.assertIsNone(dispatch.owner_state(7))
+
+    def test_owner_login_and_repository_associations_are_independent_trust_paths(self):
+        for login, association, trusted in (
+            ("AcMe", "NONE", True),
+            ("maintainer", "OWNER", True),
+            ("maintainer", "MEMBER", True),
+            ("maintainer", "COLLABORATOR", True),
+            ("aardvark", "NONE", False),
+            ("widgets", "NONE", False),
+            ("outsider", "CONTRIBUTOR", False),
+        ):
+            with self.subTest(login=login, association=association):
+                self.timeline.clear()
+                self.owner_comment(login=login, association=association)
+                self.timeline = json.loads(json.dumps(self.timeline))
+                if trusted:
+                    self.assertIsNone(dispatch.owner_state(7))
+                else:
+                    self.assertEqual(dispatch.owner_state(7), self.labels)
+
+    def test_only_a_labeled_factory_hold_receipt_dates_the_current_hold(self):
+        self.labels.add("factory-held")
+        for event, label in (
+            ("unlabeled", "factory-held"), ("assigned", "factory-held"),
+            ("labeled", "a-triage"), ("labeled", "priority"),
+        ):
+            with self.subTest(event=event, label=label):
+                self.timeline = json.loads(json.dumps([
+                    {"event": "labeled", "label": {"name": "factory-held"}, "created_at": CLAIM},
+                    {"event": event, "label": {"name": label}, "created_at": LATER},
+                ]))
+                self.assertEqual(dispatch.owner_state(7, APPROVAL, merging=True), self.labels)
+        self.timeline = [{"event": "labeled", "label": {"name": "priority"}, "created_at": CLAIM}]
+        self.assertIsNone(dispatch.owner_state(7, APPROVAL, merging=True))
+
+    def test_latest_hold_receipt_wins_after_repeated_releases_and_holds(self):
+        self.hold(at=CLAIM)
+        self.timeline.append({
+            "event": "unlabeled", "label": {"name": "factory-held"}, "created_at": APPROVAL,
+        })
+        self.hold()
+        self.assertIsNone(dispatch.owner_state(7, APPROVAL, merging=True))
+
+    def test_owner_actions_exactly_at_cutoff_are_not_newer(self):
+        self.hold(at=APPROVAL)
+        self.owner_comment(at=APPROVAL)
+        self.assertEqual(dispatch.owner_state(7, APPROVAL, merging=True), self.labels)
+        self.labels.remove("factory-held")
+        self.assertEqual(dispatch.owner_state(7, APPROVAL), self.labels)
+
+    def test_old_owner_comment_does_not_hide_a_later_decision(self):
+        self.owner_comment(at=CLAIM)
+        self.owner_comment()
+        self.assertIsNone(dispatch.owner_state(7, APPROVAL))
+        self.assertIsNone(dispatch.owner_state(7, APPROVAL, merging=True))
+
+    def test_malformed_label_containers_and_names_refuse_owner_state(self):
+        query = self.query
+        for labels in ({}, {"name": "priority"}, [{"name": 42}], [{"name": None}], ["priority"]):
+            with self.subTest(labels=labels):
+                def malformed(args, labels=labels):
+                    if args[:2] == ["issue", "view"]:
+                        return {"labels": labels}
+                    return query(args)
+
+                with mock.patch.object(dispatch, "gh_json", side_effect=malformed):
+                    self.assertIsNone(dispatch.owner_state(7))
+                self.assertEqual(self.commands, [])
+        self.assertEqual(self.labels, {config.LABEL_AGENT, "priority"})
+
+    def test_unclaim_reports_owner_veto_without_releasing_assignment(self):
+        self.hold()
+        self.assertFalse(dispatch.unclaim(7, "--remove-label", config.LABEL_AGENT))
+        self.assertTrue(self.assigned)
+        self.assert_quiet({config.LABEL_AGENT, "priority", "factory-held"})
+
+    def test_unclaim_reports_failed_edit_without_a_resolution_note(self):
+        self.labels = {config.LABEL_HUMAN, "priority"}
+        with mock.patch.object(dispatch, "run", return_value=subprocess.CompletedProcess(
+            ["gh", "issue", "edit"], 1, "", "GitHub refused the edit",
+        )):
+            self.assertFalse(dispatch.unclaim(
+                7, "--remove-label", config.LABEL_HUMAN, "--add-label", config.LABEL_AGENT,
+            ))
+        self.assertEqual(self.labels, {config.LABEL_HUMAN, "priority"})
+        self.assertEqual(self.comments, [])
+        self.assertTrue(self.assigned)
+
+    def test_unclaim_finds_human_gate_removal_in_each_label_pair(self):
+        for position in range(4):
+            with self.subTest(position=position):
+                self.labels = {config.LABEL_HUMAN, "priority"}
+                self.comments.clear()
+                pairs = [
+                    ("--add-label", "priority"), ("--remove-label", "obsolete"),
+                    ("--add-label", config.LABEL_AGENT),
+                ]
+                pairs.insert(position, ("--remove-label", json.loads('"ready-for-human"')))
+                args = [arg for pair in pairs for arg in pair]
+                self.assertTrue(dispatch.unclaim(7, *args))
+                self.assertEqual(self.labels, {config.LABEL_AGENT, "priority"})
+                self.assertEqual(len(self.comments), 1)
+                self.assertIn("resolved the escalation without a human", self.comments[0])
+                self.assertFalse(self.assigned)
+
+    def test_unclaim_does_not_resolve_a_gate_it_did_not_remove(self):
+        for args in (
+            ("--remove-label", "ready-for-triage"),
+            ("--add-label", config.LABEL_HUMAN),
+            ("--add-label", "priority", "--remove-label", "ready-for-triage"),
+        ):
+            with self.subTest(args=args):
+                self.labels = {config.LABEL_HUMAN, "priority", "ready-for-triage"}
+                self.assertTrue(dispatch.unclaim(7, *args))
+                self.assertIn(config.LABEL_HUMAN, self.labels)
+                self.assertEqual(self.comments, [])
+
+    def test_deferred_escalation_keeps_the_worker_log_reference(self):
+        self.hold()
+        logfile = self.root / "worker.log"
+        logfile.write_text("review evidence")
+        dispatch.escalate(7, "rounds exhausted", logfile, code="review_revise")
+        rows = lifecycle.read_events(dispatch.EVENTS)
+        deferred = next(row for row in rows if row.get("event") == "escalation-deferred")
+        self.assertEqual(deferred["log"], str(logfile))
+        self.assert_quiet({config.LABEL_AGENT, "priority", "factory-held"})
+
+    def test_merge_approval_cutoff_is_bound_to_event_ticket_pr_and_head(self):
+        ticket, pr_num = 7000, 70000
+        self.pr.update(number=pr_num, headRefName=f"agent/{ticket}")
+        approval = {
+            "event": "approved", "ticket": ticket, "pr": pr_num, "head": HEAD,
+            "gate_head": HEAD, "review_head": HEAD, "at": APPROVAL,
+        }
+        self.hold(at="2026-10-30T17:30:00Z")
+        for changed in (
+            {"event": "abandoned"}, {"event": "attempt"},
+            {"ticket": ticket - 1}, {"ticket": ticket + 1},
+            {"pr": pr_num - 1}, {"pr": pr_num + 1},
+            {"head": "0" * 40}, {"head": "f" * 40},
+        ):
+            with self.subTest(changed=changed):
+                rows = json.loads(json.dumps([
+                    approval, {**approval, **changed, "at": LATER},
+                ]))
+                self.commands.clear()
+                with mock.patch.object(lifecycle, "read_events", return_value=rows):
+                    dispatch.merge_pass_locked(False)
+                self.assertFalse(self.merged)
+                self.assertEqual(self.comments, [])
+                self.assertFalse(any(cmd[:3] == ["gh", "pr", "merge"] for cmd in self.commands))
+                self.assertIn("factory-held", self.labels)
+
+    def test_large_json_ticket_and_pr_identifiers_allow_matching_approval(self):
+        ticket, pr_num = 7000, 70000
+        self.pr.update(number=pr_num, headRefName=f"agent/{ticket}")
+        lifecycle.append(dispatch.EVENTS, {
+            "event": "approved", "ticket": ticket, "pr": pr_num, "head": HEAD,
+            "gate_head": HEAD, "review_head": HEAD, "at": APPROVAL,
+        })
+        dispatch.merge_pass_locked(False)
+        self.assertTrue(self.merged)
+        self.assertTrue(any(cmd[:4] == ["gh", "pr", "merge", str(pr_num)] for cmd in self.commands))
+
+    def test_latest_matching_approval_supersedes_an_earlier_hold(self):
+        self.approve()
+        self.hold(at="2026-10-30T17:30:00Z")
+        lifecycle.append(dispatch.EVENTS, {
+            "event": "approved", "ticket": 7, "pr": 70, "head": HEAD,
+            "gate_head": HEAD, "review_head": HEAD, "at": LATER,
+        })
+        dispatch.merge_pass_locked(False)
+        self.assertTrue(self.merged)
+
+    def test_merge_resolution_uses_approval_cutoff_after_the_merge_too(self):
+        self.labels = {config.LABEL_HUMAN, "priority"}
+        self.hold(at=CLAIM)
+        self.approve()
+        dispatch.merge_pass_locked(False)
+        self.assertTrue(self.merged)
+        self.assertEqual(self.labels, {"priority", "factory-held"})
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("resolved the escalation without a human", self.comments[0])
+
+    def test_ineligible_owner_state_candidate_does_not_starve_later_merge(self):
+        query = self.query
+        for reason in ("missing-approval-time", "owner-hold"):
+            with self.subTest(reason=reason):
+                self.merged = False
+                self.commands.clear()
+                prs = {
+                    number: {**self.pr, "number": number, "headRefName": f"agent/{ticket}",
+                             "labels": [{"name": config.LABEL_APPROVED}]}
+                    for ticket, number in ((7000, 70000), (7001, 70001))
+                }
+                rows = [
+                    {"event": "approved", "ticket": ticket, "pr": number, "head": HEAD,
+                     "gate_head": HEAD, "review_head": HEAD, "at": APPROVAL}
+                    for ticket, number in ((7000, 70000), (7001, 70001))
+                ]
+                if reason == "missing-approval-time":
+                    rows[0].pop("at")
+                recorded = []
+                record = dispatch.record
+
+                def capture(event, recorded=recorded, record=record, **fields):
+                    recorded.append({"event": event, **fields})
+                    return record(event, **fields)
+
+                def candidates(args, prs=prs, reason=reason):
+                    if args[:2] == ["pr", "list"]:
+                        return list(prs.values())
+                    if args[:2] == ["pr", "view"]:
+                        return {**prs[int(args[2])], "mergeCommit": {"oid": "b" * 40}}
+                    if args[:2] == ["issue", "view"]:
+                        labels = ["factory-held"] if args[2] == "7000" and reason == "owner-hold" else []
+                        return {"number": int(args[2]), "body": "", "labels": [{"name": s} for s in labels]}
+                    if args[0] == "api" and any("/timeline" in arg for arg in args):
+                        return [[{"event": "labeled", "label": {"name": "factory-held"}, "created_at": LATER}]]
+                    return query(args)
+
+                with mock.patch.object(dispatch, "gh_json", side_effect=candidates), \
+                        mock.patch.object(lifecycle, "read_events", return_value=rows), \
+                        mock.patch.object(dispatch, "record", side_effect=capture):
+                    dispatch.merge_pass_locked(False)
+                merges = [cmd[3] for cmd in self.commands if cmd[:3] == ["gh", "pr", "merge"]]
+                self.assertEqual(merges, ["70001"])
+                deferred = [row for row in recorded if row["event"] == "owner-state-deferred"]
+                self.assertTrue(any(row["ticket"] == 7000 and row["merging"] for row in deferred))
+
+    def test_dry_run_handoff_reports_every_terminal_candidate(self):
+        query = self.query
+        for ticket in (7, 8):
+            lifecycle.append(dispatch.EVENTS, {
+                "event": "escalate", "ticket": ticket, "round": 1, "packet": "unused",
+                "reason": "rounds exhausted", "at": APPROVAL,
+            })
+
+        def candidates(args):
+            if args[:2] == ["issue", "list"]:
+                return [{"number": ticket, "title": "Fix widgets"} for ticket in (7, 8)]
+            return query(args)
+
+        observed = {"route": {"status": "unassigned", "candidates": [], "sources": []}, "pr_url": None}
+        with mock.patch.object(dispatch, "gh_json", side_effect=candidates), \
+                mock.patch.object(dispatch, "lock_held", return_value=False), \
+                mock.patch.object(dispatch, "log") as log, \
+                mock.patch.object(handoff, "observe", return_value=observed):
+            handoff.handoff_pass(dry_run=True)
+        messages = [call.args[0] for call in log.call_args_list]
+        for ticket in (7, 8):
+            self.assertTrue(any(f"#{ticket}: would publish handoff request" in text for text in messages))
+        self.assertEqual(self.commands, [])
+
+    def test_json_manager_resolve_decision_respects_owner_hold_before_pr_actions(self):
+        stale = self.query(["issue", "view"])
+        self.hold()
+        decision = json.loads('"RESOLVE"')
+        manage.apply(7, stale, decision, "Already shipped.", None, Path("unused"))
+        self.assert_quiet({config.LABEL_AGENT, "priority", "factory-held"})

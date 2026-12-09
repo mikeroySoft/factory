@@ -162,6 +162,14 @@ class OwnerReleaseAccountingTest(unittest.TestCase):
                 self.assertEqual(self.labels, {config.LABEL_HUMAN})
                 self.owner_releases()
 
+    def test_unlaunchable_edit_leaves_the_owner_a_fresh_budget(self) -> None:
+        self.seed()
+        with mock.patch.object(dispatch, "run", side_effect=FileNotFoundError("gh")), \
+                self.assertRaises(FileNotFoundError):
+            dispatch._record_rework(7, owner_suite.HEAD, "Required fix", deferred=True)
+        self.assertEqual(self.labels, {config.LABEL_HUMAN})
+        self.owner_releases()
+
     def test_legacy_release_rows_still_keep_the_existing_budget(self) -> None:
         for release in (
             {"event": "conflict-requeue"}, {"event": "gate-requeue"},

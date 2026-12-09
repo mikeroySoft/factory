@@ -1247,7 +1247,8 @@ def escalation_pass(dry_run: bool = False) -> None:
                     n, decision, body, data, output, workers, packet,
                 )
                 dispatch.record("manage", ticket=n, decision=decision, round=round_number,
-                                packet=str(packet), notes=status, rejected=rejected)
+                                packet=str(packet), notes=status, rejected=rejected,
+                                release_pending=decision in generation.RELEASING_DECISIONS)
                 try:
                     if decision == "FIX":
                         apply_fix(n, issue, data, packet, round=round_number)

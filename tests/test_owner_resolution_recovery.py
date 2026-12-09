@@ -137,3 +137,34 @@ class ResolutionRecoveryTest(unittest.TestCase):
         dispatch.land_pass(False)
         self.assertEqual(self.writes, [])
         self.assertEqual(self.comments, [])
+
+    def test_malformed_reconciliation_defers_without_duplicate(self):
+        self.failure = "after-post"
+        self.resolve()
+        self.failure = None
+        writes = len(self.writes)
+        query = self.query
+
+        def malformed(args):
+            if args[0] == "api" and "/timeline" in args[1]:
+                return [[None]]
+            return query(args)
+
+        with mock.patch.object(dispatch, "gh_json", side_effect=malformed):
+            dispatch.land_pass(False)
+        self.assertEqual(len(self.writes), writes)
+        dispatch.land_pass(False)
+        self.assertEqual(len(self.comments), 1)
+
+    def test_concurrent_reconciliation_does_not_publish_twice(self):
+        run = self.run_command
+
+        def overlapping(args, **kwargs):
+            if args[:3] == ["gh", "issue", "comment"]:
+                dispatch.reconcile_escalation_resolutions()
+            return run(args, **kwargs)
+
+        with mock.patch.object(dispatch, "run", side_effect=overlapping):
+            self.resolve()
+        dispatch.land_pass(False)
+        self.assertEqual(len(self.comments), 1)
