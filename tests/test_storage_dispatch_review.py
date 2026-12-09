@@ -209,6 +209,26 @@ class TicketFinalizationStorageTest(unittest.TestCase):
         self.assertNotEqual(exits[-1]["reason"], "runner_storage_low")
         self.escalate.assert_not_called()
 
+    def test_storage_before_human_transition_releases_unfinished_claim(self):
+        self.worker.side_effect = lambda *args, **kwargs: (
+            False, "- protected-paths: FAIL\n", None, risk_tests.HEAD,
+        )
+        original_unclaim = dispatch.unclaim
+        failures = []
+
+        def unclaim(n, *labels, **kwargs):
+            if config.LABEL_HUMAN in labels and "--add-label" in labels:
+                failures.append(n)
+                raise OSError(errno.ENOSPC, "handoff journal full before gh edit")
+            return original_unclaim(n, *labels, **kwargs)
+
+        with mock.patch.object(dispatch, "unclaim", side_effect=unclaim):
+            dispatch.process_ticket(self.issue, 1, False, forced=True)
+        self.assertEqual(failures, [7])
+        self.assertEqual(self.issue["assignees"], [])
+        self.assertEqual(self.issue["labels"], [{"name": config.LABEL_AGENT}])
+        self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
+
 
 class GateFixupStorageTest(unittest.TestCase):
     def setUp(self):
