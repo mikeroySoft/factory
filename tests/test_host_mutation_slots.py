@@ -249,3 +249,63 @@ class HostMutationSlotsTest(unittest.TestCase):
                 self.finish(second, p2)
                 self.assertGreaterEqual(float((second / "started").read_text()),
                                         float((first / "finished").read_text()))
+
+    def test_helper_exits_when_test_owner_dies(self) -> None:
+        from factory import runner
+
+        owner_code = r'''
+import sys, time
+from pathlib import Path
+from tests.test_host_mutation_slots import HostMutationSlotsTest
+case = HostMutationSlotsTest()
+case.setUp()
+case.slots(1)
+root, gate = case.launch()
+case.wait_for(lambda: (root / "started").exists(), gate)
+Path(sys.argv[1]).write_text(str(root) + "\n" + str(gate.pid))
+while True:
+    time.sleep(1)
+'''
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            gate_root = scratch / "factory-runner-gate-orphan"
+            gate_root.mkdir()
+            receipt = scratch / "receipt"
+            owner = subprocess.Popen(
+                [sys.executable, "-c", owner_code, str(receipt)],
+                env={**self.env, "TMPDIR": str(gate_root)},
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            root = None
+            gate_pid = None
+            try:
+                self.wait_for(receipt.exists, owner)
+                path, pid = receipt.read_text().splitlines()
+                root, gate_pid = Path(path), int(pid)
+                owner.kill()
+                owner.wait(timeout=10)
+                # Gate death alone must not end CHECK; its test owner is gone too.
+                import signal
+                os.kill(gate_pid, signal.SIGKILL)
+                try:
+                    owner.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.fail("CHECK kept its dead test owner's output pipe open")
+                with (root.parent / "host-mutation-0.lock").open("a") as slot:
+                    deadline = time.monotonic() + 3
+                    while True:
+                        try:
+                            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                self.fail("CHECK retained its slot after test-owner death")
+                            time.sleep(0.01)
+                with mock.patch.object(tempfile, "tempdir", str(scratch)):
+                    runner.reap()
+                self.assertFalse(gate_root.exists(), "orphan helper retained runner root")
+            finally:
+                if root is not None and root.exists():
+                    (root / "release").write_text("0")
+                if owner.poll() is None:
+                    owner.kill()
+                owner.communicate(timeout=10)
