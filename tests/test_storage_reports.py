@@ -220,3 +220,36 @@ class StorageReportBoundariesTest(unittest.TestCase):
         for output, expected in cases:
             with self.subTest(output=output):
                 self.assertEqual(runner.storage_diagnostic(output), expected)
+
+    def test_nested_quoted_chain_and_standalone_cleanup_diagnostics(self) -> None:
+        nested = (
+            "unexpected nested report:\n"
+            + "=" * 70 + "\nFAIL: test_inner (inner.Check.test_inner)\n" + "-" * 70
+            + "\nAssertionError: nested regression\n\n"
+            "During handling of the above exception, another exception occurred:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "inner.py", line 8, in cleanup\n'
+            "OSError: [Errno 28] quoted\n"
+            + "-" * 70 + "\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n"
+        )
+        for cleanup, expected in (
+            ("", 1),
+            ("warning: expected ENOSPC during cleanup", 1),
+            ("fatal: cleanup cannot write: No space left on device", 75),
+        ):
+            with self.subTest(cleanup=cleanup):
+                code, report, _ = self.run_check(
+                    "import sys, unittest\n"
+                    "class Check(unittest.TestCase):\n"
+                    "    def test_value(self):\n"
+                    f"        self.fail({nested!r})\n"
+                    "try:\n"
+                    "    unittest.main()\n"
+                    "finally:\n"
+                    f"    print({cleanup!r}, file=sys.stderr)\n"
+                )
+                self.assertEqual(code, expected, report)
+                if expected == 75:
+                    self.assertIn("- test: INFRA (runner_storage_low)", report)
+                else:
+                    self.assertNotIn("runner_storage_low", report)

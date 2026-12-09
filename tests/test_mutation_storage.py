@@ -275,3 +275,36 @@ class MutationStorageTest(RunnerHarness):
         for output, expected in cases:
             with self.subTest(output=output):
                 self.assertEqual(mutation.storage_diagnostic(output), expected)
+
+    def test_nested_quoted_chain_and_standalone_cleanup_diagnostics(self):
+        nested = (
+            "unexpected nested report:\n" + ASSERTION_REPORT
+            + "\nDuring handling of the above exception, another exception occurred:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "inner.py", line 8, in cleanup\n'
+            + STORAGE_ERROR
+            + "-" * 70 + "\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n"
+        )
+        for cleanup, infrastructure in (
+            ("", False),
+            ("warning: expected ENOSPC during cleanup", False),
+            ("fatal: cleanup cannot write: No space left on device", True),
+        ):
+            with self.subTest(cleanup=cleanup):
+                self.proof.unlink(missing_ok=True)
+                code, output = self.execute(source=(
+                    "import sys, unittest\n"
+                    "class Example(unittest.TestCase):\n"
+                    "    def test_value(self):\n"
+                    f"        self.fail({nested!r})\n"
+                    "try:\n"
+                    "    unittest.main()\n"
+                    "finally:\n"
+                    f"    print({cleanup!r}, file=sys.stderr)\n"
+                ))
+                if infrastructure:
+                    self.assert_storage(code, output)
+                else:
+                    self.assertEqual(code, 0, output)
+                    self.assertEqual(self.record()["counts"]["killed"], 1)
+                    self.assertNotIn("runner_storage_low", output)
