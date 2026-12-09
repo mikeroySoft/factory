@@ -85,39 +85,55 @@ def storage_diagnostic(output: str | bytes | None) -> str | None:
     """
     if isinstance(output, bytes):
         output = output.decode("utf-8", errors="replace")
-    # unittest emits ERRORs before FAILs. Skip the failure bodies, not diagnostics
-    # after the completed report. The last summary keeps nested quoted reports
-    # inside the outer assertion; an incomplete failure body stays suppressed.
+    # A FAIL body can quote complete reports. Keep nested/outer summaries in
+    # that body, but never jump across the next independent report header.
+    summary = r"^-{70}\nRan \d+ tests? in [^\n]+\n\nFAILED \([^\n]+\)\n?"
     output = re.sub(
         r"(?ms)^={70}\nFAIL: [^\n]+\n-{70}\n"
-        r"(?:.*^-{70}\nRan \d+ tests? in [^\n]+\n\nFAILED \([^\n]+\)\n?|.*\Z)",
+        r"(?:.*?" + summary + r"(?:(?:(?!^={70}\n).)*?" + summary + r")*|.*\Z)",
         "", output or "",
     )
-    # Only complete traceback framing starts a new chain; markers in assertion
-    # messages remain suppressed. Pytest headings also start independent reports.
-    for section in re.split(
-        r"(?m)^_{3,} .+ _{3,}$|\n\n(?:"
-        r"During handling of the above exception, another exception occurred:|"
-        r"The above exception was the direct cause of the following exception:)\n\n"
-        r"(?=Traceback \(most recent call last\):\n)",
-        output,
-    ):
-        assertion = False
-        for line in section.splitlines():
-            line = re.sub(r"^E\s+", "", line)
-            if line.startswith("AssertionError:"):
-                assertion = True
-            if assertion or re.match(r"(?i)^(?:warning|warn|expected)\b", line) or (
-                re.match(r"^[^\n]+:\d+:\s*\w*Warning:", line)
+    assertion = quoted_traceback = pytest_assertion = pytest_location = False
+    lines = output.splitlines()
+    for index, raw in enumerate(lines):
+        if re.match(r"^_{3,} .+ _{3,}$", raw):
+            assertion = quoted_traceback = pytest_assertion = pytest_location = False
+        if raw in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ) and 0 < index < len(lines) - 2 and not lines[index - 1] and not lines[index + 1]:
+            following = lines[index + 2]
+            # A traceback already inside the assertion belongs to its quoted
+            # message, not a new exception. Byte-identical forged chains remain
+            # indistinguishable without a structured producer protocol.
+            if not quoted_traceback and (
+                following == "Traceback (most recent call last):"
+                or (pytest_location and following.startswith("    "))
             ):
-                continue
-            if re.match(r"^(?:OSError|IOError): \[Errno 28\]", line) or (
-                re.match(r"^(?:ENOSPC|runner_storage_low)\b", line)
-            ) or (
-                re.match(r"^[^\s:'\"]+:", line)
-                and re.search(r"(?i)no space left on device|\bENOSPC\b|\bos error 28\b", line)
-            ):
-                return line
+                assertion = pytest_assertion = pytest_location = False
+        line = re.sub(r"^E\s+", "", raw)
+        if assertion and (
+            "Traceback (most recent call last):" in line
+            or line.startswith("AssertionError:")
+        ):
+            quoted_traceback = True
+        if not assertion and line.startswith("AssertionError:"):
+            assertion = True
+            quoted_traceback = "Traceback (most recent call last):" in line
+            pytest_assertion = raw != line
+        if pytest_assertion and re.match(r"^.+:\d+: AssertionError$", raw):
+            pytest_location = True
+        if assertion or re.match(r"(?i)^(?:warning|warn|expected)\b", line) or (
+            re.match(r"^[^\n]+:\d+:\s*\w*Warning:", line)
+        ):
+            continue
+        if re.match(r"^(?:OSError|IOError): \[Errno 28\]", line) or (
+            re.match(r"^(?:ENOSPC|runner_storage_low)\b", line)
+        ) or (
+            re.match(r"^[^\s:'\"]+:", line)
+            and re.search(r"(?i)no space left on device|\bENOSPC\b|\bos error 28\b", line)
+        ):
+            return line
     return None
 
 
