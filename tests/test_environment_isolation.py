@@ -13,6 +13,42 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class EnvironmentIsolationTest(unittest.TestCase):
+    def test_mock_only_children_preserve_explicit_test_fixtures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            xdg = base / "config"
+            host = xdg / "factory/config.toml"
+            host.parent.mkdir(parents=True)
+            host.write_text('[defaults.dashboard]\nport = 12345\n')
+            gh = base / "gh"
+            gh.write_text('#!/bin/sh\nprintf "fixture response\\n"\n')
+            gh.chmod(0o755)
+            for mock_import in ("from unittest import mock", "from unittest.mock import patch"):
+                with self.subTest(mock_import=mock_import):
+                    script = (
+                        mock_import + "\n"
+                        "import json, os, subprocess\n"
+                        "from pathlib import Path\n"
+                        "from factory import config\n"
+                        "gh = subprocess.run(['gh', 'issue', 'list'], capture_output=True, text=True)\n"
+                        "print(json.dumps([config.host_config(), str(Path.home()),\n"
+                        " os.environ['XDG_CONFIG_HOME'], gh.returncode, gh.stdout]))\n"
+                    )
+                    proc = subprocess.run(
+                        [sys.executable, "-c", script], cwd=base,
+                        env=os.environ | {
+                            "HOME": str(base), "XDG_CONFIG_HOME": str(xdg),
+                            "PYTHONPATH": str(ROOT),
+                            "PATH": str(base) + os.pathsep + os.environ["PATH"],
+                        },
+                        text=True, capture_output=True, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(json.loads(proc.stdout), [
+                        {"defaults": {"dashboard": {"port": 12345}}},
+                        str(base), str(xdg), 0, "fixture response\n",
+                    ])
+
     def test_gate_bug_repro_runner_hides_host_and_blocks_live_gh(self):
         from factory.gate import _UNITTEST_ONE
 
