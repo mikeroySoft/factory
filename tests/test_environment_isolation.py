@@ -1,0 +1,86 @@
+"""Test startup must hide an inherited operator home and fail closed for gh."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class EnvironmentIsolationTest(unittest.TestCase):
+    def test_poisoned_host_is_hidden_in_test_processes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            home = base / "operator"
+            xdg = base / "operator-xdg"
+            for path in (home / ".config" / "factory" / "config.toml", xdg / "factory" / "config.toml"):
+                path.parent.mkdir(parents=True)
+                path.write_text('[defaults.dashboard]\nport = 12345\n')
+            probe = base / "test_operator_probe.py"
+            probe.write_text(
+                "import os, unittest\n"
+                "from pathlib import Path\n"
+                "from factory import config\n"
+                "class Probe(unittest.TestCase):\n"
+                " def test_host_is_hidden(self):\n"
+                "  self.assertEqual(config.host_config(), {})\n"
+                "  self.assertNotEqual(str(Path.home()), os.environ['OPERATOR_HOME'])\n"
+                "  self.assertNotEqual(os.environ['XDG_CONFIG_HOME'], os.environ['OPERATOR_XDG'])\n"
+                "  self.assertEqual(config.host_config_path(), Path(os.environ['XDG_CONFIG_HOME']) / 'factory/config.toml')\n"
+            )
+            for xdg_value in (str(xdg), ""):
+                for entry in (['discover', '-s', str(base), '-p', probe.name], [probe.stem]):
+                    with self.subTest(xdg=xdg_value, entry=entry):
+                        env = os.environ | {
+                            "HOME": str(home), "XDG_CONFIG_HOME": xdg_value,
+                            "OPERATOR_HOME": str(home), "OPERATOR_XDG": str(xdg),
+                            "PYTHONPATH": os.pathsep.join((str(ROOT), str(base))),
+                        }
+                        proc = subprocess.run(
+                            [sys.executable, "-m", "unittest", *entry], cwd=ROOT,
+                            env=env, text=True, capture_output=True, check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_unhandled_gh_cannot_fall_through_to_operator_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            marker = base / "live-gh-called"
+            gh = base / "gh"
+            gh.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 98\n")
+            gh.chmod(0o755)
+            script = (
+                "import tests, subprocess, json\n"
+                "p = subprocess.run(['gh', 'issue', 'list', '--repo', 'acme/widgets'], capture_output=True, text=True)\n"
+                "print(json.dumps([p.returncode, p.stderr]))\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script], cwd=ROOT,
+                env=os.environ | {"PATH": str(base) + os.pathsep + os.environ["PATH"]},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            status, error = json.loads(proc.stdout)
+            self.assertFalse(marker.exists(), "test process reached the operator gh")
+            self.assertNotEqual(status, 0)
+            self.assertIn("Unstubbed gh call", error)
+            self.assertIn("issue list --repo acme/widgets", error)
+
+    def test_shell_fixture_preserves_case_patterns_and_owner_defaults(self):
+        from tests.test_factory import stub_bin
+
+        with tempfile.TemporaryDirectory() as directory:
+            gh = Path(stub_bin(Path(directory), gh='case "$1 $2" in "pr list") echo "[]";; esac')) / "gh"
+            for args, expected in (
+                (["pr", "list"], []),
+                (["issue", "view", "7", "--repo", "acme/widgets", "--json", "labels"], {"labels": []}),
+            ):
+                with self.subTest(args=args):
+                    proc = subprocess.run([str(gh), *args], capture_output=True, text=True, check=False)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(json.loads(proc.stdout), expected)
