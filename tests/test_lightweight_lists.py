@@ -1,0 +1,295 @@
+"""#1153: pass listings are metadata-only; selected work retains its body."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from factory import config, dispatch, handoff, learn, lifecycle, manage, stats, triage, watch
+
+
+class LightweightListsTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cfg = config.Config(root, "acme/widgets", manager=["manager-stub"], signoff=False)
+        self.cfg.factory.mkdir()
+        self.enterContext(patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}))
+        self.enterContext(patch.multiple(
+            dispatch, create=True, cfg=self.cfg, ROOT=root, REPO=self.cfg.repo,
+            FACTORY=self.cfg.factory, EVENTS=self.cfg.factory / "events.jsonl",
+            LOGS=self.cfg.factory / "logs", UPSTREAM=None,
+        ))
+        self.enterContext(patch.multiple(stats, create=True, cfg=self.cfg))
+
+    def assert_metadata_list(self, args):
+        self.assertIn(args[:2], (["issue", "list"], ["pr", "list"]))
+        fields = set(args[args.index("--json") + 1].split(","))
+        self.assertFalse(fields & {"body", "comments"}, args)
+
+    def test_pass_list_calls_never_request_body_or_comments(self):
+        calls = []
+
+        def listing(args, **kwargs):
+            self.assert_metadata_list(args)
+            calls.append(args)
+            return []
+
+        with patch.object(dispatch, "gh_json", side_effect=listing), \
+                patch.object(learn, "promote_pass"), \
+                patch.object(learn, "finished_since_learn", return_value=learn.AUTO_EVERY), \
+                patch.object(stats, "gh", side_effect=lambda *args: listing(list(args))), \
+                patch.object(stats, "audit_by_ticket", return_value={}), \
+                patch.object(triage, "gh", side_effect=lambda *args, **kw: json.dumps(listing(list(args)))):
+            stages = [
+                (dispatch.frontier, 1),
+                (dispatch.open_sync_issue, 1),
+                (lambda: dispatch.review_intake_pass(True), 1),
+                (lambda: dispatch.merge_pass_locked(True), 1),
+                (lambda: manage.manage_pass(True), 5),
+                (lambda: handoff.handoff_pass(True), 1),
+                (lambda: learn.auto_learn(self.cfg, True), 1),
+                (stats.collect_rows, 3),
+                (stats.escapes, 1),
+                (triage.list_needs_triage, 1),
+                (lambda: watch.open_filings(self.cfg.repo), 1),
+            ]
+            for stage, expected_lists in stages:
+                calls.clear()
+                stage()
+                self.assertEqual(len(calls), expected_lists, stage)
+
+    def test_terminal_handoff_probes_missing_pr_with_metadata_only(self):
+        from factory import plan
+
+        dispatch.record("escalate", ticket=3, round=1, packet="missing.md", reason="gate_failed")
+        dispatch.record("handoff-pr-missing", ticket=3, request="3/1")
+        lists, views, routes = [], [], []
+        route = {"status": "unassigned", "owner": None, "candidates": []}
+
+        def route_ticket(reader, number, reason, paths):
+            routes.append((number, reason, paths))
+            reader.result["route"] = route
+
+        for present in (False, True):
+            with self.subTest(present=present):
+                lists.clear()
+                views.clear()
+                routes.clear()
+
+                def github(args, present=present):
+                    if args[1] == "list":
+                        self.assert_metadata_list(args)
+                        lists.append(args)
+                        if args[0] == "issue":
+                            return [{"number": 3}]
+                        return [{"number": 80}] if present else []
+                    self.assertEqual(args[:3], ["pr", "view", "agent/3"])
+                    views.append(args)
+                    return {"url": "https://github.com/acme/widgets/pull/80", "files": [{"path": "app.py"}]}
+
+                with patch.object(dispatch, "gh_json", side_effect=github), \
+                        patch.object(dispatch, "initiative_kind", return_value=False), \
+                        patch.object(plan.Reader, "route", route_ticket), \
+                        patch.object(dispatch, "run") as run:
+                    handoff.handoff_pass(True)
+                self.assertEqual([args[:2] for args in lists], [["issue", "list"], ["pr", "list"]])
+                self.assertEqual(lists[1][lists[1].index("--head") + 1], "agent/3")
+                self.assertEqual(len(views), int(present))
+                self.assertEqual(routes, [(3, "implementation", ["app.py"] if present else [])])
+                run.assert_not_called()
+
+    def test_expired_claim_pr_probe_is_metadata_only(self):
+        claim = {"host": "tank"}
+        issue = {"labels": [], "assignees": []}
+
+        def github(args):
+            self.assert_metadata_list(args)
+            return [{"number": 80}]
+
+        with patch.object(self.cfg, "host_name", "tank"), \
+                patch.object(dispatch, "live_host_claims", return_value=[]), \
+                patch.object(dispatch, "elected_host_claim", return_value=claim), \
+                patch.object(dispatch, "host_claim_login", return_value="bot"), \
+                patch.object(dispatch, "interrupted_host_claim", return_value=None), \
+                patch.object(dispatch, "gh_json", side_effect=github) as reads:
+            self.assertEqual(dispatch.host_claim_hold(3, issue, [claim]), "open PR")
+        reads.assert_called_once()
+        args = reads.call_args.args[0]
+        self.assertEqual(args[:2], ["pr", "list"])
+        self.assertEqual(args[args.index("--head") + 1], "agent/3")
+
+    def test_interrupted_admission_pr_probe_is_metadata_only(self):
+        claim = {"host": "tank", "nonce": "interrupted"}
+        issue = {"number": 3, "title": "bug", "state": "OPEN", "assignees": [],
+                 "labels": [{"name": config.LABEL_AGENT}], "body": ""}
+        lists = []
+
+        def github(args):
+            if args[:2] == ["issue", "view"]:
+                return issue
+            self.assert_metadata_list(args)
+            lists.append(args)
+            return [{"number": 80}]
+
+        with patch.object(self.cfg, "host_name", "tank"), \
+                patch.object(dispatch.runner, "preflight", return_value=None), \
+                patch.object(dispatch, "gh_json", side_effect=github), \
+                patch.object(dispatch, "host_claim_state", return_value=([claim], "")), \
+                patch.object(dispatch, "release_stale_claims", return_value=issue), \
+                patch.object(dispatch, "interrupted_host_claim", return_value=claim), \
+                patch.object(dispatch, "host_claims", return_value=[claim]), \
+                patch.object(dispatch, "host_claim_hold", return_value=None), \
+                patch.object(dispatch, "escalate") as escalate, \
+                patch.object(dispatch, "run") as run:
+            dispatch.process_ticket(issue, 1, False)
+        self.assertEqual(len(lists), 1)
+        self.assertEqual(lists[0][:2], ["pr", "list"])
+        self.assertEqual(lists[0][lists[0].index("--head") + 1], "agent/3")
+        escalate.assert_called_once()
+        self.assertIn("expired", escalate.call_args.args[1])
+        run.assert_not_called()
+
+    def test_escape_attribution_conditional_pr_list_is_metadata_only(self):
+        lists = []
+
+        def github(*args):
+            if args[1] == "list":
+                self.assert_metadata_list(list(args))
+                lists.append(args[:2])
+                return [{"number": 3, "title": "bug", "closedAt": ""}] if args[0] == "issue" else []
+            self.assertEqual(args, ("api", "repos/acme/widgets/issues/3"))
+            return {"body": "Regressed-by: #1"}
+
+        with patch.object(stats, "REPOSITORY", self.cfg.repo), \
+                patch.object(stats, "gh", side_effect=github), \
+                patch.object(stats, "agent_commits", return_value=[]):
+            rows = stats.escapes()
+        self.assertEqual(lists, [("issue", "list"), ("pr", "list")])
+        self.assertEqual(rows[0]["candidates"][0]["ticket"], 1)
+
+    def test_existing_pr_publication_probe_is_metadata_only(self):
+        def github(args):
+            self.assert_metadata_list(args)
+            return [{"number": 80, "baseRefName": "other"}]
+
+        def run(args, **kwargs):
+            self.assertEqual(args[:2], ["git", "fetch"] if args[1] == "fetch" else ["git", "rev-list"])
+            return subprocess.CompletedProcess(args, 0, "1", "")
+
+        with patch.object(dispatch, "run", side_effect=run), \
+                patch.object(dispatch, "gh_json", side_effect=github) as reads:
+            self.assertFalse(dispatch.push_and_pr(self.cfg.root, "agent/3", "title", "body"))
+        reads.assert_called_once()
+        args = reads.call_args.args[0]
+        self.assertEqual(args[args.index("--head") + 1], "agent/3")
+
+    def test_merge_rechecks_live_head_labels_and_checks_instead_of_list_metadata(self):
+        head = "a" * 40
+        listed = {
+            "number": 80, "headRefName": "agent/3", "headRefOid": head,
+            "baseRefName": "main", "state": "OPEN", "isDraft": False,
+            "labels": [{"name": "factory-approved"}], "reviewDecision": "APPROVED",
+            "statusCheckRollup": [{"state": "SUCCESS"}],
+        }
+        for drift in ("head", "labels", "checks"):
+            with self.subTest(drift=drift):
+                fresh = {**listed, "headRefOid": "b" * 40} if drift == "head" else {**listed, "labels": []}
+                calls = []
+
+                def github(args, calls=calls, fresh=fresh):
+                    calls.append(args)
+                    if args[:2] == ["pr", "list"]:
+                        return [listed]
+                    if args[:2] == ["issue", "view"]:
+                        return {"labels": []}
+                    self.assertEqual(args[:3], ["pr", "view", "80"])
+                    return fresh
+
+                with patch.object(dispatch, "gh_json", side_effect=github), \
+                        patch.object(learn, "promote_pass"), \
+                        patch.object(dispatch, "pr_checks", return_value=[
+                            {"name": "live CI", "bucket": "fail" if drift == "checks" else "pass"},
+                        ]) as checks, \
+                        patch.object(dispatch, "escalate"), \
+                        patch.object(dispatch, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+                    dispatch.merge_pass_locked(False)
+                checks.assert_called_once_with(80, head)
+                if drift != "checks":
+                    self.assertTrue(any(args[:3] == ["pr", "view", "80"] for args in calls))
+                self.assertFalse(any(call.args[0][:3] == ["gh", "pr", "merge"] for call in run.call_args_list))
+
+    def test_frontier_reads_bodies_only_for_schedulable_candidates(self):
+        rows = [
+            {"number": 1, "title": "initiative", "labels": [{"name": "initiative"}], "assignees": []},
+            {"number": 2, "title": "assigned", "labels": [], "assignees": [{"login": "alice"}]},
+            {"number": 3, "title": "candidate", "labels": [], "assignees": []},
+        ]
+        reads = []
+
+        def github(args):
+            if args[:2] == ["issue", "list"]:
+                fields = args[args.index("--json") + 1].split(",")
+                return [{k: v for k, v in row.items() if k in fields} for row in rows]
+            self.assertEqual(args[:3], ["issue", "view", "3"])
+            reads.append(3)
+            return {"body": "Blocked by: #99"}
+
+        with patch.object(dispatch, "gh_json", side_effect=github), \
+                patch.object(dispatch, "open_blockers", return_value=[99]) as blockers:
+            result = dispatch.frontier()
+        self.assertEqual(reads, [3])
+        blockers.assert_called_once_with(3, "Blocked by: #99")
+        self.assertEqual([row["held"] for row in result], ["initiative record", "assigned", "blocked by #99"])
+
+    def test_frontier_body_read_preserves_pinned_priority_order(self):
+        from factory import schedule
+        from tests.test_schedule import REPO, ticket
+
+        candidates = [ticket(1, "2025-01-01", body="unbound"), ticket(3, "2026-01-01")]
+
+        def github(args):
+            if args[:2] == ["issue", "list"]:
+                fields = args[args.index("--json") + 1].split(",")
+                return [{k: v for k, v in row.items() if k in fields} for row in candidates]
+            return {"body": next(row["body"] for row in candidates if row["number"] == int(args[2]))}
+
+        with patch.object(dispatch, "gh_json", side_effect=github), \
+                patch.object(dispatch, "open_blockers", return_value=[]):
+            rows = dispatch.frontier()
+        decided = schedule.plan(rows, 1, repo=REPO, streak=0, experiments=0)
+        self.assertEqual([row["number"] for row in decided["selected"]], [3])
+
+    def test_escalation_fetches_body_only_after_selecting_actionable_round(self):
+        packet = self.cfg.factory / "packet.md"
+        packet.write_text("gate evidence")
+        dispatch.record("escalate", ticket=3, round=1, packet=str(packet), reason="gate_failed")
+        rows = [{"number": n, "title": f"ticket {n}", "labels": []} for n in (1, 3)]
+        reads, prompts = [], []
+
+        def github(args):
+            if args[:2] == ["issue", "list"]:
+                return rows
+            self.assertEqual(args[:3], ["issue", "view", "3"])
+            reads.append(3)
+            return {"body": "selected ticket acceptance criteria"}
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "manager-stub":
+                prompts.append((self.cfg.factory / "manager-prompt-3.md").read_text())
+                return subprocess.CompletedProcess(cmd, 0, "DECISION: HUMAN\nNeeds owner", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch.object(dispatch, "gh_json", side_effect=github), \
+                patch.object(dispatch, "initiative_kind", return_value=False), \
+                patch.object(manage, "human_activity", return_value=False), \
+                patch.object(manage, "apply"), \
+                patch.object(manage, "record_manager_decision"), \
+                patch.object(dispatch, "run", side_effect=run):
+            manage.escalation_pass()
+        self.assertEqual(reads, [3])
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("selected ticket acceptance criteria", prompts[0])

@@ -1,0 +1,141 @@
+"""CPU worker limits through the real runner, with only external work stubbed."""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import os
+import subprocess
+import sys
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest import mock
+
+from scripts import mutation
+from tests.test_mutation_proof import SPEC, TestOutcome, outcome
+
+CAP_ENV = "FACTORY_MUTATION_MAX_WORKERS"
+
+
+class MutationWorkersTest(unittest.TestCase):
+    def run_workers(self, cap=None, *, cpus=32, count=36, mixed=False, blocking=True):
+        # Import afresh under the CPU probe, without reloading the shared module used by
+        # other tests. Pool sizing, queue draining and classifications remain real.
+        spec = importlib.util.spec_from_file_location("mutation_workers_subject", mutation.__file__)
+        runner = importlib.util.module_from_spec(spec)
+        with mock.patch.object(os, "cpu_count", return_value=cpus):
+            spec.loader.exec_module(runner)
+        mutants = [SimpleNamespace(**{**vars(SPEC), "occurrence": i,
+                                     "start_pos": (i + 1, 0), "end_pos": (i + 1, 9)})
+                   for i in range(count)]
+        now = [0.0]
+        seen = {}
+
+        def process(cmd, **kwargs):
+            if cmd[0] == "env":
+                now[0] = 0.5  # baseline consumes half the one-second test window
+            return subprocess.CompletedProcess(cmd, 0, "baseline passed\n", "")
+
+        def mutate_and_test(local, command, timeout):
+            i = local[0].occurrence
+            kind = i % 3 if mixed else 0
+            seen[i] = ("killed", "survived", "incomplete")[kind]
+            return outcome(TestOutcome.SURVIVED if kind == 1 else TestOutcome.KILLED,
+                           "timeout" if kind == 2 else "")
+
+        modules = {
+            "attrs": SimpleNamespace(evolve=lambda value, **changes:
+                                     SimpleNamespace(**{**vars(value), **changes})),
+            "cosmic_ray": SimpleNamespace(),
+            "cosmic_ray.mutating": SimpleNamespace(mutate_and_test=mutate_and_test),
+            "cosmic_ray.work_item": SimpleNamespace(TestOutcome=TestOutcome),
+        }
+        env = {key: value for key, value in os.environ.items()
+               if key not in (CAP_ENV, runner.PROOF_ENV, runner.PROOF_BASE_ENV)}
+        if cap is not None:
+            env[CAP_ENV] = cap
+        record = {}
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.dict(sys.modules, modules), \
+                mock.patch.object(runner, "changed_lines", return_value={
+                    "factory/example.py": set(range(1, count + 1)),
+                }), \
+                mock.patch.object(runner, "sample", return_value=(mutants, count)), \
+                mock.patch.object(runner, "gate_timeout", return_value=61), \
+                mock.patch.object(runner.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(runner.subprocess, "run", side_effect=process), \
+                mock.patch.object(runner.shutil, "copytree"), \
+                mock.patch.object(runner, "ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pool, \
+                contextlib.redirect_stdout(output):
+            code = runner._main(["--blocking"] if blocking else [], record, runner.BASE)
+        return pool.call_args.args[0], code, output.getvalue(), record, seen
+
+    def test_cpu_count_32_without_cap_uses_32_workers(self):
+        workers, code, report, record, seen = self.run_workers()
+        self.assertEqual(workers, 32)
+        self.assertEqual(code, 0)
+        self.assertEqual(record["killed"], 36)
+        self.assertEqual(set(seen), set(range(36)))
+        self.assertIn("workers: 32 (source: os.cpu_count() or 1 = 32", report)
+
+    def test_runtime_caps_and_fallbacks(self):
+        for cap, expected in (("8", 8), ("64", 32), ("invalid", 32), ("", 32),
+                              ("0", 1), ("-5", 1), ("1.5", 32)):
+            with self.subTest(cap=cap):
+                workers, code, report, record, _ = self.run_workers(cap)
+                self.assertEqual(workers, expected)
+                self.assertEqual(code, 0)
+                self.assertEqual(record["killed"], 36)
+                self.assertIn(f"workers: {expected} (source:", report)
+                self.assertIn(f"{CAP_ENV}={cap!r}", report)
+                if cap in ("invalid", "", "1.5"):
+                    self.assertIn("invalid/empty, using cpu_count", report)
+
+    def test_mutant_count_bounds_workers_and_empty_sample_keeps_one(self):
+        for count, expected in ((3, 3), (0, 1)):
+            with self.subTest(count=count):
+                workers, code, report, record, _ = self.run_workers(count=count)
+                self.assertEqual(workers, expected)
+                self.assertEqual(code, 0)
+                self.assertEqual(record["planned"], count)
+                self.assertIn(f"workers: {expected} (source:", report)
+                self.assertIn(f"mutants: {count})", report)
+
+    def test_unknown_cpu_count_keeps_at_least_one_worker(self):
+        workers, code, report, _, _ = self.run_workers(cpus=None)
+        self.assertEqual((workers, code), (1, 0))
+        self.assertIn("os.cpu_count() or 1 = 1", report)
+
+    def test_verdict_and_classifications_equivalent_at_1_4_32_workers(self):
+        expected_sets = {kind: set(range(offset, 36, 3))
+                         for offset, kind in enumerate(("killed", "survived", "incomplete"))}
+        for blocking in (False, True):
+            reference = None
+            for workers in (1, 4, 32):
+                with self.subTest(workers=workers, blocking=blocking):
+                    actual, code, report, record, seen = self.run_workers(
+                        str(workers), mixed=True, blocking=blocking,
+                    )
+                    self.assertEqual(actual, workers)
+                    self.assertEqual(code, int(blocking))
+                    self.assertEqual(record["status"], "incomplete")
+                    self.assertEqual((record["killed"], record["survived"], record["cut_short"],
+                                      record["not_started"]), (12, 12, 12, 0))
+                    self.assertEqual({kind: {i for i, result in seen.items() if result == kind}
+                                      for kind in expected_sets}, expected_sets)
+                    survivor_lines = [line for line in report.splitlines()
+                                      if line.startswith("factory/example.py:")]
+                    self.assertEqual([int(line.split(":")[1]) for line in survivor_lines],
+                                     [i + 1 for i in sorted(expected_sets["survived"])])
+                    self.assertIn("12 cut short", report)
+                    result = (code, record, survivor_lines, seen)
+                    if reference is None:
+                        reference = result
+                    else:
+                        self.assertEqual(result, reference)
+
+
+if __name__ == "__main__":
+    unittest.main()
