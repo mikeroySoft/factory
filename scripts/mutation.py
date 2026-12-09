@@ -85,16 +85,27 @@ def storage_diagnostic(output: str | bytes | None) -> str | None:
     """
     if isinstance(output, bytes):
         output = output.decode("utf-8", errors="replace")
-    # unittest prints all ERROR sections before FAIL sections. Nothing nested in a
-    # failure's assertion message can introduce another top-level ERROR section.
-    output = re.split(r"(?m)^={70}\nFAIL: [^\n]+\n-{70}\n", output or "", maxsplit=1)[0]
+    # unittest emits ERRORs before FAILs. Skip the failure bodies, not diagnostics
+    # after the completed report. The last summary keeps nested quoted reports
+    # inside the outer assertion; an incomplete failure body stays suppressed.
+    output = re.sub(
+        r"(?ms)^={70}\nFAIL: [^\n]+\n-{70}\n"
+        r"(?:.*^-{70}\nRan \d+ tests? in [^\n]+\n\nFAILED \([^\n]+\)\n?|.*\Z)",
+        "", output or "",
+    )
     assertion = False
-    for line in output.splitlines():
-        if re.fullmatch(r"_{3,} .+ _{3,}", line) or line in (
-            "During handling of the above exception, another exception occurred:",
-            "The above exception was the direct cause of the following exception:",
+    lines = output.splitlines()
+    for index, line in enumerate(lines):
+        if re.fullmatch(r"_{3,} .+ _{3,}", line) or (
+            line in (
+                "During handling of the above exception, another exception occurred:",
+                "The above exception was the direct cause of the following exception:",
+            )
+            and index > 0 and not lines[index - 1]
+            and index + 2 < len(lines) and not lines[index + 1]
+            and lines[index + 2] == "Traceback (most recent call last):"
         ):
-            # Real chain markers are unprefixed; pytest assertion text keeps its E prefix.
+            # A marker quoted in an assertion is not itself an exception chain.
             assertion = False
         line = re.sub(r"^E\s+", "", line)
         if line.startswith("AssertionError:"):
