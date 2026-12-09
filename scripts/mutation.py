@@ -85,7 +85,6 @@ def storage_diagnostic(output: str | bytes | None) -> str | None:
     """
     if isinstance(output, bytes):
         output = output.decode("utf-8", errors="replace")
-    output = re.sub(r"\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]", "\n", output or "")
     # A FAIL body can quote complete reports. Keep nested/outer summaries in
     # that body, but never jump across the next independent report header.
     summary = r"^-{70}\nRan \d+ tests? in [^\n]+\n\nFAILED \([^\n]+\)\n?"
@@ -95,21 +94,23 @@ def storage_diagnostic(output: str | bytes | None) -> str | None:
         "", output or "",
     )
     assertion = quoted_traceback = pytest_assertion = pytest_location = False
-    # Tokenize complete chain boundaries instead of indexing neighboring lines.
-    # A chain quoted inside an assertion still belongs to that assertion.
-    for token in re.finditer(
-        r"(?m)(?<=\n\n)(?:During handling of the above exception, another exception occurred:"
-        r"|The above exception was the direct cause of the following exception:)\n\n"
-        r"(?:(?P<traceback>Traceback \(most recent call last\):)$|(?P<excerpt> {4}[^\n]*))"
-        r"|^(?P<line>[^\n]+)", output,
-    ):
-        raw = token["line"]
-        if raw is None:
-            if not quoted_traceback and (token["traceback"] or pytest_location):
-                assertion = pytest_assertion = pytest_location = False
-            continue
+    lines = output.splitlines()
+    for index, raw in enumerate(lines):
         if re.match(r"^_{3,} .+ _{3,}$", raw):
             assertion = quoted_traceback = pytest_assertion = pytest_location = False
+        if raw in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ) and 0 < index < len(lines) - 2 and not lines[index - 1] and not lines[index + 1]:
+            following = lines[index + 2]
+            # A traceback already inside the assertion belongs to its quoted
+            # message, not a new exception. Byte-identical forged chains remain
+            # indistinguishable without a structured producer protocol.
+            if not quoted_traceback and (
+                following == "Traceback (most recent call last):"
+                or (pytest_location and following.startswith("    "))
+            ):
+                assertion = pytest_assertion = pytest_location = False
         line = re.sub(r"^E\s+", "", raw)
         if assertion and (
             "Traceback (most recent call last):" in line
@@ -119,7 +120,7 @@ def storage_diagnostic(output: str | bytes | None) -> str | None:
         if not assertion and line.startswith("AssertionError:"):
             assertion = True
             quoted_traceback = "Traceback (most recent call last):" in line
-            pytest_assertion = raw.startswith("E")
+            pytest_assertion = raw != line
         if pytest_assertion and re.match(r"^.+:\d+: AssertionError$", raw):
             pytest_location = True
         if assertion or re.match(r"(?i)^(?:warning|warn|expected)\b", line) or (
