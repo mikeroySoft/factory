@@ -134,6 +134,7 @@ class StorageReportBoundariesTest(unittest.TestCase):
                         mock.patch.object(gate_module, "toolchain", return_value={
                             "rocm": "unavailable", "kernel": "test", "amdgpu": "unavailable",
                         }), mock.patch.object(gate_module.subprocess, "Popen", return_value=proc), \
+                        mock.patch.object(gate_module.runner, "_users", return_value=False), \
                         contextlib.redirect_stdout(io.StringIO()):
                     code = gate_module.main(["--report", ".factory/storage.md"])
                 report = (repo / ".factory/storage.md").read_text()
