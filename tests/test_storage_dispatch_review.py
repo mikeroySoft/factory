@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from itertools import pairwise
 from pathlib import Path
 from unittest import mock
 
@@ -68,8 +69,8 @@ class TicketFinalizationStorageTest(unittest.TestCase):
 
     def assert_no_storage_requeue(self):
         self.assertFalse(any(
-            "--remove-label" in call.args[0] and config.LABEL_HUMAN in call.args[0]
-            for call in self.command.call_args_list
+            (flag, label) == ("--remove-label", config.LABEL_HUMAN)
+            for call in self.command.call_args_list for flag, label in pairwise(call.args[0])
         ))
 
     def test_final_storage_failure_preserves_successful_approval(self):
