@@ -272,8 +272,9 @@ class StorageReportBoundariesTest(unittest.TestCase):
                     self.assertNotIn("runner_storage_low", report)
 
     def test_sequential_unittest_reports_keep_later_storage_error(self) -> None:
-        from factory import runner
         import subprocess
+
+        from factory import runner
 
         source = (
             "import unittest\n"
@@ -288,7 +289,7 @@ class StorageReportBoundariesTest(unittest.TestCase):
             "runner.run(unittest.defaultTestLoader.loadTestsFromTestCase(Second))\n"
             "raise SystemExit(1)\n"
         )
-        proc = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True)
+        proc = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, check=False)
         self.assertIsNotNone(runner.storage_diagnostic(proc.stderr))
         code, report, _ = self.run_check(source)
         self.assertEqual(code, 75, report)
@@ -325,8 +326,9 @@ class StorageReportBoundariesTest(unittest.TestCase):
                 self.assertIn("- test: INFRA (runner_storage_low)", report)
 
     def test_bare_assertion_quoting_complete_traceback_chain_is_product_failure(self) -> None:
-        from factory import runner
         import subprocess
+
+        from factory import runner
 
         for marker in (
             "During handling of the above exception, another exception occurred:",
@@ -343,7 +345,7 @@ class StorageReportBoundariesTest(unittest.TestCase):
                     "OSError: [Errno 28] quoted"
                 )
                 source = f"raise AssertionError({message!r})\n"
-                proc = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True)
+                proc = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, check=False)
                 self.assertIsNone(runner.storage_diagnostic(proc.stderr))
                 code, report, _ = self.run_check(source)
                 self.assertEqual(code, 1, report)

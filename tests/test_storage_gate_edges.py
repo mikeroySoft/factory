@@ -281,3 +281,21 @@ class StorageGateEdgesTest(unittest.TestCase):
                         self.assertEqual(result.returncode, 124)
                         self.assertIn(drained, result.stdout)
                         self.assertNotIn(diagnostic, result.stdout)
+
+    def test_check_storage_reason_from_lifecycle_payload_keeps_infrastructure_exit(self):
+        self.cfg.checks = [config.Check("allocation-audit", ["audit"], when="pr")]
+
+        def check(*args):
+            execution = lifecycle.current()
+            payload = json.loads('{"outcome":"unknown","reason":"runner_storage_low"}')
+            execution.outcome, execution.reason = payload["outcome"], payload["reason"]
+            return False, "allocation audit could not complete"
+
+        with mock.patch.object(gate, "run", side_effect=check):
+            self.assertEqual(self.invoke("--tier", "pr"), 75)
+        self.assertIn("gate INFRA: runner_storage_low\n", self.output.getvalue())
+        self.assertIn("allocation audit could not complete", self.report.read_text())
+        self.assertEqual(
+            (self.exits("gate")[-1]["outcome"], self.exits("gate")[-1]["reason"]),
+            ("unknown", "runner_storage_low"),
+        )
