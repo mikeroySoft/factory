@@ -13,7 +13,6 @@ from unittest import mock
 from factory import config, dispatch, lifecycle, runner
 from tests import test_risk_merge as risk_tests
 
-
 _REAL_ESCALATE = dispatch.escalate
 _STORAGE_DIAGNOSTIC = "OSError: [Errno 28] No space left on device"
 

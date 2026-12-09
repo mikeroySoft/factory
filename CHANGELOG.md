@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Gate and mutation ENOSPC diagnostics, including retained timeout output, defer tickets as `runner_storage_low` infrastructure instead of product failures or killed mutants. Storage recovery releases unfinished claims despite a full journal and preserves completed approvals or escalations (#609).
 - Per-pass GitHub issue and PR lists omit bodies and comments; body-dependent stages, including watch dedup and escape attribution, read bodies only for selected issue IDs. Exact-head landing checks remain live (#1153).
 - `factory plan drift` reads a valid pinned ticket baseline when no local admission has been recorded, rather than falsely reporting `invalid_binding`. Retained admitted snapshots still take precedence; missing or malformed bindings still fail (#636).
 - Dispatch's post-PR manager and human-handoff scans reuse one journal read per pass, including gzip history, while observing mid-pass appends under the existing locks (#1163).

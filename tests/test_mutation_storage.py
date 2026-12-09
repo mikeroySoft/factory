@@ -265,12 +265,12 @@ class MutationStorageTest(RunnerHarness):
             ("ENOSPC: scratch allocation failed\n", "ENOSPC: scratch allocation failed"),
             ("runner_storage_low: scratch allocation failed\n",
              "runner_storage_low: scratch allocation failed"),
-            ("warning: ENOSPC expected\nWARN: No space left on device\n"
-             "expected: os error 28\ncheck.py:8: ResourceWarning: ENOSPC\n", None),
+            (("warning: ENOSPC expected\nWARN: No space left on device\n"
+              "expected: os error 28\ncheck.py:8: ResourceWarning: ENOSPC\n"), None),
             ("E   OSError: [Errno 28] exhausted capacity\n",
              "OSError: [Errno 28] exhausted capacity"),
-            ("OSError: [Errno 2] missing file\n"
-             "AssertionError: expected failure\nOSError: [Errno 28] quoted\n", None),
+            (("OSError: [Errno 2] missing file\n"
+              "AssertionError: expected failure\nOSError: [Errno 28] quoted\n"), None),
         ]
         for output, expected in cases:
             with self.subTest(output=output):

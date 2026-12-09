@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import errno
-from enum import IntEnum
 import os
 import subprocess
 import tempfile
 import unittest
+from enum import IntEnum
 from pathlib import Path
 from unittest import mock
 
-from factory import config, dispatch, learn, lifecycle, runner
 import test_storage_recovery as storage_tests
+
+from factory import config, dispatch, learn, lifecycle, runner
 from tests.test_refresh_conflict import FakeGitHub, build_fork, git
 
 
@@ -127,9 +128,9 @@ class StorageOrchestrationEdgesTest(unittest.TestCase):
             for stdout, stderr, expected in (("", "", "runner_storage_low"),
                                               ("  stdout", " stderr  ", "stdout stderr")):
                 with self.subTest(code=code, output=expected):
-                    def command(args, **kwargs):
+                    def command(args, _code=code, _stdout=stdout, _stderr=stderr, **kwargs):
                         if "gate" in args:
-                            return subprocess.CompletedProcess(args, code, stdout, stderr)
+                            return subprocess.CompletedProcess(args, _code, _stdout, _stderr)
                         return self.command_result(args, **kwargs)
 
                     self.command.side_effect = command
