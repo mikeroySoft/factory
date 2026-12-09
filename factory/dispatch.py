@@ -5715,9 +5715,10 @@ def process_ticket(
         return
 
     claimed = False  # storage recovery must not release an unowned ticket during admission
+    completed = False  # held PRs and manager waits finish this pipeline without an approved row
     # Final journal writes must not undo an approval or a completed human handoff.
     with runner_storage_recovery(
-        n, claimed=lambda: claimed and execution.outcome not in {"approved", "project_escalation"},
+        n, claimed=lambda: claimed and not completed and execution.outcome not in {"approved", "project_escalation"},
     ), lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
         if failure := runner.preflight(ROOT):
             record("runner-infra", ticket=n, **failure)
@@ -6101,6 +6102,7 @@ def process_ticket(
             elif verdict != "APPROVE":
                 escalate(n, f"REVISE verdict after {cfg.review_rounds} review round(s)", logfile, code="review_revise")
             elif approve_pr(n, gate_head):
+                completed = True
                 log(f"#{n}: done (approved at {gate_head[:12]})")
             else:
                 escalate(n, "approval evidence, head, or human review state changed before approval", logfile,
@@ -6129,13 +6131,15 @@ def process_ticket(
             if isinstance(exc, runner.RunnerStorageLow) or (
                 isinstance(exc, OSError) and exc.errno == errno.ENOSPC
             ):
-                execution.outcome, execution.reason = "mechanism_failure", "runner_storage_low"
+                if not completed and execution.outcome not in {"approved", "project_escalation"}:
+                    execution.outcome, execution.reason = "mechanism_failure", "runner_storage_low"
                 raise
             # A crash after the claim strands the ticket assigned + ready-for-agent, which every
             # later pass skips forever; hand it back to a human first, worktree intact, then
             # still surface the crash.
             if claimed:
                 escalate(n, f"dispatcher error: {exc!r}; worktree kept at {wt}", None, code="dispatcher_error")
+                completed = True
                 execution.outcome, execution.reason = "unknown", f"{type(exc).__name__}: {exc}"
             raise
         finally:
