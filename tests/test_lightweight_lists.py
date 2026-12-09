@@ -470,3 +470,92 @@ class LightweightListsTest(unittest.TestCase):
             self.assertEqual(dispatch.list_issues(config.LABEL_AGENT, "number"), [{"number": 7}])
             self.assertEqual(dispatch.open_sync_issue(), 7)
         self.assertEqual(sum(args[:2] == ["issue", "list"] for args in calls), 1)
+
+    def test_sync_metadata_failure_preserves_staged_branch_and_upstream_enforcement(self):
+        from tests.test_factory import build_fork, git
+
+        root, origin, upstream = build_fork(self.cfg.root / "fork")
+        (upstream / "new.txt").write_text("upstream change\n")
+        git(upstream, "add", "new.txt")
+        git(upstream, "commit", "-qm", "upstream change")
+        tip = git(upstream, "rev-parse", "HEAD")
+        main = git(origin, "rev-parse", "main")
+        cfg = config.Config(root, "acme/widgets", upstream="upstream", signoff=False)
+        calls = []
+        real_run = dispatch.run
+
+        def run(cmd, **kwargs):
+            if cmd[:3] == ["gh", "issue", "create"]:
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "https://github.com/acme/widgets/issues/42/\n", "")
+            return real_run(cmd, **kwargs)
+
+        def github(args):
+            if args[:2] == ["issue", "list"]:
+                return []
+            self.assertEqual(args[:3], ["issue", "view", "42"])
+            raise subprocess.CalledProcessError(1, ["gh", *args], stderr="rate limit exceeded")
+
+        with patch.dict(dispatch.__dict__), \
+                patch.object(config, "remote_slug", return_value="acme/upstream"):
+            dispatch.configure(cfg)
+            with patch.object(dispatch, "run", side_effect=run), \
+                    patch.object(dispatch, "gh_json", side_effect=github), \
+                    patch.object(dispatch, "run_gate", return_value=(True, "upstream gate passed")), \
+                    dispatch.issue_list_session():
+                with self.assertRaises(subprocess.CalledProcessError):
+                    dispatch.sync_pass(False)
+            wt = cfg.factory / "wt-42"
+            self.assertTrue(wt.is_dir(), "discovery failure must not discard the sync candidate")
+            self.assertEqual(git(wt, "branch", "--show-current"), "agent/42")
+            head = git(wt, "rev-parse", "HEAD")
+            sync = dispatch.sync_event(42)
+            self.assertEqual(sync["upstream"], tip)
+            self.assertEqual(dispatch.gate_flags([], "", sync=sync)["upstream"], [tip, head])
+            self.assertEqual(dispatch.sync_staged(42, wt), ("upstream gate passed", head))
+            self.assertEqual(git(origin, "rev-parse", "main"), main)
+            self.assertFalse((cfg.factory / "wt-upstream").exists())
+            with patch.object(dispatch, "run", side_effect=run), \
+                    patch.object(dispatch, "gh_json", return_value=[{
+                        "number": 42, "title": f"{dispatch.SYNC_TITLE}1 commit(s)",
+                    }]), patch.object(dispatch, "run_gate") as gate, dispatch.issue_list_session():
+                dispatch.sync_pass(False)
+            gate.assert_not_called()
+            self.assertEqual(len(calls), 1, "a durable sync ticket must not be staged twice")
+
+    def test_standalone_discovery_covers_unlabelled_pages_and_rejects_search_saturation(self):
+        rows = [{"number": n} for n in range(1002)]
+
+        def github(args):
+            return rows[:int(args[args.index("--limit") + 1])]
+
+        with patch.object(dispatch, "gh_json", side_effect=github):
+            self.assertEqual(dispatch.list_issues(label=None, fields="number"), rows)
+            with self.assertRaisesRegex(RuntimeError, "saturat"):
+                dispatch.list_issues(config.LABEL_HUMAN, "number")
+        for count in (1000, 1001):
+            with self.subTest(count=count), \
+                    patch.object(dispatch.sys, "maxsize", int("1000")), \
+                    patch.object(dispatch, "gh_json", return_value=rows[:count]), \
+                    dispatch.issue_list_session(), self.assertRaisesRegex(RuntimeError, "saturat"):
+                dispatch.list_issues(config.LABEL_HUMAN, "number")
+
+    def test_body_cache_compares_revision_values_and_invalidates_older_revisions(self):
+        revision, body = "2026-12-09T03:00:00Z", "Blocked by: #99"
+        body_reads = []
+
+        def github(args):
+            fields = args[args.index("--json") + 1].split(",")
+            if "body" in fields:
+                body_reads.append(body)
+            # Separate JSON responses hold equal strings, not shared Python objects.
+            return json.loads(json.dumps({key: value for key, value in
+                                         {"body": body, "updatedAt": revision}.items() if key in fields}))
+
+        with patch.object(dispatch, "gh_json", side_effect=github), dispatch.issue_list_session():
+            self.assertEqual(dispatch.selection_body({"number": 3}), body)
+            self.assertEqual(dispatch.selection_body({"number": 3}), body)
+            self.assertEqual(body_reads, ["Blocked by: #99"])
+            revision, body = "2026-12-09T01:00:00Z", ""
+            self.assertEqual(dispatch.selection_body({"number": 3}), "")
+        self.assertEqual(body_reads, ["Blocked by: #99", ""])
