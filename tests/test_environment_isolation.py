@@ -21,6 +21,40 @@ class EnvironmentIsolationTest(unittest.TestCase):
             for path in (home / ".config" / "factory" / "config.toml", xdg / "factory" / "config.toml"):
                 path.parent.mkdir(parents=True)
                 path.write_text('[defaults.dashboard]\nport = 12345\n')
+            probe = base / "test_operator_probe.py"
+            probe.write_text(
+                "import os, unittest\n"
+                "from pathlib import Path\n"
+                "from factory import config\n"
+                "class Probe(unittest.TestCase):\n"
+                " def test_host_is_hidden(self):\n"
+                "  self.assertEqual(config.host_config(), {})\n"
+                "  self.assertNotEqual(str(Path.home()), os.environ['OPERATOR_HOME'])\n"
+                "  self.assertNotEqual(os.environ['XDG_CONFIG_HOME'], os.environ['OPERATOR_XDG'])\n"
+                "  self.assertEqual(config.host_config_path(), Path(os.environ['XDG_CONFIG_HOME']) / 'factory/config.toml')\n"
+            )
+            for xdg_value in (str(xdg), ""):
+                for entry in (['discover', '-s', str(base), '-p', probe.name], [probe.stem]):
+                    with self.subTest(xdg=xdg_value, entry=entry):
+                        env = os.environ | {
+                            "HOME": str(home), "XDG_CONFIG_HOME": xdg_value,
+                            "OPERATOR_HOME": str(home), "OPERATOR_XDG": str(xdg),
+                            "PYTHONPATH": os.pathsep.join((str(ROOT), str(base))),
+                        }
+                        proc = subprocess.run(
+                            [sys.executable, "-m", "unittest", *entry], cwd=ROOT,
+                            env=env, text=True, capture_output=True, check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_scratch_package_hides_host_in_cli_and_instrumented_runners(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            home = base / "operator"
+            xdg = base / "operator-xdg"
+            for path in (home / ".config" / "factory" / "config.toml", xdg / "factory" / "config.toml"):
+                path.parent.mkdir(parents=True)
+                path.write_text('[defaults.dashboard]\nport = 12345\n')
             package = base / "tests"
             package.mkdir()
             (package / "__init__.py").write_text("")
