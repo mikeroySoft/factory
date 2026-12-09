@@ -366,3 +366,13 @@ class OwnerStateTest(unittest.TestCase):
                                     and row.get("ticket") == 7 for row in rows))
                 self.assertEqual(rows[-1]["outcome"], "merged")
                 self.assertEqual(self.comments, [])
+
+    def test_legacy_untimestamped_row_does_not_hide_the_claim_checkpoint(self):
+        self.owner_comment(at="2026-10-30T15:00:00Z")
+        rows = [{"event": "attempt", "ticket": 7},
+                {"event": "claimed", "ticket": 7, "at": CLAIM}]
+        with mock.patch.object(lifecycle, "read_events", return_value=rows):
+            self.escalate()
+        self.assertEqual(self.labels, {config.LABEL_HUMAN, "priority"})
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("Factory dispatcher escalating:", self.comments[0])
