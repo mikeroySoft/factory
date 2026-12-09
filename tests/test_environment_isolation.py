@@ -13,6 +13,54 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class EnvironmentIsolationTest(unittest.TestCase):
+    def test_gate_bug_repro_runner_hides_host_and_blocks_live_gh(self):
+        from factory.gate import _UNITTEST_ONE
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            home = base / "operator"
+            xdg = base / "operator-xdg"
+            for path in (home / ".config" / "factory" / "config.toml", xdg / "factory" / "config.toml"):
+                path.parent.mkdir(parents=True)
+                path.write_text('[defaults.dashboard]\nport = 12345\n')
+            marker = base / "live-gh-called"
+            gh = base / "gh"
+            gh.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 98\n")
+            gh.chmod(0o755)
+            probe = base / "test_repro_probe.py"
+            # The gate loads this file directly, without importing the tests package.
+            probe.write_text(
+                "import os, subprocess, unittest\n"
+                "from pathlib import Path\n"
+                "from factory import config\n"
+                "class Probe(unittest.TestCase):\n"
+                " def test_isolation(self):\n"
+                "  with self.subTest('host'):\n"
+                "   self.assertEqual(config.host_config(), {})\n"
+                "   self.assertNotEqual(str(Path.home()), os.environ['OPERATOR_HOME'])\n"
+                "   self.assertNotEqual(os.environ['XDG_CONFIG_HOME'], os.environ['OPERATOR_XDG'])\n"
+                "   self.assertEqual(config.host_config_path(), Path(os.environ['XDG_CONFIG_HOME']) / 'factory/config.toml')\n"
+                "  with self.subTest('gh'):\n"
+                "   p = subprocess.run(['gh', 'issue', 'list'], capture_output=True, text=True)\n"
+                "   self.assertEqual(p.returncode, 97)\n"
+                "   self.assertIn('Unstubbed gh call: gh issue list', p.stderr)\n"
+            )
+            for xdg_value in (str(xdg), ""):
+                with self.subTest(xdg=xdg_value):
+                    proc = subprocess.run(
+                        [sys.executable, "-c", _UNITTEST_ONE, str(probe), "Probe.test_isolation"],
+                        cwd=base,
+                        env=os.environ | {
+                            "HOME": str(home), "XDG_CONFIG_HOME": xdg_value,
+                            "OPERATOR_HOME": str(home), "OPERATOR_XDG": str(xdg),
+                            "PYTHONPATH": str(ROOT),
+                            "PATH": str(base) + os.pathsep + os.environ["PATH"],
+                        },
+                        text=True, capture_output=True, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertFalse(marker.exists(), "bug-repro runner reached the operator gh")
+
     def test_user_site_dependencies_remain_importable_in_children(self):
         # Use the base interpreter: venvs normally disable the user site that CI uses.
         python = sys._base_executable
