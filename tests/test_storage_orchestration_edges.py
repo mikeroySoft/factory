@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+from enum import IntEnum
 import os
 import subprocess
 import tempfile
@@ -35,6 +36,38 @@ class StorageOrchestrationEdgesTest(unittest.TestCase):
                     self.assertIs(caught.exception, error)
                     record.assert_not_called()
                     release.assert_not_called()
+
+    def test_value_equal_storage_errno_recovers_at_each_boundary(self):
+        class NativeErrno(IntEnum):
+            ENOSPC = errno.ENOSPC
+
+        for boundary in ("restore", "journal", "worker"):
+            with self.subTest(boundary=boundary):
+                error = OSError(NativeErrno.ENOSPC, "filesystem full")
+                self.assertEqual(error.errno, errno.ENOSPC)
+                self.assertIsNot(error.errno, errno.ENOSPC)
+                self.command.reset_mock()
+                with mock.patch.object(dispatch, "record", wraps=dispatch.record) as record:
+                    if boundary == "restore":
+                        dispatch.defer_runner_storage(
+                            7, self.storage_error(), restore=mock.Mock(side_effect=error),
+                        )
+                    elif boundary == "journal":
+                        record.side_effect = error
+                        dispatch.defer_runner_storage(7, self.storage_error())
+                    else:
+                        self.worker.side_effect = error
+                        dispatch.process_ticket(self.issue, 1, False, forced=True)
+                releases = [call for call in self.command.call_args_list
+                            if "--remove-assignee" in call.args[0]]
+                self.assertEqual(len(releases), 1)
+                self.assertTrue(releases[0].kwargs["check"])
+                args = releases[0].args[0]
+                self.assertLess(args.index(config.LABEL_AGENT), args.index("--remove-assignee"))
+                self.escalate.assert_not_called()
+                if boundary == "worker":
+                    self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
+                    self.assertEqual(self.events("attempt"), [])
 
     def test_infrastructure_journal_keeps_zero_ticket_and_omits_unowned_ticket(self):
         for ticket in (0, None):
