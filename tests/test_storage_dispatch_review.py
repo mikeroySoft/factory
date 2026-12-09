@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from itertools import pairwise
 from pathlib import Path
 from unittest import mock
@@ -100,7 +101,7 @@ class TicketFinalizationStorageTest(unittest.TestCase):
                 self.assert_no_storage_requeue()
                 self.assertEqual(self.events("approved"), [])
 
-    def test_final_storage_failure_releases_unfinished_claimed_work(self):
+    def test_final_storage_failure_preserves_held_pr(self):
         self.reviews(("APPROVE", "APPROVE"))
         self.pr["labels"] = [{"name": "factory-held"}]
         for kind in ("lock_released", "exit"):
@@ -110,12 +111,79 @@ class TicketFinalizationStorageTest(unittest.TestCase):
                 self.pr["headRefOid"] = risk_tests.HEAD
                 self.finalize_with_storage_failure(kind)
                 self.assertEqual(self.issue["labels"], [{"name": config.LABEL_AGENT}])
-                self.assertEqual(self.issue["assignees"], [])
-                self.assertTrue(any("--remove-assignee" in call.args[0]
-                                    for call in self.command.call_args_list))
-                self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
+                self.assertEqual(self.issue["assignees"], [{"login": "factory-bot"}])
+                self.assert_no_storage_requeue()
                 self.assertEqual(self.events("approved"), [])
                 self.escalate.assert_not_called()
+
+    def test_final_storage_failure_preserves_manager_wait(self):
+        self.reviews(("APPROVE", "APPROVE"))
+        self.cfg.manager = ["manager"]
+        self.cfg.manager_review = "all"
+        for kind in ("lock_released", "exit"):
+            with self.subTest(kind=kind):
+                self.command.reset_mock()
+                self.heads.clear()
+                self.pr["headRefOid"] = risk_tests.HEAD
+                self.finalize_with_storage_failure(kind)
+                self.assertEqual(self.issue["assignees"], [{"login": "factory-bot"}])
+                self.assert_no_storage_requeue()
+                self.assertEqual(self.events("approved"), [])
+                self.escalate.assert_not_called()
+
+    def test_storage_failure_releases_genuinely_unfinished_claimed_work(self):
+        self.worker.side_effect = OSError(errno.ENOSPC, "No space left on device")
+        dispatch.process_ticket(self.issue, 1, False, forced=True)
+        self.assertEqual(self.issue["labels"], [{"name": config.LABEL_AGENT}])
+        self.assertEqual(self.issue["assignees"], [])
+        self.assertEqual(self.events("runner-infra")[-1]["reason"], "runner_storage_low")
+        self.assertEqual(self.events("approved"), [])
+        self.escalate.assert_not_called()
+
+    def test_storage_failure_in_escalation_comment_receipt_preserves_handoff(self):
+        self.worker.side_effect = lambda *args, **kwargs: (
+            False, "- protected-paths: FAIL\n", None, risk_tests.HEAD,
+        )
+        original_append = lifecycle.append
+        failed_rows = []
+
+        def append(path, row):
+            if row.get("event") == "comment" and row.get("kind") == "escalation":
+                failed_rows.append(row)
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return original_append(path, row)
+
+        def command(args, **kwargs):
+            if args[:3] == ["gh", "issue", "comment"]:
+                return subprocess.CompletedProcess(
+                    args, 0, "https://github.com/acme/widgets/issues/7#issuecomment-123\n", "",
+                )
+            return self.update_github(args, **kwargs)
+
+        self.command.side_effect = command
+        with mock.patch.object(lifecycle, "append", side_effect=append):
+            dispatch.process_ticket(self.issue, 1, False, forced=True)
+        self.assertEqual(len(failed_rows), 1)
+        self.assertEqual(self.events("escalate")[-1]["code"], "protected_paths")
+        self.assertEqual(self.issue["labels"], [{"name": config.LABEL_HUMAN}])
+        self.assertEqual(self.issue["assignees"], [])
+        self.assert_no_storage_requeue()
+        exits = [row for row in self.events("lifecycle")
+                 if row.get("stage") == "ticket" and row.get("kind") == "exit"]
+        self.assertEqual(exits[-1]["outcome"], "project_escalation")
+
+    def test_final_storage_failure_preserves_dispatcher_error_handoff(self):
+        self.worker.side_effect = RuntimeError("dispatcher broke")
+        for kind in ("lock_released", "exit"):
+            with self.subTest(kind=kind):
+                self.command.reset_mock()
+                context = self.assertRaisesRegex(RuntimeError, "dispatcher broke") if kind == "exit" else nullcontext()
+                with context:
+                    self.finalize_with_storage_failure(kind)
+                self.assertEqual(self.events("escalate")[-1]["code"], "dispatcher_error")
+                self.assertEqual(self.issue["labels"], [{"name": config.LABEL_HUMAN}])
+                self.assertEqual(self.issue["assignees"], [])
+                self.assert_no_storage_requeue()
 
 
 class GateFixupStorageTest(unittest.TestCase):
