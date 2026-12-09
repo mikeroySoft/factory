@@ -293,3 +293,92 @@ class LightweightListsTest(unittest.TestCase):
         self.assertEqual(reads, [3])
         self.assertEqual(len(prompts), 1)
         self.assertIn("selected ticket acceptance criteria", prompts[0])
+
+    def test_dispatch_lists_issues_once_across_real_stages(self):
+        rows = [
+            {"number": 1, "title": "assigned", "labels": [{"name": config.LABEL_AGENT}],
+             "assignees": [{"login": "alice"}], "createdAt": "2026-01-01", "updatedAt": "v1"},
+            {"number": 2, "title": "human", "labels": [{"name": config.LABEL_HUMAN}],
+             "assignees": [], "createdAt": "2026-01-02", "updatedAt": "v1"},
+            {"number": 3, "title": "ready", "labels": [{"name": config.LABEL_AGENT}],
+             "assignees": [], "createdAt": "2026-01-03", "updatedAt": "v1"},
+        ]
+        calls, selected = [], []
+
+        def github(args, **kwargs):
+            calls.append(args)
+            if args[:2] in (["issue", "list"], ["pr", "list"]):
+                if args[0] == "pr":
+                    return []
+                label = args[args.index("--label") + 1] if "--label" in args else None
+                fields = args[args.index("--json") + 1].split(",")
+                return [{k: v for k, v in row.items() if k in fields} for row in rows
+                        if label is None or label in {item["name"] for item in row["labels"]}]
+            self.assertEqual(args[:3], ["issue", "view", "3"])
+            return {"body": "unbound", "updatedAt": "v1"}
+
+        with patch.object(config, "load", return_value=self.cfg), \
+                patch.object(config, "engine_commit", return_value=None), \
+                patch.object(config, "engine_target", return_value=None), \
+                patch.object(dispatch, "github_preflight", return_value=None), \
+                patch.object(dispatch, "gh_json", side_effect=github), \
+                patch.object(dispatch, "fairness_session", return_value={}), \
+                patch.object(dispatch, "open_blockers", return_value=[]), \
+                patch.object(dispatch, "process_ticket", side_effect=lambda issue, *args: selected.append(issue["number"])), \
+                patch.object(learn, "promote_pass"), \
+                patch.object(learn, "finished_since_learn", return_value=learn.AUTO_EVERY), \
+                patch.object(learn, "decide_promotions"):
+            self.assertEqual(dispatch.main(["--dry-run"]), 0)
+        for args in calls:
+            if args[:2] in (["issue", "list"], ["pr", "list"]):
+                self.assert_metadata_list(args)
+        self.assertEqual(selected, [3])
+        self.assertEqual(sum(args[:2] == ["issue", "list"] for args in calls), 1)
+
+    def test_discovery_keeps_oldest_ticket_beyond_one_thousand(self):
+        rows = [{"number": n, "title": str(n), "labels": [{"name": config.LABEL_HUMAN}],
+                 "assignees": []} for n in range(1002, 0, -1)]
+        calls = []
+
+        def github(args):
+            self.assert_metadata_list(args)
+            calls.append(args)
+            return rows[:int(args[args.index("--limit") + 1])]
+
+        with patch.object(dispatch, "gh_json", side_effect=github), dispatch.issue_list_session():
+            first = dispatch.list_issues(config.LABEL_HUMAN, "number,title,labels")
+            first[0]["held"] = "local annotation"
+            second = dispatch.list_issues(config.LABEL_HUMAN, "number,title,labels")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(second[-1]["number"], 1)
+        self.assertNotIn("held", second[0])
+        with patch.object(dispatch, "gh_json", return_value=rows[:2]), \
+                patch.object(dispatch.sys, "maxsize", 2), dispatch.issue_list_session():
+            with self.assertRaisesRegex(RuntimeError, "saturat"):
+                dispatch.list_issues(config.LABEL_HUMAN, "number")
+
+    def test_refill_revalidates_body_revision_without_relisting(self):
+        revision, body = "v1", "Blocked by: #99"
+        lists, body_reads = [], []
+
+        def github(args):
+            if args[:2] == ["issue", "list"]:
+                lists.append(args)
+                return [{"number": 3, "title": "ready", "labels": [{"name": config.LABEL_AGENT}],
+                         "assignees": [], "createdAt": "2026-01-01", "updatedAt": revision}]
+            fields = args[args.index("--json") + 1].split(",")
+            if "body" in fields:
+                body_reads.append(body)
+            return {key: value for key, value in {"body": body, "updatedAt": revision}.items() if key in fields}
+
+        with patch.object(dispatch, "gh_json", side_effect=github), \
+                patch.object(dispatch, "open_blockers", side_effect=lambda n, text: [99] if text else []), \
+                dispatch.issue_list_session():
+            self.assertEqual(dispatch.frontier()[0]["held"], "blocked by #99")
+            self.assertEqual(dispatch.frontier()[0]["held"], "blocked by #99")
+            revision, body = "v2", ""
+            self.assertNotIn("held", dispatch.frontier()[0])
+            revision, body = "v3", "Blocked by: #99"
+            self.assertEqual(dispatch.frontier()[0]["held"], "blocked by #99")
+        self.assertEqual(len(lists), 1)
+        self.assertEqual(body_reads, ["Blocked by: #99", "", "Blocked by: #99"])
