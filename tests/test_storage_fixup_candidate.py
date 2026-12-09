@@ -12,7 +12,7 @@ from tests.test_refresh_conflict import FakeGitHub, build_fork, git
 
 class FixupCandidateStorageTest(unittest.TestCase):
     def test_refresh_keeps_new_fixup_commit_before_restoring_remote(self):
-        for stage in ("protected", "rerun"):
+        for stage in ("protected", "rerun", "pr_gate"):
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
                 root, origin = build_fork(Path(directory))
                 git(origin, "checkout", "-qb", "agent/9")
@@ -30,19 +30,23 @@ class FixupCandidateStorageTest(unittest.TestCase):
                 remote = github.head()
                 candidates = []
 
-                def fixup(wt, *args, **kwargs):
+                def fixup(wt, *args, _candidates=candidates, **kwargs):
                     (wt / "fixed.txt").write_text("fixed\n")
                     git(wt, "add", "fixed.txt")
                     git(wt, "commit", "-qm", "mechanical repair")
-                    candidates.append(git(wt, "rev-parse", "HEAD"))
+                    _candidates.append(git(wt, "rev-parse", "HEAD"))
                     raise OSError(errno.ENOSPC, "fixup gate journal full")
 
-                gates = ([(False, "- protected-paths: FAIL")] if stage == "protected"
+                gates = ([(True, "PASS")] if stage == "pr_gate" else
+                         [(False, "- protected-paths: FAIL")] if stage == "protected"
                          else [(False, "test failed"), (False, "test failed again")])
                 with mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}), \
                         mock.patch.multiple(dispatch, gh_json=github.gh_json, run=github.run), \
                         mock.patch.object(dispatch, "run_gate", side_effect=gates), \
-                        mock.patch.object(dispatch, "retry_gate_fixups", side_effect=fixup):
+                        mock.patch.object(dispatch, "retry_gate_fixups", side_effect=fixup), \
+                        mock.patch.object(dispatch, "risk_for_head", return_value=("High", [])), \
+                        mock.patch.object(dispatch, "record_risk"), \
+                        mock.patch.object(dispatch, "pr_gate_and_review", side_effect=fixup):
                     self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
                 self.assertEqual(len(candidates), 1)
                 wt = cfg.factory / "wt-9"

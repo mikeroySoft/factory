@@ -2361,8 +2361,10 @@ def runner_storage_recovery(n: int | None = None, *, claimed=None):
     try:
         yield
     except (runner.RunnerStorageLow, OSError) as exc:
-        unfinished = not _RUNNER_STORAGE_COMPLETED.get() and (claimed is None or claimed())
-        defer_runner_storage(n if unfinished else None, exc)
+        if _RUNNER_STORAGE_COMPLETED.get():
+            contextvars.Context().run(defer_runner_storage, None, exc)
+        else:
+            defer_runner_storage(n if claimed is None or claimed() else None, exc)
     finally:
         _RUNNER_STORAGE_COMPLETED.reset(token)
 

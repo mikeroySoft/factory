@@ -217,7 +217,8 @@ class TicketFinalizationStorageTest(unittest.TestCase):
         failures = []
 
         def unclaim(n, *labels, **kwargs):
-            if config.LABEL_HUMAN in labels and "--add-label" in labels:
+            if any(flag == "--add-label" and label == config.LABEL_HUMAN
+                   for flag, label in pairwise(labels)):
                 failures.append(n)
                 raise OSError(errno.ENOSPC, "handoff journal full before gh edit")
             return original_unclaim(n, *labels, **kwargs)

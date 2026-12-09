@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import errno
 import subprocess
-from unittest import mock
 import unittest
+from unittest import mock
 
 import test_storage_recovery as storage_tests
 

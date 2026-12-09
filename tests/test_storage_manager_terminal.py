@@ -59,9 +59,11 @@ class ManagerFixTerminalStorageTest(unittest.TestCase):
         return [row for row in lifecycle.read_events(dispatch.EVENTS) if row.get("event") == name]
 
     def assert_no_storage_requeue(self):
-        self.assertFalse(any("--add-label" in call.args[0]
-                             and config.LABEL_AGENT in call.args[0]
-                             for call in self.command.call_args_list))
+        self.assertFalse(any(
+            flag == "--add-label" and label == config.LABEL_AGENT
+            for call in self.command.call_args_list
+            for flag, label in zip(call.args[0], call.args[0][1:])
+        ))
 
     def test_completed_approval_survives_retention_journal_enospc(self):
         self.reviews(("APPROVE", "APPROVE"))
@@ -128,15 +130,15 @@ class ManagerFixTerminalStorageTest(unittest.TestCase):
                 append = lifecycle.append
                 failures = []
 
-                def full_journal(path, row):
-                    if seam == "escalation_journal" and row.get("event") == "escalate":
-                        failures.append(row)
+                def full_journal(path, row, _seam=seam, _failures=failures, _append=append):
+                    if _seam == "escalation_journal" and row.get("event") == "escalate":
+                        _failures.append(row)
                         raise OSError(errno.ENOSPC, "No space left on device")
-                    return append(path, row)
+                    return _append(path, row)
 
-                def full_transition(args, **kwargs):
-                    if seam == "human_transition" and "--add-label" in args and args[args.index("--add-label") + 1] == config.LABEL_HUMAN:
-                        failures.append(args)
+                def full_transition(args, _seam=seam, _failures=failures, **kwargs):
+                    if _seam == "human_transition" and "--add-label" in args and args[args.index("--add-label") + 1] == config.LABEL_HUMAN:
+                        _failures.append(args)
                         raise OSError(errno.ENOSPC, "No space left on device")
                     return self.update_github(args, **kwargs)
 
