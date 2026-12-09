@@ -393,3 +393,48 @@ class OwnerStateTest(unittest.TestCase):
                 self.assertEqual(self.labels, {config.LABEL_AGENT, "priority"})
                 self.assertEqual(self.comments, [])
                 self.assertFalse(any(cmd[:1] == ["gh"] for cmd in self.commands))
+
+    def test_failed_escalation_label_edit_still_posts_evidence(self):
+        def fail_edit(args, **kwargs):
+            if args[:3] == ["gh", "issue", "edit"]:
+                return subprocess.CompletedProcess(args, 1, "", "GitHub unavailable")
+            return self.run_command(args, **kwargs)
+
+        with mock.patch.object(dispatch, "run", side_effect=fail_edit):
+            self.escalate()
+        self.assertEqual(self.labels, {config.LABEL_AGENT, "priority"})
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("Factory dispatcher escalating:", self.comments[0])
+        self.assertTrue(any(row.get("event") == "comment" and row.get("kind") == "escalation"
+                            for row in lifecycle.read_events(dispatch.EVENTS)))
+
+    def test_resolution_failure_does_not_undo_approval_or_manager_requeue(self):
+        cases = (("approval", "edit"), ("approval", "comment"), ("manager", "comment"))
+        for expected, (transition, action) in enumerate(cases, 1):
+            with self.subTest(transition=transition, action=action):
+                self.labels = {config.LABEL_HUMAN, "priority"}
+                self.comments.clear()
+
+                def fail_resolution(args, action=action, **kwargs):
+                    if args[:3] == ["gh", "issue", action] and (
+                        action == "edit" or "Factory resolved the escalation" in args[-1]
+                    ):
+                        raise subprocess.CalledProcessError(1, args, stderr="GitHub unavailable")
+                    return self.run_command(args, **kwargs)
+
+                with mock.patch.object(dispatch, "run", side_effect=fail_resolution), \
+                        mock.patch.object(dispatch, "retain_handoff") as retain:
+                    if transition == "approval":
+                        self.assertTrue(dispatch.approve_pr(7, HEAD))
+                        retain.assert_called_once_with(7, HEAD)
+                        self.assertIn(config.LABEL_APPROVED, self.pr_labels)
+                    else:
+                        manage.apply(7, self.query(["issue", "view"]), "RETRY",
+                                     "Try the fix.", None, Path("unused"))
+                        self.assertEqual(self.labels, {config.LABEL_AGENT, "priority"})
+                rows = lifecycle.read_events(dispatch.EVENTS)
+                self.assertEqual([row for row in rows if row.get("event") == "escalate"], [])
+                deferred = [row for row in rows if row.get("event") == "escalation-resolution-deferred"]
+                self.assertEqual(len(deferred), expected)
+                self.assertEqual(deferred[-1]["cleared"], action == "comment")
+                self.assertFalse(any(row.get("kind") == "escalation-resolved" for row in rows))
