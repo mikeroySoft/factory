@@ -402,6 +402,10 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             _validate_rewrite(n, issue.get("body") or "", body)
         else:
             data = _split_bodies(n, issue.get("body") or "", data)
+    if decision in generation.RELEASING_DECISIONS or decision == "RESOLVE":
+        labels = dispatch.owner_state(n)
+        if labels is None:
+            return
     if decision == "FIX":
         cfg = dispatch.cfg
         wt = cfg.factory / f"wt-{n}"
@@ -586,7 +590,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             dispatch.run(["gh", "pr", "close", str(pr["number"]), "--repo", dispatch.REPO])
         post_comment("issue", n, message, **({"pr": pr["number"]} if pr else {}))
         issue_action("close", "--reason", "completed")
-        issue_action("edit", "--remove-label", LABEL_HUMAN)
+        dispatch.resolve_escalation(n, labels, "manager RESOLVE confirmed the work already shipped")
         _record_wontfix(n, "RESOLVE", body, pr=pr["number"] if pr else None)
         return
     elif decision == "CLOSE":
@@ -624,7 +628,9 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
     else:
         post_comment("issue", n, "Factory manager: " + body)
     if decision in generation.RELEASING_DECISIONS:
-        issue_action("edit", "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT)
+        dispatch.unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+                         assignee_last=True, check=True,
+                         resolution=f"manager {decision} requeued the ticket")
 
 
 VIABILITY_MENU = """You are the factory manager assessing whether a direction is worth pursuing,

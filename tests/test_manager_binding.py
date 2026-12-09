@@ -146,11 +146,32 @@ class ManagerBindingTest(unittest.TestCase):
         self.accept()
         live_body = self.bound("Latest live scope")
         replacement = self.bound("Manager-refined scope")
+        labels = {config.LABEL_HUMAN}
+        assigned = True
+
+        def query(args):
+            if args[0] == "api":
+                return [[]]
+            return {"title": "Bounded slice", "body": live_body, "comments": [],
+                    "labels": [{"name": label} for label in labels]}
+
+        def edit(command, *args, **kwargs):
+            nonlocal assigned
+            if command[1:3] == ["issue", "edit"]:
+                for i, flag in enumerate(command[:-1]):
+                    if flag == "--remove-label":
+                        labels.discard(command[i + 1])
+                    elif flag == "--add-label":
+                        labels.add(command[i + 1])
+                if "--remove-assignee" in command:
+                    self.assertEqual(command[command.index("--remove-assignee") + 1], "@me")
+                    assigned = False
+            return self.run_command(command, *args, **kwargs)
         with mock.patch.object(
             dispatch,
             "gh_json",
-            return_value={"title": "Bounded slice", "body": live_body},
-        ) as refresh, mock.patch.object(dispatch, "run", side_effect=self.run_command):
+            side_effect=query,
+        ) as refresh, mock.patch.object(dispatch, "run", side_effect=edit):
             manage.apply(
                 7,
                 {"title": "Bounded slice", "body": self.bound("Stale list scope")},
@@ -160,20 +181,25 @@ class ManagerBindingTest(unittest.TestCase):
                 self.packet,
             )
 
-        refresh.assert_called_once_with(
+        body_reads = [call for call in refresh.call_args_list if call.args[0][-1] == "title,body"]
+        self.assertEqual(body_reads, [mock.call(
             ["issue", "view", "7", "--repo", "acme/widgets", "--json", "title,body"]
-        )
-        comment, edit, relabel = self.calls
+        )])
+        comment, edit_body, relabel, note = self.calls
         self.assertEqual(comment[1:3], ["issue", "comment"])
         comment_body = comment[comment.index("--body") + 1]
         self.assertIn(live_body, comment_body)
         self.assertNotIn("Stale list scope", comment_body)
-        self.assertEqual(edit[edit.index("--body") + 1], replacement)
-        self.assertEqual(
-            relabel[-4:],
-            ["--remove-label", "ready-for-human", "--add-label", "ready-for-agent"],
-        )
-        receipt = lifecycle.read_events(dispatch.EVENTS)[-1]
+        self.assertEqual(edit_body[edit_body.index("--body") + 1], replacement)
+        self.assertEqual(labels, {config.LABEL_AGENT})
+        self.assertFalse(assigned)
+        self.assertEqual(relabel[1:3], ["issue", "edit"])
+        self.assertEqual(note[1:3], ["issue", "comment"])
+        notes = [cmd for cmd in self.calls if "resolved the escalation without a human" in cmd[-1]]
+        self.assertEqual(notes, [note])
+        self.assertIn("manager REWRITE requeued", note[-1])
+        receipt = next(row for row in reversed(lifecycle.read_events(dispatch.EVENTS))
+                       if row.get("kind") == "manager")
         self.assertEqual(
             (receipt["event"], receipt["kind"], receipt["decision"]),
             ("comment", "manager", "REWRITE"),

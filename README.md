@@ -467,6 +467,15 @@ returns without fetching additional provenance.
 Behind-main and conflicting (`dirty`) heads remain eligible only for the existing
 merge callers' refresh path, not merge; advisory readiness still reports them pending.
 
+Before escalating, relabeling an in-flight ticket or publishing a human handoff,
+Factory re-reads issue labels and the paginated owner-decision history. A current
+`factory-held` or an authenticated `Owner decision (...)` comment newer than the
+claim leaves the pass result in the local journal without overwriting owner state.
+Unreadable state defers writes. Landing uses the same read against the exact-head
+approval: only a newer hold or owner do-not-merge decision vetoes it, not a stale
+`ready-for-human` label. Autonomous approval, requeue and merge clear that human
+gate and post one line explaining how Factory resolved the escalation.
+
 PR [#573](https://github.com/mikeroySoft/factory/pull/573)'s successful `gate`
 runs [125588773738](https://github.com/mikeroySoft/factory/actions/runs/41536267505/job/125588773738)
 and [125588741702](https://github.com/mikeroySoft/factory/actions/runs/41536258131/job/125588741702)
