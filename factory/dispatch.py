@@ -941,10 +941,16 @@ def resolve_escalation(n: int, labels: set[str], how: str, *, cleared: bool = Fa
     """A successful autonomous transition explains the human gate it actually cleared."""
     if LABEL_HUMAN not in labels:
         return
-    if not cleared:
-        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-label", LABEL_HUMAN])
-    posted = run(["gh", "issue", "comment", str(n), "--repo", REPO, "--body",
-                  f"Factory resolved the escalation without a human: {how}."])
+    try:
+        if not cleared:
+            run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-label", LABEL_HUMAN])
+            cleared = True
+        posted = run(["gh", "issue", "comment", str(n), "--repo", REPO, "--body",
+                      f"Factory resolved the escalation without a human: {how}."])
+    except (OSError, subprocess.CalledProcessError) as exc:
+        record("escalation-resolution-deferred", ticket=n, resolution=how, cleared=cleared, reason=str(exc))
+        log(f"#{n}: escalation resolution failed ({exc})")
+        return
     comment_receipt(n, "escalation-resolved", posted.stdout)
 
 
@@ -2679,8 +2685,7 @@ def escalate(
     claims = host_claims(n) if cfg.host_name and release_claim else []
     elected = elected_host_claim(claims)
     if release_claim:
-        if not unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN):
-            return
+        unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
     else:
         # Admission failed before ownership was readable: route to a human, retain claims.
         run(["gh", "issue", "edit", str(n), "--repo", REPO,
@@ -5415,12 +5420,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                 )
             owner_labels = owner_state(n, approval_at, merging=True)
             if owner_labels is not None:
-                try:
-                    resolve_escalation(n, owner_labels, f"merged PR #{pr_num} at {head}")
-                except (OSError, subprocess.CalledProcessError) as exc:
-                    record("escalation-resolution-deferred", ticket=n, pr=pr_num, head=head,
-                           reason=str(exc))
-                    log(f"#{n}: merged, but escalation resolution failed ({exc})")
+                resolve_escalation(n, owner_labels, f"merged PR #{pr_num} at {head}")
             execution.outcome = "merged"
             log(f"PR #{pr_num}: merged into {cfg.main} ({method[2:]}, ticket #{n})")
             cleanup_after_merge(n, head)
