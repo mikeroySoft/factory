@@ -315,3 +315,54 @@ class OwnerStateTest(unittest.TestCase):
         dispatch.merge_pass_locked(False)
         self.assertFalse(self.merged)
         self.assertEqual(self.comments, [])
+
+    def test_old_owner_decision_before_generation_does_not_suppress_preclaim_escalation(self):
+        lifecycle.append(dispatch.EVENTS, {
+            "event": "generation", "ticket": 7, "generation": 1, "intent": "resume", "at": APPROVAL,
+        })
+        self.owner_comment(at=CLAIM)
+        dispatch.escalate(7, "shared claim unreadable", None,
+                          code="dispatcher_error", release_claim=False)
+        self.assertEqual(self.labels, {config.LABEL_HUMAN, "priority"})
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("Factory dispatcher escalating:", self.comments[0])
+
+    def test_new_owner_decision_after_generation_suppresses_preclaim_escalation(self):
+        lifecycle.append(dispatch.EVENTS, {
+            "event": "generation", "ticket": 7, "generation": 1, "intent": "resume", "at": APPROVAL,
+        })
+        self.owner_comment()
+        dispatch.escalate(7, "shared claim unreadable", None,
+                          code="dispatcher_error", release_claim=False)
+        self.assert_quiet({config.LABEL_AGENT, "priority"})
+
+    def test_repeated_escalation_does_not_claim_to_resolve_the_human_gate(self):
+        self.labels = {config.LABEL_HUMAN, "priority"}
+        self.escalate()
+        self.assertEqual(self.labels, {config.LABEL_HUMAN, "priority"})
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("Factory dispatcher escalating:", self.comments[0])
+        self.assertNotIn("resolved the escalation", self.comments[0])
+
+    def test_merge_cleanup_survives_resolution_edit_or_comment_failure(self):
+        for action in ("edit", "comment"):
+            with self.subTest(action=action):
+                self.labels = {config.LABEL_HUMAN, "priority"}
+                self.merged = False
+                self.approve()
+
+                def fail_resolution(args, action=action, **kwargs):
+                    if args[:3] == ["gh", "issue", action]:
+                        raise subprocess.CalledProcessError(1, args, stderr="GitHub unavailable")
+                    return self.run_command(args, **kwargs)
+
+                with mock.patch.object(dispatch, "run", side_effect=fail_resolution), \
+                        mock.patch.object(dispatch, "cleanup_after_merge") as cleanup:
+                    dispatch.merge_pass_locked(False)
+                self.assertTrue(self.merged)
+                cleanup.assert_called_once_with(7, HEAD)
+                rows = lifecycle.read_events(dispatch.EVENTS)
+                self.assertTrue(any(row.get("event") == "escalation-resolution-deferred"
+                                    and row.get("ticket") == 7 for row in rows))
+                self.assertEqual(rows[-1]["outcome"], "merged")
+                self.assertEqual(self.comments, [])
