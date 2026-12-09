@@ -38,10 +38,16 @@ with mock.patch.object(config, "repo_root", return_value=Path(root)), \
 '''
 CHECK = r'''
 import sys, time
+import os
+owner = int(sys.argv.pop())
 from pathlib import Path
 started, release, finished = map(Path, sys.argv[1:])
 started.write_text(str(time.monotonic()))
 while not release.exists():
+    try:
+        os.kill(owner, 0)
+    except ProcessLookupError:
+        raise SystemExit(0)
     time.sleep(0.01)
 finished.write_text(str(time.monotonic()))
 raise SystemExit(int(release.read_text() or "0"))
@@ -80,6 +86,7 @@ class HostMutationSlotsTest(unittest.TestCase):
         root.mkdir()
         command = [sys.executable, "-c", CHECK, str(root / "started"),
                    str(root / "release"), str(root / "finished")]
+        command.append(str(os.getpid()))  # Track the test, not the interruptible gate.
         (root / ".factory.toml").write_text(
             '[repo]\nslug = "acme/widgets"\n[[gate.check]]\n'
             f'name = "{name}"\nwhen = "{when}"\nrun = {json.dumps(command)}\n'
