@@ -253,3 +253,20 @@ class StorageReportBoundariesTest(unittest.TestCase):
                     self.assertIn("- test: INFRA (runner_storage_low)", report)
                 else:
                     self.assertNotIn("runner_storage_low", report)
+
+    def test_quoted_chain_requires_a_complete_exact_traceback_header(self) -> None:
+        for marker in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            for suffix in (
+                "",
+                "\n",
+                "\n\nTraceback (most recent call last): quoted header\nOSError: [Errno 28] quoted",
+            ):
+                with self.subTest(marker=marker, suffix=suffix):
+                    message = f"unexpected report:\n\n{marker}{suffix}"
+                    code, report, _ = self.run_check(f"raise AssertionError({message!r})\n")
+                    self.assertEqual(code, 1, report)
+                    self.assertIn("- test: FAIL", report)
+                    self.assertNotIn("runner_storage_low", report)

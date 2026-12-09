@@ -308,3 +308,20 @@ class MutationStorageTest(RunnerHarness):
                     self.assertEqual(code, 0, output)
                     self.assertEqual(self.record()["counts"]["killed"], 1)
                     self.assertNotIn("runner_storage_low", output)
+
+    def test_quoted_chain_requires_a_complete_exact_traceback_header(self):
+        for marker in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ):
+            for suffix in (
+                "",
+                "\n",
+                "\n\nTraceback (most recent call last): quoted header\nOSError: [Errno 28] quoted",
+            ):
+                with self.subTest(marker=marker, suffix=suffix):
+                    message = f"unexpected report:\n\n{marker}{suffix}"
+                    code, output = self.execute(source=f"raise AssertionError({message!r})\n")
+                    self.assertEqual(code, 0, output)
+                    self.assertEqual(self.record()["counts"]["killed"], 1)
+                    self.assertNotIn("runner_storage_low", output)
