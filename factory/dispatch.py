@@ -5366,10 +5366,14 @@ def merge_pass_locked(dry_run: bool) -> None:
                 log(f"PR #{pr_num}: head, label, or human review changed before merge; not merging")
                 continue
             approval_at = next(
-                e["at"] for e in reversed(events)
+                e.get("at") for e in reversed(events)
                 if e.get("event") == "approved" and e.get("ticket") == n
                 and e.get("pr") == pr_num and e.get("head") == head
             )
+            if not isinstance(approval_at, str) or not approval_at:
+                record("owner-state-deferred", ticket=n, reason="approval timestamp missing", merging=True)
+                log(f"#{n}: approval timestamp missing; not merging")
+                continue
             owner_labels = owner_state(n, approval_at, merging=True)
             if owner_labels is None:
                 continue

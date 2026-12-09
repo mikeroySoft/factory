@@ -86,6 +86,7 @@ class HostClaimRevisionTest(unittest.TestCase):
                 assignment = ["--remove-assignee", "@me"]
                 args = transition + assignment if assignee_last else assignment + transition
                 self.assertEqual(self.github.calls, [
+                    (None, ["issue", "view", "7", "--repo", "local/claims", "--json", "labels"]),
                     (None, ["gh", "issue", "edit", "7", "--repo", "local/claims", *args]),
                 ])
 

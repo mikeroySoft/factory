@@ -46,7 +46,8 @@ class ListingLimitsTest(unittest.TestCase):
                 {"event": "attempt", "gate": "PASS", "actual_head": head},
                 {"event": "review", "verdict": "APPROVE", "accepted": True,
                  "actual_head": head},
-                {"event": "approved", "pr": n, "gate_head": head, "review_head": head},
+                {"event": "approved", "pr": n, "gate_head": head, "review_head": head,
+                 "at": "2026-10-30T17:00:00Z"},
             ):
                 lifecycle.append(self.events, {**row, "ticket": n, "head": head})
 
