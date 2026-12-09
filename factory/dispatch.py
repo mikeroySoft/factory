@@ -881,6 +881,9 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
     args = [*label_args, *assignee] if assignee_last else [*assignee, *label_args]
     if args and run(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
         return
+    if any(flag == "--add-label" and label == LABEL_HUMAN
+           for flag, label in zip(label_args[::2], label_args[1::2])):
+        _RUNNER_STORAGE_COMPLETED.set(True)
     if owned is not None:
         delete_host_claim(n, owned)
 
@@ -2349,12 +2352,19 @@ def defer_runner_storage(n: int | None, error: Exception, *, restore=None) -> No
     contextvars.Context().run(recover)
 
 
+_RUNNER_STORAGE_COMPLETED = contextvars.ContextVar("runner_storage_completed", default=False)
+
+
 @contextmanager
 def runner_storage_recovery(n: int | None = None, *, claimed=None):
+    token = _RUNNER_STORAGE_COMPLETED.set(False)
     try:
         yield
     except (runner.RunnerStorageLow, OSError) as exc:
-        defer_runner_storage(n if claimed is None or claimed() else None, exc)
+        unfinished = not _RUNNER_STORAGE_COMPLETED.get() and (claimed is None or claimed())
+        defer_runner_storage(n if unfinished else None, exc)
+    finally:
+        _RUNNER_STORAGE_COMPLETED.reset(token)
 
 
 
@@ -2645,6 +2655,7 @@ def escalate(
         # Admission failed before ownership was readable: route to a human, retain claims.
         run(["gh", "issue", "edit", str(n), "--repo", REPO,
              "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN])
+        _RUNNER_STORAGE_COMPLETED.set(True)
     body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
     if elected:
         first, _, rest = body.partition("\n")
@@ -4175,6 +4186,7 @@ def approve_pr(n: int, head: str) -> bool:
         if held:
             log(f"#{n}: approval withdrawn (factory-held)")
         return held
+    _RUNNER_STORAGE_COMPLETED.set(True)
     if not manager_approval(events, n, head):
         from factory import trace
 
@@ -4743,7 +4755,9 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         try:
             ok, report, head = retry_gate_fixups(wt, n, report, head, **flags)
         except (runner.RunnerStorageLow, OSError) as exc:
-            defer_runner_storage(n, exc, restore=lambda: restore_pr_head(head))
+            defer_runner_storage(n, exc, restore=lambda: restore_pr_head(
+                run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip(),
+            ))
             return False
         reports = [report]
         if not ok:
@@ -4780,7 +4794,9 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             try:
                 ok, report, head = retry_gate_fixups(wt, n, report, head, **flags)
             except (runner.RunnerStorageLow, OSError) as exc:
-                defer_runner_storage(n, exc, restore=lambda: restore_pr_head(head))
+                defer_runner_storage(n, exc, restore=lambda: restore_pr_head(
+                    run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip(),
+                ))
                 return False
             actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
             after_status = run(status_cmd, cwd=wt).stdout.strip()
@@ -5718,7 +5734,7 @@ def process_ticket(
     completed = False  # held PRs and manager waits finish this pipeline without an approved row
     # Final journal writes must not undo an approval or a completed human handoff.
     with runner_storage_recovery(
-        n, claimed=lambda: claimed and not completed and execution.outcome not in {"approved", "project_escalation"},
+        n, claimed=lambda: claimed and not completed,
     ), lifecycle.scope(EVENTS, "ticket", ticket=n) as execution:
         if failure := runner.preflight(ROOT):
             record("runner-infra", ticket=n, **failure)
@@ -6131,7 +6147,7 @@ def process_ticket(
             if isinstance(exc, runner.RunnerStorageLow) or (
                 isinstance(exc, OSError) and exc.errno == errno.ENOSPC
             ):
-                if not completed and execution.outcome not in {"approved", "project_escalation"}:
+                if not completed and not _RUNNER_STORAGE_COMPLETED.get():
                     execution.outcome, execution.reason = "mechanism_failure", "runner_storage_low"
                 raise
             # A crash after the claim strands the ticket assigned + ready-for-agent, which every
