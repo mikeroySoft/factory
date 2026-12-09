@@ -34,6 +34,7 @@ class EnvironmentIsolationTest(unittest.TestCase):
                 "  self.assertEqual(config.host_config_path(), Path(os.environ['XDG_CONFIG_HOME']) / 'factory/config.toml')\n"
             )
             for xdg_value in (str(xdg), ""):
+                # Match both the ordinary CLI and the gate's instrumented unittest entry.
                 for entry in (['discover', '-s', str(base), '-p', probe.name], [probe.stem]):
                     with self.subTest(xdg=xdg_value, entry=entry):
                         env = os.environ | {
@@ -41,11 +42,31 @@ class EnvironmentIsolationTest(unittest.TestCase):
                             "OPERATOR_HOME": str(home), "OPERATOR_XDG": str(xdg),
                             "PYTHONPATH": os.pathsep.join((str(ROOT), str(base))),
                         }
-                        proc = subprocess.run(
-                            [sys.executable, "-m", "unittest", *entry], cwd=ROOT,
-                            env=env, text=True, capture_output=True, check=False,
+                        commands = (
+                            [sys.executable, "-m", "unittest", *entry],
+                            [sys.executable, "-c", "import unittest; unittest.main(module=None)", *entry],
                         )
-                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                        for command in commands:
+                            proc = subprocess.run(
+                                command, cwd=ROOT, env=env, text=True, capture_output=True, check=False,
+                            )
+                            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_discovery_and_package_host_fixtures_do_not_drift(self):
+        script = (
+            "import sys, unittest\n"
+            "sys.path.insert(0, 'tests')\n"
+            "import test_factory, tests.test_factory\n"
+            "suite = unittest.TestSuite([\n"
+            " test_factory.HostConfigTest('test_precedence_and_filter'),\n"
+            " tests.test_factory.HostConfigTest('test_repo_table_matched_by_resolved_slug'),\n"
+            "])\n"
+            "raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script], cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_unhandled_gh_cannot_fall_through_to_operator_binary(self):
         with tempfile.TemporaryDirectory() as directory:
