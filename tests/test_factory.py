@@ -211,6 +211,10 @@ case "$*" in
     exit 0;;
 esac
 ''' + body
+            # Keep case syntax out of command substitution (not portable to older /bin/sh).
+            fixture = bindir / "gh-fixture"
+            fixture.write_text("#!/bin/sh\n" + body + "\n")
+            body = f'/bin/sh {shlex.quote(str(fixture))} "$@"'
             body = (
                 'response=$(\n' + body + '\n)\nstatus=$?\n'
                 'if [ "$status" -ne 0 ]; then\n'
@@ -405,6 +409,12 @@ when = "Mechanical edits"
 
 class HostConfigTest(unittest.TestCase):
     """`$XDG_CONFIG_HOME/factory/config.toml` layers under the repo file."""
+    def setUp(self) -> None:
+        from unittest.mock import patch
+
+        # Discovery and package imports may load this module under both names.
+        self.enterContext(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(XDG)}))
+
 
     def tearDown(self) -> None:
         host_file("")
