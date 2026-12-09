@@ -2,4 +2,4 @@
 import sys
 
 if any(arg == "unittest" or "unittest.main(" in arg for arg in sys.orig_argv[1:]):
-    import tests  # noqa: F401
+    import _factory_test_environment  # noqa: F401

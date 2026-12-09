@@ -26,7 +26,7 @@ map or a path in it does not exist; update the map in the same change.
 | Mechanical gate repair and agent merge signing | `factory/config.py`, `factory/dispatch.py`, `factory/manage.py`, `factory/learn.py`, `factory/templates/factory.toml` | `tests/test_gate_fixups.py`, `tests/test_agent_merge_signoff.py` | `test` |
 | CLI and package | `factory/cli.py`, `factory/__main__.py`, `factory/__init__.py` | `tests/test_runtime.py`, `tests/test_chat.py`, `tests/test_factory.py` | `test` |
 | Test venv interpreter isolation | `tests/venv_helpers.py` | `tests/test_venv.py`, `tests/test_factory.py`, `tests/test_checkout_alias.py`, `tests/test_dispatch_lifecycle.py` | `test` |
-| Test process environment isolation | `sitecustomize.py`, `tests/__init__.py`, `tests/environment.py`, `tests/test_factory.py` | `tests/test_environment_isolation.py`, `tests/test_fixture_isolation.py`, `tests/test_gh_owner_defaults.py`, `tests/test_tempdir_hygiene.py` | `test` |
+| Test process environment isolation | `sitecustomize.py`, `_factory_test_environment.py`, `tests/__init__.py`, `tests/test_factory.py` | `tests/test_environment_isolation.py`, `tests/test_fixture_isolation.py`, `tests/test_gh_owner_defaults.py`, `tests/test_tempdir_hygiene.py` | `test` |
 | Shared gh owner-state defaults | `tests/gh_helpers.py` | `tests/test_gh_owner_defaults.py` | `test` |
 | Host-claims capability probe | `factory/claims.py` | `tests/test_claims.py` | `test` |
 | Dispatch host/login and GitHub budget preflight | `factory/claims.py`, `factory/dispatch.py`, `factory/onboard.py` | `tests/test_host_setup.py`, `tests/test_dispatch_preflight.py` | `test` |

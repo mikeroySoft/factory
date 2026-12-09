@@ -21,7 +21,10 @@ class EnvironmentIsolationTest(unittest.TestCase):
             for path in (home / ".config" / "factory" / "config.toml", xdg / "factory" / "config.toml"):
                 path.parent.mkdir(parents=True)
                 path.write_text('[defaults.dashboard]\nport = 12345\n')
-            probe = base / "test_operator_probe.py"
+            package = base / "tests"
+            package.mkdir()
+            (package / "__init__.py").write_text("")
+            probe = package / "test_operator_probe.py"
             probe.write_text(
                 "import os, unittest\n"
                 "from pathlib import Path\n"
@@ -35,7 +38,10 @@ class EnvironmentIsolationTest(unittest.TestCase):
             )
             for xdg_value in (str(xdg), ""):
                 # Match both the ordinary CLI and the gate's instrumented unittest entry.
-                for entry in (['discover', '-s', str(base), '-p', probe.name], [probe.stem]):
+                for entry in (
+                    ["discover", "-s", str(package), "-t", str(base), "-p", probe.name],
+                    ["tests." + probe.stem],
+                ):
                     with self.subTest(xdg=xdg_value, entry=entry):
                         env = os.environ | {
                             "HOME": str(home), "XDG_CONFIG_HOME": xdg_value,
@@ -48,7 +54,7 @@ class EnvironmentIsolationTest(unittest.TestCase):
                         )
                         for command in commands:
                             proc = subprocess.run(
-                                command, cwd=ROOT, env=env, text=True, capture_output=True, check=False,
+                                command, cwd=base, env=env, text=True, capture_output=True, check=False,
                             )
                             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
