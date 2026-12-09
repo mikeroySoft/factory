@@ -3870,7 +3870,13 @@ def sync_issue(tip: str, count: str, staged: str, evidence: str) -> int:
         ]
     ).stdout
     url = out.strip().splitlines()[-1]
-    return int(url.rstrip("/").rsplit("/", 1)[-1])
+    n = int(url.rstrip("/").rsplit("/", 1)[-1])
+    session = _ISSUE_LIST_SESSION.get()
+    if session is not None and REPO in session["issues"]:
+        session["issues"][REPO].append(
+            gh_json(["issue", "view", str(n), "--repo", REPO, "--json", _ISSUE_METADATA])
+        )
+    return n
 
 
 def merge_upstream_rev(wt: Path, rev: str, label: str, count: str) -> subprocess.CompletedProcess[str]:

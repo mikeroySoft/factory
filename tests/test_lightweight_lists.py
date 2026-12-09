@@ -446,3 +446,27 @@ class LightweightListsTest(unittest.TestCase):
     def test_shared_discovery_does_not_cache_live_merge_state(self):
         with dispatch.issue_list_session():
             self.test_merge_rechecks_live_head_labels_and_checks_instead_of_list_metadata()
+
+    def test_sync_created_after_discovery_is_available_without_relisting(self):
+        row = {"number": 7, "title": "upstream sync: 1 commit(s)", "labels": [{"name": config.LABEL_AGENT}],
+               "assignees": [], "createdAt": "2026-01-01"}
+        calls = []
+
+        def github(args):
+            calls.append(args)
+            if args[:2] == ["issue", "list"]:
+                return []
+            self.assertEqual(args[:3], ["issue", "view", "7"])
+            self.assertNotIn("body", args[args.index("--json") + 1].split(","))
+            return row
+
+        with patch.object(dispatch, "gh_json", side_effect=github), \
+                patch.object(dispatch, "UPSTREAM_REPO", "acme/upstream", create=True), \
+                patch.object(dispatch, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, "https://github.com/acme/widgets/issues/7\n", "",
+                )), dispatch.issue_list_session():
+            self.assertEqual(dispatch.list_issues(config.LABEL_AGENT, "number"), [])
+            self.assertEqual(dispatch.sync_issue("a" * 40, "1", "staged", "gate passed"), 7)
+            self.assertEqual(dispatch.list_issues(config.LABEL_AGENT, "number"), [{"number": 7}])
+            self.assertEqual(dispatch.open_sync_issue(), 7)
+        self.assertEqual(sum(args[:2] == ["issue", "list"] for args in calls), 1)
