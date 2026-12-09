@@ -376,3 +376,20 @@ class OwnerStateTest(unittest.TestCase):
         self.assertEqual(self.labels, {config.LABEL_HUMAN, "priority"})
         self.assertEqual(len(self.comments), 1)
         self.assertIn("Factory dispatcher escalating:", self.comments[0])
+
+    def test_missing_or_invalid_approval_timestamp_refuses_merge_without_writes(self):
+        self.approve()
+        rows = lifecycle.read_events(dispatch.EVENTS)
+        approval = next(row for row in reversed(rows) if row.get("event") == "approved")
+        for at in (None, "", "invalid", "2026-10-30T17:00:00", 42):
+            with self.subTest(at=at):
+                approval.pop("at", None)
+                if at is not None:
+                    approval["at"] = at
+                self.commands.clear()
+                with mock.patch.object(lifecycle, "read_events", return_value=rows):
+                    dispatch.merge_pass_locked(False)
+                self.assertFalse(self.merged)
+                self.assertEqual(self.labels, {config.LABEL_AGENT, "priority"})
+                self.assertEqual(self.comments, [])
+                self.assertFalse(any(cmd[:1] == ["gh"] for cmd in self.commands))
