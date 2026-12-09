@@ -4883,7 +4883,9 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         try:
             verdict, findings, pr_failed = pr_gate_and_review(wt, n, report, head, {})
         except (runner.RunnerStorageLow, OSError) as exc:
-            defer_runner_storage(n, exc, restore=lambda: restore_pr_head(head))
+            defer_runner_storage(n, exc, restore=lambda: restore_pr_head(
+                run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip(),
+            ))
             return False
         if cfg.fixups:
             head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
