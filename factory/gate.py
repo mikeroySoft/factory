@@ -24,7 +24,7 @@ import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
-from factory import config, lifecycle, mutation_scope, runner
+from factory import changelog, config, lifecycle, mutation_scope, runner
 from factory.config import CONFIG_NAME, Config
 
 cfg: Config
@@ -74,7 +74,7 @@ def mutation_duration(value: str) -> float:
 def timed(
     cmd: list[str], cwd: Path | None = None, pythonpath: Path | None = None,
     proof_path: Path | None = None, proof_base: str | None = None,
-    timeout: float | None = None, unittest_path: Path | None = None,
+    timeout: float | None = None, unittest_path: Path | None = None, raw: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run a command with the per-check timeout (`timeout`, when given, for this call only).
 
@@ -100,10 +100,10 @@ def timed(
             env[MUTATION_PROOF_BASE_ENV] = proof_base
     if pythonpath is not None:
         env["PYTHONPATH"] = str(pythonpath)
+    text_options = {} if raw else {"encoding": "utf-8", "errors": "replace"}
     proc = subprocess.Popen(
         cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        encoding="utf-8", errors="replace", start_new_session=True, env=env,
-        pass_fds=_MUTATION_SLOT_FDS.get(),
+        start_new_session=True, env=env, pass_fds=_MUTATION_SLOT_FDS.get(), **text_options,
     )
     if execution:
         execution.child(proc.pid)
@@ -114,7 +114,7 @@ def timed(
             if proc.returncode < 0:
                 execution.outcome = "unknown"
                 execution.reason = "check_terminated_by_signal"
-        return subprocess.CompletedProcess(cmd, proc.returncode, out, "")
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, b"" if raw else "")
     except subprocess.TimeoutExpired:
         if execution:
             execution.outcome = "unknown"
@@ -124,8 +124,10 @@ def timed(
         out, _ = proc.communicate()
         if execution:
             execution.emit("result", command=cmd, returncode=proc.returncode, timed_out=True)
+        suffix = f"\ncheck timed out after {limit}s"
+        message = out + suffix.encode() if raw else out + suffix
         return subprocess.CompletedProcess(
-            cmd, 124, f"{out}\ncheck timed out after {limit}s", ""
+            cmd, 124, message, b"" if raw else "",
         )
     finally:
         if execution and proc.poll() is not None:
@@ -596,6 +598,73 @@ def check_mutation_equivalents(checks: list[config.Check]) -> tuple[bool, str]:
         if not passed:
             return False, "\n".join(outputs)
     return True, "\n".join(outputs)
+
+
+_UNRELEASED_HEADING = re.compile(rb"(?m)^## Unreleased[ \t]*(?:\r\n|\n|$)")
+_CHANGELOG_HEADING = re.compile(rb"(?m)^## ")
+
+
+def _git_bytes(root: Path, *args: str) -> bytes:
+    proc = timed(["git", *args], cwd=root, raw=True)
+    if proc.returncode:
+        raise ValueError((proc.stdout + proc.stderr).decode(errors="replace"))
+    return proc.stdout
+
+
+def _unreleased_body(document: bytes) -> bytes:
+    try:
+        heading, = _UNRELEASED_HEADING.finditer(document)
+    except ValueError as error:
+        raise ValueError("CHANGELOG.md must contain exactly one ## Unreleased heading") from error
+    start = heading.end()
+    blank = re.match(rb"\r\n|\n", document[start:])
+    if blank:
+        start += blank.end()
+    following = _CHANGELOG_HEADING.search(document, start)
+    return document[start:following.start() if following else None]
+
+
+def check_changelog_fragments(base: str, root: Path | None = None) -> tuple[bool, str]:
+    """Opted-in repositories keep Unreleased empty and use numbered fragments."""
+    root = cfg.root if root is None else root
+    directory = root / "changelog.d"
+    if not directory.exists() and not directory.is_symlink():
+        if not (root / ".git").exists():
+            return True, ""
+        try:
+            tracked = _git_bytes(root, "ls-tree", "--name-only", base, "--", "changelog.d")
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            return False, str(error)
+        return (False, "changelog.d must retain its .gitkeep") if tracked.strip() else (True, "")
+    try:
+        changelog.read_fragments(root)
+        if not (directory / ".gitkeep").is_file():
+            return False, "changelog.d must retain its .gitkeep"
+        ref = _git_bytes(root, "merge-base", base, "HEAD").strip().decode()
+        before = _git_bytes(root, "show", f"{ref}:CHANGELOG.md")
+        current = (root / "CHANGELOG.md").read_bytes()
+        new = _unreleased_body(current)
+        old = _unreleased_body(before)
+        legacy = root / "changelog.d" / "migrated.md"
+        legacy_text = legacy.read_bytes() if legacy.exists() else None
+        previous = _git_bytes(
+            root, "ls-tree", "--name-only", ref, "--", "changelog.d/migrated.md",
+        )
+        if previous.strip():
+            blob = _git_bytes(root, "show", f"{ref}:changelog.d/migrated.md")
+            if legacy_text is not None:
+                if legacy_text != blob:
+                    return False, "the migrated Unreleased bundle must not be edited"
+            elif blob not in current:
+                return False, "release must preserve the migrated Unreleased bundle"
+        elif legacy_text is not None and (not old.strip() or legacy_text != old):
+            return False, "migration must preserve the exact pre-change Unreleased text"
+        migration = bool(old.strip()) and not new and legacy_text == old and not previous.strip()
+        if old != new and not migration:
+            return False, "do not edit CHANGELOG.md Unreleased lines; add changelog.d/<ticket>.md"
+        return True, ""
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return False, str(error)
 
 
 def check_conflict_markers() -> tuple[bool, str]:
@@ -1284,6 +1353,10 @@ def execute(args: argparse.Namespace, execution) -> int:
     if LEAK_RE is None:
         skip.add("leak-scan")
     audit = []  # the reviewed protected transition this run actually verified and exempted
+    # Configuration belongs to the main checkout; checked files belong to this worktree.
+    worktree = cfg.root
+    if (cfg.root / ".git").exists() and config.repo_root().samefile(cfg.root):
+        worktree = Path(config.git(None, "rev-parse", "--show-toplevel"))
 
     if args.tier == "attempt":
         head = timed(["git", "rev-parse", "--verify", "-q", "HEAD"]).stdout.strip() or "unavailable"
@@ -1418,13 +1491,24 @@ def execute(args: argparse.Namespace, execution) -> int:
         check for check in cfg.checks
         if "scripts/mutation.py" in check.run and "--equivalents" in check.run
     ]
+    if not rank:
+        directory = worktree / "changelog.d"
+        fragments_enabled = directory.exists() or directory.is_symlink()
+        if not fragments_enabled and head != "unavailable" and (worktree / ".git").exists():
+            tracked = timed(
+                ["git", "ls-tree", "--name-only", args.base, "--", "changelog.d"],
+                cwd=worktree,
+            )
+            fragments_enabled = True if tracked.returncode else bool(tracked.stdout.strip())
     checks = [
         ("conflict-markers", check_conflict_markers),
+        *([("changelog-fragments", lambda: check_changelog_fragments(args.base, worktree))]
+          if fragments_enabled else []),
         *([("mutation-equivalents", lambda: check_mutation_equivalents(registries))]
           if registries else []),
         *configured,
         ("leak-scan", lambda: check_leaks(args.upstream[0] if args.upstream else args.base)),
-    ] if args.tier == "attempt" else configured
+    ] if not rank else configured
     later_tier = {check.name: check.when for check in listed if check.when != args.tier}
 
     results: list[tuple[str, str, str]] = (

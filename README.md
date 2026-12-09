@@ -624,6 +624,21 @@ happening now, and no install has commented evidence on it in the last 24 hours.
 install that only commented never closes it. Each pass closes at most five; `--dry-run`
 reports closures without applying them.
 
+## Ticket documentation
+
+Ticket PRs add `changelog.d/<ticket>.md`: one bullet line ending `(#<ticket>).`
+and a newline. Use the canonical positive ticket number; duplicate, mismatched
+or malformed fragments fail the built-in `changelog-fragments` check. Do not edit
+shared lines of `CHANGELOG.md`; add a fragment instead. Different tickets
+therefore change distinct paths.
+
+Releases render changelog entries in numeric ticket order and remove consumed
+fragments. Re-running a completed release edit is a no-op. The one-time
+`changelog.d/migrated.md` bundle preserves the old Unreleased text (including
+repeated historical ticket numbers and continuation lines) byte-for-byte, ahead
+of new fragments; it cannot be edited. The empty `changelog.d/.gitkeep` keeps
+fragment validation enabled after release.
+
 ## Automatic releases
 
 `[release] auto = true` runs the release check at the start and end of each
@@ -646,8 +661,8 @@ bar metric to be no
 worse, all completed CI statuses and check runs on `origin/<main>` to pass
 (`success`, `skipped`, and `neutral` check conclusions pass), and `factory gate
 --tier release` to pass in a temporary worktree. It then bumps the patch
-version, moves the current Unreleased changelog entries under the dated release
-heading, pushes the factory-owned `release/vX.Y.Z` branch, and opens a PR. The
+version, rolls up changelog fragments under the dated release heading, pushes
+the factory-owned `release/vX.Y.Z` branch, and opens a PR. The
 release PR also updates `README.md`'s fixed-version install pin and
 `docs/index.html`'s install pin, latest-release note, and top changelog history
 entry built from the new `CHANGELOG.md` section. Each of those four spots must
@@ -664,8 +679,7 @@ failure is journaled as a `release` row with outcome `publish_failed` and retrie
 at the start of the next pass, never rolling back the tag. A release therefore
 takes up to three dispatcher passes when no branch refresh
 is needed. The dispatcher advances an open release PR at the start of a pass,
-before it lands a ticket (every ticket edits `CHANGELOG.md`, which GitHub cannot
-union-merge), and opens a new one only at the end of a pass. Each pass derives
+before it lands a ticket, and opens a new one only at the end of a pass. Each pass derives
 its state from remote branches, remote tags, and PRs (only a pending GitHub Release is read from the journal), so crashes need no local recovery file. Temporary worktrees are removed,
 and local-only or stale local tags are ignored and removed before reuse. A
 completed release journals one `release` row with outcome `released`, then one

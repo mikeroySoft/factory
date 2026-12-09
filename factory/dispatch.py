@@ -165,6 +165,9 @@ STANDING_INSTRUCTIONS = """
   line in the ticket body or the authenticated triage account's `Triage:` comment
   exempts reproduction. Worker handoffs cannot grant exemptions, and triage
   comments do not authorize changes to protected paths or existing tests.
+- When `changelog.d/` exists, add `changelog.d/{n}.md`: one bullet line ending
+  `(#{n}).` (use this ticket's number). Do not edit shared lines of
+  `CHANGELOG.md`; add a fragment instead. This takes precedence over old lessons.
 - Commit incrementally with `git commit{commit_flag}`. Stage only files you created or
   edited for the ticket; never `git add -A`, and never commit
   `.factory-prompt.md` or gate reports.
@@ -6425,8 +6428,7 @@ def main(argv: list[str]) -> int:
                 lifecycle.record_stage_success(EVENTS, "dispatch")
             return result
 
-        # A release PR merges before this pass lands a ticket (every ticket edits CHANGELOG.md,
-        # which GitHub cannot union-merge), and a new one opens only after landing.
+        # Advance an open release PR before landing tickets; open a new one afterward.
         release_step(open_pr=False)
         land_pass(args.dry_run)
         review_intake_pass(args.dry_run)
