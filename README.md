@@ -1410,6 +1410,13 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
    after the absolute deadline are also incomplete, not survivors or blocking failures;
    a baseline that never passes within the deadline and tool failures still fail.
+   Storage exhaustion is the exception: ENOSPC/OSError 28 diagnostics from configured
+   checks, built-in gate commands, mutation baselines or mutants return exit 75
+   (`runner_storage_low`). This includes output retained by subprocess timeouts.
+   The ticket is requeued as runner infrastructure, never a failed check, killed
+   mutant or High-risk disagreement. Completed test errors still qualify; assertion
+   messages quoting storage errors and expected warning output remain product evidence.
+   Classification does not depend on free space measured after the child exits.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
    Mutation workers default to `os.cpu_count() or 1`, bounded by the sampled mutant
