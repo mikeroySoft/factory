@@ -851,8 +851,8 @@ def _owner_timestamp(value: str) -> datetime:
 def owner_checkpoint(n: int) -> str:
     """The claim, not a later worker/review result, bounds an in-flight owner's decisions."""
     rows = generation.current(lifecycle.read_events(EVENTS), n).rows
-    return next((row["at"] for row in reversed(rows) if row.get("event") == "claimed"),
-                rows[0]["at"] if rows else "1970-01-01T00:00:00Z")
+    fallback = rows[0].get("at", "1970-01-01T00:00:00Z") if rows else "1970-01-01T00:00:00Z"
+    return next((row["at"] for row in reversed(rows) if row.get("event") == "claimed"), fallback)
 
 
 def _owner_comment(item: dict) -> bool:
