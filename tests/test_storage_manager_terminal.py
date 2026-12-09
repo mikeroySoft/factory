@@ -135,7 +135,7 @@ class ManagerFixTerminalStorageTest(unittest.TestCase):
                     return append(path, row)
 
                 def full_transition(args, **kwargs):
-                    if seam == "human_transition" and "--add-label" in args and config.LABEL_HUMAN in args:
+                    if seam == "human_transition" and "--add-label" in args and args[args.index("--add-label") + 1] == config.LABEL_HUMAN:
                         failures.append(args)
                         raise OSError(errno.ENOSPC, "No space left on device")
                     return self.update_github(args, **kwargs)
