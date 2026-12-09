@@ -27,10 +27,12 @@ class FixupCandidateStorageTest(unittest.TestCase):
                 cfg.fixups = [["repair"]]
                 dispatch.configure(cfg)
                 github = FakeGitHub(origin, dispatch.run)
-                remote = github.head()
+                remote_heads = []
                 candidates = []
 
-                def fixup(wt, *args, _candidates=candidates, **kwargs):
+                def fixup(wt, *args, _candidates=candidates, _remote_heads=remote_heads,
+                          _github=github, **kwargs):
+                    _remote_heads.append(_github.head())
                     (wt / "fixed.txt").write_text("fixed\n")
                     git(wt, "add", "fixed.txt")
                     git(wt, "commit", "-qm", "mechanical repair")
@@ -53,7 +55,7 @@ class FixupCandidateStorageTest(unittest.TestCase):
                 ref = f"refs/factory-evidence/9-refreshed-{candidates[0][:12]}"
                 self.assertEqual(git(wt, "rev-parse", ref), candidates[0])
                 self.assertEqual(git(wt, "show", f"{ref}:fixed.txt"), "fixed")
-                self.assertEqual(git(wt, "rev-parse", "HEAD"), remote)
-                self.assertEqual(github.head(), remote)
+                self.assertEqual(git(wt, "rev-parse", "HEAD"), remote_heads[0])
+                self.assertEqual(github.head(), remote_heads[0])
                 self.assertEqual(github.assignees, [])
                 self.assertIn(config.LABEL_AGENT, github.issue_labels)
