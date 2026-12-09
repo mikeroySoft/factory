@@ -212,7 +212,8 @@ case "$*" in
 esac
 ''' + body
             body = (
-                'response=$(\n' + body + '\n)\nstatus=$?\n'
+                'stub_response() {\n' + body + '\n}\n'
+                'response=$(stub_response "$@")\nstatus=$?\n'
                 'if [ "$status" -ne 0 ]; then\n'
                 '  [ -z "$response" ] || printf "%s\\n" "$response"\n'
                 '  exit "$status"\nfi\n'
