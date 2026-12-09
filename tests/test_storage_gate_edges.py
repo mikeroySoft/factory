@@ -299,3 +299,33 @@ class StorageGateEdgesTest(unittest.TestCase):
             (self.exits("gate")[-1]["outcome"], self.exits("gate")[-1]["reason"]),
             ("unknown", "runner_storage_low"),
         )
+
+    def test_report_inclusion_for_real_check_exit_codes_across_tiers(self):
+        timed = gate.timed
+
+        def local_command(cmd, *args, **kwargs):
+            if cmd[:2] == ["git", "rev-parse"]:
+                return subprocess.CompletedProcess(cmd, 0, "local-head\n", "")
+            return timed(cmd, *args, **kwargs)
+
+        for tier in ("attempt", "pr", "release"):
+            for code, status in ((0, "PASS"), (1, "FAIL"), (75, "INFRA (runner_storage_low)")):
+                diagnostic = f"{tier} audit diagnostic for exit {code}"
+                self.cfg.checks = [config.Check(
+                    "audit", [sys.executable, "-c",
+                              f"print({diagnostic!r}); raise SystemExit({code})"],
+                    when=tier,
+                )]
+                with self.subTest(tier=tier, code=code), \
+                        mock.patch.object(gate, "timed", side_effect=local_command), \
+                        mock.patch.object(gate, "check_protected_paths", return_value=(True, "", "")), \
+                        mock.patch.object(gate, "check_conflict_markers", return_value=(True, "")):
+                    self.assertEqual(self.invoke("--tier", tier), code)
+                report = self.report.read_text()
+                self.assertIn(f"- audit: {status}\n", report)
+                if code or tier == "pr":
+                    heading = "failure" if code == 1 else "output"
+                    self.assertIn(f"## audit {heading}\n```\n{diagnostic}\n```", report)
+                else:
+                    self.assertNotIn("## audit ", report)
+                    self.assertNotIn(diagnostic, report)
