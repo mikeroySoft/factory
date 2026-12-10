@@ -7,8 +7,8 @@ PR, and landed on `main` once the gate, the reviewer, GitHub CI, and freshness
 against `main` all agree. Anything the pipeline cannot resolve is handed back
 with a `ready-for-human` label and the evidence attached.
 
-It runs on your machine, on a systemd timer, with the agent CLIs you already
-have. State is GitHub (labels, comments, PRs) plus a gitignored `.factory/`
+It runs on your machine, on a systemd timer or macOS launchd job, with the agent
+CLIs you already have. State is GitHub (labels, comments, PRs) plus a gitignored `.factory/`
 directory; the dispatcher itself is stateless and safe to re-run.
 
 ```
@@ -30,7 +30,7 @@ the config from your CI, and runs the doctor.
 npx skills add mikeroysoft/factory
 ```
 
-**Or by hand.** Linux, Python ≥ 3.11, `git`, `gh` (authenticated with push access), and:
+**Or by hand.** Linux or macOS, Python ≥ 3.11, `git`, `gh` (authenticated with push access), and:
 
 - a **worker** agent CLI that accepts a prompt file and works in a directory
   (default `omp -p`; `droid`, `codex exec`, `claude -p`, … work the same way)
@@ -61,7 +61,7 @@ factory doctor          # tools, auth, remotes, model, dashboard port and .facto
 factory install --dashboard   # ticket timer every 10 min, land timer every 2 min + dashboard
 ```
 
-`factory install` enables and starts new units. On reinstall it snapshots each
+On Linux, `factory install` enables and starts new units. On reinstall it snapshots each
 unit's enabled/active state before rewriting files and running `daemon-reload`.
 Existing stopped or disabled timers and dashboard services stay paused, even
 when their unit files change; enabled, active units retain the usual restart
@@ -148,17 +148,46 @@ flag blocks only until the mtime cap; `district doctor` diagnoses stale/malforme
 flags and `district drain --clear` removes them. `FACTORY_NOW` injects RFC 3339 UTC
 wall time for deterministic `drain-check` regression tests; leave it unset in service.
 
-For hand-maintained launchd plists, begin the pass's shell script with this guard
-(Factory's installer here only renders systemd units):
+**macOS scheduled passes and pauses.** `factory install` renders and installs
+`~/Library/LaunchAgents/com.mikeroysoft.factory-<repo>.plist` and a two-minute
+`-land.plist`. All scheduled jobs (including optional probe and eval jobs) invoke
+the packaged `factory pass <repo>` wrapper, using `[install].python`, the installing
+shell's PATH and `[install].env`; ticket and landing jobs also use `dispatch_env`.
+No hand-made shell guard is needed. The long-running dashboard is not a pass and
+remains available while passes are paused. Logs go to `.factory/logs/<label>.log`.
+`factory install --print` prints the plists without contacting launchd.
+Reinstall leaves existing unloaded jobs unloaded unless `--enable` is supplied,
+and never clears pause files. It refuses to replace a running scheduled job:
+pause it first, let the current pass finish, then retry. Reloading an idle changed
+job uses bootout/bootstrap; pausing never requires disabling or unloading a job.
 
-```sh
-factory drain-check || { echo "=== skipped: district drain"; exit 0; }
-factory triage; factory dispatch; factory watch
+The shared Factory/District pause directory is
+`${XDG_STATE_HOME:-$HOME/.local/state}/factory-guard`. Per-repository pauses are
+`<repo>.pause` (for example `factory.pause` or `benito-app.pause`); the host-wide
+pause is `host.pause`. Both use UTF-8 JSON with these fields:
+
+```json
+{"owner":"district","reason":"engine upgrade","created_at":"2026-12-10T16:00:00+00:00"}
 ```
 
-Rollout: the new condition arrives through `factory install`, which still
-re-enables an operator-stopped timer (factory#549). District deploys this through
-its normal apply path (district#149); drain itself does not operate timers.
+Writers use a same-directory temporary file and atomic rename. Resume removes
+only the pause file the operator owns. Presence always pauses, including an empty,
+malformed or unreadable file. A skip exits 0 and prints `skip: paused` with the
+owner, reason and offset-bearing timestamp, or `unowned: true` and the file mtime
+when metadata is incomplete or invalid. No triage, dispatch or watch runs.
+Pauses are checked only at admission, never between stages of an in-flight pass.
+
+The wrapper also honors the host-wide `anthropic-backoff-until` Unix-seconds file.
+A future timestamp skips with exit 0; provider-limit output (`rate_limit_error`,
+`overloaded_error`, `insufficient_quota`, usage-limit, hit-your-limit or Anthropic
+rate-limit messages) advances it to one hour after detection. Output is streamed
+to the job log. A persistent `pass.lock` flock excludes all wrapped passes across
+repositories in both directions, including simultaneous starts; skipped peers
+exit 0. On macOS, a launchctl snapshot additionally yields to running legacy
+`com.mikeroysoft.factory-*` jobs during migration (except dashboards).
+Drain admission runs before any stage. Admitted default passes run triage,
+dispatch and watch even if triage or dispatch fails, returning dispatch's status;
+`factory pass <repo> dispatch --land-only` guards landing separately.
 
 The liveness timer is opt-in. Set the systemd user service that owns the local
 model in the host config, then rerun `factory install`:
@@ -403,6 +432,7 @@ landed on its own, and partial progress needs its own reviewed PR.
 |---|---|
 | `factory claims --supported` | Prints exactly `host-claims 1` and exits 0 for District's multi-host capability check. Works offline outside a repository; bare or other arguments exit 2. |
 | `factory drain-check` | Admit a scheduled pass unless District is draining the host: exits 0 to run, 1 to skip. Installed as `ExecCondition` ahead of `factory triage` in pass timers; no GitHub or journal writes. |
+| `factory pass <repo>` | Scheduled-pass wrapper: per-repo/host pause files, provider backoff, symmetric host peer exclusion and District drain admission, then triage/dispatch/watch. Used by macOS installation; hand-run stage commands remain ungated. |
 | `factory triage` | Labels every `needs-triage` issue via the local model: `ready-for-agent` (with an agent brief), `needs-info` (with the question), `ready-for-human`, or `wontfix-proposal` (proposal comment and label; a human closes). An issue unchanged since its last triage comment is skipped. After two consecutive unparseable model decisions, it comments once, records `triage_stalled`, and keeps the issue for retry. `--dry-run`, `--issue N`, `--replay a,b,c`. |
 | `factory triage-probe` | Sends `GET <triage base>/models` with a three-second timeout. A 503 `Loading model` response is alive. After three consecutive failures it restarts `[triage].service` at most once per 15 minutes; failures and restarts are lifecycle-journaled. With no service configured it reports only. |
 | `factory dispatch` | One stateless pass: fetch and detach the main checkout at `origin/<main>` before `.factory.toml` is read (a root with tracked or untracked changes outside `.factory/` exits 1 with a `root_dirty` dispatcher exit row naming the paths and does nothing, even when its config does not load) → upstream sync (stage a sync ticket) → merge stage (at most one PR) → review-only PR intake → manager → claim up to `max_active` tickets, worked concurrently → worker plan → worker → gate → PR → review → up to `review_rounds` bounces. `--ticket N` forces one issue; `--dry-run` prints the plan from the checkout as it is. |

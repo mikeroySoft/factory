@@ -6,10 +6,12 @@ import argparse
 import ast
 import difflib
 import errno
+import fcntl
 import hashlib
 import ipaddress
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -783,7 +785,7 @@ result = {
     "platlib": sysconfig.get_path("platlib"),
 }
 try:
-    for name in ("factory", "factory.cli", "factory.drain", "factory.triage", "factory.dispatch", "factory.dashboard"):
+    for name in ("factory", "factory.cli", "factory.drain", "factory.pass_guard", "factory.triage", "factory.dispatch", "factory.dashboard"):
         spec = importlib.util.find_spec(name)
         result["origins"][name] = spec.origin if spec else None
         module = importlib.import_module(name)
@@ -791,7 +793,7 @@ try:
     import factory
     result["version"] = getattr(factory, "__version__", "unknown")
     from factory.cli import COMMANDS
-    for command in ("drain-check", "triage", "triage-probe", "dispatch", "dashboard"):
+    for command in ("drain-check", "pass", "triage", "triage-probe", "dispatch", "dashboard"):
         entry = COMMANDS.get(command)
         if not entry:
             raise RuntimeError(f"missing {command} command")
@@ -838,6 +840,20 @@ def interpreter_probe(cfg: config.Config) -> tuple[bool, str]:
     if not os.access(python, os.X_OK):
         return False, f"{python} is not executable"
 
+    env = {}
+    if sys.platform == "darwin":
+        env.update(launchd_environment(cfg))
+    else:
+        ok, detail = _systemd_probe_environment(cfg)
+        if not ok:
+            return False, detail
+        env.update(detail)
+    env["PATH"] = os.environ["PATH"]
+    env.update(cfg.install["env"])
+    return _probe_interpreter(cfg, python, env)
+
+
+def _systemd_probe_environment(cfg: config.Config) -> tuple[bool, dict[str, str] | str]:
     command = "systemctl --user show-environment"
     try:
         manager = sh(["systemctl", "--user", "show-environment"])
@@ -877,8 +893,10 @@ def interpreter_probe(cfg: config.Config) -> tuple[bool, str]:
                 f"{command} returned invalid assignment output at line {number}: {exc}; "
                 "inspect and correct the user manager environment"
             )
-    env["PATH"] = os.environ["PATH"]
-    env.update(cfg.install["env"])
+    return True, env
+
+
+def _probe_interpreter(cfg: config.Config, python: Path, env: dict[str, str]) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
             [str(python), "-P", "-c", INTERPRETER_PROBE],
@@ -1036,14 +1054,147 @@ def systemctl(*args: str) -> None:
         raise ConfigError(f"systemctl --user {' '.join(args)}: {proc.stderr.strip() or proc.returncode}")
 
 
+def launchd_environment(cfg: config.Config) -> dict[str, str]:
+    env = {"HOME": str(Path.home()), "PATH": os.environ["PATH"]}
+    env.update({key: os.environ[key] for key in ("XDG_STATE_HOME",) if key in os.environ})
+    env.update(cfg.install["env"])
+    return env
+
+
+def launchd_units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
+    """LaunchAgents invoke the installed versioned wrapper, never a host shell script."""
+    interval = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|min|m|h|d|w)?", every.strip())
+    if not interval:
+        raise ConfigError(f"invalid launchd interval: {every!r}; use seconds, min, h, d or w")
+    seconds = float(interval[1]) * {None: 1, "s": 1, "min": 60, "m": 60,
+                                    "h": 3600, "d": 86400, "w": 604800}[interval[2]]
+    if not seconds.is_integer() or seconds <= 0:
+        raise ConfigError("launchd interval must be a positive whole number of seconds")
+    exe = [str(service_python(cfg)), "-P", "-m", "factory"]
+    guard = ["pass", cfg.name]
+    jobs = {
+        "": (guard, int(seconds)),
+        "-land": ([*guard, "dispatch", "--land-only"], 120),
+        "-dashboard": (["dashboard", "--host", host, "--port", str(cfg.dashboard_port), "--no-open"], None),
+    }
+    if cfg.triage_service:
+        jobs["-triage-probe"] = ([*guard, "triage-probe"], 120)
+    if cfg.eval_schedule:
+        jobs["-eval"] = ([*guard, "eval", "--profile", cfg.eval_profile, "--scheduled"], 604800)
+    result = {}
+    for suffix, (arguments, period) in jobs.items():
+        label = f"com.mikeroysoft.{cfg.unit}{suffix}"
+        env = launchd_environment(cfg)
+        if suffix in ("", "-land"):
+            env.update(cfg.install.get("dispatch_env", {}))
+        log = str(cfg.factory / "logs" / f"{label}.log")
+        job = {
+            "Label": label, "ProgramArguments": [*exe, *arguments],
+            "WorkingDirectory": str(cfg.root), "EnvironmentVariables": env,
+            "RunAtLoad": period is None,
+            "StandardOutPath": log, "StandardErrorPath": log,
+        }
+        if period is None:
+            job["KeepAlive"] = True
+        else:
+            job["StartInterval"] = period
+        result[f"{label}.plist"] = plistlib.dumps(job, sort_keys=False).decode()
+    return result
+
+
+def _install_launchd(cfg: config.Config, args: argparse.Namespace) -> int:
+    wanted = launchd_units(cfg, args.every, args.host)
+    prefix = f"com.mikeroysoft.{cfg.unit}"
+    if not args.dashboard:
+        wanted.pop(f"{prefix}-dashboard.plist")
+    if args.print:
+        for name, body in wanted.items():
+            print(f"# {name}\n{body}")
+        return 0
+    if shutil.which("launchctl") is None:
+        raise ConfigError("launchctl not found")
+    ok, detail = interpreter_probe(cfg)
+    if not ok:
+        raise ConfigError(f"service interpreter: {detail}")
+    print(f"validated service interpreter: {detail}")
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "factory-guard"
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "pass.lock").open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ConfigError("a factory pass is running; pause with a stamped pause file and retry when idle") from None
+        return _apply_launchd(cfg, args, wanted)
+
+
+def _apply_launchd(cfg: config.Config, args: argparse.Namespace, wanted: dict[str, str]) -> int:
+    prefix = f"com.mikeroysoft.{cfg.unit}"
+    directory = Path.home() / "Library" / "LaunchAgents"
+    domain = f"gui/{os.getuid()}"
+    optional = {f"{prefix}{suffix}.plist" for suffix in ("-dashboard", "-triage-probe", "-eval")}
+    removed = {name for name in optional - wanted.keys() if (directory / name).exists()}
+    prior = {}
+    # Snapshot everything before writing. Never bootout an in-flight scheduled pass.
+    for name in wanted.keys() | removed:
+        path = directory / name
+        target = f"{domain}/{name.removesuffix('.plist')}"
+        proc = sh(["launchctl", "print", target])
+        if proc.returncode not in (0, 113):
+            raise ConfigError(f"cannot inspect {target}: {proc.stderr.strip() or proc.returncode}")
+        loaded = proc.returncode == 0
+        changed = not path.exists() or path.read_text() != wanted.get(name)
+        running = bool(re.search(r"^\s*(?:state = running|pid = [1-9]\d*)\s*$", proc.stdout, re.MULTILINE))
+        if loaded and changed and running and name != f"{prefix}-dashboard.plist":
+            raise ConfigError(f"{target} is running; pause with a stamped pause file and retry when idle")
+        prior[name] = (loaded, changed, path.exists())
+    directory.mkdir(parents=True, exist_ok=True)
+    (cfg.factory / "logs").mkdir(parents=True, exist_ok=True)
+
+    def launchctl(*arguments: str) -> None:
+        proc = sh(["launchctl", *arguments])
+        if proc.returncode:
+            raise ConfigError(f"launchctl {' '.join(arguments)}: {proc.stderr.strip() or proc.returncode}")
+
+    for name in sorted(wanted.keys() | removed):
+        path = directory / name
+        loaded, changed, existed = prior[name]
+        target = f"{domain}/{name.removesuffix('.plist')}"
+        if loaded and changed:
+            # Recheck immediately before unloading: a timer may have fired since
+            # the snapshot. A pause file is the operator's stable idle window.
+            proc = sh(["launchctl", "print", target])
+            if proc.returncode or (
+                name != f"{prefix}-dashboard.plist"
+                and re.search(r"^\s*(?:state = running|pid = [1-9]\d*)\s*$", proc.stdout, re.MULTILINE)
+            ):
+                raise ConfigError(f"{target} is not confirmed idle; no job was unloaded")
+            launchctl("bootout", target)
+        if name in removed:
+            path.unlink()
+            print(f"removed {path}")
+            continue
+        if changed:
+            path.write_text(wanted[name])
+            print(f"wrote {path}")
+        if not loaded and existed and not args.enable:
+            print(f"left unloaded {name}; resume with: factory install --enable")
+            continue
+        if not loaded or changed:
+            if args.enable:
+                launchctl("enable", target)
+            launchctl("bootstrap", domain, str(path))
+            print(f"loaded {name}")
+    return 0
+
+
 def install(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="factory install",
-        description="Install systemd user units: dispatcher and landing timers and, optionally, the dashboard. "
+        description="Install systemd user units or macOS LaunchAgents: scheduled passes and, optionally, the dashboard. "
         "Defaults come from [install] in the host config; [install].python selects the service "
         "interpreter. --print only renders units and does not validate the interpreter.",
     )
-    parser.add_argument("--every", help="dispatcher interval, systemd time span (default 10min)")
+    parser.add_argument("--every", help="dispatcher interval (default 10min; launchd accepts seconds, min, h, d, w)")
     parser.add_argument(
         "--dashboard", action=argparse.BooleanOptionalAction, help="install and start the dashboard service",
     )
@@ -1059,6 +1210,8 @@ def install(argv: list[str]) -> int:
     cfg = config.load()
     parser.set_defaults(**{k: cfg.install[k] for k in ("every", "dashboard", "host")})
     args = parser.parse_args(argv)
+    if sys.platform == "darwin":
+        return _install_launchd(cfg, args)
 
     wanted = units(cfg, args.every, args.host)
     dash_unit = f"{cfg.unit}-dashboard.service"

@@ -1,13 +1,16 @@
 """Scheduled-pass admission must happen before any Factory stage starts."""
 from __future__ import annotations
 
+import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,6 +35,164 @@ class PassGuardTest(unittest.TestCase):
             self.assertIn("skip: paused", result.stdout)
             self.assertFalse((root / ".factory").exists())
 
+
+
+class PassRuntimeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state = self.root / "state" / "factory-guard"
+        self.state.mkdir(parents=True)
+        package = self.root / "shim" / "factory"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text(f"__path__.append({str(ROOT / 'factory')!r})\n")
+        (package / "__main__.py").write_text(
+            "import json, os, sys\n"
+            "if sys.argv[1] == 'pass':\n"
+            " from factory.pass_guard import main\n"
+            " raise SystemExit(main(sys.argv[2:]))\n"
+            "command = sys.argv[1]\n"
+            "with open(os.environ['CALLS'], 'a') as f: f.write(command + '\\n')\n"
+            "print(command, flush=True)\n"
+            "if command == 'triage' and os.environ.get('HOLD'): sys.stdin.readline()\n"
+            "print(json.loads(os.environ.get('OUTPUT', '{}')).get(command, ''), flush=True)\n"
+            "raise SystemExit(json.loads(os.environ.get('CODES', '{}')).get(command, 0))\n"
+        )
+        self.calls = self.root / "calls"
+        self.env = {
+            **os.environ, "HOME": str(self.root / "home"),
+            "XDG_STATE_HOME": str(self.state.parent), "PYTHONPATH": str(package.parent),
+            "CALLS": str(self.calls),
+        }
+
+    def command(self, repo: str = "benito-app", *arguments: str) -> list[str]:
+        return [sys.executable, "-P", "-m", "factory", "pass", repo, *arguments]
+
+    def run_pass(self, repo: str = "benito-app", *arguments: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            self.command(repo, *arguments), cwd=self.root, env=self.env,
+            input="", capture_output=True, text=True, check=False, timeout=5,
+        )
+
+    def test_pause_metadata_and_host_pause_are_fail_safe(self) -> None:
+        stamp = {"owner": "district", "reason": "engine upgrade", "created_at": "2026-12-10T16:00:00+00:00"}
+        for name in ("benito-app.pause", "host.pause"):
+            for content, unowned in (
+                (json.dumps(stamp), False), ("", True), ("{", True),
+                (json.dumps({k: v for k, v in stamp.items() if k != "owner"}), True),
+                (json.dumps({**stamp, "created_at": "2026-12-10T16:00:00"}), True),
+            ):
+                with self.subTest(name=name, content=content):
+                    flag = self.state / name
+                    flag.write_text(content)
+                    result = self.run_pass()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("skip: paused", result.stdout)
+                    if unowned:
+                        self.assertIn('"unowned": true', result.stdout)
+                        self.assertIn('"mtime":', result.stdout)
+                    else:
+                        for value in stamp.values():
+                            self.assertIn(value, result.stdout)
+                    self.assertFalse(self.calls.exists())
+                    flag.unlink()
+
+    def test_other_repo_pause_does_not_block_and_watch_runs_after_failure(self) -> None:
+        (self.state / "factory.pause").touch()
+        self.env["CODES"] = json.dumps({"triage": 3, "dispatch": 7, "watch": 9})
+        result = self.run_pass()
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ["triage", "dispatch", "watch"])
+
+    def test_provider_backoff_skips_and_expired_backoff_admits(self) -> None:
+        backoff = self.state / "anthropic-backoff-until"
+        backoff.write_text(str(int(time.time()) + 600))
+        result = self.run_pass()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skip: provider backoff", result.stdout)
+        self.assertFalse(self.calls.exists())
+        backoff.write_text(str(int(time.time()) - 1))
+        result = self.run_pass()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ["triage", "dispatch", "watch"])
+
+    def test_provider_limit_output_advances_shared_backoff(self) -> None:
+        self.env["OUTPUT"] = json.dumps({"dispatch": "anthropic rate_limit_error: too many requests"})
+        before = int(time.time())
+        result = self.run_pass()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("rate_limit_error", result.stdout)
+        until = int((self.state / "anthropic-backoff-until").read_text())
+        self.assertGreaterEqual(until, before + 3600)
+        self.assertLessEqual(until, int(time.time()) + 3600)
+        self.calls.unlink()
+        result = self.run_pass("factory")
+        self.assertIn("skip: provider backoff", result.stdout)
+        self.assertFalse(self.calls.exists())
+
+    def test_default_home_state_path_when_xdg_unset_or_empty(self) -> None:
+        guard = Path(self.env["HOME"]) / ".local" / "state" / "factory-guard"
+        guard.mkdir(parents=True)
+        (guard / "host.pause").touch()
+        for value in (None, ""):
+            with self.subTest(value=value):
+                if value is None:
+                    self.env.pop("XDG_STATE_HOME", None)
+                else:
+                    self.env["XDG_STATE_HOME"] = value
+                self.assertIn("skip: paused", self.run_pass().stdout)
+                self.assertFalse(self.calls.exists())
+
+    def test_drain_blocks_the_whole_pass(self) -> None:
+        flag = self.state.parent / "district" / "drain"
+        flag.parent.mkdir()
+        flag.write_text(json.dumps({
+            "reason": "engine upgrade",
+            "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }))
+        result = self.run_pass()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skipped: district drain", result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_peer_exclusion_is_symmetric_and_mid_pass_pause_does_not_interrupt(self) -> None:
+        for first, second in (("factory", "benito-app"), ("benito-app", "factory")):
+            with self.subTest(first=first), subprocess.Popen(
+                self.command(first), cwd=self.root, env={**self.env, "HOLD": "1"},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as proc:
+                try:
+                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0], "stage never started")
+                    self.assertEqual(proc.stdout.readline().strip(), "triage")
+                    result = self.run_pass(second)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("skip: peer", result.stdout)
+                    self.assertEqual(self.calls.read_text().splitlines(), ["triage"])
+                    flag = self.state / f"{first}.pause"
+                    flag.touch()
+                    output, error = proc.communicate(input="\n", timeout=5)
+                    self.assertEqual(proc.returncode, 0, output + error)
+                    self.assertEqual(self.calls.read_text().splitlines(), ["triage", "dispatch", "watch"])
+                    self.calls.unlink()
+                    self.assertIn("skip: paused", self.run_pass(first).stdout)
+                    self.assertFalse(self.calls.exists())
+                    flag.unlink()
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate(timeout=5)
+
+    def test_landing_and_auxiliary_commands_use_the_same_boundary(self) -> None:
+        for arguments in (("dispatch", "--land-only"), ("triage-probe",), ("eval", "--scheduled")):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.run_pass("factory", *arguments).returncode, 0)
+                self.assertEqual(self.calls.read_text().splitlines(), [arguments[0]])
+                self.calls.unlink()
+                (self.state / "host.pause").touch()
+                self.assertIn("skip: paused", self.run_pass("factory", *arguments).stdout)
+                self.assertFalse(self.calls.exists())
+                (self.state / "host.pause").unlink()
 
 if __name__ == "__main__":
     unittest.main()
