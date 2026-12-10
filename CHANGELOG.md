@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- macOS `factory install` now installs launchd jobs using the versioned `factory pass` wrapper. Scheduled passes honor stamped per-repository and host-wide pause files, provider backoff, District drain and symmetric peer exclusion; paused passes exit successfully without running any stages (#1208).
+- macOS `factory install` now installs launchd jobs using the versioned `factory pass` wrapper and preserves the installing shell's XDG configuration. Scheduled jobs honor stamped per-repository and host-wide pauses, provider backoff and District drain; symmetric peer exclusion applies only to ticket passes, allowing independent landing and probing. Paused passes exit successfully without stages. Installation checks the dashboard port and requires changed scheduled jobs to be externally unloaded before replacement, rather than risking an in-flight pass (#1208).
 - Factory test processes use disposable HOME and XDG configuration directories and a fail-closed `gh` stub, preventing operator config and GitHub access from leaking into gate results (#1192).
 - Dispatcher manager, handoff and frontier stages share one complete metadata-only issue listing per pass, also reusable by open-issue stats. Refills revalidate body revisions and blockers without relisting; picked-ticket admission and exact-head landing checks remain live (#1038).
   New sync tickets enter shared discovery only after their candidate branch and upstream journal record are durable, so a metadata-read failure cannot discard upstream enforcement.

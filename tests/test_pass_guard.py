@@ -258,6 +258,53 @@ class PassRuntimeTest(unittest.TestCase):
                 self.assertIn("skip: paused", self.run_pass("factory", *arguments).stdout)
                 self.assertFalse(self.calls.exists())
                 (self.state / "host.pause").unlink()
+                (self.state / "anthropic-backoff-until").write_text(str(int(time.time()) + 600))
+                self.assertIn("skip: provider backoff", self.run_pass("factory", *arguments).stdout)
+                self.assertFalse(self.calls.exists())
+                (self.state / "anthropic-backoff-until").unlink()
+                drain = self.state.parent / "district" / "drain"
+                drain.parent.mkdir(exist_ok=True)
+                drain.write_text(json.dumps({
+                    "reason": "upgrade",
+                    "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                }))
+                self.assertIn("skipped: district drain", self.run_pass("factory", *arguments).stderr)
+                self.assertFalse(self.calls.exists())
+                drain.unlink()
+
+    def test_invalid_repository_or_command_never_runs_stages(self) -> None:
+        for repo in ("../factory", "/", ".", "..", "two words"):
+            with self.subTest(repo=repo):
+                result = self.run_pass(repo)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("repo must be a repository basename", result.stderr)
+        result = self.run_pass("factory", "watch")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("only dispatch, triage-probe or eval", result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_malformed_backoff_and_state_io_errors_fail_without_stages(self) -> None:
+        backoff = self.state / "anthropic-backoff-until"
+        backoff.write_text("invalid")
+        result = self.run_pass()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("ERROR: invalid anthropic-backoff-until", result.stderr)
+        backoff.unlink()
+        backoff.mkdir()
+        result = self.run_pass()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("ERROR: pass guard:", result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_launchctl_failure_fails_closed_before_stages(self) -> None:
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.sys, "platform", "darwin"), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard.subprocess, "run",
+                                  side_effect=subprocess.CalledProcessError(1, "launchctl")), \
+                mock.patch.object(pass_guard, "_run") as run:
+            self.assertEqual(pass_guard.main(["factory"]), 1)
+        run.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

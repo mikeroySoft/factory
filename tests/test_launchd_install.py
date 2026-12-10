@@ -230,8 +230,8 @@ class LaunchdInstallTest(unittest.TestCase):
             job = plistlib.loads(path.read_bytes())
             result = subprocess.run(
                 [job["ProgramArguments"][0], "-P", "-c",
-                 "from factory.config import host_config; "
-                 "print(host_config()['defaults']['dispatch']['max_active_cap'])"],
+                 ("from factory.config import host_config; "
+                  "print(host_config()['defaults']['dispatch']['max_active_cap'])")],
                 cwd=job["WorkingDirectory"],
                 env={**os.environ, **job["EnvironmentVariables"], "PYTHONPATH": str(ROOT)},
                 capture_output=True, text=True, timeout=5, check=False,
@@ -271,6 +271,40 @@ class LaunchdInstallTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(config.ConfigError):
                 self.install("--print", f"--every={value}")
         self.assertEqual(self.calls, [])
+
+    def test_launchd_interval_units_and_optional_job_cadence(self) -> None:
+        self.cfg.triage_service = "local-model.service"
+        self.cfg.eval_schedule = True
+        for interval, seconds in (("1", 1), ("1s", 1), ("0.5min", 30), ("1m", 60),
+                                  ("1h", 3600), ("1d", 86400), ("1w", 604800)):
+            with self.subTest(interval=interval):
+                jobs = onboard.launchd_units(self.cfg, interval, "127.0.0.1")
+                self.assertEqual(plistlib.loads(jobs[f"{self.prefix}.plist"].encode())["StartInterval"], seconds)
+                for suffix, cadence in (("-land", 120), ("-triage-probe", 120), ("-eval", 604800)):
+                    job = plistlib.loads(jobs[f"{self.prefix}{suffix}.plist"].encode())
+                    self.assertEqual(job["StartInterval"], cadence)
+
+    def test_launchctl_inspection_failure_preserves_all_files(self) -> None:
+        self.install()
+        before = {path.name: path.read_bytes() for path in self.directory.iterdir()}
+        self.calls.clear()
+        with patch.object(self, "command", return_value=subprocess.CompletedProcess([], 1, "", "unavailable")), \
+                self.assertRaisesRegex(config.ConfigError, "cannot inspect.*unavailable"):
+            self.install("--every", "15min")
+        self.assertEqual({path.name: path.read_bytes() for path in self.directory.iterdir()}, before)
+
+    def test_loaded_changed_dashboard_can_be_replaced_and_removed(self) -> None:
+        with patch.object(onboard, "_dashboard_port_check", return_value=(True, "free")):
+            self.install("--dashboard")
+            target = f"{self.prefix}-dashboard"
+            self.states[target] = "state = running\n"
+            self.calls.clear()
+            self.install("--dashboard", "--host", "0.0.0.0")
+            self.assertEqual([cmd[1] for cmd in self.calls if cmd[1] != "print"], ["bootout", "bootstrap"])
+            self.calls.clear()
+            self.install()
+        self.assertEqual([cmd[1] for cmd in self.calls if cmd[1] != "print"], ["bootout"])
+        self.assertFalse((self.directory / f"{target}.plist").exists())
 
     def test_macos_interpreter_probe_uses_plist_environment_not_systemd(self) -> None:
         self.cfg.install["env"] = {"POLICY": "test value"}

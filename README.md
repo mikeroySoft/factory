@@ -157,9 +157,14 @@ No hand-made shell guard is needed. The long-running dashboard is not a pass and
 remains available while passes are paused. Logs go to `.factory/logs/<label>.log`.
 `factory install --print` prints the plists without contacting launchd.
 Reinstall leaves existing unloaded jobs unloaded unless `--enable` is supplied,
-and never clears pause files. It refuses to replace a running scheduled job:
-pause it first, let the current pass finish, then retry. Reloading an idle changed
-job uses bootout/bootstrap; pausing never requires disabling or unloading a job.
+and never clears pause files. Changed scheduled jobs must already be unloaded
+under operator-established admission control before reinstall can replace or
+remove them, even when launchctl reports them idle. An idle snapshot cannot
+prevent a timer from starting before bootout, and legacy shell jobs ignore pause
+files and wrapper locks. The installer therefore never bootouts scheduled jobs
+or relies on a host lock derived from its own shell environment. Unchanged loaded
+jobs are left alone; the dashboard may be reloaded. Pausing never disables or
+unloads a job.
 
 The shared Factory/District pause directory is
 `${XDG_STATE_HOME:-$HOME/.local/state}/factory-guard`. Per-repository pauses are
@@ -181,10 +186,12 @@ The wrapper also honors the host-wide `anthropic-backoff-until` Unix-seconds fil
 A future timestamp skips with exit 0; provider-limit output (`rate_limit_error`,
 `overloaded_error`, `insufficient_quota`, usage-limit, hit-your-limit or Anthropic
 rate-limit messages) advances it to one hour after detection. Output is streamed
-to the job log. A persistent `pass.lock` flock excludes all wrapped passes across
+to the job log. A persistent `pass.lock` flock excludes default ticket passes across
 repositories in both directions, including simultaneous starts; skipped peers
-exit 0. On macOS, a launchctl snapshot additionally yields to running legacy
-`com.mikeroysoft.factory-*` jobs during migration (except dashboards).
+exit 0. Landing, probe and eval jobs retain pause, backoff and drain admission but
+do not take this ticket-pass lock or block ticket admission. On macOS, default
+passes additionally yield to running legacy `com.mikeroysoft.factory-*` ticket
+jobs during migration; dashboard, landing, probe and eval jobs are not peers.
 Drain admission runs before any stage. Admitted default passes run triage,
 dispatch and watch even if triage or dispatch fails, returning dispatch's status;
 `factory pass <repo> dispatch --land-only` guards landing separately.

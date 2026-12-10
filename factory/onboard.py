@@ -6,7 +6,6 @@ import argparse
 import ast
 import difflib
 import errno
-import fcntl
 import hashlib
 import ipaddress
 import json
@@ -1056,7 +1055,7 @@ def systemctl(*args: str) -> None:
 
 def launchd_environment(cfg: config.Config) -> dict[str, str]:
     env = {"HOME": str(Path.home()), "PATH": os.environ["PATH"]}
-    env.update({key: os.environ[key] for key in ("XDG_STATE_HOME",) if key in os.environ})
+    env.update({key: os.environ[key] for key in ("XDG_CONFIG_HOME", "XDG_STATE_HOME") if key in os.environ})
     env.update(cfg.install["env"])
     return env
 
@@ -1117,14 +1116,12 @@ def _install_launchd(cfg: config.Config, args: argparse.Namespace) -> int:
     if not ok:
         raise ConfigError(f"service interpreter: {detail}")
     print(f"validated service interpreter: {detail}")
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "factory-guard"
-    state.mkdir(parents=True, exist_ok=True)
-    with (state / "pass.lock").open("a+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ConfigError("a factory pass is running; pause with a stamped pause file and retry when idle") from None
-        return _apply_launchd(cfg, args, wanted)
+    if args.dashboard:
+        port_ok, port_detail = _dashboard_port_check(cfg, args.host, cfg.dashboard_port)
+        if not port_ok:
+            print(port_detail, file=sys.stderr)
+            return 1
+    return _apply_launchd(cfg, args, wanted)
 
 
 def _apply_launchd(cfg: config.Config, args: argparse.Namespace, wanted: dict[str, str]) -> int:
@@ -1134,7 +1131,7 @@ def _apply_launchd(cfg: config.Config, args: argparse.Namespace, wanted: dict[st
     optional = {f"{prefix}{suffix}.plist" for suffix in ("-dashboard", "-triage-probe", "-eval")}
     removed = {name for name in optional - wanted.keys() if (directory / name).exists()}
     prior = {}
-    # Snapshot everything before writing. Never bootout an in-flight scheduled pass.
+    # Snapshot everything before writing. An idle snapshot cannot safely stop a timer.
     for name in wanted.keys() | removed:
         path = directory / name
         target = f"{domain}/{name.removesuffix('.plist')}"
@@ -1144,8 +1141,9 @@ def _apply_launchd(cfg: config.Config, args: argparse.Namespace, wanted: dict[st
         loaded = proc.returncode == 0
         changed = not path.exists() or path.read_text() != wanted.get(name)
         running = bool(re.search(r"^\s*(?:state = running|pid = [1-9]\d*)\s*$", proc.stdout, re.MULTILINE))
-        if loaded and changed and running and name != f"{prefix}-dashboard.plist":
-            raise ConfigError(f"{target} is running; pause with a stamped pause file and retry when idle")
+        if loaded and changed and name != f"{prefix}-dashboard.plist":
+            status = "is running; " if running else ""
+            raise ConfigError(f"{target} {status}must be unloaded under external admission control before replacement")
         prior[name] = (loaded, changed, path.exists())
     directory.mkdir(parents=True, exist_ok=True)
     (cfg.factory / "logs").mkdir(parents=True, exist_ok=True)
@@ -1160,14 +1158,6 @@ def _apply_launchd(cfg: config.Config, args: argparse.Namespace, wanted: dict[st
         loaded, changed, existed = prior[name]
         target = f"{domain}/{name.removesuffix('.plist')}"
         if loaded and changed:
-            # Recheck immediately before unloading: a timer may have fired since
-            # the snapshot. A pause file is the operator's stable idle window.
-            proc = sh(["launchctl", "print", target])
-            if proc.returncode or (
-                name != f"{prefix}-dashboard.plist"
-                and re.search(r"^\s*(?:state = running|pid = [1-9]\d*)\s*$", proc.stdout, re.MULTILINE)
-            ):
-                raise ConfigError(f"{target} is not confirmed idle; no job was unloaded")
             launchctl("bootout", target)
         if name in removed:
             path.unlink()

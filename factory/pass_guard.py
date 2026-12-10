@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -45,13 +46,13 @@ def _paused(path: Path) -> bool:
     return True
 
 
-def _run(arguments: list[str], lock_fd: int) -> tuple[int, bool]:
+def _run(arguments: list[str], lock_fd: int | None) -> tuple[int, bool]:
     limited = False
     with subprocess.Popen(
         [sys.executable, "-P", "-m", "factory", *arguments],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         # Keep exclusion if the wrapper dies while its stage is still running.
-        pass_fds=(lock_fd,),
+        pass_fds=(lock_fd,) if lock_fd is not None else (),
     ) as proc:
         for line in proc.stdout:
             print(line, end="", flush=True)
@@ -83,14 +84,15 @@ def main(argv: list[str]) -> int:
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "factory-guard"
     try:
         state.mkdir(parents=True, exist_ok=True)
-        # A single nonblocking host lock makes peer exclusion symmetric and atomic.
-        # Never unlink it: replacing its inode would admit a second holder.
-        with (state / "pass.lock").open("a+") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                print("skip: peer factory pass is running", flush=True)
-                return 0
+        # Only ticket passes exclude peers; auxiliary jobs share admission below.
+        # Never unlink the lock: replacing its inode would admit a second holder.
+        with ((state / "pass.lock").open("a+") if not args.command else nullcontext()) as lock:
+            if lock is not None:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    print("skip: peer factory pass is running", flush=True)
+                    return 0
             if _paused(state / f"{args.repo}.pause") or _paused(state / "host.pause"):
                 return 0
             try:
@@ -105,20 +107,21 @@ def main(argv: list[str]) -> int:
                 return 0
             if drain.main([]):
                 return 0
-            if sys.platform == "darwin":
-                # Also yield to legacy jobs during migration; flock handles races
-                # between versioned wrappers, unlike launchctl's running snapshot.
+            if not args.command and sys.platform == "darwin":
+                # Also yield to legacy ticket jobs during migration; flock handles
+                # races between versioned wrappers, unlike launchctl's snapshot.
                 peers = subprocess.run(["launchctl", "list"], capture_output=True, text=True, check=True)
                 for line in peers.stdout.splitlines():
                     fields = line.split()
                     if (len(fields) == 3 and fields[0].isdigit() and int(fields[0]) != os.getpid()
-                            and fields[2].startswith(LAUNCHD_PREFIX) and not fields[2].endswith("-dashboard")):
+                            and fields[2].startswith(LAUNCHD_PREFIX)
+                            and not fields[2].endswith(("-land", "-triage-probe", "-eval", "-dashboard"))):
                         print(f"skip: peer {fields[2]} is running", flush=True)
                         return 0
             commands = [args.command] if args.command else [["triage"], ["dispatch"], ["watch"]]
             result = 0
             for command in commands:
-                code, limited = _run(command, lock.fileno())
+                code, limited = _run(command, lock.fileno() if lock is not None else None)
                 if limited:
                     _write_backoff(state)
                 if command[0] == "dispatch" or args.command:
