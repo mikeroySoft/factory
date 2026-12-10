@@ -8,7 +8,7 @@ import plistlib
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -45,7 +45,7 @@ class LaunchdInstallTest(unittest.TestCase):
         self.assertIn(cmd[1], ("bootout", "bootstrap", "enable"))
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    def install(self, *arguments: str) -> str:
+    def install(self, *arguments: str, expected: int = 0) -> str:
         output = io.StringIO()
         with patch.object(onboard.sys, "platform", "darwin"), \
                 patch.object(onboard.config, "load", return_value=self.cfg), \
@@ -54,7 +54,7 @@ class LaunchdInstallTest(unittest.TestCase):
                 patch.object(onboard.shutil, "which", return_value="/bin/launchctl"), \
                 patch.object(onboard, "interpreter_probe", return_value=(True, "installed")), \
                 patch.dict(os.environ, self.env), redirect_stdout(output):
-            self.assertEqual(onboard.install(list(arguments)), 0)
+            self.assertEqual(onboard.install(list(arguments)), expected)
         return output.getvalue()
 
     def test_all_scheduled_jobs_use_versioned_wrapper_and_literal_arguments(self) -> None:
@@ -150,46 +150,121 @@ class LaunchdInstallTest(unittest.TestCase):
         self.assertEqual(len(list(self.directory.iterdir())), 1)
         self.assertTrue(all(cmd[1] == "print" for cmd in self.calls))
 
-    def test_idle_job_is_migrated_and_unchanged_loaded_job_is_left_alone(self) -> None:
+    def test_idle_legacy_job_requires_external_unloading_before_migration(self) -> None:
         old = self.directory / f"{self.prefix}.plist"
         old.write_text("legacy shell job")
         self.states[self.prefix] = "state = not running\n"
-        self.install()
-        self.assertEqual(sum(cmd[1] == "bootout" for cmd in self.calls), 1)
-        self.assertIn("pass", plistlib.loads(old.read_bytes())["ProgramArguments"])
-        self.states[f"{self.prefix}-land"] = "state = not running\n"
-        self.calls.clear()
-        self.install()
-        self.assertTrue(all(cmd[1] == "print" for cmd in self.calls))
-
-    def test_newly_running_job_is_not_unloaded(self) -> None:
-        (self.directory / f"{self.prefix}.plist").write_text("legacy shell job")
-        self.states[self.prefix] = "state = not running\n"
-        original = self.command
-        seen = 0
-
-        def command(cmd):
-            nonlocal seen
-            if cmd[1] == "print" and cmd[-1].endswith("/" + self.prefix):
-                seen += 1
-                if seen == 2:
-                    self.states[self.prefix] = "state = running\n"
-            return original(cmd)
-
-        with patch.object(self, "command", side_effect=command), \
-                self.assertRaisesRegex(config.ConfigError, "not confirmed idle"):
+        with self.assertRaisesRegex(config.ConfigError, "must be unloaded"):
             self.install()
+        self.assertEqual(old.read_text(), "legacy shell job")
+        self.assertEqual(list(self.directory.iterdir()), [old])
+        self.assertTrue(all(cmd[1] == "print" for cmd in self.calls))
+        # Only an externally established stopped window is safe for legacy jobs.
+        self.states.clear()
+        self.calls.clear()
+        self.install("--enable")
+        self.assertIn("pass", plistlib.loads(old.read_bytes())["ProgramArguments"])
         self.assertFalse(any(cmd[1] == "bootout" for cmd in self.calls))
 
-    def test_install_cannot_reload_while_a_wrapped_pass_holds_the_host_lock(self) -> None:
+    def test_loaded_guarded_job_is_not_replaced_based_on_an_idle_snapshot(self) -> None:
+        self.install()
+        before = {path.name: path.read_bytes() for path in self.directory.iterdir()}
+        self.states[self.prefix] = "state = not running\n"
+        self.calls.clear()
+        with self.assertRaisesRegex(config.ConfigError, "must be unloaded"):
+            self.install("--every", "15min")
+        self.assertEqual({path.name: path.read_bytes() for path in self.directory.iterdir()}, before)
+        self.assertTrue(all(cmd[1] == "print" for cmd in self.calls))
+
+    def test_unchanged_loaded_jobs_do_not_block_reinstall_or_use_a_host_lock(self) -> None:
+        self.install()
+        self.states.update({self.prefix: "state = running\n", f"{self.prefix}-land": "state = running\n"})
+        self.calls.clear()
         state = Path(self.env["XDG_STATE_HOME"]) / "factory-guard"
-        state.mkdir(parents=True)
+        state.mkdir(parents=True, exist_ok=True)
         with (state / "pass.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with self.assertRaisesRegex(config.ConfigError, "a factory pass is running"):
-                self.install()
+            self.install()
+        self.assertTrue(all(cmd[1] == "print" for cmd in self.calls))
+
+    def test_changed_unloaded_job_stays_unloaded_and_does_not_use_shell_state_lock(self) -> None:
+        self.install()
+        self.calls.clear()
+        self.cfg.install["env"] = {"XDG_STATE_HOME": str(self.home / "job state")}
+        self.cfg.install["dispatch_env"] = {"XDG_STATE_HOME": str(self.home / "dispatch state")}
+        state = Path(self.env["XDG_STATE_HOME"]) / "factory-guard"
+        state.mkdir(parents=True, exist_ok=True)
+        with (state / "pass.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.install("--every", "15min")
+        self.assertTrue(all(cmd[1] == "print" for cmd in self.calls))
+        job = plistlib.loads((self.directory / f"{self.prefix}.plist").read_bytes())
+        self.assertEqual(job["EnvironmentVariables"]["XDG_STATE_HOME"], str(self.home / "dispatch state"))
+        self.assertEqual(job["StartInterval"], 900)
+
+    def test_loaded_optional_scheduled_job_cannot_be_removed(self) -> None:
+        self.cfg.eval_schedule = True
+        self.install()
+        path = self.directory / f"{self.prefix}-eval.plist"
+        before = path.read_bytes()
+        self.cfg.eval_schedule = False
+        self.states[f"{self.prefix}-eval"] = "state = not running\n"
+        self.calls.clear()
+        with self.assertRaisesRegex(config.ConfigError, "must be unloaded"):
+            self.install()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(all(cmd[1] == "print" for cmd in self.calls))
+        self.states.clear()
+        self.calls.clear()
+        self.install()
+        self.assertFalse(path.exists())
+        self.assertTrue(all(cmd[1] == "print" for cmd in self.calls))
+
+    def test_install_preserves_xdg_config_in_scheduled_stages(self) -> None:
+        home = self.home / "custom config"
+        (home / "factory").mkdir(parents=True)
+        (home / "factory" / "config.toml").write_text("[defaults.dispatch]\nmax_active_cap = 3\n")
+        self.env["XDG_CONFIG_HOME"] = str(home)
+        self.install()
+        for path in self.directory.glob("*.plist"):
+            job = plistlib.loads(path.read_bytes())
+            result = subprocess.run(
+                [job["ProgramArguments"][0], "-P", "-c",
+                 "from factory.config import host_config; "
+                 "print(host_config()['defaults']['dispatch']['max_active_cap'])"],
+                cwd=job["WorkingDirectory"],
+                env={**os.environ, **job["EnvironmentVariables"], "PYTHONPATH": str(ROOT)},
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "3")
+        self.cfg.install["env"]["XDG_CONFIG_HOME"] = str(self.home / "explicit config")
+        self.install()
+        for path in self.directory.glob("*.plist"):
+            self.assertEqual(plistlib.loads(path.read_bytes())["EnvironmentVariables"]["XDG_CONFIG_HOME"],
+                             str(self.home / "explicit config"))
+
+    def test_dashboard_preflight_refuses_before_writing_or_mutating_launchd(self) -> None:
+        errors = io.StringIO()
+        with patch.object(onboard, "_dashboard_port_check", return_value=(False, "foreign holder")) as check, \
+                redirect_stderr(errors):
+            self.install("--dashboard", expected=1)
+        check.assert_called_once_with(self.cfg, "127.0.0.1", self.cfg.dashboard_port)
+        self.assertIn("foreign holder", errors.getvalue())
         self.assertEqual(self.calls, [])
         self.assertEqual(list(self.directory.iterdir()), [])
+        self.assertFalse(self.cfg.factory.exists())
+
+    def test_dashboard_preflight_admits_and_print_does_not_probe(self) -> None:
+        with patch.object(onboard, "_dashboard_port_check", return_value=(True, "free")) as check:
+            self.install("--dashboard", "--print")
+            check.assert_not_called()
+            self.assertEqual(self.calls, [])
+            self.install("--dashboard", "--host", "0.0.0.0")
+        check.assert_called_once_with(self.cfg, "0.0.0.0", self.cfg.dashboard_port)
+        job = plistlib.loads((self.directory / f"{self.prefix}-dashboard.plist").read_bytes())
+        self.assertIn("0.0.0.0", job["ProgramArguments"])
+        self.assertTrue(job["KeepAlive"])
 
     def test_invalid_interval_is_rejected_without_launchctl(self) -> None:
         for value in ("0", "0.1s", "-1min", "weekly", "inf", "1min garbage"):

@@ -11,6 +11,9 @@ import time
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
+
+from factory import pass_guard
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -55,7 +58,7 @@ class PassRuntimeTest(unittest.TestCase):
             "command = sys.argv[1]\n"
             "with open(os.environ['CALLS'], 'a') as f: f.write(command + '\\n')\n"
             "print(command, flush=True)\n"
-            "if command == 'triage' and os.environ.get('HOLD'): sys.stdin.readline()\n"
+            "if os.environ.get('HOLD') == command: sys.stdin.readline()\n"
             "print(json.loads(os.environ.get('OUTPUT', '{}')).get(command, ''), flush=True)\n"
             "raise SystemExit(json.loads(os.environ.get('CODES', '{}')).get(command, 0))\n"
         )
@@ -159,7 +162,7 @@ class PassRuntimeTest(unittest.TestCase):
     def test_peer_exclusion_is_symmetric_and_mid_pass_pause_does_not_interrupt(self) -> None:
         for first, second in (("factory", "benito-app"), ("benito-app", "factory")):
             with self.subTest(first=first), subprocess.Popen(
-                self.command(first), cwd=self.root, env={**self.env, "HOLD": "1"},
+                self.command(first), cwd=self.root, env={**self.env, "HOLD": "triage"},
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ) as proc:
                 try:
@@ -182,6 +185,68 @@ class PassRuntimeTest(unittest.TestCase):
                     if proc.poll() is None:
                         proc.kill()
                         proc.communicate(timeout=5)
+
+    def test_auxiliary_commands_run_while_ticket_lock_is_held(self) -> None:
+        with subprocess.Popen(
+            self.command("factory"), cwd=self.root, env={**self.env, "HOLD": "triage"},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0], "stage never started")
+                self.assertEqual(proc.stdout.readline().strip(), "triage")
+                for arguments in (("dispatch", "--land-only"), ("triage-probe",), ("eval", "--scheduled")):
+                    with self.subTest(arguments=arguments):
+                        result = self.run_pass("benito-app", *arguments)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertNotIn("skip:", result.stdout)
+                self.assertEqual(
+                    self.calls.read_text().splitlines(), ["triage", "dispatch", "triage-probe", "eval"],
+                )
+            finally:
+                proc.communicate(input="\n", timeout=5)
+
+    def test_ticket_pass_runs_while_auxiliary_command_is_in_flight(self) -> None:
+        for arguments in (("dispatch", "--land-only"), ("triage-probe",), ("eval", "--scheduled")):
+            with self.subTest(arguments=arguments), subprocess.Popen(
+                self.command("factory", *arguments), cwd=self.root,
+                env={**self.env, "HOLD": arguments[0]},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as proc:
+                try:
+                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0], "stage never started")
+                    self.assertEqual(proc.stdout.readline().strip(), arguments[0])
+                    result = self.run_pass("benito-app")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(
+                        self.calls.read_text().splitlines(), [arguments[0], "triage", "dispatch", "watch"],
+                    )
+                finally:
+                    proc.communicate(input="\n", timeout=5)
+                self.calls.unlink()
+
+    def test_legacy_auxiliary_jobs_do_not_exclude_ticket_pass(self) -> None:
+        listing = "\n".join(
+            f"{os.getpid() + 1} 0 com.mikeroysoft.factory-benito-app-{suffix}"
+            for suffix in ("land", "triage-probe", "eval", "dashboard")
+        )
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.sys, "platform", "darwin"), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard.subprocess, "run", return_value=mock.Mock(stdout=listing)), \
+                mock.patch.object(pass_guard, "_run", return_value=(0, False)) as run:
+            self.assertEqual(pass_guard.main(["factory"]), 0)
+        self.assertEqual([call.args[0] for call in run.call_args_list], [["triage"], ["dispatch"], ["watch"]])
+
+    def test_auxiliary_commands_do_not_check_legacy_ticket_peers(self) -> None:
+        for arguments in (("dispatch", "--land-only"), ("triage-probe",), ("eval", "--scheduled")):
+            with self.subTest(arguments=arguments), mock.patch.dict(os.environ, self.env), \
+                    mock.patch.object(pass_guard.sys, "platform", "darwin"), \
+                    mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                    mock.patch.object(pass_guard.subprocess, "run") as snapshot, \
+                    mock.patch.object(pass_guard, "_run", return_value=(0, False)) as run:
+                self.assertEqual(pass_guard.main(["factory", *arguments]), 0)
+                snapshot.assert_not_called()
+                self.assertEqual(run.call_args.args[0], list(arguments))
 
     def test_landing_and_auxiliary_commands_use_the_same_boundary(self) -> None:
         for arguments in (("dispatch", "--land-only"), ("triage-probe",), ("eval", "--scheduled")):
