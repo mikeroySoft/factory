@@ -116,6 +116,19 @@ print(p.with_suffix('.md').read_text())
         after = ticket_snapshot.fetch(7, self.cfg.repo, dispatch.gh_json)
         self.assertEqual(ticket_snapshot.drift(before, after), "")
 
+    def test_gate_retry_preserves_launch_evidence_for_drift_comparison(self):
+        from factory import ticket_snapshot
+
+        self.launch_snapshot()
+        original = json.loads((self.wt / ".factory/issue-7.json").read_text())
+        self.comments[0]["body"] = "Owner revised the ruling during the first attempt"
+        prompt = dispatch.build_prompt(7, self.wt, attempt=2)
+        retained = json.loads((self.wt / ".factory/issue-7.json").read_text())
+        self.assertEqual(retained, original)
+        self.assertIn(original["comments"][0]["body"], prompt)
+        latest = ticket_snapshot.fetch(7, self.cfg.repo, dispatch.gh_json)
+        self.assertIn("comment 7537429848: edited", ticket_snapshot.drift(retained, latest))
+
 
 if __name__ == "__main__":
     unittest.main()
