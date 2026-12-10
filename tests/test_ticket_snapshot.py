@@ -103,9 +103,9 @@ print(p.with_suffix('.md').read_text())
     def test_review_refresh_failure_does_not_launch_reviewer(self):
         self.launch_snapshot()
         with mock.patch.object(dispatch, "gh_json", side_effect=subprocess.CalledProcessError(1, ["gh"])), \
-                mock.patch.object(dispatch, "run_reviewer") as reviewer:
-            with self.assertRaises(subprocess.CalledProcessError):
-                dispatch.review(self.wt, 7, "PASS", "head")
+                mock.patch.object(dispatch, "run_reviewer") as reviewer, \
+                self.assertRaises(subprocess.CalledProcessError):
+            dispatch.review(self.wt, 7, "PASS", "head")
         reviewer.assert_not_called()
 
     def test_unchanged_rulings_do_not_report_drift(self):
