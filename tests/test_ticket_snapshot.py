@@ -129,6 +129,26 @@ print(p.with_suffix('.md').read_text())
         latest = ticket_snapshot.fetch(7, self.cfg.repo, dispatch.gh_json)
         self.assertIn("comment 7537429848: edited", ticket_snapshot.drift(retained, latest))
 
+    def test_manager_fix_refreshes_previous_run_but_retains_same_run_retries(self):
+        from factory import lifecycle, ticket_snapshot
+
+        with lifecycle.scope(dispatch.EVENTS, "ticket", ticket=7):
+            self.launch_snapshot()
+        self.comments.append({"id": 99, "body": "Owner decision: authorize Manager FIX",
+                              "user": {"login": "owner"}})
+        with lifecycle.scope(dispatch.EVENTS, "manager", ticket=7):
+            prompt = dispatch.build_prompt(7, self.wt, attempt=4)
+            baseline = json.loads((self.wt / ".factory/issue-7.json").read_text())
+            self.assertIn("Owner decision: authorize Manager FIX", prompt)
+            latest = ticket_snapshot.fetch(7, self.cfg.repo, dispatch.gh_json)
+            self.assertEqual(ticket_snapshot.drift(baseline, latest), "")
+            self.comments[-1]["body"] = "Owner decision: changed during FIX"
+            dispatch.build_prompt(7, self.wt, attempt=5)
+            retained = json.loads((self.wt / ".factory/issue-7.json").read_text())
+            self.assertEqual(retained, baseline)
+            latest = ticket_snapshot.fetch(7, self.cfg.repo, dispatch.gh_json)
+            self.assertIn("comment 99: edited", ticket_snapshot.drift(retained, latest))
+
 
 if __name__ == "__main__":
     unittest.main()
