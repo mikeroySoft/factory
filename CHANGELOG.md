@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Gate reports retain every failing test ID separately from bounded diagnostic tails. macOS gate fixture regressions cover credential-free issue and PR listing (#1209).
 - Factory test processes use disposable HOME and XDG configuration directories and a fail-closed `gh` stub, preventing operator config and GitHub access from leaking into gate results (#1192).
 - Dispatcher manager, handoff and frontier stages share one complete metadata-only issue listing per pass, also reusable by open-issue stats. Refills revalidate body revisions and blockers without relisting; picked-ticket admission and exact-head landing checks remain live (#1038).
   New sync tickets enter shared discovery only after their candidate branch and upstream journal record are durable, so a metadata-read failure cannot discard upstream enforcement.
