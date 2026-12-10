@@ -232,7 +232,7 @@ class PassRuntimeTest(unittest.TestCase):
                 losing_output = io.StringIO()
                 label = pass_guard.LAUNCHD_PREFIX + loser
 
-                def launchctl(command, losing_output=losing_output, loser=loser, label=label, **kwargs):
+                def launchctl(command, **kwargs):
                     if command == ["launchctl", "list"]:
                         # The loser fails flock but remains in launchd's snapshot
                         # while its process finishes exiting.
@@ -258,6 +258,44 @@ class PassRuntimeTest(unittest.TestCase):
                     [call.args[0] for call in stage.call_args_list],
                     [["triage"], ["dispatch"], ["watch"]],
                 )
+
+    def test_macos_loaded_guarded_peers_admit_but_legacy_or_unknown_peers_block(self) -> None:
+        for repo, peer in (("factory", "benito-app"), ("benito-app", "factory")):
+            label = pass_guard.LAUNCHD_PREFIX + peer
+            for arguments, guarded in (
+                (f"{sys.executable}\n-P\n-m\nfactory\npass\n{peer}", True),
+                ("/bin/bash\n-c\nfactory triage; factory dispatch; factory watch", False),
+                (f"{sys.executable}\n-P\n-m\nfactory\npass\nwrong-repo", False),
+                (f"{sys.executable}\n-m\nfactory\npass\n{peer}", False),
+                ("", False),
+            ):
+                with self.subTest(repo=repo, arguments=arguments), \
+                        mock.patch.dict(os.environ, self.env), \
+                        mock.patch.object(pass_guard.sys, "platform", "darwin"), \
+                        mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                        mock.patch.object(pass_guard.subprocess, "run", side_effect=[
+                            subprocess.CompletedProcess([], 0, f"{os.getpid() + 1} 0 {label}\n"),
+                            subprocess.CompletedProcess([], 0, f"arguments = {{\n{arguments}\n}}\n"),
+                        ]) as launchctl, \
+                        mock.patch.object(pass_guard, "_run", return_value=(0, False)) as stage, \
+                        redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(pass_guard.main([repo]), 0)
+                    self.assertEqual(launchctl.call_args_list, [
+                        mock.call(["launchctl", "list"], capture_output=True, text=True, check=True),
+                        mock.call(
+                            ["launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                            capture_output=True, text=True, check=True,
+                        ),
+                    ])
+                    if guarded:
+                        self.assertEqual(
+                            [call.args[0] for call in stage.call_args_list],
+                            [["triage"], ["dispatch"], ["watch"]],
+                        )
+                        self.assertNotIn("skip:", output.getvalue())
+                    else:
+                        self.assertIn(f"skip: peer {label} is running", output.getvalue())
+                        stage.assert_not_called()
 
     def test_macos_legacy_peer_still_blocks_after_guarded_peer(self) -> None:
         guarded = pass_guard.LAUNCHD_PREFIX + "benito-app"
