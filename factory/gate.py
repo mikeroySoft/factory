@@ -1495,6 +1495,9 @@ def execute(args: argparse.Namespace, execution) -> int:
         # pr-tier checks may be report-only (exit 0, findings on stdout); the reviewer sees
         # them only through this report, so keep their output when they pass too.
         if status == "FAIL" or (args.tier == "pr" and status == "PASS" and output.strip()):
+            failures = failed_test_ids(output)
+            if failures:
+                lines += ["", f"## {name} failing tests", *[f"- `{test_id}`" for test_id in failures]]
             tail = "\n".join(output.splitlines()[-TAIL_LINES:])
             lines += ["", f"## {name} {'failure' if status == 'FAIL' else 'output'}", "```", tail, "```"]
     report = Path(args.report)
