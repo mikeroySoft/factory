@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from os.path import basename
 from pathlib import Path
 
 ENV = "FACTORY_ISSUE_SNAPSHOT"
 EXTENSION = Path(__file__).with_name("issue-snapshot.mjs")
 
 
-def fetch(n: int, repo: str, read, *, issue: dict | None = None) -> dict:
+def fetch(n: int, repo: str, read, issue: dict | None = None) -> dict:
     if issue is None:
         issue = read(["issue", "view", str(n), "--repo", repo, "--json", "title,body,comments"])
     # An empty issue comment connection proves there are no comments. Otherwise use
@@ -37,7 +38,7 @@ def render(snapshot: dict) -> str:
 
 def write(path: Path, snapshot: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
     path.with_suffix(".md").write_text(render(snapshot), encoding="utf-8")
 
 
@@ -69,7 +70,9 @@ def drift(before: dict, after: dict) -> str:
 def agent_command(command: list[str], snapshot: Path | None) -> list[str]:
     """Only OMP consumes this hook; other CLIs receive the same evidence inline."""
     if snapshot is not None:
-        at = next((i for i, arg in enumerate(command) if Path(arg).name == "omp"), None)
+        at = next((i for i, arg in enumerate(command, 1) if basename(arg) == "omp"), None)
         if at is not None:
-            return [*command[:at + 1], "--extension", str(EXTENSION), *command[at + 1:]]
+            result = command.copy()
+            result[at:at] = ["--extension", str(EXTENSION)]
+            return result
     return command

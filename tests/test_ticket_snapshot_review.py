@@ -24,7 +24,7 @@ class TicketSnapshotReviewTest(unittest.TestCase):
                     accepted = {"issue": {**self.issue, "body": "Pinned scope"}, "baseline": {}}
                     captured = {}
 
-                    def reviewer(wt, prompt, head, **kwargs):
+                    def reviewer(wt, prompt, head, captured=captured, **kwargs):
                         captured["prompt"] = prompt
                         script = """
 import os

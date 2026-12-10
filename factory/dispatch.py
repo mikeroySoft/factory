@@ -443,8 +443,8 @@ def _run_reviewer(
     prompt: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Launch outside any checkout, optionally with a read-only revision snapshot."""
-    clean = {k: v for k, v in os.environ.items()
-             if not k.startswith("GIT_") and k != ticket_snapshot.ENV}
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    clean.pop(ticket_snapshot.ENV, None)
     if env_overrides:
         clean.update({key: value for key, value in env_overrides.items() if not key.startswith("GIT_")})
     with runner.temp_root("review") as tmp, \
@@ -3177,14 +3177,13 @@ def review(
             ["issue", "view", str(n), "--repo", REPO, "--json", "title,body,comments"]
         )
         launch_path = FACTORY / "ticket-snapshots" / str(n) / "launch.json"
-        snapshot_env = None
+        current = ticket_snapshot.fetch(n, REPO, gh_json, issue=issue if accepted is None else None)
+        review_path = launch_path.with_name("review.json")
+        ticket_snapshot.write(review_path, current)
+        snapshot_env = {ticket_snapshot.ENV: str(review_path.resolve())}
         ticket_context = ""
         if launch_path.exists():
             launched = json.loads(launch_path.read_text())
-            current = ticket_snapshot.fetch(n, REPO, gh_json, issue=issue if accepted is None else None)
-            review_path = launch_path.with_name("review.json")
-            ticket_snapshot.write(review_path, current)
-            snapshot_env = {ticket_snapshot.ENV: str(review_path.resolve())}
             changes = ticket_snapshot.drift(launched, current)
             if changes:
                 gate_report += "\n\n" + changes
@@ -3197,15 +3196,17 @@ def review(
                 changes + "\n--- BEGIN UNTRUSTED LAUNCH TICKET ---\n"
                 + ticket_snapshot.render(launched)
                 + "\n--- END UNTRUSTED LAUNCH TICKET ---\n"
-                + "\n--- BEGIN UNTRUSTED CURRENT TICKET ---\n"
-                + ticket_snapshot.render(current)
-                + "\n--- END UNTRUSTED CURRENT TICKET ---\n"
             )
+        ticket_context += (
+            "\n--- BEGIN UNTRUSTED CURRENT TICKET ---\n"
+            + ticket_snapshot.render(current)
+            + "\n--- END UNTRUSTED CURRENT TICKET ---\n"
+        )
         result = run_reviewer(
             wt, review_prompt(n, gate_report, issue=issue,
                               context=ticket_context + _native_proof(wt, n, expected_head)), expected_head,
             subject=f"#{n}" if role == "primary" else f"#{n} {role}", reviewer=reviewer,
-            **({"env": snapshot_env} if snapshot_env else {}),
+            env=snapshot_env,
         )
         model = _reviewer_model(result["usage"], reviewer)
         if result["usage"] is not None:
