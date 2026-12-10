@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, lifecycle
+from tests.gh_helpers import owner_state_default
 
 HEAD = "a" * 40
 NEXT_HEAD = "b" * 40
@@ -46,10 +47,12 @@ class HeldApprovalTest(unittest.TestCase):
             "verdict": "APPROVE", "accepted": True,
         })
 
-    def view(self, args: list[str]) -> dict:
+    def view(self, args: list[str]) -> object:
         if args[:2] == ["issue", "view"]:
             self.assertEqual(args, ["issue", "view", "7", "--repo", "acme/widgets", "--json", "labels"])
             return {"labels": []}
+        if (default := owner_state_default(args)) is not NotImplemented:
+            return default
         self.assertEqual(args[:2], ["pr", "view"])
         self.pr["labels"] = [{"name": label} for label in sorted(self.labels)]
         return {key: self.pr[key] for key in args[args.index("--json") + 1].split(",")}

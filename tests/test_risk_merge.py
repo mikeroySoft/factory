@@ -23,6 +23,7 @@ from unittest import mock
 from factory import config, dispatch, gate, manage, onboard
 from scripts import mutation
 from tests import test_refresh_conflict as refresh_suite
+from tests.gh_helpers import owner_state_default
 
 HEAD = "a" * 40
 NEW_HEAD = "b" * 40
@@ -217,6 +218,8 @@ class HighEvidenceTest(unittest.TestCase):
                 return pr
             if args[:2] == ["issue", "view"]:
                 return {"labels": []}
+            if (default := owner_state_default(args)) is not NotImplemented:
+                return default
             if args[0] == "api":
                 return {"behind_by": 0}
             raise AssertionError(args)
@@ -723,6 +726,8 @@ class HighPipelineBoundaryTest(unittest.TestCase):
             return [self.pr]
         if args[:2] == ["pr", "view"]:
             return self.pr
+        if (default := owner_state_default(args)) is not NotImplemented:
+            return default
         if args[0] == "api":
             return {"behind_by": 0}
         raise AssertionError(args)

@@ -32,7 +32,7 @@ import threading
 import time
 import tomllib
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from functools import cache
@@ -218,6 +218,11 @@ def stderr_tail(err: str | bytes | None) -> str:
 
 
 
+# Refill GitHub reads renew this command/claim deadline, never worker pipelines.
+_REFILL_DEADLINE = contextvars.ContextVar("refill_deadline", default=None)
+REFILL_TIMEOUT = 60.0
+
+
 
 def run(
     cmd: list[str],
@@ -232,6 +237,11 @@ def run(
 
     A failed checked command logs its redacted stderr tail, then raises as before.
     """
+    if (deadline := _REFILL_DEADLINE.get()) is not None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("refill admission deadline exceeded")
+        timeout = min(timeout, left) if timeout is not None else left
     try:
         return _run(cmd, cwd, check, stdout, stderr, env, timeout)
     except subprocess.CalledProcessError as exc:
@@ -290,9 +300,77 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
     return result
 
 
+def _gh_read(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """Bound each admission read while preserving progress across successful reads."""
+    if _REFILL_DEADLINE.get() is not None:
+        _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
+    result = run(cmd, **kwargs)
+    if _REFILL_DEADLINE.get() is not None:
+        _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
+    return result
+
+
 def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
-    out = run(["gh", *args], env=env).stdout
-    return json.loads(out)
+    return json.loads(_gh_read(["gh", *args], env=env).stdout)
+
+
+_ISSUE_LIST_SESSION = contextvars.ContextVar("issue_list_session", default=None)
+_ISSUE_METADATA = "number,title,labels,assignees,createdAt"
+
+
+@contextmanager
+def issue_list_session():
+    """Share discovery only: admission, comments and PR eligibility stay live."""
+    token = _ISSUE_LIST_SESSION.set({"issues": {}, "bodies": {}})
+    try:
+        yield
+    finally:
+        _ISSUE_LIST_SESSION.reset(token)
+
+
+def list_issues(label: str | None, fields: str, *, repo: str | None = None, read=None) -> list[dict]:
+    """gh paginates to exhaustion; never silently accept a saturated discovery."""
+    repo = repo or REPO
+    read = read or gh_json
+    session = _ISSUE_LIST_SESSION.get()
+    shared = session is not None
+    limit = sys.maxsize if shared or label is None else 1000
+    if not shared or repo not in session["issues"]:
+        args = ["issue", "list", "--repo", repo, "--state", "open"]
+        if label is not None and not shared:
+            args += ["--label", label]
+        args += ["--limit", str(limit), "--json", _ISSUE_METADATA if shared else fields]
+        rows = read(args)
+        if len(rows) >= limit:
+            raise RuntimeError("issue discovery saturated; refusing incomplete results")
+        if not shared:
+            return rows
+        session["issues"][repo] = rows
+    return [
+        {key: row[key] for key in fields.split(",") if key in row}
+        for row in session["issues"][repo]
+        if label is None or any(item["name"] == label for item in row.get("labels", []))
+    ]
+
+
+def selection_body(issue: dict) -> str:
+    """Reuse bodies only while a live updatedAt read confirms their revision."""
+    n = issue["number"]
+    session = _ISSUE_LIST_SESSION.get()
+    if session is None:
+        if "body" not in issue:
+            issue.update(gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "body"]))
+        return issue.get("body", "")
+    cached = session["bodies"].get(n)
+    if cached is not None:
+        fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "updatedAt"])
+        if fresh.get("updatedAt") == cached[0]:
+            return cached[1]
+    fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "body,updatedAt"])
+    body = fresh.get("body") or ""
+    if fresh.get("updatedAt"):
+        session["bodies"][n] = (fresh["updatedAt"], body)
+    return body
 
 
 # Held around every ticket pipeline's `git fetch` and `git push`: concurrent tickets share the
@@ -362,6 +440,7 @@ def _run_reviewer(
     *,
     env_overrides: dict[str, str] | None = None,
     timeout: float | None = None,
+    prompt: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Launch outside any checkout, optionally with a read-only revision snapshot."""
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -371,6 +450,8 @@ def _run_reviewer(
             without_github({**clean, "TMPDIR": tmp}) as env:
         review_dir = Path(tmp)
         try:
+            if prompt is not None:
+                (review_dir / "review-prompt.md").write_text(prompt, encoding="utf-8")
             if source is not None:
                 snapshot = review_dir / "snapshot"
                 snapshot.mkdir()
@@ -558,7 +639,7 @@ def initiative_kind(n: int) -> bool:
 def open_blockers(number: int, body: str) -> list[int]:
     blockers: set[int] = set()
     # GitHub issue-dependency API; 404 means the feature/edges are absent.
-    proc = run(
+    proc = _gh_read(
         ["gh", "api", f"repos/{REPO}/issues/{number}/dependencies/blocked_by"],
         check=False,
     )
@@ -864,22 +945,7 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
 
 def frontier() -> list[dict]:
     """Open `ready-for-agent` issues; an ineligible one carries `held` naming why, never ranked."""
-    issues = gh_json(
-        [
-            "issue",
-            "list",
-            "--repo",
-            REPO,
-            "--state",
-            "open",
-            "--label",
-            LABEL_AGENT,
-            "--limit",
-            "1000",
-            "--json",
-            "number,title,body,labels,assignees,createdAt",
-        ]
-    )
+    issues = list_issues(LABEL_AGENT, "number,title,labels,assignees,createdAt")
     for issue in issues:
         n = issue["number"]
         if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
@@ -888,10 +954,13 @@ def frontier() -> list[dict]:
             issue["held"] = held
         elif issue["assignees"] and not (cfg.host_name and claims):
             issue["held"] = "assigned"
-        elif blockers := open_blockers(n, issue.get("body", "")):
-            issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
         else:
-            continue
+            # Only candidates surviving metadata admission need blockers and Plan bindings.
+            issue["body"] = selection_body(issue)
+            if blockers := open_blockers(n, issue.get("body", "")):
+                issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
+            else:
+                continue
         log(f"#{n}: skipped ({issue['held']})")
     return issues
 
@@ -1104,14 +1173,15 @@ def review_external_pr(n: int, base: str, head: str, branch: str = "", author: s
                 f"{policy_prompt}\n"
                 f"--- BEGIN UNTRUSTED DIFF ---\n{diff}\n--- END UNTRUSTED DIFF ---"
             )
-            # ponytail: cap inline prompts below Linux's 128 KiB argv limit; use files for larger diffs.
-            if len(prompt.encode()) > 120 * 1024:
+            omp = os.path.basename(cfg.reviewer[0]) == "omp"
+            # Non-OMP reviewers still receive inline prompts.
+            if not omp and len(prompt.encode()) > 120 * 1024:
                 execution.outcome = "unknown"
                 execution.reason = "prompt_too_large"
                 log(f"PR #{n}: diff too large to review at {head}")
                 return
-            command, structured = _review_command(prompt)
-            proc = _run_reviewer(command)
+            command, structured = _review_command("@review-prompt.md" if omp else prompt)
+            proc = _run_reviewer(command, **({"prompt": prompt} if omp else {}))
         except (OSError, subprocess.CalledProcessError) as exc:
             execution.outcome = "unknown"
             execution.reason = f"{type(exc).__name__}: {exc}"
@@ -2483,6 +2553,7 @@ def escalate(
     code: str,
     refreshed_head: str | None = None,
     evidence_ref: str | None = None,
+    release_claim: bool = True,
 ) -> None:
     assert code in ESCALATION_CODES, code
     assert (refreshed_head is None) == (evidence_ref is None)
@@ -2546,9 +2617,14 @@ def escalate(
         **evidence,
     )
     _ESCALATED.add(n)
-    claims = host_claims(n) if cfg.host_name else []
+    claims = host_claims(n) if cfg.host_name and release_claim else []
     elected = elected_host_claim(claims)
-    unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
+    if release_claim:
+        unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN)
+    else:
+        # Admission failed before ownership was readable: route to a human, retain claims.
+        run(["gh", "issue", "edit", str(n), "--repo", REPO,
+             "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN])
     body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
     if elected:
         first, _, rest = body.partition("\n")
@@ -2934,7 +3010,8 @@ def run_reviewer(
     attempts = 0
     structured = False
     if before == expected_head:
-        command, structured = _review_command(prompt, reviewer)
+        omp = os.path.basename((reviewer or cfg.reviewer)[0]) == "omp"
+        command, structured = _review_command("@review-prompt.md" if omp else prompt, reviewer)
         for attempts in range(1, 4):
             proc = None
             launch_error = None
@@ -2946,7 +3023,7 @@ def run_reviewer(
                     cwd=wt,
                     env=clean,
                 ).stdout
-                kwargs = {}
+                kwargs = {"prompt": prompt} if omp else {}
                 if env is not None:
                     kwargs["env_overrides"] = env
                 if deadline is not None:
@@ -3657,20 +3734,7 @@ def open_sync_issue() -> int | None:
     #35/#36/#37 are the same conflict opened three times. The list endpoint is
     read-through, so the title match below is authoritative.
     """
-    issues = gh_json(
-        [
-            "issue",
-            "list",
-            "--repo",
-            REPO,
-            "--state",
-            "open",
-            "--limit",
-            "200",
-            "--json",
-            "number,title",
-        ]
-    )
+    issues = list_issues(None, "number,title")
     for issue in issues:
         if issue["title"].startswith(SYNC_TITLE):
             return issue["number"]
@@ -3805,7 +3869,16 @@ def sync_issue(tip: str, count: str, staged: str, evidence: str) -> int:
         ]
     ).stdout
     url = out.strip().splitlines()[-1]
-    return int(url.rstrip("/").rsplit("/", 1)[-1])
+    return int(url.rstrip("/").split("/")[-1])
+
+
+def _discover_sync_issue(n: int) -> None:
+    """Expose a newly staged sync ticket only after its branch and journal exist."""
+    session = _ISSUE_LIST_SESSION.get()
+    if session is not None and REPO in session["issues"]:
+        session["issues"][REPO].append(
+            gh_json(["issue", "view", str(n), "--repo", REPO, "--json", _ISSUE_METADATA])
+        )
 
 
 def merge_upstream_rev(wt: Path, rev: str, label: str, count: str) -> subprocess.CompletedProcess[str]:
@@ -3928,6 +4001,7 @@ def sync_pass(dry_run: bool) -> None:
                 (wt_n / ".factory" / f"gate-report-{n}.md").write_text(report)
             record("attempt", ticket=n, attempt=0, gate=gate, head=head, actual_head=head, clean=True)
             sync_record(ticket=n, upstream=tip, commits=count, result="staged", head=head, gate=gate)
+            _discover_sync_issue(n)
             execution.reason = "upstream_staged"
             log(f"upstream sync: staged {count} commit(s) at {tip[:12]} as #{n} (agent/{n} at {head[:12]}, gate {gate or 'not run: merge conflict'})")
     finally:
@@ -4388,7 +4462,7 @@ def _review_rounds_used(n: int) -> int:
     return sum(row.get("event") in {"review-rework", "risk-requeue"} for row in _generation_rows(n))
 
 
-def observe_owner_requeue(n: int, issue: dict) -> None:
+def observe_owner_requeue(n: int, issue: dict) -> bool:
     """Open a generation when a human released `n`'s latest escalation.
 
     Called wherever a stage first reads the live ticket, before it reads a round budget, so
@@ -4398,17 +4472,48 @@ def observe_owner_requeue(n: int, issue: dict) -> None:
     labels = {label["name"] for label in issue.get("labels", [])}
     # A read right after this pass's own escalation relabel may still show the old labels.
     if LABEL_AGENT not in labels or LABEL_HUMAN in labels or n in _ESCALATED:
-        return
+        return True
     opened = generation.owner_requeue(lifecycle.read_events(EVENTS), n)
+    if any(label.startswith("host:") for label in labels):
+        try:
+            def shared_rows(endpoint: str) -> list[dict]:
+                pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/{endpoint}"])
+                if not isinstance(pages, list) or any(
+                    not isinstance(page, list) or any(not isinstance(row, dict) for row in page)
+                    for page in pages
+                ):
+                    raise ValueError(f"invalid shared requeue {endpoint}")
+                return [row for page in pages for row in page]
+
+            comments = shared_rows("comments")
+            shared = None
+            if any((row.get("body") or "").startswith(generation.SHARED_PREFIX) for row in comments):
+                shared = generation.shared_requeue(comments, shared_rows("timeline"), REPO, n)
+            if shared:
+                events = lifecycle.read_events(EVENTS)
+                if any(row.get("event") == "generation" and row.get("ticket") == n
+                       and row.get("decision") == shared["decision"] for row in events):
+                    return True
+                opened = {
+                    "generation": generation.current(events, n).number + 1,
+                    "intent": shared["intent"], "source": "requeue_agent",
+                    "actor": shared["actor"], "decision": shared["decision"],
+                    "escalation_at": opened["escalation_at"] if opened else None,
+                }
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+            escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume", None,
+                     code="dispatcher_error", release_claim=False)
+            return False
     if opened is None:
-        return
+        return True
     if "assignees" not in issue:
         issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"])
     if issue.get("assignees") and not cfg.host_name:
-        return
+        return True
     record("generation", ticket=n, cause="owner_requeue", **opened)
     log(f"#{n}: owner requeue opened generation {opened['generation']} ({opened['intent']}); "
         "round budgets restart")
+    return True
 
 
 def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
@@ -4580,7 +4685,8 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         # path without authority, rounds used up, or a ticket that is no longer open.
         # A manager-FIX-approved PR may still have a ready-for-human issue; restore agent flow.
         issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "state,labels"])
-        observe_owner_requeue(n, issue)
+        if not observe_owner_requeue(n, issue):
+            return False
         labels = {label["name"] for label in issue.get("labels", [])}
         rounds = sum(e.get("event") == "conflict-requeue" for e in _generation_rows(n))
         protected = [] if LABEL_PROTECTED_OVERRIDE in labels else [
@@ -4622,7 +4728,8 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
     ]
     before_status = run(status_cmd, cwd=wt).stdout.strip()
     issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels,body,comments"])
-    observe_owner_requeue(n, issue)
+    if not observe_owner_requeue(n, issue):
+        return False
     labels = {label["name"] for label in issue.get("labels", [])}
     handoff = wt / ".factory" / f"handoff-{n}.md"
     flags = gate_flags(
@@ -4893,10 +5000,16 @@ def merge_pass_locked(dry_run: bool) -> None:
             REPO,
             "--state",
             "open",
+            "--limit",
+            "1000",
             "--json",
             "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
         ]
     )
+    if len(prs) > 999:
+        log("WARN merge: open PR listing reached --limit 1000; older PRs may be omitted")
+        if not dry_run:
+            record("listing-saturated", listing="merge", limit=1000)
     from factory.learn import promote_pass
 
     try:
@@ -5590,7 +5703,7 @@ def process_ticket(
     """None when the ticket was processed or skipped; False when the host could not launch its worker.
 
     An `issue["_factory_admitted"]` event is set once the `claimed` row is journaled, before the
-    worker runs: `ticket_pass` ranks its next pick only then."""
+    worker runs: `ticket_pass` waits for it before ranking again, up to its claim-wait deadline."""
     admission_id = admission_id or issue.get("_factory_admission_id")
     n, title = issue["number"], issue["title"]
     labels = {label["name"] for label in issue.get("labels", [])}
@@ -5677,7 +5790,14 @@ def process_ticket(
             claims = []
             shared_context = ""
             if cfg.host_name:
-                claims, shared_context = host_claim_state(n, require_shared_login=True)
+                try:
+                    claims, shared_context = host_claim_state(n, require_shared_login=True)
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+                    if any(label["name"].startswith("host:") for label in fresh["labels"]):
+                        escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume",
+                                 None, code="dispatcher_error", release_claim=False)
+                        return
+                    raise
                 fresh = release_stale_claims(n, fresh, claims)
             if not forced and (
                 fresh["state"].upper() != "OPEN"
@@ -5716,7 +5836,8 @@ def process_ticket(
                     )
                     return
             labels = {label["name"] for label in fresh["labels"]}
-            observe_owner_requeue(n, fresh)
+            if not observe_owner_requeue(n, fresh):
+                return
             profile = cfg.worker_key(labels)
             launch = fallback_worker(profile)
             if not forced and launch is None:
@@ -5788,7 +5909,7 @@ def process_ticket(
                 worker=worker_key, worker_version=cfg.worker_version.get(worker_key),
                 worker_model=cfg.worker_model(worker_key),
                 priority=tier, priority_source=why, experiment=schedule.is_experiment(fresh),
-                base=replay_base, generation=ticket_generation.number,
+                base=replay_base, generation=ticket_generation.number, admission_id=admission_id,
                 claim_nonce=host_claim.comment["nonce"] if host_claim is not None else None,
                 issue={key: fresh.get(key) for key in ("title", "body", "comments")},
             )
@@ -6061,14 +6182,16 @@ def fairness_session() -> dict:
 
 
 def ticket_pass(budget_min: int, dry_run: bool) -> None:
-    """Claim up to capacity frontier tickets in accepted-priority order and work them concurrently.
+    """Work frontier tickets concurrently, refilling free slots while siblings run.
 
-    The frontier is fetched once per pass and re-ranked in memory before each pick;
-    each admission decision records the baseline it was ranked against. The picked
-    issue is still re-read before claiming. The fairness streak comes from this timer/engine
-    session's journal, the experiment slot from all claims; both advance by this pass's own picks.
-    Picks are ranked and claimed one at a time, in order; each pipeline runs in its own thread.
-    Once all finish, every pipeline exception is logged and the pass raises its own, else the first pick's.
+    Initial picks share one frontier snapshot; refill refreshes it on completion, lock
+    release or a coarse deadline. Each admission records its ranking baseline and
+    still re-reads the picked issue before claiming.
+    The fairness streak comes from this timer/engine session's journal; the experiment
+    slot counts active claims. Neither capacity nor ticket admission is bypassed.
+    Picks wait for their claim in order up to the admission deadline; receipts link back
+    to admission decisions so a delayed claim cannot reorder persisted fairness.
+    Once all finish, every pipeline exception is logged and the pass raises the first pick's.
     An interrupt (Ctrl-C) stops every in-flight pipeline first, as it stopped the one before #579.
     """
     from factory import schedule
@@ -6092,8 +6215,13 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
         frontier_rows = frontier()
+    previous_active = set(active)
+    refresh_after = time.monotonic() + 60 * WATCH_POLL  # five minutes at the normal worker poll
     picked = set()  # a skipped or dry-run pick can still be in the frontier
+    local_experiments = set()  # Submitted experiments reserve their slot before the claimed row.
     pipelines = []
+    pending = set()
+    retry_after = None
 
     def work(issue: dict) -> bool | None:
         try:
@@ -6101,39 +6229,140 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         finally:
             issue["_factory_admitted"].set()  # a skipped, refused or crashed pick releases the next one too
 
-    pool = ThreadPoolExecutor(max_workers=capacity)
-    try:
-        for remaining in range(capacity, 0, -1):
-            with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
-                rows = [issue for issue in frontier_rows if issue["number"] not in picked]
-                if all(issue.get("held") for issue in rows):
-                    if not picked:
-                        log("frontier empty, nothing to do")
-                    break
-                decided = schedule.plan(
-                    rows, remaining, repo=REPO, streak=streak, experiments=experiments, parents=parents,
+    def admit(refresh: bool = False):
+        nonlocal frontier_rows, streak, experiments, previous_active, refresh_after
+        with nullcontext() if dry_run else lifecycle.scope(EVENTS, "scheduling", lazy=True):
+            active = active_tickets()
+            released = previous_active.difference(active)
+            previous_active = set(active)
+            # External locks and unfinished local pipelines each reserve one slot.
+            running = {n for n, future in pipelines if not future.done()}
+            occupied = set(active) | running
+            remaining = MAX_ACTIVE - len(occupied)
+            if remaining <= 0:
+                return
+            refresh = refresh or bool(released) or time.monotonic() >= refresh_after
+            if refresh:
+                frontier_rows = frontier()
+                refresh_after = time.monotonic() + 60 * WATCH_POLL
+            if (deadline := _REFILL_DEADLINE.get()) is not None and time.monotonic() >= deadline:
+                raise TimeoutError("refill admission deadline exceeded")
+            if refresh:
+                # Either external claims or local reservations can occupy the single experiment slot.
+                experiments = max(
+                    schedule.active_experiments(lifecycle.read_events(EVENTS), occupied - local_experiments),
+                    len(local_experiments & occupied),
                 )
-                for row in decided["explained"]:
-                    log(f"#{row['ticket']}: {row['decision']} ({row['reason']})")
-                admission = None
+                if deadline is not None:
+                    _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
+            rows = [issue for issue in frontier_rows if issue["number"] not in picked
+                    and issue["number"] not in active]
+            if all(issue.get("held") for issue in rows):
+                if not picked:
+                    log("frontier empty, nothing to do")
+                if picked and not dry_run:
+                    record("scheduling", remaining=remaining, active=active,
+                           explained=[], reason="frontier_empty", fairness_session=session)
+                return
+            decided = schedule.plan(
+                rows, remaining, repo=REPO, streak=streak, experiments=experiments, parents=parents,
+            )
+            if picked and not decided["selected"]:
                 if not dry_run:
-                    for payload in decided["decisions"][:1]:
-                        record("decision", **payload)
-                        admission = payload["decision_id"]
-                    record("scheduling", capacity=remaining, active=active, explained=decided["explained"],
-                           fairness_session=session)
-            if not decided["selected"]:
+                    record("scheduling", remaining=remaining, active=active,
+                           explained=[], reason="no_selection", fairness_session=session)
+                return
+            for row in decided["explained"]:
+                log(f"#{row['ticket']}: {row['decision']} ({row['reason']})")
+            admission = None
+            if not dry_run:
+                for payload in decided["decisions"][:1]:
+                    record("decision", **payload)
+                    admission = payload["decision_id"]
+                record("scheduling", capacity=remaining, active=active, explained=decided["explained"],
+                       fairness_session=session)
+        if not decided["selected"]:
+            return
+        issue = decided["selected"][0]
+        picked.add(issue["number"])
+        streak, experiments = schedule.advance(streak, experiments, decided["explained"][0])
+        if schedule.is_experiment(issue):
+            local_experiments.add(issue["number"])
+        # A fresh context copy per ticket: its scope parents to the dispatcher's, which
+        # record("scheduling") has committed, so no thread flushes a shared lazy buffer.
+        # Wait for this claim before ranking again, unless its bounded wait expires.
+        admitted = threading.Event()
+        ticket = {**issue, "_factory_admission_id": admission, "_factory_admitted": admitted}
+        context = contextvars.copy_context()
+        context.run(_REFILL_DEADLINE.set, None)
+        future = pool.submit(context.run, work, ticket)
+        pipelines.append((issue["number"], future))
+        pending.add(future)
+        deadline = _REFILL_DEADLINE.get()
+        if not admitted.wait(timeout=deadline - time.monotonic() if deadline is not None else None):
+            log(f"#{issue['number']}: refill admission deadline reached while waiting for claim")
+            if not dry_run:
+                record("scheduling", remaining=remaining - 1, active=active_tickets(),
+                       explained=[], reason="claim_pending", fairness_session=session)
+            return
+        return future
+
+    def refill(refresh: bool):
+        nonlocal retry_after
+        if retry_after is not None and time.monotonic() < retry_after:
+            active = active_tickets()
+            occupied = set(active) | {n for n, future in pipelines if not future.done()}
+            if (remaining := MAX_ACTIVE - len(occupied)) > 0:
+                record("scheduling", remaining=remaining, active=active, explained=[],
+                       reason="refill_backoff", retry_at=retry_after, fairness_session=session)
+            return
+        token = _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
+        try:
+            result = admit(refresh=refresh or retry_after is not None)
+            retry_after = None
+            return result
+        except Exception as exc:  # noqa: BLE001 - admission failures must not end refill for this pass
+            # Surface before executor shutdown, keep sibling workers and future refill ticks alive.
+            detail = stderr_tail(exc.stderr) if isinstance(exc, subprocess.CalledProcessError) else stderr_tail(str(exc))
+            reason = "refill_failed"
+            reset_at = None
+            retry_after = time.monotonic() + WATCH_POLL
+            log(f"refill admission failed: {type(exc).__name__}: {detail}")
+            if re.search(r"rate.?limit|HTTP 429", detail, re.IGNORECASE):
+                reason = "github_rate_limit"
+                try:
+                    resources = gh_json(["api", "rate_limit"])["resources"]
+                    resets = [row["reset"] for name in ("core", "graphql")
+                              if (row := resources[name])["remaining"] <= 0]
+                    if "graphql" in detail.lower():
+                        resets.append(resources["graphql"]["reset"])
+                    if resets:
+                        reset_at = max(map(int, resets))
+                        retry_after = max(retry_after, time.monotonic() + reset_at - time.time())
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as probe_error:
+                    detail += f"; reset lookup failed: {stderr_tail(str(probe_error))}"
+            active = active_tickets()
+            occupied = set(active) | {n for n, future in pipelines if not future.done()}
+            record("scheduling", remaining=max(MAX_ACTIVE - len(occupied), 0),
+                   active=active, explained=[], reason=reason, detail=detail,
+                   reset_at=reset_at, retry_at=retry_after, fairness_session=session)
+            log(f"refill backed off ({reason}); reset {reset_at}, retry at monotonic {retry_after}")
+        finally:
+            _REFILL_DEADLINE.reset(token)
+
+    pool = ThreadPoolExecutor(max_workers=MAX_ACTIVE)
+    try:
+        for _ in range(capacity):
+            if not (admit() if dry_run else refill(refresh=False)):
                 break
-            issue = decided["selected"][0]
-            picked.add(issue["number"])
-            streak, experiments = schedule.advance(streak, experiments, decided["explained"][0])
-            # A fresh context copy per ticket: its scope parents to the dispatcher's, which
-            # record("scheduling") has committed, so no thread flushes a shared lazy buffer.
-            # The next pick is ranked only once this one is claimed (or gone).
-            admitted = threading.Event()
-            ticket = {**issue, "_factory_admission_id": admission, "_factory_admitted": admitted}
-            pipelines.append((issue["number"], pool.submit(contextvars.copy_context().run, work, ticket)))
-            admitted.wait()
+        while pending and not dry_run:
+            completed, pending = wait(pending, timeout=WATCH_POLL, return_when=FIRST_COMPLETED)
+            if pending:
+                refresh = bool(completed)
+                for _ in range(MAX_ACTIVE):
+                    if not refill(refresh=refresh):
+                        break
+                    refresh = False
         pool.shutdown()  # wait for every pipeline here, where a Ctrl-C is handled below
     except BaseException as error:
         # Ctrl-C reaches only this thread: stop the claimed pipelines too (each within WATCH_POLL).
@@ -6248,7 +6477,7 @@ def main(argv: list[str]) -> int:
     with nullcontext() if args.dry_run else lifecycle.scope(
         EVENTS, "dispatcher", dispatcher=True, lazy=True,
         engine_version=__version__, engine_commit=installed,
-    ):
+    ), issue_list_session():
         if (preflight := github_preflight(args.dry_run)) is not None:
             return preflight
         if stale:

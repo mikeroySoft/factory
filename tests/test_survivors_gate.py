@@ -34,6 +34,7 @@ def record(**changes) -> dict:
               **changes.pop("counts", {})}
     return {"protocol": "factory-mutation-proof", "version": 1, "mode": "blocking",
             "status": "complete", "reason": "no-blocking-survivors", "exit": 0,
+            "hot": 0, "timeout_mutants": [],
             "files": ["factory/example.py"], "counts": counts, "scope": SCOPE.receipt(), **changes}
 
 
