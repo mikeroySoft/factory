@@ -1,6 +1,7 @@
 """Scheduled-pass admission must happen before any Factory stage starts."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import select
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -223,6 +225,65 @@ class PassRuntimeTest(unittest.TestCase):
                 finally:
                     proc.communicate(input="\n", timeout=5)
                 self.calls.unlink()
+
+    def test_macos_lock_winner_ignores_guarded_loser_still_in_launchctl(self) -> None:
+        for winner, loser in (("factory", "benito-app"), ("benito-app", "factory")):
+            with self.subTest(winner=winner):
+                losing_output = io.StringIO()
+                label = pass_guard.LAUNCHD_PREFIX + loser
+
+                def launchctl(command, **kwargs):
+                    if command == ["launchctl", "list"]:
+                        # The loser fails flock but remains in launchd's snapshot
+                        # while its process finishes exiting.
+                        with redirect_stdout(losing_output):
+                            self.assertEqual(pass_guard.main([loser]), 0)
+                        return subprocess.CompletedProcess(command, 0, f"{os.getpid() + 1} 0 {label}\n")
+                    self.assertEqual(command, ["launchctl", "print", f"gui/{os.getuid()}/{label}"])
+                    return subprocess.CompletedProcess(command, 0, (
+                        f"gui/{os.getuid()}/{label} = {{\n"
+                        "\tstate = running\n\targuments = {\n"
+                        f"\t\t{sys.executable}\n\t\t-P\n\t\t-m\n\t\tfactory\n\t\tpass\n\t\t{loser}\n"
+                        "\t}\n}\n"
+                    ))
+
+                with mock.patch.dict(os.environ, self.env), \
+                        mock.patch.object(pass_guard.sys, "platform", "darwin"), \
+                        mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                        mock.patch.object(pass_guard.subprocess, "run", side_effect=launchctl), \
+                        mock.patch.object(pass_guard, "_run", return_value=(0, False)) as stage:
+                    self.assertEqual(pass_guard.main([winner]), 0)
+                self.assertIn("skip: peer factory pass is running", losing_output.getvalue())
+                self.assertEqual(
+                    [call.args[0] for call in stage.call_args_list],
+                    [["triage"], ["dispatch"], ["watch"]],
+                )
+
+    def test_macos_legacy_peer_still_blocks_after_guarded_peer(self) -> None:
+        guarded = pass_guard.LAUNCHD_PREFIX + "benito-app"
+        legacy = pass_guard.LAUNCHD_PREFIX + "legacy"
+        for arguments in (
+            "/bin/bash\n-c\nfactory triage; factory dispatch; factory watch",
+            "/bin/bash\n-c\n-P\n-m\nfactory\npass\nlegacy",
+            f"{sys.executable}\n-P\n-m\nfactory\npass\nwrong-repo",
+            "",
+        ):
+            with self.subTest(arguments=arguments), mock.patch.dict(os.environ, self.env), \
+                    mock.patch.object(pass_guard.sys, "platform", "darwin"), \
+                    mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                    mock.patch.object(pass_guard.subprocess, "run", side_effect=[
+                        subprocess.CompletedProcess([], 0, (
+                            f"{os.getpid() + 1} 0 {guarded}\n{os.getpid() + 2} 0 {legacy}\n"
+                        )),
+                        subprocess.CompletedProcess([], 0, (
+                            f"arguments = {{\n{sys.executable}\n-P\n-m\nfactory\npass\nbenito-app\n}}\n"
+                        )),
+                        subprocess.CompletedProcess([], 0, f"arguments = {{\n{arguments}\n}}\n"),
+                    ]), mock.patch.object(pass_guard, "_run") as stage, \
+                    redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(pass_guard.main(["factory"]), 0)
+                self.assertIn(f"skip: peer {legacy} is running", output.getvalue())
+                stage.assert_not_called()
 
     def test_legacy_auxiliary_jobs_do_not_exclude_ticket_pass(self) -> None:
         listing = "\n".join(
