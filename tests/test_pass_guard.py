@@ -1,4 +1,7 @@
 """Scheduled-pass admission must happen before any Factory stage starts."""
+# The tests-first reproducer must stay byte-identical; its callback runs within
+# each loop iteration, never after the captured variables change.
+# ruff: noqa: B023
 from __future__ import annotations
 
 import io
