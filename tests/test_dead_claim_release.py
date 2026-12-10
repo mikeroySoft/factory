@@ -163,3 +163,63 @@ class DeadClaimReleaseTest(unittest.TestCase):
             module.process_ticket(module.frontier()[0], 1, False)
         module.delete_host_claim(7, module.host_claims(7)[0])
         self.assertEqual(module.host_claim_state(7), ([], ""))
+
+
+class OwnHost1037ReleaseTest(unittest.TestCase):
+    """#1037 / PR #1046: completed ownership still holds an expired open PR."""
+
+    dispatcher = test_host_claims.HostClaimRaceTest.dispatcher
+    launch = test_host_claims.HostClaimRaceTest.launch
+
+    def setUp(self):
+        from tests import test_dead_claim_execution
+
+        test_dead_claim_execution.DeadClaimExecutionTest.setUp(self)
+        self.github.issue.update(number=1037, title="Expired own-host claim with open PR")
+        self.github.open_prs = [{"number": 1046}]
+        (self.module.FACTORY / "wt-1037").mkdir()
+        self.execution = test_dead_claim_execution.DeadClaimExecutionTest.execution(
+            self, ticket=1037,
+        )
+        self.execution.emit("exit", outcome="completed")
+
+    def test_expired_own_host_open_pr_releases_and_resumes_1037(self):
+        module = self.module
+        self.assertEqual(module.frontier()[0]["held"], "open PR")
+        module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+        self.assertEqual(self.launched, [])
+        self.assertEqual(len(module.host_claims(1037)), 1)
+
+        self.assertTrue(module.release_dead_claim(1037, reason="completed owner is dead"))
+        self.assertEqual(module.host_claims(1037), [])
+        self.assertEqual(self.github.issue["assignees"], [])
+        events = lifecycle.read_events(module.EVENTS)
+        releases = [row for row in events if row["event"] == "claim-released"]
+        self.assertEqual(len(releases), 1)
+        self.assertEqual(releases[0]["reason"], "completed owner is dead")
+        self.assertTrue(releases[0]["interrupted"])
+        self.assertFalse(any(row["event"] == "escalate" for row in events))
+
+        issue = module.frontier()[0]
+        self.assertNotIn("held", issue)
+        with mock.patch.object(module, "refresh_pr_branch", return_value=True) as resume:
+            self.assertIsNone(module.process_ticket(issue, 1, False))
+            module.process_ticket(module.frontier()[0], 1, False)
+        resume.assert_called_once_with(1037, 1046, True)
+        self.assertEqual(self.launched, [])
+
+    def test_live_execution_preserves_1037_claim_and_assignment(self):
+        self.memory.procs[self.execution.process["pid"]] = self.execution.process
+        comments = copy.deepcopy(self.github.comments)
+        self.assertFalse(self.module.release_dead_claim(1037, reason="expired owner"))
+        self.assertEqual(self.github.comments, comments)
+        self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
+        self.assertEqual(self.module.frontier()[0]["held"], "open PR")
+
+    def test_live_lock_preserves_1037_claim_and_assignment(self):
+        comments = copy.deepcopy(self.github.comments)
+        with self.module.ticket_lock(1037).open("w") as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(self.module.release_dead_claim(1037, reason="expired owner"))
+        self.assertEqual(self.github.comments, comments)
+        self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
