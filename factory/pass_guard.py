@@ -116,6 +116,18 @@ def main(argv: list[str]) -> int:
                     if (len(fields) == 3 and fields[0].isdigit() and int(fields[0]) != os.getpid()
                             and fields[2].startswith(LAUNCHD_PREFIX)
                             and not fields[2].endswith(("-land", "-triage-probe", "-eval", "-dashboard"))):
+                        job = subprocess.run(
+                            ["launchctl", "print", f"gui/{os.getuid()}/{fields[2]}"],
+                            capture_output=True, text=True, check=True,
+                        )
+                        arguments = re.search(r"^\s*arguments = \{\n(.*?)^\s*\}", job.stdout, re.MULTILINE | re.DOTALL)
+                        argv = [line.strip() for line in arguments[1].splitlines()] if arguments else []
+                        # Inspect the loaded definition, not a possibly replaced plist.
+                        # Unknown argument shapes remain legacy peers (fail closed).
+                        if len(argv) == 6 and argv[1:] == [
+                            "-P", "-m", "factory", "pass", fields[2].removeprefix(LAUNCHD_PREFIX),
+                        ]:
+                            continue
                         print(f"skip: peer {fields[2]} is running", flush=True)
                         return 0
             commands = [args.command] if args.command else [["triage"], ["dispatch"], ["watch"]]

@@ -232,7 +232,7 @@ class PassRuntimeTest(unittest.TestCase):
                 losing_output = io.StringIO()
                 label = pass_guard.LAUNCHD_PREFIX + loser
 
-                def launchctl(command, **kwargs):
+                def launchctl(command, losing_output=losing_output, loser=loser, label=label, **kwargs):
                     if command == ["launchctl", "list"]:
                         # The loser fails flock but remains in launchd's snapshot
                         # while its process finishes exiting.
