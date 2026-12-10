@@ -33,7 +33,7 @@ SECTION_CAP = 4000
 STATUSES = ("proposed", "shaping", "ready", "underway", "delivered")
 SECTIONS = ("Status", "Outcome", "Owner", "Areas", "Boundaries", "Plan",
             "Open decisions", "Success evidence", "Implementation links")
-HEADER = re.compile(r"^\*\*([^*\n]+)\*\*[ \t]*$", re.MULTILINE)
+HEADER = re.compile(r"^\*\*([^*\n]+)\*\*(?:(?<=\*\*Decision owner\*\*):[ \t]*|[ \t]*$)", re.MULTILINE)
 LOGIN = re.compile(r"@?([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)")
 LINK = re.compile(r"(?<![\w/#])#(\d{1,9})\b")
 PROGRAMME = re.compile(r"^Programme:[ \t]*#(\d{1,9})\b", re.MULTILINE | re.IGNORECASE)
@@ -421,16 +421,35 @@ def main(argv: list[str] | None = None) -> int:
         else:
             try:
                 event = binding.accepted(cfg, int(argv[1]))
-                if event is None:
-                    raise binding.BindingError(f"ticket #{argv[1]} has no accepted plan binding")
-                accepted = event["baseline"]
+                if event is not None:
+                    accepted = event["baseline"]
             except binding.BindingError as exc:
                 raise _binding_failure(exc, ".factory/events.jsonl") from exc
-            result["sources"].append(source(
-                "Accepted plan binding",
-                f"Ticket #{argv[1]} retained initiative #{accepted['initiative']} at {accepted['sha256']}.",
-                path=".factory/events.jsonl",
-            ))
+            if event is not None:
+                result["sources"].append(source(
+                    "Accepted plan binding",
+                    f"Ticket #{argv[1]} retained initiative #{accepted['initiative']} at {accepted['sha256']}.",
+                    path=".factory/events.jsonl",
+                ))
+            else:
+                path = f"issues/{argv[1]}"
+                issue = reader.fetch("Ticket REST issue", path)
+                try:
+                    if (
+                        not isinstance(issue, dict)
+                        or type(issue.get("number")) is not int
+                        or issue["number"] != int(argv[1])
+                        or not isinstance(issue.get("body"), str)
+                    ):
+                        raise binding.BindingError(
+                            f"ticket #{argv[1]} source is incomplete: complete issue body is missing",
+                            "incomplete_source",
+                        )
+                    accepted = binding.baseline(issue["body"], cfg.repo)
+                    if accepted is None:
+                        raise binding.BindingError(f"ticket #{argv[1]} has no pinned plan binding")
+                except binding.BindingError as exc:
+                    raise _binding_failure(exc, f"repos/{cfg.repo}/{path}") from exc
             report = result["drift"] = binding.drift(cfg, accepted)
             if report["observed"] is not None:
                 result["sources"].append(source(
