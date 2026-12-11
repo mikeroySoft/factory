@@ -372,3 +372,28 @@ class SwiftBugGateTest(unittest.TestCase):
             )
             snapshot(repo, "add independent guarded tests")
             self.assertEqual(gate.check_existing_tests(base), (True, ""))
+
+    def test_extension_tests_retain_primary_suite_traits(self):
+        source = (
+            "@Suite struct Cards {}\n"
+            "extension Cards { @Test func expires() { #expect(expired()) } }\n"
+        )
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(source)
+            snapshot(repo, "existing extension test")
+            base = git(repo, "rev-parse", "HEAD")
+            (repo / TEST_PATH).write_text(source.replace("@Suite", "@Suite(.disabled())"))
+            snapshot(repo, "disable primary suite")
+            self.assertFalse(gate.check_existing_tests(base)[0])
+
+    def test_literals_do_not_hide_later_tests(self):
+        for literal in ('/[{]/', '#/[{]/#', r'"\(x["{"])"'):
+            with self.subTest(literal=literal):
+                source = (
+                    f"@Test func literal() {{ let example = {literal} }}\n"
+                    "@Test func expires() { #expect(expired()) }\n"
+                )
+                records = gate._swift_tests(TEST_PATH, source, PACKAGE)
+                self.assertEqual(
+                    [r["qualified"] for r in records.values()], ["literal", "expires"],
+                )
