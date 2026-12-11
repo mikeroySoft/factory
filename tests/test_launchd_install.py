@@ -84,7 +84,7 @@ class LaunchdInstallTest(unittest.TestCase):
                     self.assertNotIn("GH_CONFIG_DIR", job["EnvironmentVariables"])
                 else:
                     self.assertEqual(job["ProgramArguments"][4:6], ["pass", "benito-app"])
-                    self.assertFalse(job["RunAtLoad"])
+                    self.assertEqual(job["RunAtLoad"], name.endswith("-eval.plist"))
         dispatcher = plistlib.loads(jobs[f"{self.prefix}.plist"].encode())
         self.assertEqual(dispatcher["StartInterval"], 900)
         self.assertEqual(dispatcher["EnvironmentVariables"]["GH_CONFIG_DIR"], "/dispatch identity")
@@ -126,18 +126,27 @@ class LaunchdInstallTest(unittest.TestCase):
             cases = (
                 (owned, "state = running\npid = 123\n", 0),
                 (owned + unrelated, "state = running\npid = 123\n", 0),
+                (f"p123\ncpython\nn*:{port}\n", "pid = 123\n", 0),
+                (f"p123\ncpython\nn[::ffff:127.0.0.1]:{port}\n", "pid = 123\n", 0),
                 (owned, "state = running\npid = 456\n", 1),
+                (owned, None, 1),
                 (owned + f"p456\ncforeign\nn*:{port}\n", "pid = 123\n", 1),
                 (owned, "state = not running\n", 1),
                 ("", "pid = 123\n", 1),
+                (unrelated, "pid = 123\n", 1),
+                (f"p0\ncpython\nn127.0.0.1:{port}\n", "pid = 123\n", 1),
+                (f"punknown\ncpython\nn127.0.0.1:{port}\n", "pid = 123\n", 1),
                 (f"cpython\nn127.0.0.1:{port}\n", "pid = 123\n", 1),
             )
             for listing, state, expected in cases:
                 with self.subTest(listing=listing, state=state):
-                    self.states[target] = state
+                    if state is None:
+                        self.states.pop(target, None)
+                    else:
+                        self.states[target] = state
                     self.calls.clear()
 
-                    def native(cmd: list[str]) -> subprocess.CompletedProcess:
+                    def native(cmd: list[str], listing=listing) -> subprocess.CompletedProcess:
                         if cmd[0] == "ss":
                             raise FileNotFoundError("ss is not installed on macOS")
                         if cmd[0] == "lsof":
@@ -169,7 +178,7 @@ class LaunchdInstallTest(unittest.TestCase):
             self.cfg.dashboard_port = listener.getsockname()[1]
             for failure in (FileNotFoundError(), subprocess.CompletedProcess([], 1, "", "denied")):
                 with self.subTest(failure=failure):
-                    def unavailable(cmd: list[str]) -> subprocess.CompletedProcess:
+                    def unavailable(cmd: list[str], failure=failure) -> subprocess.CompletedProcess:
                         if cmd[0] == "ss":
                             raise FileNotFoundError()
                         self.assertEqual(cmd[0], "lsof")
@@ -367,9 +376,12 @@ class LaunchdInstallTest(unittest.TestCase):
             with self.subTest(interval=interval):
                 jobs = onboard.launchd_units(self.cfg, interval, "127.0.0.1")
                 self.assertEqual(plistlib.loads(jobs[f"{self.prefix}.plist"].encode())["StartInterval"], seconds)
-                for suffix, cadence in (("-land", 120), ("-triage-probe", 120), ("-eval", 604800)):
+                for suffix, cadence in (("-land", 120), ("-triage-probe", 120)):
                     job = plistlib.loads(jobs[f"{self.prefix}{suffix}.plist"].encode())
                     self.assertEqual(job["StartInterval"], cadence)
+                evaluation = plistlib.loads(jobs[f"{self.prefix}-eval.plist"].encode())
+                self.assertEqual(evaluation["StartCalendarInterval"], {"Weekday": 1, "Hour": 0, "Minute": 0})
+                self.assertNotIn("StartInterval", evaluation)
 
     def test_launchctl_inspection_failure_preserves_all_files(self) -> None:
         self.install()

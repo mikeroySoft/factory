@@ -143,7 +143,7 @@ def main(argv: list[str]) -> int:
                         print(f"skip: peer {fields[2]} is running")
                         return 0
             if weekly_eval:
-                today = datetime.now().date()
+                today = datetime.now().astimezone().date()
                 week = (today - timedelta(days=today.weekday())).isoformat()
                 stamp = state / f"{args.repo}.eval-week"
                 try:

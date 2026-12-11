@@ -164,7 +164,13 @@ prevent a timer from starting before bootout, and legacy shell jobs ignore pause
 files and wrapper locks. The installer therefore never bootouts scheduled jobs
 or relies on a host lock derived from its own shell environment. Unchanged loaded
 jobs are left alone; the dashboard may be reloaded. Pausing never disables or
-unloads a job.
+unloads a job. Dashboard reinstall verifies occupied ports with native `lsof`
+listener PIDs against the dashboard LaunchAgent's live PID; foreign or unverifiable
+listeners still block installation. Weekly eval runs use a Monday-midnight local
+calendar trigger and check for a missed week when the job loads after login or
+reboot. A persistent per-repository success marker prevents another successful
+scheduled eval in that calendar week; paused, drained or failed runs do not advance
+it. Manual eval runs are unaffected.
 
 The shared Factory/District pause directory is
 `${XDG_STATE_HOME:-$HOME/.local/state}/factory-guard`. Per-repository pauses are

@@ -379,6 +379,44 @@ def _wildcard_held(port: int) -> bool:
     return False
 
 
+def _darwin_dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[bool, str]:
+    """Match every conflicting native listener to this LaunchAgent's live PID."""
+    label = f"com.mikeroysoft.{cfg.unit}-dashboard"
+    unknown = dashboard_port_error(cfg, host, port, "is in use by an unknown process")
+    try:
+        listeners = sh(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpcn"])
+        if listeners.returncode:
+            return False, unknown + " (lsof could not inspect listeners)"
+        holders = []
+        pid = None
+        name = "unknown process"
+        for line in listeners.stdout.splitlines():
+            if line.startswith("p"):
+                pid = int(line[1:]) if line[1:].isdigit() else None
+                name = "unknown process"
+            elif line.startswith("c"):
+                name = line[1:]
+            elif line.startswith("n") and _listener_conflicts(line[1:], host):
+                if not pid:
+                    return False, unknown
+                holders.append((name, pid))
+        if not holders:
+            return False, unknown
+        owner = sh(["launchctl", "print", f"gui/{os.getuid()}/{label}"])
+    except OSError:
+        return False, unknown + " (native listener ownership could not be verified)"
+    names = ", ".join(dict.fromkeys(name for name, _ in holders))
+    match = re.search(r"^\s*pid = ([1-9]\d*)\s*$", owner.stdout, re.MULTILINE)
+    if owner.returncode or not match:
+        return False, dashboard_port_error(
+            cfg, host, port, f"is in use by {names} (could not verify {label})",
+        )
+    main_pid = int(match[1])
+    if any(pid != main_pid for _, pid in holders):
+        return False, dashboard_port_error(cfg, host, port, f"is in use by {names}")
+    return True, f"owned by {label} (pid {main_pid})"
+
+
 def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[bool, str]:
     unit = f"{cfg.unit}-dashboard.service"
     try:
@@ -402,8 +440,10 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
         # Darwin has no `ss`. The target bind and absence of an IPv4 wildcard
         # collision are positive evidence that nothing serves the IPv4 host:port.
         # (A `0.0.0.0` host collides with its own held probe and stays closed.)
-        if not collision and platform_identity.darwin():
-            return True, f"available on {host}"
+        if platform_identity.darwin():
+            if not collision:
+                return True, f"available on {host}"
+            return _darwin_dashboard_port_check(cfg, target[0], port)
 
         # Keep a free probe held through `ss`; the later install-to-service bind
         # remains inherently racy. A collision that vanishes here fails closed.
@@ -1041,9 +1081,6 @@ def units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
 
 def _ss_failure(exc: OSError) -> str:
     """Reason for a dashboard-port row when `ss` could not run (defined below the doctor rows so their line numbers stay put)."""
-    if isinstance(exc, FileNotFoundError) and platform_identity.darwin():
-        # The bind already proved something holds the port; macOS has no `ss` to name it.
-        return "is in use by an unknown process (`ss` is not available on this platform)"
     return f"could not be checked (ss: {exc})"
 
 
@@ -1079,7 +1116,7 @@ def launchd_units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
     if cfg.triage_service:
         jobs["-triage-probe"] = ([*guard, "triage-probe"], 120)
     if cfg.eval_schedule:
-        jobs["-eval"] = ([*guard, "eval", "--profile", cfg.eval_profile, "--scheduled"], 604800)
+        jobs["-eval"] = ([*guard, "eval", "--profile", cfg.eval_profile, "--scheduled"], None)
     result = {}
     for suffix, (arguments, period) in jobs.items():
         label = f"com.mikeroysoft.{cfg.unit}{suffix}"
@@ -1093,7 +1130,9 @@ def launchd_units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
             "RunAtLoad": period is None,
             "StandardOutPath": log, "StandardErrorPath": log,
         }
-        if period is None:
+        if suffix == "-eval":
+            job["StartCalendarInterval"] = {"Weekday": 1, "Hour": 0, "Minute": 0}
+        elif period is None:
             job["KeepAlive"] = True
         else:
             job["StartInterval"] = period
