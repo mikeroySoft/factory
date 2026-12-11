@@ -867,7 +867,7 @@ def _descendants(executions: list[dict], recorded: dict | None = None) -> dict[s
     return found
 
 
-def _evidence(events: list[dict], descendants: dict) -> tuple[str, dict]:
+def _evidence(events: list[dict], descendants: dict, *, acquired_lock: dict | None = None) -> tuple[str, dict]:
     entry = events[0]
     process_state = _process_state(entry.get("process"))
     boot = _boot_id()
@@ -885,7 +885,10 @@ def _evidence(events: list[dict], descendants: dict) -> tuple[str, dict]:
         elif event["kind"] == "child_exit":
             children.pop(event.get("child_process", {}).get("pid"), None)
     child_states = [{"process": child, "state": _process_state(child)} for child in children.values()]
-    locks = [{**lock, "state": _lock_state(lock)} for lock in events[-1].get("locks", [])]
+    # The release operation already proved exclusive ownership of this exact inode.
+    # Every other retained lock still needs its independent liveness probe.
+    locks = [{**lock, "state": "free" if lock == acquired_lock else _lock_state(lock)}
+             for lock in events[-1].get("locks", [])]
     evidence = {"process": process_state, "children": child_states, "locks": locks,
                 "descendants": descendants["processes"], "scan_complete": descendants["complete"],
                 "descendant_absence_proven": rebooted or not descendants.get("launched", False),

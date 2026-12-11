@@ -837,7 +837,7 @@ def release_stale_claims(n: int, issue: dict, claims: list[dict], *, replacement
                     "state,labels,assignees,title,body,comments"])
 
 
-def claim_executions_alive(n: int, claim: dict | None) -> bool:
+def claim_executions_alive(n: int, claim: dict | None, *, acquired_lock: dict | None = None) -> bool:
     """Prove current ownership's executions dead, including exited scopes."""
     rows = lifecycle.read_events(FACTORY / "events.jsonl")
     attempts = [row for row in rows if row.get("event") == "claimed" and row.get("ticket") == n
@@ -916,13 +916,13 @@ def claim_executions_alive(n: int, claim: dict | None) -> bool:
             or (row.get("evidence") or {}).get("descendant_absence_proven") is False
             for row in events
         )
-        state, _ = lifecycle._evidence(events, evidence)
+        state, _ = lifecycle._evidence(events, evidence, acquired_lock=acquired_lock)
         if state != "interrupted":
             return True
     return False
 
 
-def claim_processes_alive(n: int, *, claim: dict | None = None) -> bool:
+def claim_processes_alive(n: int, *, claim: dict | None = None, acquired_lock: dict | None = None) -> bool:
     """Fail closed on worktree probes and current ownership's execution evidence."""
     wt = str((FACTORY / f"wt-{n}").resolve())
     probe = run(["ps", "-ax", "-o", "command="], timeout=10)
@@ -939,7 +939,7 @@ def claim_processes_alive(n: int, *, claim: dict | None = None) -> bool:
         line[1:] == wt or line[1:].startswith(wt + "/")
     ) for line in directories.splitlines()):
         return True
-    return claim_executions_alive(n, claim)
+    return claim_executions_alive(n, claim, acquired_lock=acquired_lock)
 
 
 def release_dead_claim(n: int, *, reason: str) -> bool:
@@ -959,8 +959,12 @@ def release_dead_claim(n: int, *, reason: str) -> bool:
         issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"])
         if any(row["login"].casefold() != host_claim_login() for row in issue["assignees"]):
             return False
-        if claim_processes_alive(n, claim=owner) or any(
-            claim_executions_alive(n, claim) for claim in claims if claim["id"] != owner["id"]
+        stat = os.fstat(fd.fileno())
+        acquired_lock = {"path": str(ticket_lock(n).absolute()),
+                         "device": stat.st_dev, "inode": stat.st_ino}
+        if claim_processes_alive(n, claim=owner, acquired_lock=acquired_lock) or any(
+            claim_executions_alive(n, claim, acquired_lock=acquired_lock)
+            for claim in claims if claim["id"] != owner["id"]
         ):
             return False
         # A late heartbeat invalidates the proof, even if it is already expired.
