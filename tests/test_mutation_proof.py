@@ -275,9 +275,9 @@ class DeadlineReasonTest(RunnerHarness):
                     "worker_outcome": WorkerOutcome.NORMAL,
                 })
                 mixed = type_with_output()
-                # Baseline takes .1s; the final mutant starts with less than
-                # the .225s timeout remaining, so its timeout is cut short.
-                clock = [0, 0, 0, .1, .2, *([.3] * broken), .9, 2]
+                # Baseline takes .1s; the final mutant starts with .125s,
+                # enough for baseline but less than the .2s timeout.
+                clock = [0, 0, 0, .1, .2, *([.3] * broken), .875, 2]
                 code, _, _ = self.runner(
                     ["--blocking"], mixed, clock=clock,
                     sampled=([SPEC] * (broken + 1), broken + 1),

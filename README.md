@@ -1416,11 +1416,12 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    total; a complete proof must have run at least that many mutants.
    The gate timeout minus 60 seconds covers preparation, baseline, and mutants
    together. After baseline completes, each mutant gets
-   `min(max(60, 3 * baseline), remaining / 4)` seconds, with `remaining` fixed at
-   baseline completion. Per-mutant timeouts count as killed; their count and each
-   mutant's file, line and operator appear in the report and completion record.
-   A per-mutant cap below baseline duration leaves the run incomplete and cannot
-   disprove reviewed equivalents. Workers continue with remaining mutants after such cuts.
+   `min(max(60, 3 * baseline), max(baseline, remaining / 4))` seconds, with
+   `remaining` fixed at baseline completion. No mutant starts unless the remaining
+   deadline budget can cover the measured baseline; otherwise proof ends incomplete
+   without running unaffordable work. Configured budgets and deadlines are unchanged.
+   Per-mutant timeouts count as killed; their count and each mutant's file, line and
+   operator appear in the report and completion record.
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
    after the absolute deadline are also incomplete, not survivors or blocking failures;
    a baseline that never passes within the deadline and tool failures still fail.
