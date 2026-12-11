@@ -165,6 +165,52 @@ class DeadClaimReleaseTest(unittest.TestCase):
         self.assertEqual(module.host_claim_state(7), ([], ""))
 
 
+class RecoverySchedulingTest(unittest.TestCase):
+    setUp = DeadClaimReleaseTest.setUp
+    dispatcher = DeadClaimReleaseTest.dispatcher
+    launch = DeadClaimReleaseTest.launch
+    setup_claim = DeadClaimReleaseTest.setup_claim
+
+    def test_recovery_preserves_experiment_priority_and_admission_order(self):
+        from factory import binding, schedule
+        from tests.test_roadmap import initiative_body, issue
+
+        module = self.setup_claim(pr=True)
+        parent = issue(50, initiative_body("NOW #7"), labels=("initiative",))
+        self.github.issue["body"] = binding.render(binding.from_issue(module.cfg, 50, parent))
+        self.github.issue["labels"].append({"name": "experiment"})
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        candidate = module.frontier()[0]
+        admission = module.record_direct_admission(candidate)
+        candidate["_factory_admission_id"] = admission
+        # A later admission claims first. Recovery must not reorder fairness.
+        module.record("claimed", ticket=8, priority=None)
+        observed = []
+
+        def refresh(*args):
+            rows = lifecycle.read_events(module.EVENTS)
+            observed.append((
+                [row for row in rows if row["event"] == "claimed"][-1],
+                schedule.active_experiments(rows, set(module.active_tickets())),
+                schedule.explicit_streak(rows),
+            ))
+            return True
+
+        with mock.patch.object(module, "refresh_pr_branch", side_effect=refresh) as resume:
+            self.assertIsNone(module.process_ticket(candidate, 1, False))
+        resume.assert_called_once_with(7, 960, True)
+        claim, experiments, streak = observed[0]
+        self.assertEqual(
+            {key: claim.get(key) for key in
+             ("experiment", "priority", "priority_source", "admission_id")},
+            {"experiment": True, "priority": "NOW",
+             "priority_source": "NOW in initiative #50 Plan baseline", "admission_id": admission},
+        )
+        self.assertEqual(experiments, 1)
+        self.assertEqual(streak, 0)
+        self.assertEqual(self.launched, [])
+
+
 class OwnHost1037ReleaseTest(unittest.TestCase):
     """#1037 / PR #1046: completed ownership still holds an expired open PR."""
 

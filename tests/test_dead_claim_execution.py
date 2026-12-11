@@ -189,6 +189,47 @@ class DeadClaimExecutionTest(TestCase):
         self.assert_release_blocked()
 
 
+class RetainedClaimExecutionTest(TestCase):
+    setUp = DeadClaimExecutionTest.setUp
+    dispatcher = DeadClaimExecutionTest.dispatcher
+    launch = DeadClaimExecutionTest.launch
+    execution = DeadClaimExecutionTest.execution
+    assert_release_blocked = DeadClaimExecutionTest.assert_release_blocked
+
+    def retained_execution(self):
+        self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=6))
+        older, elected = self.module.host_claims(7)
+        self.assertEqual(self.module.elected_host_claim([older, elected]), self.claim)
+        execution = self.execution(bind=False, pid=424240)
+        self.module.record("claimed", ticket=7, claim_nonce=older["nonce"],
+                           execution_id=execution.execution_id)
+        self.execution().emit("exit")
+        return execution
+
+    def test_older_retained_claim_live_execution_blocks_all_release(self):
+        execution = self.retained_execution()
+        execution.emit("exit")
+        self.memory.procs[424240] = execution.process
+        self.assert_release_blocked()
+
+    def test_older_retained_claim_unknown_descendants_block_all_release(self):
+        execution = self.retained_execution()
+        execution.emit("handoff", handoff_id="older-claim-launch")
+        execution.emit("exit")
+        self.assert_release_blocked()
+
+    def test_all_retained_claims_with_proven_dead_executions_release(self):
+        self.retained_execution().emit("exit")
+        claims = self.module.host_claims(7)
+        self.assertTrue(self.module.release_dead_claim(7, reason="both owners exited"))
+        self.assertEqual(self.module.host_claims(7), [])
+        self.assertEqual(self.github.issue["assignees"], [])
+        releases = [row for row in lifecycle.read_events(self.module.EVENTS)
+                    if row["event"] == "claim-released"]
+        self.assertEqual({row["claim_nonce"] for row in releases},
+                         {row["nonce"] for row in claims})
+
+
 class NativeDeadClaimExecutionTest(TestCase):
     """Use real process identities and context scanning, never a live ticket."""
 
