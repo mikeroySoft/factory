@@ -72,10 +72,18 @@ class PassRuntimeTest(unittest.TestCase):
             "print(json.loads(os.environ.get('OUTPUT', '{}')).get(command, ''), flush=True)\n"
             "raise SystemExit(json.loads(os.environ.get('CODES', '{}')).get(command, 0))\n"
         )
+        bin_dir = package.parent / "bin"
+        bin_dir.mkdir()
+        launchctl = bin_dir / "launchctl"
+        launchctl.write_text('#!/bin/sh\n[ "$*" = list ] || exit 97\n')
+        launchctl.chmod(0o755)
         self.calls = self.root / "calls"
         self.env = {
             **os.environ, "HOME": str(self.root / "home"),
-            "XDG_STATE_HOME": str(self.state.parent), "PYTHONPATH": str(package.parent),
+            "XDG_STATE_HOME": str(self.state.parent),
+            "PYTHONPATH": os.pathsep.join((str(package.parent), str(ROOT))),
+            "FACTORY_TEST_ACCOUNT_HOME": str(self.root / "account"),
+            "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
             "CALLS": str(self.calls),
         }
 
