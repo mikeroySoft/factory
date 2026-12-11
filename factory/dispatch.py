@@ -35,7 +35,7 @@ import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
-from enum import IntEnum
+from enum import IntEnum, auto
 from functools import cache
 from pathlib import Path
 from urllib.parse import quote
@@ -4177,8 +4177,8 @@ def manager_approval(events: list[dict], n: int, head: str) -> bool:
 class ApprovalOutcome(IntEnum):
     DRIFT = 0
     APPROVED = 1
-    HELD = 2
-    WAITING_MANAGER = 3
+    HELD = auto()
+    WAITING_MANAGER = auto()
 
 
 def approve_pr(n: int, head: str) -> ApprovalOutcome:
@@ -4973,16 +4973,16 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             "pr_checks_failed" if pr_failed else "review_revise",
         )
         return False
-    approval = approve_pr(n, head)
-    if approval == ApprovalOutcome.DRIFT:
-        withdraw("approval evidence, head, or human review state changed before refreshed approval", "approval_drift")
-        return False
-    if approval == ApprovalOutcome.HELD:
-        log(f"#{n}: held (approval skipped, factory-held) at {head[:12]}")
-    elif approval == ApprovalOutcome.WAITING_MANAGER:
-        log(f"#{n}: waiting (manager approval) at {head[:12]}")
-    else:
-        log(f"#{n}: PR #{pr} {verb}d onto current main, re-gated, and re-approved at {head[:12]}")
+    match approve_pr(n, head):
+        case ApprovalOutcome.DRIFT:
+            withdraw("approval evidence, head, or human review state changed before refreshed approval", "approval_drift")
+            return False
+        case ApprovalOutcome.HELD:
+            log(f"#{n}: held (approval skipped, factory-held) at {head[:12]}")
+        case ApprovalOutcome.WAITING_MANAGER:
+            log(f"#{n}: waiting (manager approval) at {head[:12]}")
+        case ApprovalOutcome.APPROVED:
+            log(f"#{n}: PR #{pr} {verb}d onto current main, re-gated, and re-approved at {head[:12]}")
     return True
 
 
@@ -6156,15 +6156,17 @@ def process_ticket(
                          code="pr_checks_failed")
             elif verdict != "APPROVE":
                 escalate(n, f"REVISE verdict after {cfg.review_rounds} review round(s)", logfile, code="review_revise")
-            elif (approval := approve_pr(n, gate_head)) == ApprovalOutcome.APPROVED:
-                log(f"#{n}: done (approved at {gate_head[:12]})")
-            elif approval == ApprovalOutcome.HELD:
-                log(f"#{n}: held (approval skipped, factory-held) at {gate_head[:12]}")
-            elif approval == ApprovalOutcome.WAITING_MANAGER:
-                log(f"#{n}: waiting (manager approval) at {gate_head[:12]}")
             else:
-                escalate(n, "approval evidence, head, or human review state changed before approval", logfile,
-                         code="approval_drift")
+                match approve_pr(n, gate_head):
+                    case ApprovalOutcome.APPROVED:
+                        log(f"#{n}: done (approved at {gate_head[:12]})")
+                    case ApprovalOutcome.HELD:
+                        log(f"#{n}: held (approval skipped, factory-held) at {gate_head[:12]}")
+                    case ApprovalOutcome.WAITING_MANAGER:
+                        log(f"#{n}: waiting (manager approval) at {gate_head[:12]}")
+                    case ApprovalOutcome.DRIFT:
+                        escalate(n, "approval evidence, head, or human review state changed before approval", logfile,
+                                 code="approval_drift")
         except HostSetupError as exc:
             log(f"#{n}: refused ({exc})")
             execution.outcome, execution.reason = "not_admitted", "host_setup"
