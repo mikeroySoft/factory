@@ -186,6 +186,7 @@ class TrustPathRiskTest(unittest.TestCase):
             "event": "risk-check", "ticket": 1094, "head": head, "pr_gate": "PASS",
             "mutation": "PASS", "mutation_proof": config.MUTATION_PROOF,
             "mutation_scope": "c" * 64, "mutation_base": self.base,
+            "pr_checks": {"test-pr-tier": "PASS", "mutation": "PASS"},
         }
         cases = (
             ("1130: skipped PR tiers and no second review", [], False),
@@ -195,8 +196,11 @@ class TrustPathRiskTest(unittest.TestCase):
             ("missing second review", [check], False),
             ("stale PR tiers", [second, dict(check, head="b" * 40)], False),
             ("complete High evidence", [second, check], True),
-            # The gate emits bound SKIP only for its validated N=0 proof.
-            ("bound vacuous mutation", [second, dict(check, mutation="SKIP")], True),
+            # The journal distinguishes validated N=0 proof from an unbound SKIP.
+            ("bound vacuous mutation", [second, dict(
+                check, mutation="VACUOUS", mutation_n=0,
+                pr_checks={"test-pr-tier": "PASS", "mutation": "SKIP"},
+            )], True),
         )
         with mock.patch.multiple(dispatch, cfg=cfg, REPO=cfg.repo, create=True,
                                  EVENTS=self.repo / ".factory/events.jsonl"), \
