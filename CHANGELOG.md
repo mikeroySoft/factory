@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Landing and automatic merges refuse `factory-held` and draft PRs, including lessons/CURATE and releases, with fresh pre-merge checks before approval or merging (#783).
 - Gate reports retain every failing test ID separately from bounded diagnostic tails. macOS gate fixture regressions cover credential-free issue and PR listing (#1209).
 - Worker and reviewer ticket handoffs retain fetch times and source comment IDs, with credential-free local OMP issue reads. Before review, refreshed ticket evidence flags added, edited, or deleted rulings in the review input and gate reports without granting agents GitHub credentials (#1207).
   Reviewers receive a current local copy even on hosts without the worker's launch evidence, including staged sync and cross-host refresh reviews.

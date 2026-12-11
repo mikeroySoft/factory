@@ -5044,7 +5044,10 @@ def merge_pass_locked(dry_run: bool) -> None:
     candidates = []
     for pr in prs:
         m = re.fullmatch(r"agent/(\d+)", pr["headRefName"])
-        if not m or pr["isDraft"]:
+        if (
+            not m or pr["isDraft"]
+            or any(label["name"] == "factory-held" for label in pr["labels"])
+        ):
             continue
         if pr.get("baseRefName") != cfg.main:
             log(f"PR #{pr['number']}: targets {pr.get('baseRefName')!r}, not {cfg.main!r}; not merging")
@@ -5166,6 +5169,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                 or fresh.get("headRefName") != f"agent/{n}"
                 or fresh.get("baseRefName") != cfg.main
                 or fresh.get("isDraft")
+                or "factory-held" in labels
                 or FACTORY_APPROVED not in labels
                 or fresh.get("reviewDecision") == "CHANGES_REQUESTED"
             ):
@@ -5352,6 +5356,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                 or final.get("headRefOid") != head
                 or final.get("baseRefName") != cfg.main
                 or final.get("isDraft")
+                or "factory-held" in final_labels
                 or FACTORY_APPROVED not in final_labels
                 or final.get("reviewDecision") == "CHANGES_REQUESTED"
             ):

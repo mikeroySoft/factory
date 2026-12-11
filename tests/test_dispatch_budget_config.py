@@ -10,6 +10,8 @@ from factory import config
 
 class DispatchBudgetConfigTest(unittest.TestCase):
     def setUp(self):
+        # Mutation copies have local origins; this test only checks repository budgets.
+        self.enterContext(mock.patch.object(config, "remote_slug", return_value="acme/widgets"))
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(mock.patch.dict("os.environ", {
             "HOME": directory,
