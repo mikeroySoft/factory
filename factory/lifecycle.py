@@ -434,6 +434,19 @@ def _resource(journal: Path, path: str | Path, scope: str) -> dict:
             "host_id": host, "repository": repository, "lock": _lock(canonical)}
 
 
+def _flock_holders(lock: dict, lines) -> list[int]:
+    holders = set()
+    for line in lines:
+        fields = line.removeprefix("lock:").split()
+        if len(fields) != 8 or fields[1] != "FLOCK":
+            continue  # Blocked lines have "->" here; POSIX locks are not our flock.
+        major, minor, inode = fields[5].split(":")
+        if (int(major, 16), int(minor, 16), int(inode)) == (
+                os.major(lock["device"]), os.minor(lock["device"]), lock["inode"]):
+            holders.add(int(fields[4]))
+    return sorted(holders)
+
+
 def _lock_holders(lock: dict) -> list[int] | None:
     """Kernel FLOCK owners, not waiters; None means attribution unavailable."""
     if lock["device"] is None or lock["inode"] is None:
@@ -441,22 +454,27 @@ def _lock_holders(lock: dict) -> list[int] | None:
     if platform_identity.darwin():
         return platform_identity.lock_holders(lock)
     try:
-        lines = Path("/proc/locks").read_text().splitlines()
-    except OSError:
+        holders = _flock_holders(lock, Path("/proc/locks").read_text().splitlines())
+    except (OSError, ValueError):
         return None
-    holders = []
-    try:
-        for line in lines:
-            fields = line.split()
-            if len(fields) < 8 or fields[1] != "FLOCK":
-                continue  # Blocked lines have "->" here; POSIX locks are not our flock.
-            major, minor, inode = fields[5].split(":")
-            if (int(major, 16), int(minor, 16), int(inode)) == (
-                    os.major(lock["device"]), os.minor(lock["device"]), lock["inode"]):
-                holders.append(int(fields[4]))
-    except (ValueError, IndexError):
-        return None
-    return sorted(set(holders))
+    if holders:
+        return holders
+    # /proc/locks resumes by list position between seq_file pages. Unrelated
+    # unlocks can move a stable holder behind that cursor. Per-fd records do not
+    # traverse the global table; consult them once, not by retrying that table.
+    holders = set()
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            for descriptor in (process / "fdinfo").iterdir():
+                try:
+                    holders.update(_flock_holders(lock, descriptor.read_text().splitlines()))
+                except (OSError, ValueError):
+                    continue  # A descriptor can close or be reused while inspecting it.
+        except OSError:
+            continue  # An exiting or inaccessible process has no readable fd evidence.
+    return sorted(holders)
 
 
 def _owner(event: dict) -> dict:

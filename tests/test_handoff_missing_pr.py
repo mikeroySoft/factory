@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import dispatch, handoff, lifecycle
+from tests.gh_helpers import owner_state_default
 
 
 class MissingPrHandoff(unittest.TestCase):
@@ -35,6 +36,8 @@ class MissingPrHandoff(unittest.TestCase):
                     if n not in prs:
                         raise subprocess.CalledProcessError(1, args, stderr='no pull requests found for branch')
                     return prs[n]
+                if (default := owner_state_default(args)) is not NotImplemented:
+                    return default
                 raise AssertionError(args)
 
             def route(reader, n, reason, paths):

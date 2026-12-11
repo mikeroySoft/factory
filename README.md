@@ -711,10 +711,15 @@ Ticket review gets `./review.diff` (merge base to gated head, or the explicit
 re-review base) and a read-only `git archive` snapshot of the gated head in
 `./snapshot`; PR review gets the diff inline. `GIT_*` and
 GitHub credentials are stripped from the reviewer's environment.
-The dispatcher supplies the issue title, body, and every comment inline as untrusted
-data: the worker's accepted snapshot for plan-bound tickets, otherwise its own
-`gh issue view --json title,body,comments` read. Reviewers use that supplied issue
-section, not GitHub or the worker's transcript. Learning-proposal reviews are unchanged.
+The dispatcher supplies the issue title, body, and comments inline as untrusted data.
+At worker launch it retains a local ticket copy with fetch times and source comment
+IDs; OMP `issue://<n>` and repository-qualified reads use that copy even with an
+empty GitHub config. Comments are fetched through the paginated REST endpoint.
+Before ticket review the dispatcher refreshes this evidence, preserving the launch
+copy and flagging added, edited, or deleted comments and ticket-body changes in
+the review input and saved gate reports. Accepted plan scope stays pinned; the
+live copy is evidence, not permission to widen it. GitHub credentials remain
+unavailable to workers and reviewers. Learning-proposal reviews are unchanged.
 Ticket review retries snapshot, diff, launch, and unparseable-output failures up
 to three times, using exponential backoff unless the provider reports
 `retry-after` or `retry-after-ms`. A nonzero exit with a validated verdict is
@@ -946,16 +951,20 @@ fallback = "mikeroysoft-grok"
 ```
 
 Per-repository host overrides use `[repo."owner/name".bot_owners]` and its
-`roles` subtable. Tickets keep `**Decision owner**` followed by `Factory PM`;
-`Decision owner: Factory PM` on its own line is also accepted when bot settings
-are configured; malformed inline values are ignored. Role names are case-sensitive.
+`roles` subtable. Tickets accept the two-line `**Decision owner**` followed by
+the owner, or the inline `**Decision owner**: X`, with or without bot settings.
+`**Decision owner**:` followed by the owner on the next line is also accepted.
+Use `Factory PM` as the owner for the host-configured role above.
+The unbolded `Decision owner: Factory PM` on its own line is accepted only when
+bot settings are configured; malformed unbolded inline values are ignored.
+Role names are case-sensitive.
 The mapping is checked before login syntax. With bot settings, unknown bare role
 names (letters, digits, spaces and hyphens, starting with a letter) log a warning
 and route to the required bot `fallback`, even if the name could be a login.
 Use `@login` or `@org/team` for explicit destinations on these hosts. Unknown names
 are recorded in public routing provenance. Empty, multiline or malformed bold
-sections remain invalid. Without host bot settings, inline declarations are ignored
-and existing bold-section explicit-login/team routing is unchanged.
+sections remain invalid. Without host bot settings, unbolded inline declarations
+are ignored; bold-section and bold inline explicit-login/team routing remain available.
 
 Role targets and the fallback accept only the vetted non-human account
 `mikeroysoft-grok`; adding another account requires extending
@@ -1115,7 +1124,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    `NOW`/`NEXT`/`THEN`/`LATER` line of the ticket's own pinned Plan baseline that
    names it, tiers in that order, then unknown priority (no baseline or no tier
    line), oldest ticket first within a class. After three consecutive
-   explicit-priority claims (`claimed` rows carry `priority`), the oldest
+   explicit-priority claims (`claimed` rows carry `priority` and `admission_id`), the oldest
    eligible unknown-priority ticket is admitted instead only when no eligible,
    unclaimed NOW ticket remains. The streak carries across ordinary passes of
    the same active timer and engine revision, but resets after timer pause/resume
@@ -1126,31 +1135,53 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    records its `fairness_session`. Triage briefs, manager recommendations and
    experiment results never set priority. Initial picks share one frontier
    snapshot, re-ranked in memory before each pick. While any pipeline remains
-   running, freed capacity is refilled from cached rows. The frontier refreshes
-   on pipeline completion, ticket-lock release, or every five minutes with spare
-   capacity, including tickets that became eligible mid-pass. Multiple picks
-   share each refreshed snapshot. A ticket is picked at most once per pass;
-   every picked issue is still read fresh before claiming. Each pick with spare
-   capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
+   running, freed capacity is refilled from cached rows. Manager, handoff,
+   frontier and open-issue stats discovery share one metadata-only listing
+   per dispatch pass. gh paginates it to completion; saturation fails loudly.
+   Standalone commands list independently; historical closed-bug evidence is
+   a separate query. Bodies are read only where selection or action needs them.
+   Frontier refreshes on pipeline completion, ticket-lock release, or every
+   five minutes with spare capacity, rechecking body revisions and blockers
+   without relisting. New issues and discovery-label changes appear next pass.
+   Multiple picks share each refreshed snapshot. A ticket is picked at most
+   once per pass; every picked issue is still read fresh before claiming.
+   Each pick with spare capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
    names the Plan baseline sha256 it was ranked against.
+   Free-capacity attempts with no pick also journal `remaining`, `active`,
+   `explained` and `reason` (`frontier_empty` or `no_selection`).
    `--dry-run` logs the same plan and writes nothing.
    Capacity, locks and
    dependencies are never overridden. The dispatcher then re-reads the issue
    (search-backed listings lag), assigns itself, takes a per-ticket `flock`,
    and creates the worktree `.factory/wt-<n>` on branch `agent/<n>`. Picks are
-   ranked and claimed one at a time, in order, so `claimed` rows follow pick
-   order; once a pick's `claimed` row is written the next pick is ranked while
-   it works. Each ticket runs its pipeline in its own thread with its own
+   ranked one at a time, normally waiting for each pick's `claimed` row before
+   ranking again. If that wait expires, later picks can claim first; persisted
+   fairness counts actual claims in their linked admission-decision order,
+   not completion order. Legacy claims without that link retain journal order.
+   Initial admissions and later refills bound each GitHub read and
+   claim wait to 60 seconds; successful reads renew the deadline, so a frontier
+   with many slow but individually bounded dependency reads can still finish.
+   A claim wait that expires journals `claim_pending`; its unfinished pipeline
+   retains its capacity and experiment reservation until it exits.
+   Each ticket runs its pipeline in its own thread with its own
    worktree and lock, so up to `max_active` tickets (counting external live locks
    and unfinished local pipelines once each) work at once. Refill checks run
    when a pipeline finishes or on the worker poll (5 s); once all pipelines
    finish, the pass ends. Dry runs plan only the initial capacity.
-   A failing ticket does not stop the others, and a ranking error for the next
-   pick does not stop tickets already claimed. Every ticket failure is logged at
-   the end; the pass then raises its own ranking error, else the first failed
-   pick's. On Ctrl-C each in-flight ticket runs nothing further: within one
+   Admission failures log immediately while siblings keep running, journal
+   `refill_failed` with a redacted `detail`, and retry on the first refill tick
+   after one worker-poll backoff. Rate-limit failures instead journal
+   `github_rate_limit`, the Unix reset time `reset_at` (null if unavailable),
+   and wait until both that reset and the poll backoff have elapsed.
+   Failure rows carry `remaining` and `active`; `retry_at` is a monotonic-clock
+   deadline, not a Unix timestamp. Free-capacity ticks during the wait journal
+   `refill_backoff` and `retry_at`. Retries refresh the frontier and consume no
+   ticket strike. Worker and gate limits are unchanged.
+   A failing ticket does not stop the others. Every ticket failure is logged at
+   the end; the pass then raises the first failed pick's exception.
+   On Ctrl-C each in-flight ticket runs nothing further: within one
    worker poll (5 s) its worker process group gets SIGTERM (SIGKILL after 10 s),
    its lock is released, then the pass exits. Ticket `git fetch` and `git push`
    commands run one at a time, and every dispatcher log line from a ticket is
