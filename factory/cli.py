@@ -8,7 +8,8 @@ from importlib import import_module
 COMMANDS = {
     "init": ("onboard", "init", "prepare this repository: .factory.toml, labels, issue template"),
     "doctor": ("onboard", "doctor", "check tools, auth, remotes, and the triage model"),
-    "install": ("onboard", "install", "install the systemd user timer (and dashboard)"),
+    "install": ("onboard", "install", "install scheduled systemd or launchd jobs (and dashboard)"),
+    "pass": ("pass_guard", "main", "run a scheduled pass with pause, provider backoff and peer exclusion"),
     "drain-check": ("drain", "main", "admit a scheduled pass unless District is draining (0 run, 1 skip)"),
     "claims": ("claims", "main", "probe host-claims protocol support with --supported"),
     "triage": ("triage", "main", "label needs-triage issues with the local model"),

@@ -18,11 +18,15 @@ config_home = root / ".config"
 config_home.mkdir()
 bin_dir = root / "bin"
 bin_dir.mkdir()
-gh = bin_dir / "gh"
-gh.write_text('#!/bin/sh\nprintf "Unstubbed gh call: gh %s\\n" "$*" >&2\nexit 97\n')
-gh.chmod(0o755)
+for command in ("gh", "launchctl"):
+    stub = bin_dir / command
+    stub.write_text(
+        f'#!/bin/sh\nprintf "Unstubbed {command} call: {command} %s\\n" "$*" >&2\nexit 97\n',
+    )
+    stub.chmod(0o755)
 os.environ.update({
     "HOME": str(root),
     "XDG_CONFIG_HOME": str(config_home),
+    "FACTORY_TEST_ACCOUNT_HOME": str(root),
     "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
 })

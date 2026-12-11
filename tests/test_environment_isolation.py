@@ -13,6 +13,31 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class EnvironmentIsolationTest(unittest.TestCase):
+    def test_children_share_disposable_account_and_cannot_query_live_launchctl(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            for job in ("factory", "benito-app"):
+                with self.subTest(job=job):
+                    home = base / job
+                    script = (
+                        "import json, os, pwd, subprocess\n"
+                        "p = subprocess.run(['launchctl', 'list'], capture_output=True, text=True)\n"
+                        "print(json.dumps([pwd.getpwuid(os.getuid()).pw_dir,\n"
+                        " os.environ['HOME'], p.returncode, p.stderr]))\n"
+                    )
+                    result = subprocess.run(
+                        [sys.executable, "-P", "-c", script], cwd=base,
+                        env=os.environ | {"HOME": str(home), "XDG_STATE_HOME": str(home / "state"),
+                                          "PYTHONPATH": str(ROOT)},
+                        capture_output=True, text=True, check=False, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    account, child_home, code, error = json.loads(result.stdout)
+                    self.assertEqual(account, os.environ["FACTORY_TEST_ACCOUNT_HOME"])
+                    self.assertEqual(child_home, str(home))
+                    self.assertEqual(code, 97)
+                    self.assertIn("Unstubbed launchctl call: launchctl list", error)
+
     def test_mock_only_children_preserve_explicit_test_fixtures(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
