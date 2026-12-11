@@ -5,13 +5,13 @@ from datetime import UTC, datetime, timedelta
 from unittest import mock
 
 from factory import generation, lifecycle
-from tests.test_host_claims import HostClaimRaceTest
+from tests import test_host_claims
 
 
 class ReleasedOwnerIntentTest(unittest.TestCase):
-    setUp = HostClaimRaceTest.setUp
-    dispatcher = HostClaimRaceTest.dispatcher
-    launch = HostClaimRaceTest.launch
+    setUp = test_host_claims.HostClaimRaceTest.setUp
+    dispatcher = test_host_claims.HostClaimRaceTest.dispatcher
+    launch = test_host_claims.HostClaimRaceTest.launch
 
     def test_authenticated_fresh_requeue_survives_actual_dead_claim_release(self):
         self.github.add_claim("ultron", datetime.now(UTC) - timedelta(hours=3))

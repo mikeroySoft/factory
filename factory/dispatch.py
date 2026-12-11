@@ -4642,7 +4642,8 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
     if LABEL_AGENT not in labels or LABEL_HUMAN in labels or n in _ESCALATED:
         return True
     opened = generation.owner_requeue(lifecycle.read_events(EVENTS), n)
-    if any(label.startswith("host:") for label in labels):
+    # Releasing the last claim removes its host label, not the owner's decision.
+    if cfg.host_name or any(label.startswith("host:") for label in labels):
         try:
             def shared_rows(endpoint: str) -> list[dict]:
                 pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/{endpoint}"])
