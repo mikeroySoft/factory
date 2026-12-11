@@ -4,6 +4,7 @@
 # ruff: noqa: B023
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -86,6 +87,39 @@ class PassRuntimeTest(unittest.TestCase):
             self.command(repo, *arguments), cwd=self.root, env=self.env,
             input="", capture_output=True, text=True, check=False, timeout=5,
         )
+
+    def test_macos_child_uses_sandbox_while_operator_pass_holds_account_lock(self) -> None:
+        operator = self.root / "operator"
+        guard = operator / ".local/state/factory-guard"
+        guard.mkdir(parents=True)
+        sandbox = self.root / "child-account"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        launchctl = bin_dir / "launchctl"
+        launchctl.write_text('#!/bin/sh\n[ "$*" = list ] || exit 97\n')
+        launchctl.chmod(0o755)
+        script = (
+            "import os, pwd, runpy, sys\n"
+            "account = pwd.getpwuid(os.getuid())\n"
+            f"pwd.getpwuid = lambda uid: pwd.struct_passwd((*account[:5], {str(operator)!r}, *account[6:]))\n"
+            f"runpy.run_path({str(ROOT / 'sitecustomize.py')!r})\n"
+            "sys.platform = 'darwin'\n"
+            "sys.argv = ['factory', 'pass', 'benito-app']\n"
+            "runpy.run_module('factory', run_name='__main__')\n"
+        )
+        with (guard / "pass.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = subprocess.run(
+                [sys.executable, "-P", "-c", script], cwd=self.root,
+                env={**self.env, "FACTORY_TEST_ACCOUNT_HOME": str(sandbox),
+                     "PATH": str(bin_dir) + os.pathsep + self.env["PATH"]},
+                input="", capture_output=True, text=True, check=False, timeout=5,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("skip:", result.stdout)
+        self.assertEqual(self.calls.read_text().splitlines(), ["triage", "dispatch", "watch"])
+        self.assertTrue((sandbox / ".local/state/factory-guard/pass.lock").exists())
+        self.assertEqual(list(guard.iterdir()), [guard / "pass.lock"])
 
     def test_pause_metadata_and_host_pause_are_fail_safe(self) -> None:
         stamp = {"owner": "district", "reason": "engine upgrade", "created_at": "2026-12-10T16:00:00+00:00"}
