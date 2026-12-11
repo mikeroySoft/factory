@@ -5965,11 +5965,8 @@ def process_ticket(
             if not observe_owner_requeue(n, fresh):
                 return
             ticket_generation = generation.current(lifecycle.read_events(EVENTS), n)
-            if ticket_generation.intent == "fresh":
-                # Owner-requested restarts use the normal preservation/retry path,
-                # not an earlier dead owner's PR-refresh receipt.
-                shared_context = ""
-            if (match := re.match(r"Factory dead-claim resume: pr=(\d+)", shared_context)):
+            pending_fresh = ticket_generation.intent == "fresh" and not ticket_generation.claimed
+            if not pending_fresh and (match := re.match(r"Factory dead-claim resume: pr=(\d+)", shared_context)):
                 prs = gh_json(["pr", "list", "--repo", REPO, "--state", "open",
                                "--head", f"agent/{n}", "--json", "number"])
                 if any(row["number"] == int(match[1]) for row in prs):
