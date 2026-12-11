@@ -5,6 +5,7 @@ import fcntl
 import io
 import os
 import plistlib
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -94,6 +95,92 @@ class LaunchdInstallTest(unittest.TestCase):
         self.assertEqual(evaluation["ProgramArguments"][6:], [
             "eval", "--profile", self.cfg.eval_profile, "--scheduled",
         ])
+
+    def test_weekly_eval_uses_calendar_and_load_catchup_not_restart_interval(self) -> None:
+        self.cfg.eval_schedule = True
+        self.install()
+        path = self.directory / f"{self.prefix}-eval.plist"
+        job = plistlib.loads(path.read_bytes())
+        self.assertEqual(job["StartCalendarInterval"], {"Weekday": 1, "Hour": 0, "Minute": 0})
+        self.assertTrue(job["RunAtLoad"])
+        self.assertNotIn("StartInterval", job)
+        self.assertNotIn("KeepAlive", job)
+        self.assertEqual(job["ProgramArguments"][4:], [
+            "pass", "benito-app", "eval", "--profile", self.cfg.eval_profile, "--scheduled",
+        ])
+        self.calls.clear()
+        self.install("--enable")
+        self.assertEqual(plistlib.loads(path.read_bytes()), job)
+        self.assertIn(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)], self.calls)
+
+    def test_dashboard_reinstall_verifies_native_listener_ownership(self) -> None:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            self.cfg.dashboard_port = listener.getsockname()[1]
+            port = self.cfg.dashboard_port
+            command = self.command
+            target = f"{self.prefix}-dashboard"
+            owned = f"p123\ncpython\nn127.0.0.1:{port}\n"
+            unrelated = f"p456\ncforeign\nn[::1]:{port}\n"
+            cases = (
+                (owned, "state = running\npid = 123\n", 0),
+                (owned + unrelated, "state = running\npid = 123\n", 0),
+                (owned, "state = running\npid = 456\n", 1),
+                (owned + f"p456\ncforeign\nn*:{port}\n", "pid = 123\n", 1),
+                (owned, "state = not running\n", 1),
+                ("", "pid = 123\n", 1),
+                (f"cpython\nn127.0.0.1:{port}\n", "pid = 123\n", 1),
+            )
+            for listing, state, expected in cases:
+                with self.subTest(listing=listing, state=state):
+                    self.states[target] = state
+                    self.calls.clear()
+
+                    def native(cmd: list[str]) -> subprocess.CompletedProcess:
+                        if cmd[0] == "ss":
+                            raise FileNotFoundError("ss is not installed on macOS")
+                        if cmd[0] == "lsof":
+                            self.calls.append(cmd)
+                            self.assertEqual(cmd, [
+                                "lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpcn",
+                            ])
+                            return subprocess.CompletedProcess(cmd, 0, listing, "")
+                        return command(cmd)
+
+                    before = {path.name: path.read_bytes() for path in self.directory.iterdir()}
+                    errors = io.StringIO()
+                    with patch.object(self, "command", side_effect=native), redirect_stderr(errors):
+                        self.install("--dashboard", expected=expected)
+                    self.assertTrue(any(cmd[0] == "lsof" for cmd in self.calls))
+                    if expected:
+                        self.assertEqual(
+                            {path.name: path.read_bytes() for path in self.directory.iterdir()}, before,
+                        )
+                        self.assertTrue(all(cmd[0] == "lsof" or cmd[1] == "print" for cmd in self.calls))
+                        self.assertIn("is in use", errors.getvalue())
+                    else:
+                        self.assertTrue((self.directory / f"{target}.plist").exists())
+
+    def test_dashboard_native_probe_failures_refuse_before_writing(self) -> None:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            self.cfg.dashboard_port = listener.getsockname()[1]
+            for failure in (FileNotFoundError(), subprocess.CompletedProcess([], 1, "", "denied")):
+                with self.subTest(failure=failure):
+                    def unavailable(cmd: list[str]) -> subprocess.CompletedProcess:
+                        if cmd[0] == "ss":
+                            raise FileNotFoundError()
+                        self.assertEqual(cmd[0], "lsof")
+                        if isinstance(failure, OSError):
+                            raise failure
+                        return failure
+
+                    with patch.object(self, "command", side_effect=unavailable), \
+                            redirect_stderr(io.StringIO()):
+                        self.install("--dashboard", expected=1)
+                    self.assertEqual(list(self.directory.iterdir()), [])
 
     def test_print_is_read_only_and_rendered_job_obeys_pause(self) -> None:
         output = self.install("--print")
