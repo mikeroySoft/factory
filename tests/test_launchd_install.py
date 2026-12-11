@@ -147,6 +147,29 @@ class LaunchdInstallTest(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertIn(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)], self.calls)
 
+    def test_dashboard_install_wildcard_refuses_foreign_listener(self) -> None:
+        with socket.socket() as listener:
+            listener.bind(("0.0.0.0", 0))
+            listener.listen()
+            self.cfg.dashboard_port = listener.getsockname()[1]
+            command = self.command
+
+            def native(cmd: list[str]) -> subprocess.CompletedProcess:
+                if cmd[0] == "lsof":
+                    self.calls.append(cmd)
+                    return subprocess.CompletedProcess(
+                        cmd, 0, f"p123\ncforeign\nn*:{self.cfg.dashboard_port}\n", "",
+                    )
+                return command(cmd)
+
+            self.states[f"{self.prefix}-dashboard"] = "pid = 456\n"
+            errors = io.StringIO()
+            with patch.object(self, "command", side_effect=native), redirect_stderr(errors):
+                self.install("--dashboard", "--host", "0.0.0.0", expected=1)
+            self.assertIn("is in use by foreign", errors.getvalue())
+            self.assertEqual(list(self.directory.iterdir()), [])
+            self.assertTrue(all(cmd[0] == "lsof" or cmd[1] == "print" for cmd in self.calls))
+
     def test_dashboard_reinstall_verifies_native_listener_ownership(self) -> None:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))

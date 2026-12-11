@@ -5,6 +5,7 @@ import errno
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -65,6 +66,9 @@ class DashboardPortTest(unittest.TestCase):
             def setsockopt(self, *args: object) -> None:
                 return None
 
+            def close(self) -> None:
+                return None
+
             def bind(self, target: tuple[str, int]) -> None:
                 bound.append(target)
                 if target in held:
@@ -103,6 +107,27 @@ class DashboardPortTest(unittest.TestCase):
             if cmd == ["gh", "api", "user"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"login": "factory"}), "")
             calls.append(cmd)
+            # Feed each platform's native tool from the same listener scenarios.
+            if cmd[0] == "lsof":
+                self.assertEqual(cmd, [
+                    "lsof", "-nP", f"-iTCP:{self.cfg.dashboard_port}", "-sTCP:LISTEN", "-Fpcn",
+                ])
+                listing = []
+                for line in ss.stdout.splitlines():
+                    fields = line.split(maxsplit=5)
+                    if not fields or fields[0] == "State" or len(fields) < 4:
+                        continue
+                    found = re.search(r'\("([^"]+)",pid=(\d+)', line)
+                    if found:
+                        listing.extend((f"p{found[2]}", f"c{found[1]}"))
+                    listing.append(f"n{fields[3]}")
+                return subprocess.CompletedProcess(cmd, ss.returncode, "\n".join(listing), ss.stderr)
+            if cmd[:2] == ["launchctl", "print"]:
+                self.assertEqual(cmd[2], f"gui/{os.getuid()}/com.mikeroysoft.factory-widgets-dashboard")
+                owner = main_pid or subprocess.CompletedProcess(cmd, 0, "0\n", "")
+                return subprocess.CompletedProcess(
+                    cmd, owner.returncode, f"pid = {owner.stdout.strip()}\n", owner.stderr,
+                )
             if cmd[0] == "ss":
                 self.assertEqual(cmd, ["ss", "-ltnp", f"sport = :{self.cfg.dashboard_port}"])
                 return ss
@@ -156,6 +181,7 @@ class DashboardPortTest(unittest.TestCase):
 
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(onboard.config, "load", return_value=self.cfg), \
+                patch.object(platform_identity, "darwin", return_value=False), \
                 patch.object(onboard.config, "host_config_path", return_value=self.host_path), \
                 patch.object(onboard, "unit_dir", return_value=units), \
                 patch.object(onboard, "sh", side_effect=command), \
@@ -182,6 +208,7 @@ class DashboardPortTest(unittest.TestCase):
         self.assertIn("rocm-dashboard", output)
 
     def test_doctor_passes_its_own_dashboard_service(self) -> None:
+        self.enterContext(patch.object(platform_identity, "darwin", return_value=False))
         listener = self.listener()
         self.cfg.dashboard_port = listener.getsockname()[1]
         ss = subprocess.CompletedProcess([], 0, self.ss_line("127.0.0.1", self.cfg.dashboard_port, "python", os.getpid()), "")
@@ -199,6 +226,7 @@ class DashboardPortTest(unittest.TestCase):
         )
         for owner, expected in (
             (subprocess.CompletedProcess([], 0, f"{os.getpid()}\n", ""), "PASS"),
+            (subprocess.CompletedProcess([], 0, f"{os.getpid() + 1}\n", ""), "FAIL"),
             (subprocess.CompletedProcess([], 0, "0\n", ""), "FAIL"),
             (subprocess.CompletedProcess([], 1, "", "unavailable"), "FAIL"),
         ):
@@ -241,6 +269,7 @@ class DashboardPortTest(unittest.TestCase):
         self.assertIn("unknown process", row["detail"])
 
     def test_doctor_fails_closed_when_ss_fails(self) -> None:
+        self.enterContext(patch.object(platform_identity, "darwin", return_value=False))
         probe = self.listener()
         self.cfg.dashboard_port = probe.getsockname()[1]
         if not platform_identity.darwin():

@@ -429,8 +429,11 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
         try:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(target)
-            # BSD SO_REUSEADDR lets this specific bind succeed beside a listening
-            # wildcard (`0.0.0.0`, dual-stack `::`) that still serves the address.
+            # Release our bind before probing wildcards so it cannot count itself.
+            # BSD SO_REUSEADDR can still hide a listening wildcard beside a
+            # successful specific bind, so that second probe remains necessary.
+            if platform_identity.darwin():
+                probe.close()
             collision = platform_identity.darwin() and _wildcard_held(port)
         except OSError as exc:
             if exc.errno != errno.EADDRINUSE:
@@ -439,7 +442,6 @@ def _dashboard_port_check(cfg: config.Config, host: str, port: int) -> tuple[boo
 
         # Darwin has no `ss`. The target bind and absence of an IPv4 wildcard
         # collision are positive evidence that nothing serves the IPv4 host:port.
-        # (A `0.0.0.0` host collides with its own held probe and stays closed.)
         if platform_identity.darwin():
             if not collision:
                 return True, f"available on {host}"

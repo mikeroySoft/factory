@@ -113,6 +113,7 @@ class DashboardPortBindTest(unittest.TestCase):
 
     def test_missing_ss_never_decides_the_port_verdict(self) -> None:
         """Real holders, missing `ss`: only native bind evidence (Darwin) may pass a free specific port."""
+        self.enterContext(patch.object(platform_identity, "darwin", return_value=False))
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))
             free = unused.getsockname()[1]
@@ -142,6 +143,35 @@ class DashboardPortBindTest(unittest.TestCase):
                         if platform_identity.darwin() else "could not be checked (ss:",
                         detail,
                     )
+
+
+    def test_darwin_missing_native_tools_allows_free_hosts_but_refuses_holders(self) -> None:
+        with socket.socket() as unused:
+            unused.bind(("0.0.0.0", 0))
+            free = unused.getsockname()[1]
+        cases = [("127.0.0.1", free, True), ("0.0.0.0", free, True)]
+        for family, address, v6only, reuseport in (
+            (socket.AF_INET, "127.0.0.1", None, False),
+            (socket.AF_INET, "127.0.0.1", None, True),
+            (socket.AF_INET, "0.0.0.0", None, False),
+            (socket.AF_INET6, "::", 0, False),
+            (socket.AF_INET6, "::ffff:127.0.0.1", 0, False),
+        ):
+            port = self.holder(family, address, v6only=v6only, reuseport=reuseport)
+            cases.extend((host, port, False) for host in ("127.0.0.1", "0.0.0.0"))
+        for host, port, available in cases:
+            with self.subTest(host=host, port=port), \
+                    patch.object(platform_identity, "darwin", return_value=True), \
+                    patch.object(onboard, "sh", side_effect=FileNotFoundError("lsof")) as sh:
+                ok, detail = onboard._dashboard_port_check(self.cfg, host, port)
+                if available:
+                    self.assertEqual((ok, detail), (True, f"available on {host}"))
+                    sh.assert_not_called()
+                else:
+                    self.assertFalse(ok)
+                    self.assertIn("is in use by an unknown process", detail)
+                    self.assertIn("native listener ownership could not be verified", detail)
+                    self.assertEqual(sh.call_args.args[0][0], "lsof")
 
 
 if __name__ == "__main__":
