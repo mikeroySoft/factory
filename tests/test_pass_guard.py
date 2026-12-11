@@ -111,6 +111,7 @@ class PassRuntimeTest(unittest.TestCase):
             "account = pwd.getpwuid(os.getuid())\n"
             f"pwd.getpwuid = lambda uid: pwd.struct_passwd((*account[:5], {str(operator)!r}, *account[6:]))\n"
             f"runpy.run_path({str(ROOT / 'sitecustomize.py')!r})\n"
+            "import factory.pass_guard\n"
             "sys.platform = 'darwin'\n"
             "sys.argv = ['factory', 'pass', 'benito-app']\n"
             "runpy.run_module('factory', run_name='__main__')\n"
