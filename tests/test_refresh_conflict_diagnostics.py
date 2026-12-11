@@ -13,6 +13,56 @@ class RefreshConflictDiagnosticsTest(unittest.TestCase):
     patched = refresh.RefreshConflictTest.patched
     events = refresh.RefreshConflictTest.events
 
+    def command_results(self, results):
+        def run(cmd, *args, check=True, **kwargs):
+            result = self.github.run(cmd, *args, check=check, **kwargs)
+            if tuple(cmd) in results:
+                returncode, stdout, stderr = results[tuple(cmd)]
+                result = subprocess.CompletedProcess(
+                    cmd, returncode, result.stdout if stdout is None else stdout, stderr,
+                )
+                if check:
+                    result.check_returncode()
+            return result
+        return run
+
+    def test_signal_terminated_refresh_still_reports_named_conflicts(self):
+        run = self.command_results({("git", "rebase", "origin/main"): (-15, None, "terminated")})
+        with mock.patch.multiple(dispatch, gh_json=self.github.gh_json, run=run), \
+                mock.patch.object(dispatch, "log") as logs:
+            self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
+        [event] = self.events("conflict-requeue")
+        self.assertEqual(event["files"], ["shared.txt"])
+        self.assertEqual(self.events("escalate"), [])
+        self.assertIn("conflicts in shared.txt; requeued to a worker", str(logs.call_args_list))
+        self.assertIn("- `shared.txt`", dispatch.refresh_requeue_context(9))
+
+    def test_failed_diff_command_is_captured_before_abort(self):
+        run = self.command_results({
+            ("git", "diff", "--name-only", "-z", "--diff-filter=U"):
+                (128, "shared.txt\0", "index read failed"),
+        })
+        with mock.patch.multiple(dispatch, gh_json=self.github.gh_json, run=run), \
+                mock.patch.object(dispatch, "log") as self.logs:
+            self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
+        packet = self.assert_escalated()
+        self.assertIn("`git diff --name-only -z --diff-filter=U` (exit 128)", packet)
+        self.assertIn("index read failed", packet)
+        self.assertIn("rebase in progress", packet)
+
+    def test_failed_status_command_still_escalates_with_diagnostics(self):
+        run = self.command_results({
+            ("git", "diff", "--name-only", "-z", "--diff-filter=U"): (0, "", ""),
+            ("git", "status", "--untracked-files=no"): (128, "", "status read failed"),
+        })
+        with mock.patch.multiple(dispatch, gh_json=self.github.gh_json, run=run), \
+                mock.patch.object(dispatch, "log") as self.logs:
+            self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
+        packet = self.assert_escalated()
+        self.assertIn("`git status --untracked-files=no` (exit 128)", packet)
+        self.assertIn("status read failed", packet)
+        self.assertIn("CONFLICT", packet)
+
     def assert_escalated(self):
         self.assertEqual(self.events("conflict-requeue"), [])
         self.assertEqual(dispatch.refresh_requeue_context(9), "")
