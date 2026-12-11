@@ -515,3 +515,122 @@ class DeadClaimReleaseRegressionTest(unittest.TestCase):
         self.assertEqual(module.host_claims(7), [])
         self.assertEqual(self.github.issue["assignees"], [])
         self.assertIn("Factory dead-claim resume: pr=960", module.host_claim_state(7)[1])
+
+
+class ArgvWorktreeBoundaryTest(unittest.TestCase):
+    setUp = DeadClaimReleaseTest.setUp
+    dispatcher = DeadClaimReleaseTest.dispatcher
+    launch = DeadClaimReleaseTest.launch
+
+    def test_argv_sibling_paths_do_not_block_release(self):
+        module = self.dispatcher("tank")
+        wt = str((module.FACTORY / "wt-7").resolve())
+        original_run = module.run
+        for suffix in ("0", "-old/child"):
+            with self.subTest(suffix=suffix):
+                self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
+
+                def run(command, *args, **kwargs):
+                    if command[0] == "ps":
+                        return subprocess.CompletedProcess(
+                            command, 0, f"worker --cwd={wt}{suffix}\n", "")
+                    if command[0] == "lsof":
+                        return subprocess.CompletedProcess(command, 0, "p123\nn/elsewhere\n", "")
+                    return original_run(command, *args, **kwargs)
+
+                with (
+                    mock.patch.object(module, "run", side_effect=run),
+                    mock.patch.object(module, "claim_executions_alive", return_value=False),
+                ):
+                    self.assertTrue(module.release_dead_claim(7, reason="unrelated sibling worker"))
+                self.assertEqual(module.host_claims(7), [])
+                self.assertEqual(self.github.issue["assignees"], [])
+
+    def test_exact_and_descendant_argv_paths_still_block(self):
+        module = self.dispatcher("tank")
+        wt = str((module.FACTORY / "wt-7").resolve())
+        for command in (wt, f"worker {wt}", f"worker --cwd={wt}",
+                        f"worker '{wt}/.factory-prompt.md'", f'worker "{wt}"'):
+            with self.subTest(command=command):
+                with mock.patch.object(module, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, command, "",
+                )):
+                    self.assertTrue(module.claim_processes_alive(7))
+
+
+class OwnerIntentRecoveryTest(unittest.TestCase):
+    from tests.test_cross_host_requeue import CrossHostRequeueTest as _fixture
+
+    setUp = _fixture.setUp
+    events = _fixture.events
+    publish = _fixture.publish
+    provider = _fixture.provider
+    process = _fixture.process
+    committing_worker = _fixture.committing_worker
+
+    def add_recovery_receipt(self):
+        self.comments.insert(0, {
+            "id": 100, "user": {"login": "alice"},
+            "body": "Factory requeue: nonce=expired\nFactory dead-claim resume: pr=102\nRelease reason: dead owner",
+        })
+
+    def test_fresh_owner_intent_preserves_heads_and_restarts_instead_of_recovering(self):
+        from factory import dispatch
+        from tests.test_refresh_conflict import git
+
+        stale = dispatch.ensure_worktree(9)
+        (stale / "unpublished.txt").write_text("local only\n")
+        git(stale, "add", "unpublished.txt")
+        git(stale, "commit", "-qm", "unpublished")
+        local, remote = git(stale, "rev-parse", "HEAD"), self.github.head()
+        main = git(self.origin, "rev-parse", "main")
+        self.publish("fresh")
+        self.add_recovery_receipt()
+        self.github.pr_labels = set()
+        with mock.patch.object(dispatch, "refresh_pr_branch", return_value=True) as refresh:
+            self.process()
+        refresh.assert_not_called()
+        [restart] = self.events("generation-restart")
+        self.assertEqual((restart["local"], restart["remote"], restart["base"]),
+                         (local, remote, main))
+        for kind, head in (("local", local), ("remote", remote)):
+            self.assertEqual(git(self.root, "rev-parse",
+                                 f"refs/factory-evidence/9-generation-1-{kind}-{head[:12]}"), head)
+        [claimed] = self.events("claimed")
+        self.assertEqual((claimed["generation"], claimed["base"]), (1, main))
+        self.assertEqual(git(self.origin, "rev-parse", "agent/9^"), main)
+
+    def test_resume_owner_generation_is_observed_before_recovery_claim(self):
+        from factory import dispatch
+
+        self.publish("resume")
+        self.add_recovery_receipt()
+        with mock.patch.object(dispatch, "refresh_pr_branch", return_value=True) as refresh:
+            self.process()
+        refresh.assert_called_once_with(9, 102, True)
+        [claimed] = self.events("claimed")
+        self.assertEqual((claimed["generation"], claimed["recovery_pr"]), (1, 102))
+        self.assertEqual(self.events("attempt"), [])
+
+    def test_unreadable_owner_intent_refuses_recovery_without_touching_heads(self):
+        from factory import dispatch
+        from tests.test_refresh_conflict import git
+
+        self.publish("fresh")
+        self.add_recovery_receipt()
+        before = self.github.head(), git(self.origin, "rev-parse", "main")
+        provider = self.provider
+
+        def unavailable(args):
+            if any(arg.endswith("/timeline") for arg in args):
+                raise subprocess.CalledProcessError(1, args, stderr="timeline unavailable")
+            return provider(args)
+
+        self.provider = unavailable
+        with mock.patch.object(dispatch, "refresh_pr_branch", return_value=True) as refresh:
+            self.process()
+        refresh.assert_not_called()
+        self.assertEqual(self.events("claimed"), [])
+        self.assertEqual(self.events("attempt"), [])
+        self.assertEqual((self.github.head(), git(self.origin, "rev-parse", "main")), before)
+        self.assertIn("shared requeue decision unavailable", self.events("escalate")[-1]["reason"])
