@@ -956,7 +956,9 @@ def release_dead_claim(n: int, *, reason: str) -> bool:
         issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"])
         if any(row["login"].casefold() != host_claim_login() for row in issue["assignees"]):
             return False
-        if claim_processes_alive(n, claim=owner):
+        if claim_processes_alive(n, claim=owner) or any(
+            claim_executions_alive(n, claim) for claim in claims if claim["id"] != owner["id"]
+        ):
             return False
         # A late heartbeat invalidates the proof, even if it is already expired.
         if host_claims(n) != claims:
@@ -5920,9 +5922,14 @@ def process_ticket(
                         run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-assignee", "@me"])
                         claimed = True
                         record_claim_decision(n, True, admission_id)
+                        from factory import schedule
+
+                        tier, why = schedule.priority(n, fresh.get("body"), REPO)
                         record(
                             "claimed", ticket=n, title=title, labels=sorted(labels),
                             worker=worker_key, recovery_pr=int(match[1]),
+                            priority=tier, priority_source=why, experiment=schedule.is_experiment(fresh),
+                            admission_id=admission_id,
                             generation=generation.current(lifecycle.read_events(EVENTS), n).number,
                             claim_nonce=host_claim.comment["nonce"],
                             issue={key: fresh.get(key) for key in ("title", "body", "comments")},
