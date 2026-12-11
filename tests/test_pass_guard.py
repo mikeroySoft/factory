@@ -96,6 +96,103 @@ class PassRuntimeTest(unittest.TestCase):
             input="", capture_output=True, text=True, check=False, timeout=5,
         )
 
+    def test_weekly_eval_catches_up_and_persists_across_processes(self) -> None:
+        for _ in range(2):
+            result = self.run_pass("factory", "eval", "--scheduled")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ["eval"])
+        self.assertEqual(self.run_pass("benito-app", "eval", "--scheduled").returncode, 0)
+        self.assertEqual(self.run_pass("factory", "eval").returncode, 0)
+        self.assertEqual(self.calls.read_text().splitlines(), ["eval", "eval", "eval"])
+
+    def test_weekly_eval_uses_local_monday_not_elapsed_seven_days(self) -> None:
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard, "datetime", wraps=datetime) as clock, \
+                mock.patch.object(pass_guard, "_run", return_value=(0, False)) as stage:
+            for stamp, count in (
+                ("2026-12-13T23:59:59", 1), ("2026-12-14T00:00:00", 2),
+                ("2026-12-20T23:59:59", 2), ("2026-12-28T12:00:00", 3),
+            ):
+                clock.now.return_value = datetime.fromisoformat(stamp)
+                self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
+                self.assertEqual(stage.call_count, count)
+
+    def test_weekly_eval_failed_and_limited_runs_remain_due(self) -> None:
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard, "_run", side_effect=[
+                    (7, False), (0, True), (0, False), (0, False),
+                ]) as stage:
+            self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 7)
+            self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
+            (self.state / "anthropic-backoff-until").unlink()
+            self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
+            self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
+            self.assertEqual(stage.call_count, 3)
+
+    def test_weekly_eval_skipped_admission_remains_due(self) -> None:
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.drain, "main", side_effect=[1, 0, 0]), \
+                mock.patch.object(pass_guard, "_run", return_value=(0, False)) as stage:
+            (self.state / "host.pause").touch()
+            self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
+            (self.state / "host.pause").unlink()
+            (self.state / "anthropic-backoff-until").write_text(str(int(time.time()) + 600))
+            self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
+            (self.state / "anthropic-backoff-until").unlink()
+            for _ in range(3):
+                self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
+            self.assertEqual(stage.call_count, 1)
+
+    def test_weekly_lock_survives_wrapper_death_without_blocking_tickets(self) -> None:
+        self.env["HOLD"] = "eval"
+        wrapper = subprocess.Popen(
+            self.command("factory", "eval", "--scheduled"), cwd=self.root, env=self.env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(lambda: wrapper.poll() is None and wrapper.kill())
+        self.assertTrue(select.select([wrapper.stdout], [], [], 3)[0])
+        self.assertEqual(wrapper.stdout.readline().strip(), "eval")
+        wrapper.kill()
+        wrapper.wait(timeout=3)
+        try:
+            duplicate = self.run_pass("factory", "eval", "--scheduled")
+            self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
+            self.assertIn("skip:", duplicate.stdout)
+            self.assertEqual(self.run_pass().returncode, 0)
+            self.assertEqual(self.calls.read_text().splitlines(), ["eval", "triage", "dispatch", "watch"])
+        finally:
+            wrapper.stdin.close()
+            wrapper.stdout.close()
+            wrapper.stderr.close()
+
+    def test_linux_ticket_never_resolves_macos_account_home(self) -> None:
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.sys, "platform", "linux"), \
+                mock.patch.object(pass_guard.pwd, "getpwuid", side_effect=AssertionError("macOS only")), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard, "_run", return_value=(0, False)) as stage:
+            self.assertEqual(pass_guard.main(["factory"]), 0)
+            self.assertEqual(stage.call_count, 3)
+
+    def test_run_preserves_limit_seen_before_ordinary_output(self) -> None:
+        process = mock.MagicMock()
+        process.__enter__.return_value = process
+        process.stdout = ["rate_limit_error\n", "ordinary output\n"]
+        process.wait.return_value = 0
+        with mock.patch.object(pass_guard.subprocess, "Popen", return_value=process):
+            self.assertEqual(pass_guard._run(["eval"], None), (0, True))
+
+    def test_ticket_lock_uses_nonblocking_exclusive_flags(self) -> None:
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.sys, "platform", "linux"), \
+                mock.patch.object(pass_guard.fcntl, "flock", side_effect=BlockingIOError) as flock, \
+                mock.patch.object(pass_guard, "_run") as stage:
+            self.assertEqual(pass_guard.main(["factory"]), 0)
+            self.assertEqual(flock.call_args.args[1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stage.assert_not_called()
+
     def test_macos_child_uses_sandbox_while_operator_pass_holds_account_lock(self) -> None:
         operator = self.root / "operator"
         guard = operator / ".local/state/factory-guard"
