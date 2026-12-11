@@ -1,7 +1,7 @@
 """#1220: a failed refresh must not send workers unnamed conflicts."""
-from pathlib import Path
 import subprocess
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch
