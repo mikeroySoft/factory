@@ -314,9 +314,9 @@ def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
     return json.loads(_gh_read(["gh", *args], env=env).stdout)
 
 
-def gh_json_retry(args: list[str], *, dry_run: bool = False) -> object:
+def gh_json_retry(args: list[str], dry_run: bool = False) -> object:
     """Retry only the landing listing and watch filing-state read, at most twice."""
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             return gh_json(args)
         except subprocess.CalledProcessError as exc:
@@ -327,7 +327,7 @@ def gh_json_retry(args: list[str], *, dry_run: bool = False) -> object:
                 re.search(r"error connecting|dial tcp|connection (?:refused|reset)",
                           detail, re.IGNORECASE) is not None
             )
-            if not transient or attempt == 2:
+            if not transient:
                 raise
             delay = 2 ** attempt
             reason = stderr_tail(detail)
@@ -337,6 +337,7 @@ def gh_json_retry(args: list[str], *, dry_run: bool = False) -> object:
                 record("github-read-retry", command=command, attempt=attempt + 1,
                        delay=delay, reason=reason)
             time.sleep(delay)
+    return gh_json(args)
 
 
 _ISSUE_LIST_SESSION = contextvars.ContextVar("issue_list_session", default=None)

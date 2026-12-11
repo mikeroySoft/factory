@@ -158,6 +158,37 @@ print((root / "response").read_text())
         self.assertEqual(self.rows(), [])
         self.sleep.assert_called_once_with(1)
 
+    def test_http_status_boundaries_are_not_retried(self):
+        for stage in ("land", "watch"):
+            for status in (499, 600, 601):
+                with self.subTest(stage=stage, status=status):
+                    self.calls.unlink(missing_ok=True)
+                    self.sleep.reset_mock()
+                    self.set_failure(f"HTTP {status}: error connecting", 10)
+                    if stage == "watch":
+                        self.prepare_watch()
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        watch.main([]) if stage == "watch" else dispatch.main(["--land-only"])
+                    self.assertEqual(len(self.commands()), 1)
+                    self.sleep.assert_not_called()
+
+    def test_final_attempt_recovers_after_two_transient_failures(self):
+        for stage in ("land", "watch"):
+            with self.subTest(stage=stage):
+                self.calls.unlink(missing_ok=True)
+                dispatch.EVENTS.unlink(missing_ok=True)
+                self.sleep.reset_mock()
+                self.set_failure("HTTP 504: 504 Gateway Timeout", 2)
+                if stage == "watch":
+                    self.prepare_watch()
+                result = watch.main([]) if stage == "watch" else dispatch.main(["--land-only"])
+                self.assertEqual(result, 0)
+                self.assertEqual(len(self.commands()), 3)
+                self.assertEqual(self.sleep.call_args_list, [mock.call(1), mock.call(2)])
+                retries = [row for row in self.rows() if row["event"] == "github-read-retry"]
+                self.assertEqual([row["attempt"] for row in retries], [1, 2])
+                self.assertEqual([row["delay"] for row in retries], [1, 2])
+
     def test_unscoped_gh_json_does_not_retry(self):
         with self.assertRaises(subprocess.CalledProcessError):
             dispatch.gh_json(["issue", "list", "--repo", self.cfg.repo, "--json", "number"])
