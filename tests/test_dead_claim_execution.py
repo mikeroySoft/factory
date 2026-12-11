@@ -297,3 +297,104 @@ with lifecycle.scope(Path(sys.argv[1]), "review", ticket=7) as execution:
                 time.sleep(0.01)
             self.assertNotEqual(lifecycle._process_state(identity), "alive",
                                 "isolated native reviewer was not cleaned up")
+
+
+class ExecutionEvidenceRecoveryTest(TestCase):
+    setUp = DeadClaimExecutionTest.setUp
+    dispatcher = DeadClaimExecutionTest.dispatcher
+    launch = DeadClaimExecutionTest.launch
+    execution = DeadClaimExecutionTest.execution
+    assert_release_blocked = DeadClaimExecutionTest.assert_release_blocked
+
+    def assert_broken_sequence_blocks_release(self, sequence):
+        self.execution().emit("exit")
+        rows = lifecycle.read_events(self.module.EVENTS)
+        next(row for row in rows if row.get("kind") == "exit")["sequence"] = sequence
+        self.module.EVENTS.unlink()
+        for row in rows:
+            lifecycle.append(self.module.EVENTS, row)
+        self.assert_release_blocked()
+
+    def test_missing_middle_sequence_blocks_release(self):
+        self.assert_broken_sequence_blocks_release(3)
+
+    def test_duplicate_sequence_blocks_release(self):
+        self.assert_broken_sequence_blocks_release(1)
+
+    def test_changed_execution_process_still_alive_blocks_release(self):
+        ticket = self.execution()
+        ticket.process = test_darwin_observer.ident(424243, start=20)
+        ticket.emit("exit")
+        # The replacement has no surviving ancestry or context tag to rediscover.
+        self.memory.procs[424243] = ticket.process
+        self.assert_release_blocked()
+
+    def test_changed_execution_process_unknown_blocks_release(self):
+        ticket = self.execution()
+        ticket.process = test_darwin_observer.ident(424243, start=None)
+        ticket.emit("exit")
+        self.assert_release_blocked()
+
+    def test_changed_execution_process_proven_dead_can_be_released(self):
+        ticket = self.execution()
+        ticket.process = test_darwin_observer.ident(424243, start=20)
+        ticket.emit("exit")
+        self.assertTrue(self.module.release_dead_claim(7, reason="both identities exited"))
+        self.assertEqual(self.module.host_claims(7), [])
+
+    def test_reboot_does_not_discard_unknown_retained_child_identity(self):
+        ticket = self.execution()
+        child = test_darwin_observer.ident(424244, start=None)
+        ticket.emit("exit", evidence={"children": [{"process": child, "state": "unknown"}]})
+        self.memory.boot = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        self.assert_release_blocked()
+
+    def test_reboot_does_not_discard_unknown_retained_descendant_identity(self):
+        ticket = self.execution()
+        descendant = test_darwin_observer.ident(424244, start=None)
+        ticket.emit("exit", evidence={"descendants": [descendant]})
+        self.memory.boot = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        self.assert_release_blocked()
+
+    def test_reboot_rechecks_retained_identities_instead_of_old_alive_states(self):
+        ticket = self.execution()
+        child = test_darwin_observer.ident(424244, start=20)
+        ticket.emit("exit", evidence={
+            "children": [{"process": child, "state": "alive"}],
+            "descendants": [child],
+        })
+        self.memory.boot = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        self.assertTrue(self.module.release_dead_claim(7, reason="host rebooted"))
+        self.assertEqual(self.module.host_claims(7), [])
+
+    def test_retained_unproven_descendant_absence_blocks_release(self):
+        ticket = self.execution()
+        ticket.emit("exit", evidence={"descendant_absence_proven": False})
+        self.assert_release_blocked()
+
+    def test_terminal_outcome_does_not_override_live_execution_identity(self):
+        ticket = self.execution()
+        ticket.emit("exit")
+        self.memory.procs[424242] = ticket.process
+        self.assert_release_blocked()
+
+    def test_unreadable_current_boot_blocks_release(self):
+        self.execution().emit("exit")
+        self.memory.boot = None
+        self.assert_release_blocked()
+
+    def test_older_lower_id_claim_live_execution_blocks_release(self):
+        older = self.github.comments[0]
+        at = (datetime.now(UTC) - timedelta(hours=6)).isoformat()
+        older["body"] = older["body"].split(" at=")[0] + " at=" + at
+        older["created_at"] = at
+        older_nonce = self.claim["nonce"]
+        self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
+        self.claim = self.module.elected_host_claim(self.module.host_claims(7))
+        prior = self.execution(bind=False, pid=424240)
+        self.module.record("claimed", ticket=7, claim_nonce=older_nonce,
+                           execution_id=prior.execution_id)
+        prior.emit("exit")
+        self.memory.procs[424240] = prior.process
+        self.execution().emit("exit")
+        self.assert_release_blocked()

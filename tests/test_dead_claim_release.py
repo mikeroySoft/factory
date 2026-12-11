@@ -269,3 +269,228 @@ class OwnHost1037ReleaseTest(unittest.TestCase):
             self.assertFalse(self.module.release_dead_claim(1037, reason="expired owner"))
         self.assertEqual(self.github.comments, comments)
         self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
+
+
+class DeadClaimReleaseRegressionTest(unittest.TestCase):
+    setUp = DeadClaimReleaseTest.setUp
+    dispatcher = DeadClaimReleaseTest.dispatcher
+    launch = DeadClaimReleaseTest.launch
+    setup_claim = DeadClaimReleaseTest.setup_claim
+
+    def test_missing_host_and_blank_reason_leave_ownership_unchanged(self):
+        module = self.setup_claim()
+        for host, reason in (("", "dead owner"), ("tank", ""), ("tank", " \n\t")):
+            with self.subTest(host=host, reason=reason):
+                module.cfg.host_name = host
+                before = copy.deepcopy((self.github.comments, self.github.issue))
+                with self.assertRaises(ValueError):
+                    module.release_dead_claim(7, reason=reason)
+                self.assertEqual((self.github.comments, self.github.issue), before)
+
+    def test_absent_claim_refuses_without_mutating_assignment(self):
+        module = self.dispatcher("tank")
+        self.github.issue["assignees"] = [{"login": "@me"}]
+        before = copy.deepcopy((self.github.comments, self.github.issue))
+        self.assertFalse(module.release_dead_claim(7, reason="dead owner"))
+        self.assertEqual((self.github.comments, self.github.issue), before)
+        self.assertFalse(any(row["event"] == "claim-released"
+                             for row in lifecycle.read_events(module.EVENTS)))
+
+    def test_retained_foreign_claim_refuses_in_either_election_order(self):
+        module = self.dispatcher("tank")
+        with (
+            mock.patch.object(module, "claim_processes_alive", return_value=False),
+            mock.patch.object(module, "claim_executions_alive", return_value=False),
+        ):
+            for hosts in (("tank", "alpha"), ("tank", "ultron"), ("ultron", "tank")):
+                with self.subTest(hosts=hosts):
+                    self.github.comments.clear()
+                    for index, host in enumerate(hosts):
+                        self.github.add_claim(
+                            host, datetime.now(UTC) - timedelta(hours=4 - index))
+                    before = copy.deepcopy((self.github.comments, self.github.issue))
+                    self.assertFalse(module.release_dead_claim(7, reason="dead owner"))
+                    self.assertEqual((self.github.comments, self.github.issue), before)
+
+    def test_nonfactory_assignee_refuses_in_either_order(self):
+        module = self.setup_claim()
+        for comment in self.github.comments:
+            comment["user"]["login"] = "m-bot"
+        with mock.patch.object(module, "host_claim_login", return_value="m-bot"):
+            for login in ("a-human", "z-human"):
+                with self.subTest(login=login):
+                    self.github.issue["assignees"] = [{"login": "m-bot"}, {"login": login}]
+                    before = copy.deepcopy((self.github.comments, self.github.issue))
+                    self.assertFalse(module.release_dead_claim(7, reason="dead owner"))
+                    self.assertEqual((self.github.comments, self.github.issue), before)
+
+    def test_expired_late_heartbeat_invalidates_dead_process_proof(self):
+        module = self.setup_claim()
+
+        def heartbeat(*args, **kwargs):
+            comment = self.github.comments[0]
+            comment["body"] = comment["body"].split(" at=")[0] + (
+                " at=" + (datetime.now(UTC) - timedelta(hours=2, minutes=30)).isoformat())
+            return False
+
+        with mock.patch.object(module, "claim_processes_alive", side_effect=heartbeat):
+            self.assertFalse(module.release_dead_claim(7, reason="dead owner"))
+        self.assertEqual(len(module.host_claims(7)), 1)
+        self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
+        self.assertFalse(any("Factory requeue:" in row["body"]
+                             for row in self.github.comments))
+
+    def test_cwd_probe_distinguishes_exact_worktree_from_sibling(self):
+        module = self.dispatcher("tank")
+        wt = str((module.FACTORY / "wt-7").resolve())
+        for cwd, expected in ((wt, True), (wt + "0", False), (wt + "-old/child", False)):
+            with self.subTest(cwd=cwd):
+                replies = [subprocess.CompletedProcess([], 0, "worker\n", ""),
+                           subprocess.CompletedProcess([], 0, f"p123\nn{cwd}\n", "")]
+                with mock.patch.object(module, "run", side_effect=replies):
+                    self.assertEqual(module.claim_processes_alive(7), expected)
+
+    def test_warning_bearing_process_probes_preserve_claim(self):
+        module = self.setup_claim()
+        # Restore the real probe rather than setup_claim's dead-process shortcut.
+        from factory import dispatch
+
+        for probe in ("commands", "cwd"):
+            with self.subTest(probe=probe):
+                replies = [subprocess.CompletedProcess([], 0, "", "partial listing")]
+                if probe == "cwd":
+                    replies.insert(0, subprocess.CompletedProcess([], 0, "", ""))
+                before = copy.deepcopy((self.github.comments, self.github.issue))
+                with (
+                    mock.patch.object(module, "claim_processes_alive",
+                                      side_effect=lambda *a, **kw: dispatch.claim_processes_alive(*a, **kw)),
+                    mock.patch.object(dispatch, "FACTORY", module.FACTORY, create=True),
+                    mock.patch.object(dispatch, "run", side_effect=replies),
+                    self.assertRaises(RuntimeError),
+                ):
+                    module.release_dead_claim(7, reason="dead owner")
+                self.assertEqual((self.github.comments, self.github.issue), before)
+
+    def test_cli_requires_ticket_and_reason_before_loading_provider(self):
+        module = self.dispatcher("tank")
+        with mock.patch.object(module.config, "load") as load:
+            for argv in ([], ["--ticket", "7"], ["--reason", "dead owner"]):
+                with self.subTest(argv=argv), self.assertRaises(SystemExit) as raised:
+                    module.release_claim_main(argv)
+                self.assertEqual(raised.exception.code, 2)
+            load.assert_not_called()
+
+    def test_cli_status_reports_release_and_refusal(self):
+        module = self.setup_claim()
+        with mock.patch.object(module.config, "load", return_value=module.cfg):
+            self.assertEqual(module.release_claim_main(
+                ["--ticket", "7", "--reason", "operator proved owner dead"]), 0)
+            self.assertEqual(self.github.issue["assignees"], [])
+            self.assertEqual(module.host_claims(7), [])
+            self.assertEqual(module.release_claim_main(
+                ["--ticket", "7", "--reason", "already released"]), 1)
+        releases = [row for row in lifecycle.read_events(module.EVENTS)
+                    if row["event"] == "claim-released"]
+        self.assertEqual([row["reason"] for row in releases],
+                         ["operator proved owner dead"])
+
+    def assert_other_pr_is_not_recovered(self, number):
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        self.github.open_prs = [{"number": number}]
+        with mock.patch.object(module, "refresh_pr_branch", return_value=True) as refresh:
+            module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+        refresh.assert_not_called()
+        self.assertEqual(self.launched, ["tank"])
+
+    def test_recovery_receipt_does_not_resume_older_open_pr(self):
+        self.assert_other_pr_is_not_recovered(959)
+
+    def test_recovery_receipt_does_not_resume_newer_open_pr(self):
+        self.assert_other_pr_is_not_recovered(961)
+
+    def test_recovery_records_admitted_plan_and_issue_snapshot(self):
+        from factory import binding
+        from tests.test_roadmap import initiative_body, issue
+
+        module = self.setup_claim(pr=True)
+        parent = issue(50, initiative_body("NOW #7"), labels=("initiative",))
+        baseline = binding.from_issue(module.cfg, 50, parent)
+        self.github.issue["body"] = binding.render(baseline)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        with (
+            mock.patch.object(module, "admit_plan", return_value=baseline),
+            mock.patch.object(module, "refresh_pr_branch", return_value=True),
+        ):
+            self.assertIsNone(module.process_ticket(module.frontier()[0], 1, False))
+        events = lifecycle.read_events(module.EVENTS)
+        bound = [row for row in events if row["event"] == "plan-bound"]
+        self.assertEqual(len(bound), 1)
+        self.assertEqual(bound[0]["ticket"], 7)
+        self.assertEqual(bound[0]["baseline"], baseline)
+        self.assertEqual(binding.accepted(module.cfg, 7)["baseline"], baseline)
+        self.assertEqual(bound[0]["issue"], {
+            key: self.github.issue.get(key) for key in ("title", "body", "comments")})
+        self.assertLess(events.index(bound[0]), next(
+            index for index, row in enumerate(events)
+            if row["event"] == "claimed" and row.get("recovery_pr") == 960))
+
+    def test_forced_recovery_cannot_steal_competing_host_claim(self):
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        self.github.add_claim("ultron", datetime.now(UTC))
+        before = copy.deepcopy((self.github.comments, self.github.issue))
+        with mock.patch.object(module, "refresh_pr_branch", return_value=True) as refresh:
+            self.assertIsNone(module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True))
+        refresh.assert_not_called()
+        self.assertEqual(self.launched, [])
+        self.assertEqual((self.github.comments, self.github.issue), before)
+
+    def test_failed_recovery_unassigns_and_returns_no_worker_result(self):
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        with mock.patch.object(module, "refresh_pr_branch", return_value=False):
+            result = module.process_ticket(module.frontier()[0], 1, False)
+        self.assertIsNone(result)
+        self.assertEqual(self.github.issue["assignees"], [])
+        self.assertEqual(self.launched, [])
+        self.assertIn("Factory dead-claim resume: pr=960", module.host_claim_state(7)[1])
+
+    def test_forced_recovery_still_requires_ready_label(self):
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        self.github.issue["labels"] = []
+        with mock.patch.object(module, "refresh_pr_branch", return_value=True) as refresh:
+            self.assertIsNone(module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True))
+        refresh.assert_not_called()
+        self.assertEqual(self.github.issue["assignees"], [])
+        self.assertEqual(module.host_claims(7), [])
+        self.assertEqual(self.launched, [])
+
+    def test_recovery_crash_after_claim_escalates_instead_of_stranding_ticket(self):
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        original_run = module.run
+
+        def run(command, *args, **kwargs):
+            if command[:3] == ["gh", "issue", "comment"]:
+                body = command[command.index("--body") + 1]
+                self.github.json("tank", [
+                    "api", f"repos/{module.REPO}/issues/7/comments", "--method", "POST",
+                    "-f", f"body={body}",
+                ])
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return original_run(command, *args, **kwargs)
+
+        with (
+            mock.patch.object(module, "run", side_effect=run),
+            mock.patch.object(module, "refresh_pr_branch", side_effect=RuntimeError("review failed")),
+            self.assertRaisesRegex(RuntimeError, "review failed"),
+        ):
+            module.process_ticket(module.frontier()[0], 1, False)
+        self.assertIn({"name": module.LABEL_HUMAN}, self.github.issue["labels"])
+        self.assertEqual(self.github.issue["assignees"], [])
+        self.assertTrue(any(row["event"] == "escalate" and row.get("code") == "dispatcher_error"
+                            for row in lifecycle.read_events(module.EVENTS)))
+        self.assertTrue(any("Factory dispatcher escalating:" in row["body"]
+                            for row in self.github.comments))
