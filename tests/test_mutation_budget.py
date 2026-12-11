@@ -13,11 +13,25 @@ from types import SimpleNamespace
 from unittest import mock
 
 from scripts import mutation
-from tests import test_mutation_deadline
+from tests import test_mutation_deadline, test_mutation_duration
 from tests.test_mutation_deadline import TestOutcome, WorkerOutcome
 
 
 class MutationBudgetTest(unittest.TestCase):
+    def test_2155_second_baseline_never_gets_2144_second_allowance(self) -> None:
+        runner = test_mutation_duration.RunnerDurationTest()
+        self.addCleanup(runner.doCleanups)
+        runner.build()
+        code, output, _, seen, record = runner.run_runner(
+            ["--blocking", "--duration", str(60 + 2155 + 4 * 2144)],
+            baseline_cost=2155, mutant_cost=2155,
+        )
+
+        self.assertEqual(seen["mutant"], [2155.0], output)
+        self.assertEqual(code, 0)
+        self.assertIn("baseline: 2155s, per-mutant timeout 2155s, 8576s left", output)
+        self.assertEqual((record["status"], record["counts"]["ran"]), ("complete", 1))
+
     def test_deadline_shortened_timeout_stays_cut_not_killed(self) -> None:
         result = SimpleNamespace(
             worker_outcome=WorkerOutcome.NORMAL, test_outcome=TestOutcome.KILLED,
