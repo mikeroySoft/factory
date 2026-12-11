@@ -530,7 +530,7 @@ class ArgvWorktreeBoundaryTest(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=3))
 
-                def run(command, *args, **kwargs):
+                def run(command, *args, suffix=suffix, **kwargs):
                     if command[0] == "ps":
                         return subprocess.CompletedProcess(
                             command, 0, f"worker --cwd={wt}{suffix}\n", "")
@@ -551,11 +551,13 @@ class ArgvWorktreeBoundaryTest(unittest.TestCase):
         wt = str((module.FACTORY / "wt-7").resolve())
         for command in (wt, f"worker {wt}", f"worker --cwd={wt}",
                         f"worker '{wt}/.factory-prompt.md'", f'worker "{wt}"'):
-            with self.subTest(command=command):
-                with mock.patch.object(module, "run", return_value=subprocess.CompletedProcess(
+            with (
+                self.subTest(command=command),
+                mock.patch.object(module, "run", return_value=subprocess.CompletedProcess(
                     [], 0, command, "",
-                )):
-                    self.assertTrue(module.claim_processes_alive(7))
+                )),
+            ):
+                self.assertTrue(module.claim_processes_alive(7))
 
 
 class OwnerIntentRecoveryTest(unittest.TestCase):

@@ -926,7 +926,7 @@ def claim_processes_alive(n: int, *, claim: dict | None = None) -> bool:
     if probe.stderr:
         raise RuntimeError("process command-line probe incomplete")
     commands = probe.stdout
-    if any(wt in line for line in commands.splitlines()):
+    if re.search(rf"(?<![\w/.-]){re.escape(wt)}(?=/|\s|['\"]|$)", commands):
         return True
     probe = run(["lsof", "-a", "-d", "cwd", "-Fn"], timeout=10)
     if probe.stderr:
@@ -5899,6 +5899,14 @@ def process_ticket(
                 execution.outcome = "not_admitted"
                 execution.reason = "state_changed"
                 return
+            labels = {label["name"] for label in fresh["labels"]}
+            if not observe_owner_requeue(n, fresh):
+                return
+            ticket_generation = generation.current(lifecycle.read_events(EVENTS), n)
+            if ticket_generation.intent == "fresh":
+                # Owner-requested restarts use the normal preservation/retry path,
+                # not an earlier dead owner's PR-refresh receipt.
+                shared_context = ""
             if (match := re.match(r"Factory dead-claim resume: pr=(\d+)", shared_context)):
                 prs = gh_json(["pr", "list", "--repo", REPO, "--state", "open",
                                "--head", f"agent/{n}", "--json", "number"])
@@ -5930,7 +5938,7 @@ def process_ticket(
                             worker=worker_key, recovery_pr=int(match[1]),
                             priority=tier, priority_source=why, experiment=schedule.is_experiment(fresh),
                             admission_id=admission_id,
-                            generation=generation.current(lifecycle.read_events(EVENTS), n).number,
+                            generation=ticket_generation.number,
                             claim_nonce=host_claim.comment["nonce"],
                             issue={key: fresh.get(key) for key in ("title", "body", "comments")},
                         )
@@ -5971,9 +5979,6 @@ def process_ticket(
                         None, code="dispatcher_error",
                     )
                     return
-            labels = {label["name"] for label in fresh["labels"]}
-            if not observe_owner_requeue(n, fresh):
-                return
             profile = cfg.worker_key(labels)
             launch = fallback_worker(profile)
             if not forced and launch is None:
