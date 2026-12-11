@@ -300,6 +300,60 @@ class PassRuntimeTest(unittest.TestCase):
             self.assertEqual([call.args[0] for call in run.call_args_list],
                              [["triage"], ["dispatch"], ["watch"]])
 
+    def test_macos_legacy_argument_prefix_cannot_masquerade_as_guarded(self) -> None:
+        label = pass_guard.LAUNCHD_PREFIX + "legacy"
+        for arguments in (
+            f"{sys.executable}\n-P\n-m\nfactory\npasq\nlegacy",
+            f"{sys.executable}\n-P\n-m\nfactory\npass\n",
+        ):
+            with self.subTest(arguments=arguments), mock.patch.dict(os.environ, self.env), \
+                    mock.patch.object(pass_guard.sys, "platform", "darwin"), \
+                    mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                    mock.patch.object(pass_guard.subprocess, "run", side_effect=[
+                        subprocess.CompletedProcess([], 0, f"{os.getpid() + 1} 0 {label}\n"),
+                        subprocess.CompletedProcess([], 0, f"arguments = {{\n{arguments}\n}}\n"),
+                    ]), mock.patch.object(pass_guard, "_run") as stage, \
+                    redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(pass_guard.main(["factory"]), 0)
+                self.assertIn(f"skip: peer {label} is running", output.getvalue())
+                stage.assert_not_called()
+
+    def test_nonrunning_foreign_self_and_malformed_launchctl_rows_do_not_block(self) -> None:
+        label = pass_guard.LAUNCHD_PREFIX + "legacy"
+        listing = "\n".join((
+            "PID Status Label", f"- 0 {label}", f"{os.getpid()} 0 {label}",
+            f"{os.getpid() + 1} 0 com.other.job", "123 0",
+            f"123 0 {label} extra",
+        ))
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.sys, "platform", "darwin"), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard.subprocess, "run", return_value=(
+                    subprocess.CompletedProcess([], 0, listing)
+                )) as launchctl, \
+                mock.patch.object(pass_guard, "_run", return_value=(0, False)) as stage:
+            self.assertEqual(pass_guard.main(["factory"]), 0)
+        self.assertEqual(launchctl.call_count, 1)
+        self.assertEqual([call.args[0] for call in stage.call_args_list],
+                         [["triage"], ["dispatch"], ["watch"]])
+
+    def test_backoff_expires_at_the_recorded_second(self) -> None:
+        (self.state / "anthropic-backoff-until").write_text("100")
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.sys, "platform", "linux"), \
+                mock.patch.object(pass_guard.time, "time", return_value=100), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard, "_run", return_value=(0, False)) as stage:
+            self.assertEqual(pass_guard.main(["factory"]), 0)
+        self.assertEqual([call.args[0] for call in stage.call_args_list],
+                         [["triage"], ["dispatch"], ["watch"]])
+
+    def test_first_pass_creates_missing_state_hierarchy(self) -> None:
+        self.env["XDG_STATE_HOME"] = str(self.root / "missing" / "nested" / "state")
+        result = self.run_pass()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ["triage", "dispatch", "watch"])
+
     def test_macos_loaded_guarded_peers_admit_but_legacy_or_unknown_peers_block(self) -> None:
         for repo, peer in (("factory", "benito-app"), ("benito-app", "factory")):
             label = pass_guard.LAUNCHD_PREFIX + peer

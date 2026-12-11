@@ -840,7 +840,7 @@ def interpreter_probe(cfg: config.Config) -> tuple[bool, str]:
         return False, f"{python} is not executable"
 
     env = {}
-    if sys.platform == "darwin":
+    if platform_identity.darwin():
         env.update(launchd_environment(cfg))
     else:
         ok, detail = _systemd_probe_environment(cfg)
@@ -1067,7 +1067,7 @@ def launchd_units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
         raise ConfigError(f"invalid launchd interval: {every!r}; use seconds, min, h, d or w")
     seconds = float(interval[1]) * {None: 1, "s": 1, "min": 60, "m": 60,
                                     "h": 3600, "d": 86400, "w": 604800}[interval[2]]
-    if not seconds.is_integer() or seconds <= 0:
+    if not seconds.is_integer() or not seconds:
         raise ConfigError("launchd interval must be a positive whole number of seconds")
     exe = [str(service_python(cfg)), "-P", "-m", "factory"]
     guard = ["pass", cfg.name]
@@ -1097,7 +1097,7 @@ def launchd_units(cfg: config.Config, every: str, host: str) -> dict[str, str]:
             job["KeepAlive"] = True
         else:
             job["StartInterval"] = period
-        result[f"{label}.plist"] = plistlib.dumps(job, sort_keys=False).decode()
+        result[f"{label}.plist"] = plistlib.dumps(job).decode()
     return result
 
 
@@ -1132,13 +1132,13 @@ def _apply_launchd(cfg: config.Config, args: argparse.Namespace, wanted: dict[st
     removed = {name for name in optional - wanted.keys() if (directory / name).exists()}
     prior = {}
     # Snapshot everything before writing. An idle snapshot cannot safely stop a timer.
-    for name in wanted.keys() | removed:
+    for name in (*wanted, *removed):
         path = directory / name
         target = f"{domain}/{name.removesuffix('.plist')}"
         proc = sh(["launchctl", "print", target])
         if proc.returncode not in (0, 113):
             raise ConfigError(f"cannot inspect {target}: {proc.stderr.strip() or proc.returncode}")
-        loaded = proc.returncode == 0
+        loaded = not proc.returncode
         changed = not path.exists() or path.read_text() != wanted.get(name)
         running = bool(re.search(r"^\s*(?:state = running|pid = [1-9]\d*)\s*$", proc.stdout, re.MULTILINE))
         if loaded and changed and name != f"{prefix}-dashboard.plist":
@@ -1153,7 +1153,7 @@ def _apply_launchd(cfg: config.Config, args: argparse.Namespace, wanted: dict[st
         if proc.returncode:
             raise ConfigError(f"launchctl {' '.join(arguments)}: {proc.stderr.strip() or proc.returncode}")
 
-    for name in sorted(wanted.keys() | removed):
+    for name in sorted((*wanted, *removed)):
         path = directory / name
         loaded, changed, existed = prior[name]
         target = f"{domain}/{name.removesuffix('.plist')}"
@@ -1200,7 +1200,7 @@ def install(argv: list[str]) -> int:
     cfg = config.load()
     parser.set_defaults(**{k: cfg.install[k] for k in ("every", "dashboard", "host")})
     args = parser.parse_args(argv)
-    if sys.platform == "darwin":
+    if platform_identity.darwin():
         return _install_launchd(cfg, args)
 
     wanted = units(cfg, args.every, args.host)

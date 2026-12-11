@@ -317,8 +317,116 @@ class LaunchdInstallTest(unittest.TestCase):
         self.assertEqual(environment["PATH"], os.environ["PATH"])
         self.assertIn("HOME", environment)
 
+    def test_install_routes_platform_values_to_the_matching_service_format(self) -> None:
+        for platform, extension in ((bytearray(b"darwin").decode(), ".plist"), ("aix", ".timer"),
+                                    ("linux", ".timer")):
+            output = io.StringIO()
+            with self.subTest(platform=platform), \
+                    patch.object(onboard.sys, "platform", platform), \
+                    patch.object(onboard.config, "load", return_value=self.cfg), \
+                    redirect_stdout(output):
+                self.assertEqual(onboard.install(["--print"]), 0)
+            self.assertIn(f"{self.cfg.unit}{extension}", output.getvalue())
+
+    def test_interpreter_probe_routes_platform_values_to_the_service_environment(self) -> None:
+        for platform in (bytearray(b"darwin").decode(), "aix", "linux"):
+            with self.subTest(platform=platform), \
+                    patch.object(onboard.sys, "platform", platform), \
+                    patch.object(onboard, "sh", return_value=subprocess.CompletedProcess(
+                        [], 0, "MANAGER_ONLY=present\n", "",
+                    )), \
+                    patch.object(onboard, "_probe_interpreter", return_value=(True, "ok")) as probe:
+                self.assertEqual(onboard.interpreter_probe(self.cfg), (True, "ok"))
+            environment = probe.call_args.args[2]
+            if platform == "darwin":
+                self.assertIn("HOME", environment)
+                self.assertNotIn("MANAGER_ONLY", environment)
+            else:
+                self.assertEqual(environment["MANAGER_ONLY"], "present")
+
+    def test_systemd_manager_failure_rejects_probe_and_install_before_writing(self) -> None:
+        self.cfg.install["python"] = onboard.sys.executable
+        with patch.object(onboard.sys, "platform", "linux"), \
+                patch.object(onboard.config, "load", return_value=self.cfg), \
+                patch.object(onboard, "sh", return_value=subprocess.CompletedProcess(
+                    [], 1, "", "manager unavailable",
+                )):
+            ok, detail = onboard.interpreter_probe(self.cfg)
+            self.assertFalse(ok)
+            self.assertIn("manager unavailable", detail)
+            with self.assertRaisesRegex(config.ConfigError, "service interpreter:.*manager unavailable"):
+                onboard.install([])
+        self.assertFalse(self.cfg.factory.exists())
+        self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_fresh_install_creates_missing_library_hierarchy(self) -> None:
+        self.directory.rmdir()
+        self.directory.parent.rmdir()
+        self.install()
+        self.assertTrue((self.directory / f"{self.prefix}.plist").is_file())
+        self.assertTrue((self.directory / f"{self.prefix}-land.plist").is_file())
+
+    def test_changed_loaded_triage_job_refuses_replacement_before_any_writes(self) -> None:
+        self.cfg.triage_service = "local-model.service"
+        self.install()
+        before = {path.name: path.read_bytes() for path in self.directory.iterdir()}
+        self.states[f"{self.prefix}-triage-probe"] = "state = not running\n"
+        self.cfg.install["env"]["POLICY"] = "changed"
+        self.calls.clear()
+        with self.assertRaisesRegex(config.ConfigError, "triage-probe.*must be unloaded"):
+            self.install()
+        self.assertEqual({path.name: path.read_bytes() for path in self.directory.iterdir()}, before)
+        self.assertTrue(all(cmd[1] == "print" for cmd in self.calls))
+
+    def test_inspection_failure_without_stderr_reports_status_and_preserves_files(self) -> None:
+        self.install()
+        before = {path.name: path.read_bytes() for path in self.directory.iterdir()}
+        with patch.object(self, "command", return_value=subprocess.CompletedProcess(
+                [], 5, "unusable inspection output", "")), \
+                self.assertRaisesRegex(config.ConfigError, "cannot inspect.*: 5$"):
+            self.install("--every", "15min")
+        self.assertEqual({path.name: path.read_bytes() for path in self.directory.iterdir()}, before)
+
+    def test_bootstrap_failure_reports_stderr_or_exit_status(self) -> None:
+        command = self.command
+        for stderr, expected in (("permission denied", "permission denied"), ("", "5")):
+            def fail_bootstrap(cmd: list[str], stderr=stderr) -> subprocess.CompletedProcess:
+                if cmd[1] == "bootstrap":
+                    return subprocess.CompletedProcess(cmd, 5, "unusable launchctl output", stderr)
+                return command(cmd)
+
+            with self.subTest(stderr=stderr), patch.object(self, "command", side_effect=fail_bootstrap), \
+                    self.assertRaisesRegex(config.ConfigError, f"launchctl bootstrap.*: {expected}$"):
+                self.install("--enable")
+        self.assertTrue((self.directory / f"{self.prefix}-land.plist").is_file())
+
+    def test_all_optional_removals_complete_and_retained_jobs_are_updated(self) -> None:
+        self.cfg.triage_service = "local-model.service"
+        self.cfg.eval_schedule = True
+        with patch.object(onboard, "_dashboard_port_check", return_value=(True, "free")):
+            self.install("--dashboard")
+        self.cfg.triage_service = ""
+        self.cfg.eval_schedule = False
+        self.cfg.install["env"]["POLICY"] = "updated"
+        self.calls.clear()
+        self.install("--enable", "--every", "15min")
+        self.assertEqual({path.name for path in self.directory.iterdir()},
+                         {f"{self.prefix}.plist", f"{self.prefix}-land.plist"})
+        for path in self.directory.iterdir():
+            self.assertEqual(plistlib.loads(path.read_bytes())["EnvironmentVariables"]["POLICY"], "updated")
+        dispatcher = plistlib.loads((self.directory / f"{self.prefix}.plist").read_bytes())
+        self.assertEqual(dispatcher["StartInterval"], 900)
+        self.assertEqual(sum(cmd[1] == "bootstrap" for cmd in self.calls), 2)
+
 
 class LegacyPeerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        account_patch = patch("pwd.getpwuid")
+        account_patch.start().pw_dir = temporary.name
+        self.addCleanup(account_patch.stop)
+
     def test_legacy_peers_are_checked_in_both_directions_but_not_self_or_dashboard(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             for repo, peer in (("factory", "benito-app"), ("benito-app", "factory")):

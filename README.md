@@ -188,10 +188,13 @@ A future timestamp skips with exit 0; provider-limit output (`rate_limit_error`,
 rate-limit messages) advances it to one hour after detection. Output is streamed
 to the job log. A persistent `pass.lock` flock excludes default ticket passes across
 repositories in both directions, including simultaneous starts; skipped peers
-exit 0. Landing, probe and eval jobs retain pause, backoff and drain admission but
-do not take this ticket-pass lock or block ticket admission. On macOS, default
-passes additionally yield to running legacy `com.mikeroysoft.factory-*` ticket
-jobs during migration; dashboard, landing, probe and eval jobs are not peers.
+exit 0. On macOS the lock lives in `.local/state/factory-guard` under the account's
+home directory from the user database, independent of a job's `HOME` or
+`XDG_STATE_HOME` overrides. Pause and backoff files retain the XDG paths above.
+Landing, probe and eval jobs retain pause, backoff and drain admission but do not
+take this ticket-pass lock or block ticket admission. On macOS, default passes
+additionally yield to running legacy `com.mikeroysoft.factory-*` ticket jobs during
+migration; dashboard, landing, probe and eval jobs are not peers.
 Drain admission runs before any stage. Admitted default passes run triage,
 dispatch and watch even if triage or dispatch fails, returning dispatch's status;
 `factory pass <repo> dispatch --land-only` guards landing separately.

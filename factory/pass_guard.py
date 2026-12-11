@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
-from factory import drain
+from factory import drain, platform_identity
 
 PROVIDER_LIMIT = re.compile(
     r"rate_limit_error|overloaded_error|insufficient_quota|usage limit|"
@@ -42,7 +43,7 @@ def _paused(path: Path) -> bool:
         detail = {key: data[key] for key in ("owner", "reason", "created_at")}
     except (OSError, UnicodeError, ValueError, TypeError):
         detail = {"unowned": True, "mtime": info.st_mtime}
-    print(f"skip: paused {path.name} {json.dumps(detail)}", flush=True)
+    print(f"skip: paused {path.name} {json.dumps(detail)}")
     return True
 
 
@@ -84,30 +85,36 @@ def main(argv: list[str]) -> int:
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "factory-guard"
     try:
         state.mkdir(parents=True, exist_ok=True)
+        lock_state = state
+        if not args.command and platform_identity.darwin():
+            # A launchd job may override HOME/XDG_STATE_HOME. Ticket exclusion is
+            # per account, not per job's pause/backoff namespace.
+            lock_state = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/factory-guard"
+            lock_state.mkdir(parents=True, exist_ok=True)
         # Only ticket passes exclude peers; auxiliary jobs share admission below.
         # Never unlink the lock: replacing its inode would admit a second holder.
-        with ((state / "pass.lock").open("a+") if not args.command else nullcontext()) as lock:
+        with ((lock_state / "pass.lock").open("a+") if not args.command else nullcontext()) as lock:
             if lock is not None:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    print("skip: peer factory pass is running", flush=True)
+                    print("skip: peer factory pass is running")
                     return 0
             if _paused(state / f"{args.repo}.pause") or _paused(state / "host.pause"):
                 return 0
             try:
                 until = int((state / "anthropic-backoff-until").read_text().strip())
+                if time.time() < until:
+                    print(f"skip: provider backoff until {until}")
+                    return 0
             except FileNotFoundError:
-                until = 0
+                pass
             except ValueError:
                 print("ERROR: invalid anthropic-backoff-until; repair or remove it", file=sys.stderr)
                 return 1
-            if time.time() < until:
-                print(f"skip: provider backoff until {until}", flush=True)
-                return 0
             if drain.main([]):
                 return 0
-            if not args.command and sys.platform == "darwin":
+            if not args.command and platform_identity.darwin():
                 # Also yield to legacy ticket jobs during migration; flock handles
                 # races between versioned wrappers, unlike launchctl's snapshot.
                 peers = subprocess.run(["launchctl", "list"], capture_output=True, text=True, check=True)
@@ -120,23 +127,23 @@ def main(argv: list[str]) -> int:
                             ["launchctl", "print", f"gui/{os.getuid()}/{fields[2]}"],
                             capture_output=True, text=True, check=True,
                         )
-                        arguments = re.search(r"^\s*arguments = \{\n(.*?)^\s*\}", job.stdout, re.MULTILINE | re.DOTALL)
+                        arguments = re.search(r"(?ms)^\s*arguments = \{\n(.*?)^\s*\}", job.stdout)
                         argv = [line.strip() for line in arguments[1].splitlines()] if arguments else []
                         # Inspect the loaded definition, not a possibly replaced plist.
                         # Unknown argument shapes remain legacy peers (fail closed).
-                        if len(argv) == 6 and argv[1:] == [
+                        if argv[1:] == [
                             "-P", "-m", "factory", "pass", fields[2].removeprefix(LAUNCHD_PREFIX),
                         ]:
                             continue
-                        print(f"skip: peer {fields[2]} is running", flush=True)
+                        print(f"skip: peer {fields[2]} is running")
                         return 0
             commands = [args.command] if args.command else [["triage"], ["dispatch"], ["watch"]]
-            result = 0
+            result: int
             for command in commands:
                 code, limited = _run(command, lock.fileno() if lock is not None else None)
                 if limited:
                     _write_backoff(state)
-                if command[0] == "dispatch" or args.command:
+                if args.command or "dispatch" in command:
                     result = code
             return result
     except (OSError, subprocess.CalledProcessError) as exc:
