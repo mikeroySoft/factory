@@ -4,8 +4,9 @@ from __future__ import annotations
 import json
 import unittest
 
-from factory import lifecycle
+from factory import dispatch, lifecycle
 from tests import test_dispatch_lifecycle as support
+from tests import test_held_approval as held_suite
 
 
 class ApprovalOutcomeTest(unittest.TestCase):
@@ -83,3 +84,22 @@ class ApprovalOutcomeTest(unittest.TestCase):
         )
         self.assertFalse(any(row.get("event") == "approved" for row in self.events))
         self.assertIn("factory-approved", self.state["labels"])
+
+
+class ApprovalOutcomeContractTest(unittest.TestCase):
+    setUp = held_suite.HeldApprovalTest.setUp
+    evidence = held_suite.HeldApprovalTest.evidence
+    view = held_suite.HeldApprovalTest.view
+    edit = held_suite.HeldApprovalTest.edit
+
+    def test_policy_waits_are_distinct_from_approval_and_drift(self) -> None:
+        self.assertIs(dispatch.approve_pr(7, held_suite.HEAD), dispatch.ApprovalOutcome.HELD)
+        self.labels.clear()
+        self.assertIs(dispatch.approve_pr(7, held_suite.HEAD), dispatch.ApprovalOutcome.APPROVED)
+        self.push_during_edit = True
+        self.assertIs(dispatch.approve_pr(7, held_suite.HEAD), dispatch.ApprovalOutcome.DRIFT)
+        dispatch.cfg.manager = ["manager-stub"]
+        dispatch.cfg.manager_review = "all"
+        self.assertIs(
+            dispatch.approve_pr(7, held_suite.HEAD), dispatch.ApprovalOutcome.WAITING_MANAGER,
+        )
