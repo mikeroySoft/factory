@@ -4,6 +4,8 @@
 
 - Approval and landing share exact-head risk evidence checks: High refuses skipped/missing required PR checks or mutation and fewer than two reviews, with named refusal reasons. Bound zero-line mutation proofs are journaled as `VACUOUS`, N=0 rather than unexecuted `SKIP`; issue/PR `factory-held` blocks approval and merge through the final recheck. Medium's one-primary-review policy is unchanged (#1071).
 - Gate reports retain every failing test ID separately from bounded diagnostic tails. macOS gate fixture regressions cover credential-free issue and PR listing (#1209).
+- Worker and reviewer ticket handoffs retain fetch times and source comment IDs, with credential-free local OMP issue reads. Before review, refreshed ticket evidence flags added, edited, or deleted rulings in the review input and gate reports without granting agents GitHub credentials (#1207).
+  Reviewers receive a current local copy even on hosts without the worker's launch evidence, including staged sync and cross-host refresh reviews.
 - Factory test processes use disposable HOME and XDG configuration directories and a fail-closed `gh` stub, preventing operator config and GitHub access from leaking into gate results (#1192).
 - Dispatcher manager, handoff and frontier stages share one complete metadata-only issue listing per pass, also reusable by open-issue stats. Refills revalidate body revisions and blockers without relisting; picked-ticket admission and exact-head landing checks remain live (#1038).
   New sync tickets enter shared discovery only after their candidate branch and upstream journal record are durable, so a metadata-read failure cannot discard upstream enforcement.

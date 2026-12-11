@@ -705,10 +705,15 @@ Ticket review gets `./review.diff` (merge base to gated head, or the explicit
 re-review base) and a read-only `git archive` snapshot of the gated head in
 `./snapshot`; PR review gets the diff inline. `GIT_*` and
 GitHub credentials are stripped from the reviewer's environment.
-The dispatcher supplies the issue title, body, and every comment inline as untrusted
-data: the worker's accepted snapshot for plan-bound tickets, otherwise its own
-`gh issue view --json title,body,comments` read. Reviewers use that supplied issue
-section, not GitHub or the worker's transcript. Learning-proposal reviews are unchanged.
+The dispatcher supplies the issue title, body, and comments inline as untrusted data.
+At worker launch it retains a local ticket copy with fetch times and source comment
+IDs; OMP `issue://<n>` and repository-qualified reads use that copy even with an
+empty GitHub config. Comments are fetched through the paginated REST endpoint.
+Before ticket review the dispatcher refreshes this evidence, preserving the launch
+copy and flagging added, edited, or deleted comments and ticket-body changes in
+the review input and saved gate reports. Accepted plan scope stays pinned; the
+live copy is evidence, not permission to widen it. GitHub credentials remain
+unavailable to workers and reviewers. Learning-proposal reviews are unchanged.
 Ticket review retries snapshot, diff, launch, and unparseable-output failures up
 to three times, using exponential backoff unless the provider reports
 `retry-after` or `retry-after-ms`. A nonzero exit with a validated verdict is

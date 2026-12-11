@@ -31,6 +31,9 @@ if s.get("sync"):  # the dispatcher filed a sync ticket; the only open issue unt
     issue = {**issue, "title": "upstream sync: 1 commit(s) at local", "body": s["sync"], "state": "CLOSED" if s.get("merged") else "OPEN"}
 if a[:2] == ["issue", "view"]:
     print(json.dumps(issue))
+elif a[:3] == ["api", "--paginate", "--slurp"] and a[-1] == "repos/local/smoke/issues/7/comments":
+    print(json.dumps([[{"id": i + 1, "body": c["body"], "user": c.get("author")}
+                       for i, c in enumerate(issue["comments"])]]))
 elif a[:2] == ["issue", "create"]:
     s["sync"] = Path(a[a.index("--body-file") + 1]).read_text()
     p.write_text(json.dumps(s))
@@ -332,6 +335,10 @@ class LocalCLI(unittest.TestCase):
     def test_retained_handoff_survives_cleanup(self):
         text = "Accepted handoff\n" + "λ" * 16_000 + "\nComplete final paragraph.\n"
         self.worker.write_text(WORKER + "\nPath('.factory/handoff-7.md').write_text(" + repr(text) + ", encoding='utf-8')\n")
+        # The first attempt has draft evidence; only the revised head supplies the
+        # final handoff whose source provenance this test retains.
+        with self.worker.open("a") as worker:
+            worker.write("\nif p.read_text() == 'change\\n':\n    Path('.factory/handoff-7.md').write_text('Draft handoff\\n')\n")
         self.cli("dispatch", "--ticket", "7")
         approval = next(row for row in lifecycle.read_events(self.events) if row.get("event") == "approved")
         head = approval["head"]

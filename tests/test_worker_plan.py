@@ -152,6 +152,11 @@ class WorkerPlanTest(unittest.TestCase):
             prompts.append(command[-1])
             return subprocess.CompletedProcess(command, 0, reply, "")
 
+        reviewer_without_env = reviewer
+
+        def reviewer(*args, **_kwargs):
+            return reviewer_without_env(*args)
+
         with mock.patch.object(dispatch, "run", side_effect=run), \
                 mock.patch.object(dispatch, "_run_reviewer", side_effect=reviewer):
             verdict, findings = dispatch.review(self.wt, 7, "- test: PASS", head)

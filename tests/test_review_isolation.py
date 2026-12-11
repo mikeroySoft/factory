@@ -321,6 +321,11 @@ print('```json\\n{"verdict":"APPROVE","findings":[]}\\n```\\nVERDICT: APPROVE')
                     }), \
                     mock.patch.object(binding, "accepted", return_value={"issue": issue} if bound else None), \
                     mock.patch.object(dispatch, "gh_json", return_value=issue) as fetch:
+                # This test pins accepted inline scope, not the independent live evidence read.
+                self.enterContext(mock.patch.object(dispatch.ticket_snapshot, "fetch", return_value={
+                    "repo": "acme/widgets", "number": 7, "fetched_at": "2026-12-10T12:00:00Z",
+                    "title": "Current ticket", "body": "Current evidence", "comments": [],
+                }))
                 verdict, _ = dispatch.review(self.wt, 7, "PASS", self.head)
                 self.assertEqual(verdict, "APPROVE")
                 seen = json.loads(self.out.read_text())
