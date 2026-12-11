@@ -1516,6 +1516,13 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    head, target branch, label, and veto are then re-read immediately before
    `gh pr merge --match-head-commit <sha>`. Missing,
    unbound, legacy, or stale approval evidence never merges.
+   Landing's open-PR list and watch's existing-filing `state,closedAt,body`
+   lookup retry HTTP 5xx and connection failures twice, after 1s and 2s.
+   Each retry records `github-read-retry` with `command`, `attempt` (1 or 2),
+   `delay` in seconds, and the redacted stderr `reason`; dry runs only log.
+   Other HTTP errors and invalid JSON are not retried. Exhausted failures
+   still raise and retain the pass's existing lifecycle failure evidence.
+   Budgets, command timeouts, and other GitHub reads are unchanged.
    With `[eval] schedule = true`, a PR changing worker configuration/routing,
    standing prompts, lessons, or skills also needs an `eval-summary` `keep`
    verdict bound to that exact head; a missing or `revert` claim waits without

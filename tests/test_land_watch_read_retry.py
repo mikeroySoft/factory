@@ -116,7 +116,8 @@ print((root / "response").read_text())
                 self.assertEqual([row["attempt"] for row in retries], [1, 2])
                 self.assertTrue(all("HTTP 504" in row["reason"] for row in retries))
                 failures = [row for row in self.rows() if row.get("kind") == "exit"
-                            and row.get("outcome") == "mechanism_failure"]
+                            and row.get("outcome") == "unknown"
+                            and row.get("reason", "").startswith("CalledProcessError:")]
                 self.assertTrue(any(row["stage"] == ("watch" if stage == "watch" else "landing")
                                     for row in failures))
 
@@ -150,6 +151,12 @@ print((root / "response").read_text())
                         watch.main([]) if stage == "watch" else dispatch.main(["--land-only"])
                     self.assertEqual(len(self.commands()), 1)
                     self.sleep.assert_not_called()
+
+    def test_land_dry_run_recovers_without_journaling(self):
+        self.assertEqual(dispatch.main(["--land-only", "--dry-run"]), 0)
+        self.assertEqual(len(self.commands()), 2)
+        self.assertEqual(self.rows(), [])
+        self.sleep.assert_called_once_with(1)
 
     def test_unscoped_gh_json_does_not_retry(self):
         with self.assertRaises(subprocess.CalledProcessError):
