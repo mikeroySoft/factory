@@ -252,6 +252,8 @@ def handoff_pass(dry_run: bool = False) -> None:
                 if dry_run:
                     dispatch.log(f"#{n}: would publish handoff request {request} to {current} ({why})")
                     continue
+                if dispatch.owner_state(n) is None:
+                    continue
                 intent = next((i for i in pending if i["target"] == current), None)
                 if intent is None:
                     token = f"{MARK} {request} #{len(intents) + 1}"

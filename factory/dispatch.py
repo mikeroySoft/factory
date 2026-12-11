@@ -925,14 +925,170 @@ def owned_host_claim(n: int, claims: list[dict] | None = None) -> dict | None:
     return None
 
 
-def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool = False) -> None:
-    """Apply lifecycle transitions; release host resources only when this host owns them."""
-    claims = host_claims(n) if cfg.host_name else []
-    owned = owned_host_claim(n, claims)
-    if cfg.host_name and any(
+def _owner_timestamp(value: str) -> datetime:
+    at = datetime.fromisoformat(value)
+    if at.utcoffset() is None:
+        raise ValueError("owner-state timestamp has no timezone")
+    return at
+
+
+def owner_checkpoint(n: int) -> str:
+    """The claim, not a later worker/review result, bounds an in-flight owner's decisions."""
+    rows = generation.current(lifecycle.read_events(EVENTS), n).rows
+    fallback = rows[0].get("at", "1970-01-01T00:00:00Z") if rows else "1970-01-01T00:00:00Z"
+    return next((row["at"] for row in reversed(rows) if row.get("event") == "claimed"), fallback)
+
+
+def _owner_comment(item: dict) -> bool:
+    if item.get("event") != "commented":
+        return False
+    login = (item.get("user") or {}).get("login", "")
+    trusted = login.casefold() == REPO.split("/", 1)[0].casefold() or (
+        item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}
+    )
+    return trusted and (item.get("body") or "").startswith("Owner decision (")
+
+
+def _owner_hold(labels: set[str], items: list[dict], cutoff: datetime, merging: bool) -> bool:
+    if "factory-held" not in labels:
+        return False
+    if not merging:
+        return True
+    holds = [item for item in items if item.get("event") == "labeled"
+             and (item.get("label") or {}).get("name") == "factory-held"]
+    # A missing label receipt cannot prove that a hold predates approval.
+    return not holds or _owner_timestamp(holds[-1]["created_at"]) > cutoff
+
+
+def _owner_veto(labels: set[str], items: list[dict], since: str, merging: bool) -> str | None:
+    cutoff = _owner_timestamp(since)
+    if _owner_hold(labels, items, cutoff, merging):
+        return "factory-held"
+    for item in items:
+        if not _owner_comment(item):
+            continue
+        if _owner_timestamp(item.get("updated_at") or item["created_at"]) <= cutoff:
+            continue
+        if not merging or re.search(
+            r"\b(?:hold|held|do not merge|don't merge|not merge|no merge)\b",
+            item["body"], re.IGNORECASE,
+        ):
+            return "newer owner decision"
+    return None
+
+
+def owner_state(n: int, since: str | None = None, *, merging: bool = False) -> set[str] | None:
+    """Fresh issue labels and all owner comments; None defers writes, including unreadable state."""
+    from factory.handoff import timeline
+
+    try:
+        issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels"])
+        rows = issue["labels"]
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in rows
+        ):
+            raise ValueError("invalid owner-state labels")
+        labels = {row["name"] for row in rows}
+        items = timeline(n)
+        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+            raise ValueError("invalid owner-state timeline")
+        why = _owner_veto(labels, items, since or owner_checkpoint(n), merging)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        why = f"owner state unreadable: {stderr_tail(str(exc))}"
+    if why:
+        record("owner-state-deferred", ticket=n, reason=why, merging=merging)
+        log(f"#{n}: leaving owner state unchanged ({why})")
+        return None
+    return labels
+
+
+def _pending_escalation_resolutions() -> list[dict]:
+    pending = {}
+    for row in lifecycle.read_events(EVENTS):
+        token = row.get("token")
+        if row.get("event") == "escalation-resolution":
+            pending[token] = dict(row)
+        elif row.get("event") == "escalation-resolution-cleared" and token in pending:
+            pending[token]["cleared"] = True
+        elif row.get("event") == "comment" and row.get("kind") == "escalation-resolved":
+            pending.pop(token, None)
+    return list(pending.values())
+
+
+def resolve_escalation(n: int, labels: set[str], how: str, *, cleared: bool = False) -> None:
+    """Persist publication before clearing the human gate; reconcile uncertain writes by token."""
+    from factory.handoff import timeline
+
+    locks = FACTORY / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / f"escalation-resolution-{n}.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        intent = next((row for row in _pending_escalation_resolutions() if row["ticket"] == n), None)
+        retry = intent is not None
+        if intent is None:
+            if LABEL_HUMAN not in labels:
+                return
+            intent = {"ticket": n, "token": str(uuid.uuid4()), "resolution": how,
+                      "cleared": cleared}
+            record("escalation-resolution", **intent)
+        token, how, cleared = intent["token"], intent["resolution"], intent["cleared"]
+        body = (f"Factory resolved the escalation without a human: {how}.\n\n"
+                f"<!-- factory-escalation-resolution {token} -->")
+        try:
+            if retry:
+                items = timeline(n)
+                if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                    raise ValueError("invalid escalation-resolution timeline")
+                found = next((item for item in items if item.get("event") == "commented"
+                              and item.get("body") == body and type(item.get("id")) is int), None)
+                if found:
+                    record("comment", ticket=n, kind="escalation-resolved", token=token,
+                           comment=found["id"], url=found.get("html_url"), reconciled=True)
+                    return
+                if not cleared:
+                    labels = owner_state(n)
+                    if labels is None:
+                        return
+            if not cleared:
+                if LABEL_HUMAN in labels:
+                    run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-label", LABEL_HUMAN])
+                cleared = True
+                record("escalation-resolution-cleared", ticket=n, token=token)
+            posted = run(["gh", "issue", "comment", str(n), "--repo", REPO, "--body", body])
+            if comment_receipt(n, "escalation-resolved", posted.stdout, token=token):
+                return
+            reason = "comment receipt missing"
+        except (OSError, subprocess.CalledProcessError, ValueError, TypeError, KeyError) as exc:
+            reason = str(exc)
+        record("escalation-resolution-deferred", ticket=n, token=token, resolution=how,
+               cleared=cleared, reason=reason)
+        log(f"#{n}: escalation resolution deferred ({reason})")
+
+
+def reconcile_escalation_resolutions() -> None:
+    """Retry journaled notes, even after the issue closed and its PR left the landing queue."""
+    for intent in _pending_escalation_resolutions():
+        resolve_escalation(intent["ticket"], set(), intent["resolution"])
+
+
+def unclaim(
+    n: int, *label_args: str, check: bool = False, assignee_last: bool = False,
+    resolution: str = "requeued for autonomous recovery",
+) -> bool:
+    """Apply guarded lifecycle transitions; release host resources only when this host owns them."""
+    labels = owner_state(n) if label_args else set()
+    if labels is None:
+        return False
+    releasing = any(
         flag == "--add-label" and label == LABEL_AGENT
         for flag, label in zip(label_args[::2], label_args[1::2])
-    ) and (elected := elected_host_claim(claims)):
+    )
+    claims = host_claims(n) if cfg.host_name else []
+    owned = owned_host_claim(n, claims)
+    if cfg.host_name and releasing and (elected := elected_host_claim(claims)):
         context = refresh_requeue_context(n)
         gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                  "-f", f"body=Factory requeue: nonce={elected['nonce']}\n{context}"])
@@ -943,10 +1099,24 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
             local.stop()
     assignee = ["--remove-assignee", "@me"] if not claims or owned is not None else []
     args = [*label_args, *assignee] if assignee_last else [*assignee, *label_args]
-    if args and run(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
-        return
+    release_id = uuid.uuid4().hex if releasing else None
+    if release_id:
+        record("factory-release", ticket=n, release_id=release_id)
+    try:
+        if args and run(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
+            if release_id:
+                record("factory-release-refused", ticket=n, release_id=release_id)
+            return False
+    except (OSError, subprocess.CalledProcessError):
+        if release_id:
+            record("factory-release-refused", ticket=n, release_id=release_id)
+        raise
     if owned is not None:
         delete_host_claim(n, owned)
+    if any(flag == "--remove-label" and label == LABEL_HUMAN
+           for flag, label in zip(label_args[::2], label_args[1::2])):
+        resolve_escalation(n, labels, resolution, cleared=True)
+    return True
 
 
 def frontier() -> list[dict]:
@@ -2591,6 +2761,10 @@ def escalate(
 ) -> None:
     assert code in ESCALATION_CODES, code
     assert (refreshed_head is None) == (evidence_ref is None)
+    if owner_state(n) is None:
+        record("escalation-deferred", ticket=n, code=code, reason=reason,
+               log=str(log_path) if log_path else None)
+        return
     wt = FACTORY / f"wt-{n}"
     if code == "gate_failed" and log_path is not None:
         # A budget cut skips the gate; do not turn a passing ticket into a code failure.
@@ -2672,6 +2846,8 @@ def escalate(
         gate = wt / ".factory" / f"gate-report-{n}{suffix}.md"
         if cfg.fixups and gate.exists() and "\n## Mechanical fixups" in (text := gate.read_text()):
             body += "\n\n" + text[text.index("## Mechanical fixups"):][-2000:]
+    if owner_state(n) is None:
+        return
     posted = run(["gh", "issue", "comment", str(n), "--repo", REPO, "--body", body], check=False)
     comment_receipt(n, "escalation", posted.stdout if posted.returncode == 0 else "", round=round_number)
 
@@ -3895,11 +4071,12 @@ def sync_staged(n: int, wt: Path) -> tuple[str, str] | None:
 
 def defer_mutation_proof(n: int, head: str, source: str) -> None:
     """Requeue a raced base proof without charging worker or review budgets."""
-    record("mutation-proof-wait", ticket=n, head=head, source=source)
-    unclaim(
+    record("mutation-proof-wait", ticket=n, head=head, source=source, release_pending=True)
+    if not unclaim(
         n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
         assignee_last=True, check=True,
-    )
+    ):
+        return
     log(f"#{n}: mutation proof base moved during {source}; retrying next pass")
 
 
@@ -4179,6 +4356,8 @@ def approve_pr(n: int, head: str) -> bool:
         or pr.get("reviewDecision") == "CHANGES_REQUESTED"
     ):
         return False
+    if owner_state(n) is None:
+        return True
     changed = run(
         [
             "gh",
@@ -4246,6 +4425,9 @@ def approve_pr(n: int, head: str) -> bool:
         "approved", ticket=n, pr=pr["number"], head=head,
         gate_head=head, review_head=head,
     )
+    labels = owner_state(n)
+    if labels is not None:
+        resolve_escalation(n, labels, f"review approved PR #{pr['number']} at {head}")
     retain_handoff(n, head)
     return True
 
@@ -4544,7 +4726,7 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
 def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
     record(
         "review-rework", ticket=n, head=head, round=_review_rounds_used(n) + 1,
-        findings=findings, deferred=deferred,
+        findings=findings, deferred=deferred, release_pending=deferred,
     )
     if deferred:
         unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
@@ -4729,11 +4911,13 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             return False
         record_merge_decision(
             n, pr, "conflict-requeue",
-            f"{verb} onto moved {cfg.main} conflicted; requeued to a worker",
+            f"{verb} onto moved {cfg.main} conflicted; worker requeue requested",
             remote_head, remote_head, [],
         )
-        record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb, files=conflicts, round=rounds + 1)
-        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+        record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb,
+               files=conflicts, round=rounds + 1, release_pending=True)
+        if not unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True):
+            return False
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
@@ -4854,15 +5038,16 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             remote_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
             record_merge_decision(
                 n, pr, "gate-requeue",
-                f"gate failed twice after {verb} onto moved {cfg.main}; requeued to a worker",
+                f"gate failed twice after {verb} onto moved {cfg.main}; worker requeue requested",
                 remote_head, remote_head, [],
             )
             record(
                 "gate-requeue", ticket=n, pr=pr, head=remote_head, verb=verb,
                 reports=reports, changed_files=changed_files, unrelated=unrelated, round=rounds + 1,
-                refreshed_head=head, evidence_ref=evidence_ref,
+                refreshed_head=head, evidence_ref=evidence_ref, release_pending=True,
             )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+            if not unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True):
+                return False
             log(f"#{n}: PR #{pr} gate failed twice after {verb} onto {cfg.main}; requeued to a worker")
             return False
     if not ok:
@@ -4930,9 +5115,10 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             rounds = sum(event.get("event") == "risk-requeue" for event in _generation_rows(n))
             record(
                 "risk-requeue", ticket=n, pr=pr, head=head,
-                packet=state["packet"], round=rounds + 1,
+                packet=state["packet"], round=rounds + 1, release_pending=True,
             )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
+            if not unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True):
+                return False
             log(f"#{n}: PR #{pr} High-risk checks disagreed after refresh; requeued to a worker")
             return False
         withdraw(
@@ -5017,6 +5203,8 @@ def land_pass(dry_run: bool) -> None:
 
 def merge_pass_locked(dry_run: bool) -> None:
     """Ticket PR merge stage; `factory learn` PRs in the same listing go to `learn.promote_pass` first."""
+    if not dry_run:
+        reconcile_escalation_resolutions()
     prs = gh_json(
         [
             "pr",
@@ -5357,6 +5545,18 @@ def merge_pass_locked(dry_run: bool) -> None:
             ):
                 log(f"PR #{pr_num}: head, label, or human review changed before merge; not merging")
                 continue
+            approval_at = next(
+                e.get("at") for e in reversed(events)
+                if e.get("event") == "approved" and e.get("ticket") == n
+                and e.get("pr") == pr_num and e.get("head") == head
+            )
+            if not isinstance(approval_at, str) or not approval_at:
+                record("owner-state-deferred", ticket=n, reason="approval timestamp missing", merging=True)
+                log(f"#{n}: approval timestamp missing; not merging")
+                continue
+            owner_labels = owner_state(n, approval_at, merging=True)
+            if owner_labels is None:
+                continue
             method = "--merge" if carries_upstream else "--squash"
             body = f"Closes #{n}\n\n{signoff()}" if cfg.signoff else f"Closes #{n}"
             with lifecycle.scope(EVENTS, "merge", ticket=n):
@@ -5393,6 +5593,9 @@ def merge_pass_locked(dry_run: bool) -> None:
                     n, pr_num, "merge now", f"gate, review, approval, and CI passed for {head}",
                     head, head, latest_checks, merge_sha=merge_sha,
                 )
+            owner_labels = owner_state(n, approval_at, merging=True)
+            if owner_labels is not None:
+                resolve_escalation(n, owner_labels, f"merged PR #{pr_num} at {head}")
             execution.outcome = "merged"
             log(f"PR #{pr_num}: merged into {cfg.main} ({method[2:]}, ticket #{n})")
             cleanup_after_merge(n, head)

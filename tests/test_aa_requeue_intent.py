@@ -89,6 +89,8 @@ class SharedIntentBoundaryTest(unittest.TestCase):
             with self.subTest(pages=pages):
                 self.publish()
                 dispatch.configure(self.cfg)
+                before = set(self.github.issue_labels)
+                self.github.calls.clear()
                 provider = self.provider
                 def malformed(args, pages=pages, provider=provider):
                     if any(arg.endswith("/timeline") for arg in args):
@@ -98,7 +100,9 @@ class SharedIntentBoundaryTest(unittest.TestCase):
                     self.assertFalse(dispatch.observe_owner_requeue(9, self.github.issue()))
                 self.assertEqual(self.events("generation"), [])
                 self.assertEqual(self.events("claimed"), [])
-                self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+                self.assertEqual(self.github.issue_labels, before)
+                self.assertEqual(self.github.calls, [])
+                self.assertEqual(self.events("escalate"), [])
 
     def test_nonrelease_and_still_assigned_issues_do_not_open_generations(self):
         self.publish()
@@ -154,12 +158,15 @@ class SharedIntentBoundaryTest(unittest.TestCase):
             if any(arg.endswith("/timeline") for arg in args):
                 raise ValueError("timeline unreadable")
             return provider(args)
+        before = set(self.github.issue_labels)
+        self.github.calls.clear()
         with mock.patch.multiple(dispatch, gh_json=unreadable, run=self.github.run), \
                 mock.patch.object(dispatch, "run_gate") as gate:
             self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
         gate.assert_not_called()
         self.assertEqual(self.events("conflict-requeue"), [])
-        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertEqual(self.github.issue_labels, before)
+        self.assertFalse(any(cmd[:2] == ["gh", "issue"] for cmd in self.github.calls))
         # Equal content lets a merge refresh reach the second admission boundary.
         refresh.git(self.origin, "checkout", "-q", "agent/9")
         (self.origin / "shared.txt").write_text("main version\n")
@@ -169,11 +176,14 @@ class SharedIntentBoundaryTest(unittest.TestCase):
         refresh.git(self.origin, "checkout", "-q", "main")
         dispatch.configure(self.cfg)
         self.github.issue_labels = {config.LABEL_AGENT, "host:ultron"}
+        self.github.calls.clear()
         with mock.patch.multiple(dispatch, gh_json=unreadable, run=self.github.run), \
                 mock.patch.object(dispatch, "run_gate") as gate:
             self.assertFalse(dispatch.refresh_pr_branch(9, 102, True))
         gate.assert_not_called()
-        self.assertEqual(len(self.events("escalate")), 2)
+        self.assertEqual(self.events("escalate"), [])
+        self.assertEqual(self.github.issue_labels, {config.LABEL_AGENT, "host:ultron"})
+        self.assertFalse(any(cmd[:2] == ["gh", "issue"] for cmd in self.github.calls))
         self.assertEqual(self.events("attempt"), [])
 
 

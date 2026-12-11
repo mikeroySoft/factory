@@ -122,6 +122,8 @@ class FakeGitHub:
                     self.comment_patched.set()
                 else:
                     raise AssertionError(cmd)
+            elif cmd[:3] == ["gh", "issue", "comment"]:
+                self.issue["comments"].append({"body": cmd[cmd.index("--body") + 1]})
             elif cmd[:3] == ["gh", "label", "create"]:
                 pass
             elif cmd[0] != "git":
