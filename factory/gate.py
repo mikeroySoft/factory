@@ -972,11 +972,41 @@ def _rust_tests(path: str, source: str) -> dict[str, dict]:
 
 _SWIFT_TOKEN = re.compile(
     r'(?P<guard>^[ \t]*#(?P<guard_kind>if|elseif|else|endif)\b[^\n]*)|'
-    r'//[^\n]*|/\*|(?P<hashes>\#*)(?P<quote>"""|")(?:\\.|(?!'
-    r'(?P=quote)(?P=hashes)).)*?(?P=quote)(?P=hashes)|'
+    r'//[^\n]*|/\*|(?P<regex>\#+/(?:\\.|[^\\])*?/\#+|'
+    r'/(?![/*\s])(?:\\.|[^/\\\n])+/)|'
+    r'(?P<hashes>\#*)(?P<quote>"""|")|'
     r'`[^`]+`|[^\W\d]\w*|[^\s]', re.DOTALL | re.MULTILINE,
 )
 _SWIFT_COMMENT = re.compile(r"/\*|\*/")
+
+_SWIFT_STRING_START = re.compile(r'(\#*)("""|")')
+
+def _swift_string_end(source: str, cursor: int, quote: str, hashes: str) -> int:
+    closing = quote + hashes
+    escape = "\\" + hashes
+    while cursor < len(source):
+        if source.startswith(closing, cursor):
+            return cursor + len(closing)
+        if source.startswith(escape + "(", cursor):
+            cursor += len(escape) + 1
+            depth = 1
+            while depth and cursor < len(source):
+                nested = _SWIFT_STRING_START.match(source, cursor)
+                if nested:
+                    cursor = _swift_string_end(
+                        source, nested.end(), nested[2], nested[1],
+                    )
+                    continue
+                if source[cursor] == "(":
+                    depth += 1
+                elif source[cursor] == ")":
+                    depth -= 1
+                cursor += 1
+        elif source.startswith(escape, cursor):
+            cursor += len(escape) + 1
+        else:
+            cursor += 1
+    return cursor
 
 
 def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
@@ -999,7 +1029,9 @@ def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
             while depth and (comment := _SWIFT_COMMENT.search(source, cursor)):
                 depth += 1 if comment.group() == "/*" else -1
                 cursor = comment.end()
-        elif not match.group().startswith("//") and match.group("quote") is None:
+        elif match.group("quote") is not None:
+            cursor = _swift_string_end(source, cursor, match["quote"], match["hashes"])
+        elif not match.group().startswith("//") and match.group("regex") is None:
             tokens.append((match.group().strip("`"), match.start(), match.end()))
             guard_sources.append("".join(guards))
     pairs, stack = {}, []
@@ -1011,6 +1043,7 @@ def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
             pairs[start] = i
 
     found, occurrences = {}, {}
+    primary_headers, extension_records = {}, []
 
     def visit(start: int, stop: int, parents=(), enclosing="", xctest=False) -> None:
         i = start
@@ -1043,6 +1076,10 @@ def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
                     header = source[beginning:tokens[brace][2]]
                     qualified = ".".join((*parents, name))
                     if token != "func":
+                        if token != "extension":
+                            primary_headers.setdefault(qualified, []).append(
+                                guard_sources[i] + header,
+                            )
                         visit(
                             brace + 1, end, (*parents, name), enclosing + header,
                             token in {"class", "extension"},
@@ -1059,6 +1096,10 @@ def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
                             "package": package,
                             "qualified": qualified,
                         }
+                        if parents:
+                            extension_records.append(
+                                (f"swift:{path}:{qualified}:{occurrence}", ".".join(parents)),
+                            )
                     i = end + 1
                     declaration = i
                     attributes.clear()
@@ -1068,6 +1109,11 @@ def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
             attributes.clear()
 
     visit(0, len(tokens))
+    for key, parent in extension_records:
+        headers = primary_headers.get(parent, [])
+        for header in headers:
+            if header not in found[key]["source"]:
+                found[key]["source"] = header + found[key]["source"]
     return found
 
 
