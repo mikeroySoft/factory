@@ -176,15 +176,16 @@ class PassRuntimeTest(unittest.TestCase):
             self.assertEqual(pass_guard.main(["factory"]), 0)
             self.assertEqual(stage.call_count, 3)
 
-    def test_run_preserves_limit_seen_before_ordinary_output(self) -> None:
-        process = mock.MagicMock()
-        process.__enter__.return_value = process
-        process.stdout = ["rate_limit_error\n", "ordinary output\n"]
-        process.wait.return_value = 0
-        with mock.patch.object(pass_guard.subprocess, "Popen", return_value=process):
+    def test_admitted_stage_preserves_limit_seen_before_ordinary_output(self) -> None:
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {
+                **self.env, "OUTPUT": json.dumps({"eval": "rate_limit_error\nordinary output"}),
+        }), redirect_stdout(output):
             self.assertEqual(pass_guard._run(["eval"], None), (0, True))
+        self.assertIn("rate_limit_error\nordinary output", output.getvalue())
+        self.assertEqual(self.calls.read_text().splitlines(), ["eval"])
 
-    def test_ticket_lock_contention_skips_promptly_without_stages(self) -> None:
+    def test_account_lock_contention_skips_promptly_without_stages(self) -> None:
         for darwin in (False, True):
             with self.subTest(darwin=darwin):
                 guard = (self.root / "account" / ".local/state/factory-guard") if darwin else self.state
