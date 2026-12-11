@@ -29,6 +29,7 @@ map or a path in it does not exist; update the map in the same change.
 | Test process environment isolation | `sitecustomize.py`, `_factory_test_environment.py`, `tests/__init__.py`, `tests/test_factory.py` | `tests/test_environment_isolation.py`, `tests/test_fixture_isolation.py`, `tests/test_gh_owner_defaults.py`, `tests/test_tempdir_hygiene.py` | `test` |
 | Shared gh owner-state defaults | `tests/gh_helpers.py` | `tests/test_gh_owner_defaults.py` | `test` |
 | Host-claims capability probe | `factory/claims.py` | `tests/test_claims.py` | `test` |
+|Dead-claim release evidence|`factory/dispatch.py`|`tests/test_dead_claim_execution.py`|`test`|
 | Dispatch host/login and GitHub budget preflight | `factory/claims.py`, `factory/dispatch.py`, `factory/onboard.py` | `tests/test_host_setup.py`, `tests/test_dispatch_preflight.py` | `test` |
 | Configuration | `factory/config.py`, `factory/templates/factory.toml` | `tests/test_factory.py`, `tests/test_settings.py`, `tests/test_dashboard_port.py`, `tests/test_add_only_override.py`, `tests/test_llm_usage_local.py`, `tests/test_host_config.py`, `tests/test_host_mutation_duration.py`, `tests/test_engine_yield.py`, `tests/test_triage_requests.py` | `test` |
 | Host mutation admission | `factory/config.py`, `factory/gate.py` | `tests/test_host_mutation_slots.py`, `tests/test_mutation_slot_ownership.py` | `test` |
