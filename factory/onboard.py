@@ -1178,7 +1178,9 @@ def _apply_launchd(cfg: config.Config, args: argparse.Namespace, wanted: dict[st
         if proc.returncode not in (0, 113):
             raise ConfigError(f"cannot inspect {target}: {proc.stderr.strip() or proc.returncode}")
         loaded = not proc.returncode
-        changed = not path.exists() or path.read_text() != wanted.get(name)
+        changed = (
+            name not in wanted or not path.exists() or path.read_bytes() != wanted[name].encode()
+        )
         running = bool(re.search(r"^\s*(?:state = running|pid = [1-9]\d*)\s*$", proc.stdout, re.MULTILINE))
         if loaded and changed and name != f"{prefix}-dashboard.plist":
             status = "is running; " if running else ""
