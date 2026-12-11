@@ -100,6 +100,7 @@ export default function (pi) {
         log = self.root / "worker.log"
         env = {"PI_CONFIG_DIR": str(self.root / "omp"), "PI_CODING_AGENT_DIR": str(self.root / "omp/agent"),
                "OMP_AUTH_BROKER_URL": "", "OMP_AUTH_BROKER_TOKEN": ""}
+        env["TMPDIR"] = str(self.root)
         with mock.patch.object(dispatch, "_activity", return_value=()), \
                 mock.patch.object(dispatch, "_watch", side_effect=lambda proc, *a: (proc.wait(timeout=30), None)[1]):
             code, fired = dispatch.run_worker(command, wt, log, handoff, env_overrides=env, journal=False)
