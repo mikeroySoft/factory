@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from factory import drain, platform_identity
@@ -82,6 +82,7 @@ def main(argv: list[str]) -> int:
         parser.error("repo must be a repository basename")
     if args.command and args.command[0] not in ("dispatch", "triage-probe", "eval"):
         parser.error("only dispatch, triage-probe or eval may replace the default pass")
+    weekly_eval = bool(args.command and args.command[0] == "eval" and "--scheduled" in args.command)
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "factory-guard"
     try:
         state.mkdir(parents=True, exist_ok=True)
@@ -91,14 +92,18 @@ def main(argv: list[str]) -> int:
             # per account, not per job's pause/backoff namespace.
             lock_state = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/factory-guard"
             lock_state.mkdir(parents=True, exist_ok=True)
-        # Only ticket passes exclude peers; auxiliary jobs share admission below.
+        # Weekly eval excludes only the same repo's eval, never ticket passes.
+        lock_path = (state / f"{args.repo}.eval.lock") if weekly_eval else (
+            lock_state / "pass.lock" if not args.command else None
+        )
         # Never unlink the lock: replacing its inode would admit a second holder.
-        with ((lock_state / "pass.lock").open("a+") if not args.command else nullcontext()) as lock:
+        with (lock_path.open("a+") if lock_path is not None else nullcontext()) as lock:
             if lock is not None:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    print("skip: peer factory pass is running")
+                    print("skip: peer scheduled eval is running" if weekly_eval else
+                          "skip: peer factory pass is running")
                     return 0
             if _paused(state / f"{args.repo}.pause") or _paused(state / "host.pause"):
                 return 0
@@ -137,12 +142,29 @@ def main(argv: list[str]) -> int:
                             continue
                         print(f"skip: peer {fields[2]} is running")
                         return 0
+            if weekly_eval:
+                today = datetime.now().date()
+                week = (today - timedelta(days=today.weekday())).isoformat()
+                stamp = state / f"{args.repo}.eval-week"
+                try:
+                    if stamp.read_text().strip() == week:
+                        print("skip: scheduled eval already succeeded this week")
+                        return 0
+                except FileNotFoundError:
+                    pass
             commands = [args.command] if args.command else [["triage"], ["dispatch"], ["watch"]]
             result: int
             for command in commands:
                 code, limited = _run(command, lock.fileno() if lock is not None else None)
                 if limited:
                     _write_backoff(state)
+                if weekly_eval and code == 0 and not limited:
+                    with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temporary:
+                        temporary.write(week + "\n")
+                    try:
+                        os.replace(temporary.name, stamp)
+                    finally:
+                        Path(temporary.name).unlink(missing_ok=True)
                 if args.command or "dispatch" in command:
                     result = code
             return result
