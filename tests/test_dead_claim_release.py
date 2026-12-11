@@ -494,3 +494,24 @@ class DeadClaimReleaseRegressionTest(unittest.TestCase):
                             for row in lifecycle.read_events(module.EVENTS)))
         self.assertTrue(any("Factory dispatcher escalating:" in row["body"]
                             for row in self.github.comments))
+
+    def test_assignment_failure_cleans_up_recovery_claim(self):
+        module = self.setup_claim(pr=True)
+        self.assertTrue(module.release_dead_claim(7, reason="dead owner"))
+        original_run = module.run
+
+        def run(command, *args, **kwargs):
+            if command[:3] == ["gh", "issue", "edit"] and "--add-assignee" in command:
+                raise subprocess.CalledProcessError(1, command, stderr="assignment unavailable")
+            return original_run(command, *args, **kwargs)
+
+        with (
+            mock.patch.object(module, "run", side_effect=run),
+            mock.patch.object(module, "refresh_pr_branch") as refresh,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            module.process_ticket(module.frontier()[0], 1, False)
+        refresh.assert_not_called()
+        self.assertEqual(module.host_claims(7), [])
+        self.assertEqual(self.github.issue["assignees"], [])
+        self.assertIn("Factory dead-claim resume: pr=960", module.host_claim_state(7)[1])

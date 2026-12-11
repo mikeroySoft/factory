@@ -398,3 +398,12 @@ class ExecutionEvidenceRecoveryTest(TestCase):
         self.memory.procs[424240] = prior.process
         self.execution().emit("exit")
         self.assert_release_blocked()
+
+    def test_long_complete_history_can_release_proven_dead_execution(self):
+        ticket = self.execution()
+        for _ in range(150):
+            ticket.wait("ticket_lock_contended", mode="retry_next_pass")
+            ticket.wait_end()
+        ticket.emit("exit")
+        self.assertTrue(self.module.release_dead_claim(7, reason="owner exited after retries"))
+        self.assertEqual(self.module.host_claims(7), [])
