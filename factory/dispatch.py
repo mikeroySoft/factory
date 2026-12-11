@@ -685,6 +685,9 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
             escalated = first.startswith("Factory dispatcher escalating:")
             if escalated:
                 first = comment["body"].split("\n", 2)[1] if "\n" in comment["body"] else ""
+            if re.fullmatch(r"Factory dead-claim recovered: pr=\d+", first):
+                context = ""
+                continue
             if match := re.fullmatch(r"Factory requeue: nonce=(\S+)", first):
                 context = comment["body"] if escalated else comment["body"].partition("\n")[2]
                 requeues[match[1]] = context
@@ -835,6 +838,158 @@ def release_stale_claims(n: int, issue: dict, claims: list[dict], *, replacement
     # any read and that edit. The elected replacement reapplies it idempotently.
     return gh_json(["issue", "view", str(n), "--repo", REPO, "--json",
                     "state,labels,assignees,title,body,comments"])
+
+
+def claim_executions_alive(n: int, claim: dict | None) -> bool:
+    """Prove current ownership's executions dead, including exited scopes."""
+    rows = lifecycle.read_events(FACTORY / "events.jsonl")
+    attempts = [row for row in rows if row.get("event") == "claimed" and row.get("ticket") == n
+                and (claim is None or not row.get("claim_nonce")
+                     or row.get("claim_nonce") == claim["nonce"])]
+    selected = {row.get("execution_id") for row in attempts}
+    if attempts and (None in selected or "" in selected):
+        return True
+    groups = {}
+    for row in rows:
+        if row.get("event") == "lifecycle":
+            groups.setdefault(row.get("execution_id"), []).append(row)
+    if not attempts:
+        # Legacy journals have no nonce binding. Bound the fallback to this election,
+        # not every historical execution of a ticket whose PID may now be unreadable.
+        for execution_id, events in groups.items():
+            for row in events:
+                if row.get("ticket") != n:
+                    continue
+                try:
+                    at = datetime.fromisoformat(row["at"])
+                    if claim is None or at >= claim["created"]:
+                        selected.add(execution_id)
+                        break
+                except (KeyError, TypeError, ValueError):
+                    return True
+    if claim is not None and not selected:
+        return True
+    children = {}
+    for execution_id, events in groups.items():
+        for row in events:
+            children.setdefault(row.get("parent_execution_id"), set()).add(execution_id)
+    pending = list(selected)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in selected:
+                selected.add(child)
+                pending.append(child)
+    executions = []
+    recorded = {}
+    for execution_id in selected:
+        events = groups.get(execution_id, [])
+        if not events or not all(lifecycle._lifecycle(row) for row in events):
+            return True
+        events.sort(key=lambda row: row["sequence"])
+        entry = next((row for row in events if row["kind"] == "enter"), None)
+        if entry is None or any(row["sequence"] != index
+                                for index, row in enumerate(events, 1)):
+            return True
+        executions.append(entry)
+        recorded[execution_id] = lifecycle._open_children(events)
+        # Recheck retained identities, not the terminal outcome or old state strings.
+        # A scope's exit does not reap grandchildren or an isolated reviewer.
+        for row in events:
+            if (row.get("process") != entry.get("process")
+                    and lifecycle._process_state(row.get("process")) != "dead"):
+                return True
+            evidence = row.get("evidence") or {}
+            for child in evidence.get("children", []):
+                if lifecycle._process_state(child.get("process")) != "dead":
+                    return True
+            for process in evidence.get("descendants", []):
+                if lifecycle._process_state(process) != "dead":
+                    return True
+    descendants = lifecycle._descendants(executions, recorded)
+    for entry in executions:
+        execution_id = entry["execution_id"]
+        events = groups[execution_id]
+        evidence = descendants[execution_id]
+        # Even a reaped direct child may leave scrubbed, reparented descendants.
+        # A complete scan is not proof of their absence on the original boot.
+        evidence["launched"] = any(
+            row["kind"] in {"handoff", "child_start"}
+            or any((row.get("evidence") or {}).get(key)
+                   for key in ("children", "descendants", "pending_handoffs"))
+            or (row.get("evidence") or {}).get("descendant_absence_proven") is False
+            for row in events
+        )
+        state, _ = lifecycle._evidence(events, evidence)
+        if state != "interrupted":
+            return True
+    return False
+
+
+def claim_processes_alive(n: int, *, claim: dict | None = None) -> bool:
+    """Fail closed on worktree probes and current ownership's execution evidence."""
+    wt = str((FACTORY / f"wt-{n}").resolve())
+    probe = run(["ps", "-ax", "-o", "command="], timeout=10)
+    if probe.stderr:
+        raise RuntimeError("process command-line probe incomplete")
+    commands = probe.stdout
+    if re.search(rf"(?<![\w/.-]){re.escape(wt)}(?=/|\s|['\"]|$)", commands):
+        return True
+    probe = run(["lsof", "-a", "-d", "cwd", "-Fn"], timeout=10)
+    if probe.stderr:
+        raise RuntimeError("process working-directory probe incomplete")
+    directories = probe.stdout
+    if any(line.startswith("n") and (
+        line[1:] == wt or line[1:].startswith(wt + "/")
+    ) for line in directories.splitlines()):
+        return True
+    return claim_executions_alive(n, claim)
+
+
+def release_dead_claim(n: int, *, reason: str) -> bool:
+    """Explicit claiming-host recovery; never infer remote process death from TTL."""
+    if not cfg.host_name or not reason.strip():
+        raise ValueError("a configured claiming host and nonempty reason are required")
+    with ticket_lock(n).open("a") as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        claims = host_claims(n)
+        owner = elected_host_claim(claims)
+        if (not owner or owner["host"] != cfg.host_name or live_host_claims(claims)
+                or any(row["host"] != cfg.host_name for row in claims)):
+            return False
+        issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"])
+        if any(row["login"].casefold() != host_claim_login() for row in issue["assignees"]):
+            return False
+        if claim_processes_alive(n, claim=owner) or any(
+            claim_executions_alive(n, claim) for claim in claims if claim["id"] != owner["id"]
+        ):
+            return False
+        # A late heartbeat invalidates the proof, even if it is already expired.
+        if host_claims(n) != claims:
+            return False
+        prs = gh_json(["pr", "list", "--repo", REPO, "--state", "open",
+                       "--head", f"agent/{n}", "--json", "number"])
+        context = f"Factory dead-claim resume: pr={prs[0]['number']}" if prs else ""
+        gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
+                 "-f", f"body=Factory requeue: nonce={owner['nonce']}\n{context}\nRelease reason: {reason}"])
+        # Keep the recovery receipt shared, not just in this host's journal.
+        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-assignee", "@me"])
+        for claim in claims:
+            delete_host_claim(n, claim)
+            record("claim-released", ticket=n, host=claim["host"], claim_nonce=claim["nonce"],
+                   last_heartbeat=claim["at"], reason=reason, interrupted=True)
+        return True
+
+
+def release_claim_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Release a dead claim on its claiming host")
+    parser.add_argument("--ticket", type=int, required=True)
+    parser.add_argument("--reason", required=True)
+    args = parser.parse_args(argv)
+    configure(config.load())
+    return 0 if release_dead_claim(args.ticket, reason=args.reason) else 1
 
 
 class HostClaim:
@@ -5806,6 +5961,58 @@ def process_ticket(
                 execution.outcome = "not_admitted"
                 execution.reason = "state_changed"
                 return
+            labels = {label["name"] for label in fresh["labels"]}
+            if not observe_owner_requeue(n, fresh):
+                return
+            ticket_generation = generation.current(lifecycle.read_events(EVENTS), n)
+            pending_fresh = ticket_generation.intent == "fresh" and not ticket_generation.claimed
+            if not pending_fresh and (match := re.match(r"Factory dead-claim resume: pr=(\d+)", shared_context)):
+                prs = gh_json(["pr", "list", "--repo", REPO, "--state", "open",
+                               "--head", f"agent/{n}", "--json", "number"])
+                if any(row["number"] == int(match[1]) for row in prs):
+                    from factory import binding
+
+                    try:
+                        baseline = admit_plan(n, fresh)
+                    except binding.BindingError as exc:
+                        execution.outcome, execution.reason = "not_admitted", str(exc)
+                        log(f"#{n}: refused ({exc})")
+                        return
+                    if baseline is not None:
+                        record("plan-bound", ticket=n, schema_version=1, baseline=baseline,
+                               issue={key: fresh.get(key) for key in ("title", "body", "comments")})
+                    host_claim = acquire_host_claim(n, fresh, host_claims(n), forced=False)
+                    if host_claim is None:
+                        return
+                    recovered = False
+                    try:
+                        run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-assignee", "@me"])
+                        claimed = True
+                        record_claim_decision(n, True, admission_id)
+                        from factory import schedule
+
+                        tier, why = schedule.priority(n, fresh.get("body"), REPO)
+                        record(
+                            "claimed", ticket=n, title=title, labels=sorted(labels),
+                            worker=worker_key, recovery_pr=int(match[1]),
+                            priority=tier, priority_source=why, experiment=schedule.is_experiment(fresh),
+                            admission_id=admission_id,
+                            generation=ticket_generation.number,
+                            claim_nonce=host_claim.comment["nonce"],
+                            issue={key: fresh.get(key) for key in ("title", "body", "comments")},
+                        )
+                        if admitted := issue.get("_factory_admitted"):
+                            admitted.set()
+                        recovered = refresh_pr_branch(n, int(match[1]), True)
+                        if recovered:
+                            gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
+                                     "-f", f"body=Factory dead-claim recovered: pr={match[1]}"])
+                        return
+                    finally:
+                        # Success stays in the normal assigned/open-PR pipeline. Failed
+                        # refreshes retain their retry receipt or explicit rework transition.
+                        if not recovered:
+                            unclaim(n)
             if cfg.host_name and (interrupted := interrupted_host_claim(n, claims)):
                 # Admission reads can race a heartbeat or another host's replacement.
                 current = host_claims(n)
@@ -5831,9 +6038,6 @@ def process_ticket(
                         None, code="dispatcher_error",
                     )
                     return
-            labels = {label["name"] for label in fresh["labels"]}
-            if not observe_owner_requeue(n, fresh):
-                return
             profile = cfg.worker_key(labels)
             launch = fallback_worker(profile)
             if not forced and launch is None:
