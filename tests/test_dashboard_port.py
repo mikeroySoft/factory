@@ -191,6 +191,30 @@ class DashboardPortTest(unittest.TestCase):
         self.assertEqual((code, row["status"]), (0, "PASS"))
         self.assertIn("factory-widgets-dashboard.service", row["detail"])
 
+    def test_darwin_doctor_verifies_owned_foreign_and_unverifiable_listeners(self) -> None:
+        listener = self.listener()
+        self.cfg.dashboard_port = listener.getsockname()[1]
+        ss = subprocess.CompletedProcess(
+            [], 0, self.ss_line("127.0.0.1", self.cfg.dashboard_port, "python", os.getpid()), "",
+        )
+        for owner, expected in (
+            (subprocess.CompletedProcess([], 0, f"{os.getpid()}\n", ""), "PASS"),
+            (subprocess.CompletedProcess([], 0, "0\n", ""), "FAIL"),
+            (subprocess.CompletedProcess([], 1, "", "unavailable"), "FAIL"),
+        ):
+            with self.subTest(owner=owner), patch.object(platform_identity, "darwin", return_value=True):
+                code, output, calls = self.doctor(ss, owner)
+                row = next(row for row in json.loads(output)["rows"]
+                           if row["label"] == f"dashboard port {self.cfg.dashboard_port}")
+                self.assertEqual((code, row["status"]), (0 if expected == "PASS" else 1, expected))
+                if expected == "PASS":
+                    self.assertEqual(row["detail"],
+                                     f"owned by com.mikeroysoft.factory-widgets-dashboard (pid {os.getpid()})")
+                else:
+                    self.assertIn("is in use by python", row["detail"])
+                self.assertTrue(any(cmd[0] == "lsof" for cmd in calls))
+                self.assertFalse(any(cmd[0] == "ss" for cmd in calls))
+
     def test_doctor_fails_closed_when_dashboard_pid_cannot_be_read(self) -> None:
         listener = self.listener()
         self.cfg.dashboard_port = listener.getsockname()[1]

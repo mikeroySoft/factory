@@ -1,6 +1,7 @@
 """Portable launchd rendering, guarded execution, and non-destructive installation."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import io
 import os
@@ -111,6 +112,39 @@ class LaunchdInstallTest(unittest.TestCase):
         self.calls.clear()
         self.install("--enable")
         self.assertEqual(plistlib.loads(path.read_bytes()), job)
+        self.assertIn(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)], self.calls)
+
+    def test_dashboard_install_accepts_free_wildcard_host_with_real_preflight(self) -> None:
+        with socket.socket() as unused:
+            unused.bind(("0.0.0.0", 0))
+            self.cfg.dashboard_port = unused.getsockname()[1]
+        self.install("--dashboard", "--host", "0.0.0.0")
+        path = self.directory / f"{self.prefix}-dashboard.plist"
+        job = plistlib.loads(path.read_bytes())
+        self.assertEqual(job["ProgramArguments"][4:], [
+            "dashboard", "--host", "0.0.0.0", "--port", str(self.cfg.dashboard_port), "--no-open",
+        ])
+        self.assertIn(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)], self.calls)
+
+    def test_dashboard_install_free_wildcard_under_bsd_exclusive_bind_semantics(self) -> None:
+        probes = []
+
+        class BSDProbe(socket.socket):
+            def bind(probe, address):
+                if probe.family == socket.AF_INET and address[0] == "0.0.0.0" and any(
+                    other.fileno() != -1 and other.getsockname() == address for other in probes
+                ):
+                    raise OSError(errno.EADDRINUSE, "Address already in use")
+                super().bind(address)
+                probes.append(probe)
+
+        with socket.socket() as unused:
+            unused.bind(("0.0.0.0", 0))
+            self.cfg.dashboard_port = unused.getsockname()[1]
+        with patch.object(onboard.socket, "socket", BSDProbe):
+            self.install("--dashboard", "--host", "0.0.0.0")
+        path = self.directory / f"{self.prefix}-dashboard.plist"
+        self.assertTrue(path.exists())
         self.assertIn(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)], self.calls)
 
     def test_dashboard_reinstall_verifies_native_listener_ownership(self) -> None:
