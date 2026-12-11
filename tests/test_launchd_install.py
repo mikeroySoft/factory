@@ -236,6 +236,66 @@ class LaunchdInstallTest(unittest.TestCase):
         self.assertEqual(sum(cmd[1] == "bootstrap" for cmd in self.calls), 2)
         self.assertEqual(flag.read_text(), stamp)
 
+    def test_binary_plist_migration_preserves_loaded_job_safeguards(self) -> None:
+        path = self.directory / f"{self.prefix}.plist"
+        binary = plistlib.dumps({
+            "Label": self.prefix, "ProgramArguments": ["/bin/bash", "-c", "factory triage"],
+        }, fmt=plistlib.FMT_BINARY)
+        for enable in (False, True):
+            with self.subTest(enable=enable):
+                path.write_bytes(binary)
+                self.states[self.prefix] = "state = running\npid = 43821\n"
+                self.calls.clear()
+                with self.assertRaisesRegex(config.ConfigError, "is running;.*must be unloaded"):
+                    self.install()
+                self.assertEqual(path.read_bytes(), binary)
+                self.assertTrue(all(cmd[1] == "print" for cmd in self.calls))
+                self.states.clear()
+                self.calls.clear()
+                output = self.install(*(["--enable"] if enable else []))
+                job = plistlib.loads(path.read_bytes())
+                self.assertEqual(job["Label"], self.prefix)
+                self.assertEqual(job["ProgramArguments"][4:], ["pass", "benito-app"])
+                bootstrap = ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)]
+                if enable:
+                    self.assertIn(bootstrap, self.calls)
+                else:
+                    self.assertNotIn(bootstrap, self.calls)
+                    self.assertIn(f"left unloaded {path.name}", output)
+                self.assertFalse(any(cmd[1] == "bootout" for cmd in self.calls))
+
+    def test_native_listener_pid_values_and_foreign_process_diagnostic(self) -> None:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = self.cfg.dashboard_port = listener.getsockname()[1]
+            target = f"{self.prefix}-dashboard"
+            command = self.command
+            for pid, owner, expected in ((7, 7, 0), (43821, 43821, 0), (54821, 43821, 1)):
+                with self.subTest(pid=pid, owner=owner):
+                    self.states[target] = f"state = running\npid = {owner}\n"
+
+                    def native(cmd: list[str], pid=pid) -> subprocess.CompletedProcess:
+                        if cmd[0] == "lsof":
+                            return subprocess.CompletedProcess(
+                                cmd, 0, f"p{pid}\ncforeign-listener\nn127.0.0.1:{port}\n", "",
+                            )
+                        return command(cmd)
+
+                    errors = io.StringIO()
+                    with patch.object(self, "command", side_effect=native), redirect_stderr(errors):
+                        self.install("--dashboard", expected=expected)
+                    if expected:
+                        self.assertEqual(
+                            errors.getvalue().strip(),
+                            onboard.dashboard_port_error(
+                                self.cfg, "127.0.0.1", port, "is in use by foreign-listener",
+                            ),
+                        )
+                    else:
+                        self.assertEqual(errors.getvalue(), "")
+                        self.assertTrue((self.directory / f"{target}.plist").exists())
+
     def test_running_legacy_job_refuses_upgrade_before_writing_or_unloading(self) -> None:
         old = self.directory / f"{self.prefix}.plist"
         old.write_text("legacy shell job")

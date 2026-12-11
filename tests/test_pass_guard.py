@@ -131,6 +131,45 @@ class PassRuntimeTest(unittest.TestCase):
             self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
             self.assertEqual(stage.call_count, 3)
 
+    def test_weekly_eval_future_marker_does_not_suppress_current_week(self) -> None:
+        stamp = self.state / "factory.eval-week"
+        stamp.write_text("2026-12-21\n")
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard, "datetime", wraps=datetime) as clock, \
+                mock.patch.object(pass_guard, "_run", return_value=(0, False)) as stage:
+            clock.now.return_value = datetime.fromisoformat("2026-12-14T12:00:00")
+            self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
+            self.assertEqual(stamp.read_text(), "2026-12-14\n")
+            self.assertEqual(stage.call_count, 1)
+
+    def test_weekly_eval_signal_exit_remains_due_until_success(self) -> None:
+        stamp = self.state / "factory.eval-week"
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard, "_run", side_effect=[
+                    (-15, False), (0, False),
+                ]) as stage:
+            self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), -15)
+            self.assertFalse(stamp.exists())
+            self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
+            self.assertTrue(stamp.exists())
+            self.assertEqual(stage.call_count, 2)
+
+    def test_non_eval_scheduled_argument_does_not_hide_stage_errors(self) -> None:
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard, "_run", return_value=(0, False)):
+            self.assertEqual(pass_guard.main(["factory", "eval", "--scheduled"]), 0)
+        # The wrapper forwards stage options; only eval owns --scheduled. A bad
+        # option on another stage must report that stage's error, not skip it.
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                mock.patch.object(pass_guard, "_run", return_value=(2, False)):
+            for command in ("dispatch", "triage-probe"):
+                with self.subTest(command=command):
+                    self.assertEqual(pass_guard.main(["factory", command, "--scheduled"]), 2)
+
     def test_weekly_eval_skipped_admission_remains_due(self) -> None:
         with mock.patch.dict(os.environ, self.env), \
                 mock.patch.object(pass_guard.drain, "main", side_effect=[1, 0, 0]), \
