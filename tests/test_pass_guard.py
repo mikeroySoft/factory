@@ -52,6 +52,10 @@ class PassRuntimeTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.state = self.root / "state" / "factory-guard"
         self.state.mkdir(parents=True)
+        account = mock.Mock(pw_dir=str(self.root / "account"))
+        account_patch = mock.patch("pwd.getpwuid", return_value=account)
+        account_patch.start()
+        self.addCleanup(account_patch.stop)
         package = self.root / "shim" / "factory"
         package.mkdir(parents=True)
         (package / "__init__.py").write_text(f"__path__.append({str(ROOT / 'factory')!r})\n")
@@ -261,6 +265,40 @@ class PassRuntimeTest(unittest.TestCase):
                     [call.args[0] for call in stage.call_args_list],
                     [["triage"], ["dispatch"], ["watch"]],
                 )
+
+    def test_macos_different_job_state_roots_share_ticket_exclusion(self) -> None:
+        for winner, loser in (("factory", "benito-app"), ("benito-app", "factory")):
+            label = pass_guard.LAUNCHD_PREFIX + loser
+            losing_output = io.StringIO()
+            entered = False
+
+            def stage(command, lock_fd):
+                nonlocal entered
+                if command == ["triage"] and not entered:
+                    entered = True
+                    with mock.patch.dict(os.environ, {
+                        "XDG_STATE_HOME": str(self.root / loser / "state"),
+                        "HOME": str(self.root / loser / "home"),
+                    }), redirect_stdout(losing_output):
+                        self.assertEqual(pass_guard.main([loser]), 0)
+                return 0, False
+
+            def launchctl(command, **kwargs):
+                if command == ["launchctl", "list"]:
+                    return subprocess.CompletedProcess(command, 0, f"{os.getpid() + 1} 0 {label}\n")
+                return subprocess.CompletedProcess(command, 0, (
+                    f"arguments = {{\n{sys.executable}\n-P\n-m\nfactory\npass\n{loser}\n}}\n"
+                ))
+
+            with self.subTest(winner=winner), mock.patch.dict(os.environ, self.env), \
+                    mock.patch.object(pass_guard.sys, "platform", "darwin"), \
+                    mock.patch.object(pass_guard.drain, "main", return_value=0), \
+                    mock.patch.object(pass_guard.subprocess, "run", side_effect=launchctl), \
+                    mock.patch.object(pass_guard, "_run", side_effect=stage) as run:
+                self.assertEqual(pass_guard.main([winner]), 0)
+            self.assertIn("skip: peer factory pass is running", losing_output.getvalue())
+            self.assertEqual([call.args[0] for call in run.call_args_list],
+                             [["triage"], ["dispatch"], ["watch"]])
 
     def test_macos_loaded_guarded_peers_admit_but_legacy_or_unknown_peers_block(self) -> None:
         for repo, peer in (("factory", "benito-app"), ("benito-app", "factory")):
