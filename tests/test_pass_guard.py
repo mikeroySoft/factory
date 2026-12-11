@@ -184,14 +184,29 @@ class PassRuntimeTest(unittest.TestCase):
         with mock.patch.object(pass_guard.subprocess, "Popen", return_value=process):
             self.assertEqual(pass_guard._run(["eval"], None), (0, True))
 
-    def test_ticket_lock_uses_nonblocking_exclusive_flags(self) -> None:
-        with mock.patch.dict(os.environ, self.env), \
-                mock.patch.object(pass_guard.sys, "platform", "linux"), \
-                mock.patch.object(pass_guard.fcntl, "flock", side_effect=BlockingIOError) as flock, \
-                mock.patch.object(pass_guard, "_run") as stage:
-            self.assertEqual(pass_guard.main(["factory"]), 0)
-            self.assertEqual(flock.call_args.args[1], fcntl.LOCK_EX | fcntl.LOCK_NB)
-            stage.assert_not_called()
+    def test_ticket_lock_contention_skips_promptly_without_stages(self) -> None:
+        for darwin in (False, True):
+            with self.subTest(darwin=darwin):
+                guard = (self.root / "account" / ".local/state/factory-guard") if darwin else self.state
+                guard.mkdir(parents=True, exist_ok=True)
+                script = (
+                    "import os\n"
+                    "from types import SimpleNamespace\n"
+                    "from factory import pass_guard\n"
+                    f"pass_guard.platform_identity.darwin = lambda: {darwin!r}\n"
+                    "pass_guard.pwd.getpwuid = lambda uid: SimpleNamespace("
+                    "pw_dir=os.environ['FACTORY_TEST_ACCOUNT_HOME'])\n"
+                    "raise SystemExit(pass_guard.main(['factory']))\n"
+                )
+                with (guard / "pass.lock").open("a+") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    result = subprocess.run(
+                        [sys.executable, "-P", "-c", script], cwd=self.root, env=self.env,
+                        input="", capture_output=True, text=True, check=False, timeout=1,
+                    )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("skip: peer factory pass is running", result.stdout)
+                self.assertFalse(self.calls.exists())
 
     def test_macos_child_uses_sandbox_while_operator_pass_holds_account_lock(self) -> None:
         operator = self.root / "operator"
