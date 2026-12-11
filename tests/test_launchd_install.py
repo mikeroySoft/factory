@@ -424,7 +424,7 @@ class LegacyPeerTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         account_patch = patch("pwd.getpwuid")
-        account_patch.start().pw_dir = temporary.name
+        account_patch.start().return_value.pw_dir = temporary.name
         self.addCleanup(account_patch.stop)
 
     def test_legacy_peers_are_checked_in_both_directions_but_not_self_or_dashboard(self) -> None:
