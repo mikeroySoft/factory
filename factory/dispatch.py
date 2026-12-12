@@ -40,7 +40,17 @@ from functools import cache
 from pathlib import Path
 from urllib.parse import quote
 
-from factory import __version__, brief, config, generation, lifecycle, risk, runner, ticket_snapshot
+from factory import (
+    __version__,
+    add_only,
+    brief,
+    config,
+    generation,
+    lifecycle,
+    risk,
+    runner,
+    ticket_snapshot,
+)
 from factory.claims import HostSetupError, host_setup_problem, repository_host_problem
 from factory.config import (
     LABEL_ADD_ONLY_OVERRIDE,
@@ -2453,6 +2463,29 @@ def run_gate(
         cmd.append("--test-override")
     if add_only_override:
         cmd.append("--add-only-override")
+        ticket = re.fullmatch(r"(\d+)(?:-pr)?", str(n))
+        if tier == "attempt" and not protected_override and ticket:
+            try:
+                pages = gh_json([
+                    "api", "--paginate", "--slurp",
+                    f"repos/{REPO}/issues/{ticket[1]}/comments",
+                ])
+                if (not isinstance(pages, list)
+                        or any(not isinstance(page, list) for page in pages)
+                        or any(not isinstance(row, dict) for page in pages for row in page)):
+                    raise ValueError("incomplete authorization comments")
+                scope = add_only.read_scope(
+                    [row for page in pages for row in page], REPO, int(ticket[1]),
+                )
+            except (ValueError, subprocess.CalledProcessError) as exc:
+                text = f"# Gate report\n\n- protected-tests: FAIL\n\nAdd-only authorization unavailable: {exc}\n"
+                report.write_text(text)
+                _record_gate_decision(
+                    int(ticket[1]), False, text, head, str(report), time.monotonic() - started,
+                )
+                return False, text
+            for entry in scope or []:
+                cmd += ["--add-only-scope", entry]
     if bug:
         cmd.append("--bug")
     if repro_test:

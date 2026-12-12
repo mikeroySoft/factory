@@ -437,11 +437,35 @@ def _comment(value: object) -> str:
     return value
 
 
+def _authorization(request: dict) -> dict:
+    from factory import add_only
+
+    try:
+        data = add_only.action_data(request)
+    except ValueError as exc:
+        raise DecisionError(str(exc), "invalid_args") from exc
+    return data
+
+
+def _authorization_target(target: dict) -> None:
+    if target["state"] != "OPEN":
+        raise DecisionError("issue is not open", "precondition_failed")
+    if config.LABEL_INITIATIVE in target["labels"] or target["title"].startswith(dispatch.SYNC_TITLE):
+        raise DecisionError("initiative and upstream-sync issues cannot receive add-only authorization", "routing_refused")
+
+
 def _normalize_request(raw: object) -> dict:
     if not isinstance(raw, dict):
         raise DecisionError("each request must be a JSON object")
     op = raw.get("op")
     number = _number(raw.get("number"))
+    if op == "authorize_add_only":
+        if not set(raw) <= {"op", "number", "ruling_id", "scope", "comment"} or not {"ruling_id", "scope"} <= set(raw):
+            raise DecisionError("authorization requires ruling_id and scope", "invalid_args")
+        if "comment" in raw:
+            _comment(raw["comment"])
+        _authorization(raw)
+        return dict(raw)
     if op == "outcome":
         if set(raw) != _OUTCOME_KEYS:
             raise DecisionError("outcome request fields are closed")
@@ -692,6 +716,8 @@ def _effect(request: dict, actor: str, target: dict) -> dict:
         changes.append("remove the fixed local worktree and agent branch; retain lock evidence")
     if request["op"] == "outcome":
         changes.append("post one canonical owner attestation; no release or install is run")
+    if request["op"] == "authorize_add_only":
+        changes.append("post scoped authorization receipt before adding the add-only override label")
     if LABEL_APPROVED in request.get("add", []):
         changes.append("require exact-head gate and independent review evidence before approval")
     return {
@@ -709,7 +735,20 @@ def _plan_request(
 ) -> list[dict]:
     number, op = request["number"], request["op"]
     steps = []
-    if op in {"issue", "pr"}:
+    if op == "authorize_add_only":
+        from factory import add_only
+
+        _authorization_target(target)
+        body = add_only.receipt(cfg.repo, number, actor, _authorization(request), _format_time(_now()))
+        steps.append(_command_step(
+            "authorization_comment",
+            ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", body],
+        ))
+        steps.append(_command_step(
+            "authorization_label",
+            ["gh", "issue", "edit", str(number), "--repo", cfg.repo, "--add-label", config.LABEL_ADD_ONLY_OVERRIDE],
+        ))
+    elif op in {"issue", "pr"}:
         if request.get("comment", "").strip():
             steps.append(_command_step(
                 f"{op}_comment",
@@ -1262,6 +1301,12 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                 for target in preview["targets"]:
                     if _live_target(cfg, target, deadline) != target:
                         raise DecisionError("target changed after prepare", "stale_target")
+                for request in preview["requests"]:
+                    if request["op"] == "authorize_add_only":
+                        _authorization(request)
+                        target = next(target for target in preview["targets"]
+                                      if target["kind"] == "issue" and target["number"] == request["number"])
+                        _authorization_target(target)
                 for step in document["steps"]:
                     if step.get("kind") == "approve":
                         _approval_policy(cfg, step["target"])
@@ -1401,6 +1446,10 @@ def _postcondition(request: dict, actor: str, actual: dict | None) -> dict:
     elif op == "cleanup":
         checks.append(actual.get("worktree") is None and not actual.get("branch"))
         evidence.append("fixed worktree and branch are absent" if checks[-1] else "fixed worktree or branch remains")
+    elif op == "authorize_add_only":
+        checks.append(config.LABEL_ADD_ONLY_OVERRIDE in actual.get("labels", []))
+        evidence.append("add-only override label is " + ("present" if checks[-1] else "absent"))
+        evidence.append("scoped receipt comment identity was not collected; authorization postcondition is unknown")
     elif op == "outcome":
         evidence.append("canonical comment identity was not collected; attestation postcondition is unknown")
     else:

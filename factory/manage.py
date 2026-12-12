@@ -9,12 +9,12 @@ import json
 import re
 import time
 from contextlib import nullcontext
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import CalledProcessError
 from tempfile import NamedTemporaryFile
 
-from factory import binding, config, dispatch, generation, handoff, lifecycle
+from factory import add_only, binding, config, dispatch, generation, handoff, lifecycle
 from factory.config import (
     LABEL_ADD_ONLY_OVERRIDE,
     LABEL_AGENT,
@@ -144,11 +144,7 @@ def parse(output: str, workers: dict, *, approval: bool = False) -> tuple[str, s
                     raise ValueError("guidance must be text")
                 return decision, body, data
             if decision == "AUTHORIZE" and not approval and isinstance(data, dict):
-                if any(
-                    not isinstance(data.get(key), str) or not data[key].strip()
-                    for key in ("justification", "guidance")
-                ):
-                    raise ValueError("authorization needs justification and guidance")
+                add_only.check_authorization(data)
                 return decision, body, data
             if decision == "FIX" and isinstance(data, dict):
                 worker = data.get("worker")
@@ -534,12 +530,16 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         return
 
     if decision == "AUTHORIZE":
-        post_comment(
-            "issue", n,
+        add_only.check_authorization(data)
+        text = (
+            add_only.receipt(
+                dispatch.REPO, n, dispatch.host_claim_login(), data,
+                datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            ) if "scope" in data else
             "Factory manager: Authorized edits to existing add-only files.\n\n"
-            f"Justification: {data['justification']}\n\nGuidance: {data['guidance']}",
-            authorization="add_only",
+            f"Justification: {data['justification']}\n\nGuidance: {data['guidance']}"
         )
+        post_comment("issue", n, text, authorization="add_only")
         issue_action("edit", "--add-label", LABEL_ADD_ONLY_OVERRIDE)
     elif decision == "REWRITE":
         post_comment("issue", n, "Factory manager: Replacing the issue body. Previous body:\n\n" + (issue.get("body") or ""))
@@ -947,7 +947,6 @@ def frontier_pass(dry_run: bool = False) -> None:
     a gate+review-approved head gets the manager's final decision before the label.
     Ownership is the accepted #79 predicate, never branch text. Initiatives are refused.
     """
-    from datetime import datetime
 
     cfg = dispatch.cfg
     prs = dispatch.gh_json(["pr", "list", "--repo", cfg.repo, "--state", "open", "--limit", "1000", "--json", PR_FIELDS])
