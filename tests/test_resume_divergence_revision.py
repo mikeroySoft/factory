@@ -96,6 +96,19 @@ class ResumeDivergenceRevisionTest(unittest.TestCase):
         self.assertNotIn("non-fast-forward", reason)
         self.assert_kept(local, remote)
 
+    def test_prior_fetch_reflog_still_explains_remote_rewrite_on_repeated_refusal(self):
+        self.prepare()
+        self.generation_two()
+        local, remote = self.rewrite_remote()
+        self.git("fetch", "origin")
+        for _ in range(2):
+            reason = self.refusal()
+            self.assertIn(f"origin/agent/7 changed from {self.parent} to {remote}", reason)
+            self.assertIn("non-fast-forward remote-tracking update", reason)
+            self.assertIn("remote-tracking reflog", reason)
+            self.assertIn("prior claim host ultron", reason)
+            self.assert_kept(local, remote)
+
     def test_generation_two_ancestor_still_runs_worker_gate_and_leased_push(self):
         self.prepare()
         self.generation_two()
