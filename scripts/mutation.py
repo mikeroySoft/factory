@@ -71,6 +71,78 @@ PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_su
                 "not_started", "cut_short", "broken")
 
 
+class RunnerStorageLow(RuntimeError):
+    """The producer could not obtain test evidence because its runner exhausted storage."""
+
+    def __init__(self, diagnostic: str):
+        super().__init__(f"runner_storage_low:\n{diagnostic}")
+
+
+def storage_diagnostic(output: str | bytes | None) -> str | None:
+    """Match emitted storage errors, not literals quoted by failing product assertions.
+
+    Kept local: standalone producer fixtures deliberately copy only this script.
+    """
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    # A FAIL body can quote complete reports. Keep nested/outer summaries in
+    # that body, but never jump across the next independent report header.
+    summary = r"^-{70}\nRan \d+ tests? in [^\n]+\n\nFAILED \([^\n]+\)\n?"
+    output = re.sub(
+        r"(?ms)^={70}\nFAIL: [^\n]+\n-{70}\n"
+        r"(?:.*?" + summary + r"(?:(?:(?!^={70}\n).)*?" + summary + r")*|.*\Z)",
+        "", output or "",
+    )
+    assertion = quoted_traceback = pytest_assertion = pytest_location = False
+    lines = output.splitlines()
+    for index, raw in enumerate(lines):
+        if re.match(r"^_{3,} .+ _{3,}$", raw):
+            assertion = quoted_traceback = pytest_assertion = pytest_location = False
+        if raw in (
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        ) and 0 < index < len(lines) - 2 and not lines[index - 1] and not lines[index + 1]:
+            following = lines[index + 2]
+            # A traceback already inside the assertion belongs to its quoted
+            # message, not a new exception. Byte-identical forged chains remain
+            # indistinguishable without a structured producer protocol.
+            if not quoted_traceback and (
+                following == "Traceback (most recent call last):"
+                or (pytest_location and following.startswith("    "))
+            ):
+                assertion = pytest_assertion = pytest_location = False
+        line = re.sub(r"^E\s+", "", raw)
+        if assertion and (
+            "Traceback (most recent call last):" in line
+            or line.startswith("AssertionError:")
+        ):
+            quoted_traceback = True
+        if not assertion and line.startswith("AssertionError:"):
+            assertion = True
+            quoted_traceback = "Traceback (most recent call last):" in line
+            pytest_assertion = raw != line
+        if pytest_assertion and re.match(r"^.+:\d+: AssertionError$", raw):
+            pytest_location = True
+        if assertion or re.match(r"(?i)^(?:warning|warn|expected)\b", line) or (
+            re.match(r"^[^\n]+:\d+:\s*\w*Warning:", line)
+        ):
+            continue
+        if re.match(r"^(?:OSError|IOError): \[Errno 28\]", line) or (
+            re.match(r"^(?:ENOSPC|runner_storage_low)\b", line)
+        ) or (
+            re.match(r"^[^\s:'\"]+:", line)
+            and re.search(r"(?i)no space left on device|\bENOSPC\b|\bos error 28\b", line)
+        ):
+            return line
+    return None
+
+
+def _check_storage(*outputs: str | bytes | None) -> None:
+    for output in outputs:
+        if diagnostic := storage_diagnostic(output):
+            raise RunnerStorageLow(diagnostic)
+
+
 def proof_record(*, mode: str, status: str, reason: str, exit_code: int,
                  files: list[str] | tuple[str, ...] = (), scope: dict | None = None,
                  hot: int = 0, timeout_mutants: list[str] | tuple[str, ...] = (),
@@ -442,7 +514,9 @@ def resolve_equivalents(path: str | None, reviewed: dict[tuple, dict]) -> dict[t
             ).stdout.splitlines()
             try:
                 current = Path(file).read_text().splitlines()
-            except (OSError, UnicodeError):
+            except (OSError, UnicodeError) as exc:
+                if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                    raise
                 current = []
             try:
                 trees = ast.parse("\n".join(reference)), ast.parse("\n".join(current))
@@ -529,21 +603,25 @@ def mutant_tests(command: str, timeout: float):
         with subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, start_new_session=True) as proc:
             try:
-                stdout, _ = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
                 try:
                     os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 except (AttributeError, OSError):
                     proc.kill()
-                proc.communicate()
+                stdout, stderr = proc.communicate()
+                _check_storage(exc.output, exc.stderr, stdout, stderr)
                 return TestOutcome.KILLED, "timeout"
+            _check_storage(stdout, stderr)
+            output = stdout.decode("utf-8") + stderr.decode("utf-8")
             if proc.returncode < 0 or proc.returncode in (137, 143):
                 return (TestOutcome.INCOMPETENT,
                         f"test process terminated with return code {proc.returncode}\n"
-                        + stdout.decode("utf-8"))
-            return (TestOutcome.KILLED if proc.returncode else TestOutcome.SURVIVED,
-                    stdout.decode("utf-8"))
-    except (OSError, subprocess.SubprocessError, UnicodeError):
+                        + output)
+            return (TestOutcome.KILLED if proc.returncode else TestOutcome.SURVIVED, output)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            raise RunnerStorageLow(str(exc)) from exc
         # Match Cosmic Ray's launch/communication error classification.
         return TestOutcome.INCOMPETENT, traceback.format_exc()
 
@@ -554,9 +632,24 @@ def main(argv: list[str] | None = None) -> int:
     proof_path = os.environ.pop(PROOF_ENV, None)
     proof_base = os.environ.pop(PROOF_BASE_ENV, None)
     outcome: dict = {}
-    code = _main(argv, outcome, proof_base if proof_path else BASE, proof=bool(proof_path))
-    if proof_path and "status" in outcome:
-        write_proof(proof_path, proof_record(exit_code=code, **outcome))
+    try:
+        code = _main(argv, outcome, proof_base if proof_path else BASE, proof=bool(proof_path))
+        if proof_path and "status" in outcome:
+            write_proof(proof_path, proof_record(exit_code=code, **outcome))
+    except RunnerStorageLow as exc:
+        print(exc)
+        return 75
+    except OSError as exc:
+        if exc.errno != errno.ENOSPC:
+            raise
+        print(RunnerStorageLow(str(exc)))
+        return 75
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        diagnostic = storage_diagnostic(exc.output) or storage_diagnostic(exc.stderr)
+        if not diagnostic:
+            raise
+        print(RunnerStorageLow(diagnostic))
+        return 75
     return code
 
 
@@ -586,6 +679,10 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     try:
         reviewed = load_equivalents(args.equivalents)
     except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            raise
+        if isinstance(exc, subprocess.CalledProcessError):
+            _check_storage(exc.output, exc.stderr)
         print(f"invalid equivalents: {exc}")
         outcome.update(status="error", reason="invalid-equivalents")
         return 1
@@ -709,8 +806,10 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
             proc = subprocess.run(shlex.split(test_command(copies[0])), stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, check=False,
                                   timeout=remaining)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            _check_storage(exc.output, exc.stderr)
             return baseline_timed_out()
+        _check_storage(proc.stdout, proc.stderr)
         baseline_finished = time.monotonic()
         if baseline_finished >= deadline:
             return baseline_timed_out()
@@ -745,7 +844,10 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                 result = mutate_and_test(
                     [local], test_command(copy, str(mutation.module_path)), min(timeout, left),
                 )
-                if result.output == "timeout" and (
+                # Cosmic Ray also swallows mutation-write and subprocess errors into
+                # results. Storage evidence outranks both killed scores and deadlines.
+                _check_storage(output := result.output)
+                if output == "timeout" and (
                     timeout < baseline or left < timeout or time.monotonic() >= deadline
                 ):
                     cut.append(mutation)
