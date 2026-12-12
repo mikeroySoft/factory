@@ -76,6 +76,44 @@ class ScopedAddOnlyGateTest(unittest.TestCase):
                 self.assertFalse(gate.check_existing_tests(
                     "origin/main", add_only_scope=["crate::old:4"])[0])
 
+    def test_head_scope_never_restores_same_numbered_base_line(self):
+        for selector in ("tests/test_old.py", "tests.test_old.test_old"):
+            with self.subTest(selector=selector):
+                self.check_edit("def test_old():\n    x = 1\n",
+                                [f"{selector}:2"], False, False)
+
+    def test_base_and_head_lines_require_separate_entries(self):
+        source = "def test_old():\n    assert False\n"
+        for selector in ("tests/test_old.py", "tests/test_old.py::test_old"):
+            with self.subTest(selector=selector):
+                self.check_edit(source, [f"{selector}:2"], False, False)
+                self.check_edit(source, [f"base:{selector}:2"], False)
+                self.check_edit(source, [f"base:{selector}:2", f"{selector}:2"], True)
+
+    def test_rust_closing_line_can_be_authorized_by_test_id(self):
+        for baseline, source, line in (
+            ("#[test]\nfn old() { assert!(true); }\n",
+             "#[test]\nfn old() { assert!(false); }\n", 2),
+            ("#[test]\nfn old() {\n    assert!(true); }\n",
+             "#[test]\nfn old() {\n    assert!(false); }\n", 3),
+        ):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as directory:
+                repo = repository(Path(directory))
+                path = repo / "tests/check.rs"
+                path.write_text(baseline)
+                git(repo, "add", "-A")
+                git(repo, "commit", "-qm", "rust baseline")
+                git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+                path.write_text(source)
+                git(repo, "add", "-A")
+                git(repo, "commit", "-qm", "rust replacement")
+                scope = [f"base:crate::old:{line}", f"crate::old:{line}"]
+                with working_directory(repo):
+                    self.assertTrue(gate.check_existing_tests(
+                        "origin/main", add_only_scope=scope)[0])
+                    self.assertTrue(gate.check_protected_paths(
+                        "origin/main", add_only_override=True, add_only_scope=scope)[0])
+
     def test_scope_absent_retains_legacy_behavior(self):
         self.check_edit("def test_old():\n    assert False\n", None, False)
 
