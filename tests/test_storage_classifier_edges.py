@@ -176,3 +176,14 @@ class StorageClassifierEdgesTest(unittest.TestCase):
                     except AssertionError as error:
                         report = "".join(traceback.format_exception(error))
                     self.assert_report(report, None)
+
+    def test_displaced_traceback_does_not_validate_a_quoted_chain(self):
+        for prefix in ("AssertionError: captured report\n",
+                       "AssertionError: captured report\nquoted context\n"):
+            for marker in CHAIN_MARKERS:
+                for before, after in (("quoted context\n", "\n"), ("\n", "quoted context\n")):
+                    with self.subTest(prefix=prefix, marker=marker, before=before, after=after):
+                        self.assert_report(
+                            f"{prefix}{before}{marker}\n{after}{TRACEBACK}\n{STORAGE}\n",
+                            None,
+                        )
