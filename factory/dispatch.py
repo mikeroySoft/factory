@@ -2279,7 +2279,16 @@ def ensure_worktree(n: int, *, preserved: str | None = None) -> Path:
         run(["git", "merge", "--ff-only", remote], cwd=wt)
         record("worktree-fast-forward", ticket=n, from_head=head, to_head=remote)
     elif run(["git", "merge-base", "--is-ancestor", remote, head], cwd=wt, check=False).returncode:
-        raise WorktreeRefused(f"diverged history; {context}")
+        local_only, remote_only = run(
+            ["git", "rev-list", "--left-right", "--count", f"{head}...{remote}"], cwd=wt,
+        ).stdout.split()
+        raise WorktreeRefused(
+            "retained local branch diverged from remote agent branch "
+            f"({local_only} local-only, {remote_only} remote-only commits); resume cannot fast-forward; "
+            f"possible cross-host update or rewritten history; {context}. "
+            "Compare both histories and preserve both heads before an owner-authorized fresh restart; "
+            "resume never resets the kept worktree or overwrites the remote."
+        )
     return wt
 
 
