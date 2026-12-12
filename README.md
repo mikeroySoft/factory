@@ -1543,7 +1543,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    conflict escalates as `refresh_conflict`, with the conflicting files in the
    packet, when it touches `gate.protected_paths` without
    `factory-protected-override`, when `review_rounds` conflict requeues are
-   already used up, or when the ticket is not open.
+   already used up, or when the ticket is not open. An empty or failed unmerged-path
+   query also escalates as `refresh_conflict`, retaining refresh and query exit codes,
+   output and pre-abort Git status rather than issuing an unnamed-conflict brief.
+   This includes remembered resolutions auto-staged by Git's `rerere.autoupdate`.
    Conflicts in `add_only_paths` go to the worker; the gate's add-only check
    judges the resolution (`factory-add-only-override` or manager `AUTHORIZE`
    to rewrite existing lines).

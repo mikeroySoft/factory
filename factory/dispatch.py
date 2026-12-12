@@ -4734,10 +4734,33 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         if carries_upstream
         else ("rebase", ["git", "rebase", f"origin/{cfg.main}"])
     )
-    if run(cmd, cwd=wt, check=False).returncode != 0:
-        unmerged = run(["git", "diff", "--name-only", "-z", "--diff-filter=U"], cwd=wt, check=False).stdout
-        conflicts = [path for path in unmerged.split("\0") if path]
+    refreshed = run(cmd, cwd=wt, check=False)
+    if refreshed.returncode != 0:
+        diff_cmd = ["git", "diff", "--name-only", "-z", "--diff-filter=U"]
+        unmerged = run(diff_cmd, cwd=wt, check=False)
+        conflicts = [path for path in unmerged.stdout.split("\0") if path]
+        diagnostic = ""
+        if unmerged.returncode or not conflicts:
+            # rerere.autoupdate can stage every conflict while rebase still exits nonzero.
+            # Staged paths also include clean changes, so they are not a conflict-list fallback.
+            status_cmd = ["git", "status", "--untracked-files=no"]
+            status = run(status_cmd, cwd=wt, check=False)
+            diagnostic = "## Refresh failure diagnostics (before abort)\n\n" + "\n\n".join(
+                f"### `{shlex.join(argv)}` (exit {result.returncode})\n\n"
+                + stderr_tail(result.stdout + "\n" + result.stderr).replace("\0", "\\0")
+                for argv, result in ((cmd, refreshed), (diff_cmd, unmerged), (status_cmd, status))
+            )
         run(["git", verb, "--abort"], cwd=wt, check=False)
+        if diagnostic:
+            why = (
+                f"could not list unmerged paths (git diff exit {unmerged.returncode})"
+                if unmerged.returncode else "no unmerged paths reported (git diff exit 0)"
+            )
+            withdraw(
+                f"{verb} onto moved main failed: {why}; worktree {wt}",
+                "refresh_conflict", extra=diagnostic,
+            )
+            return False
         # Routine worker work (#295): the ticket goes back to the frontier on the same worktree and
         # branch, bounded by `review_rounds` conflict rounds. A human gets it only for a protected
         # path without authority, rounds used up, or a ticket that is no longer open.
