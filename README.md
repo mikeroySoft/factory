@@ -1222,11 +1222,12 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    label instead. If `factory-add-only-override` is already present and protection
    still fails, the escalation explicitly rules out repeated manager `AUTHORIZE`.
    The add-only override does not authorize `[gate].protected_paths`. On `bug`
-   tickets the attempt gate also compares every existing Python test function and
-   every Rust `#[test]` function (including tests inside `src/*.rs`) with the base. Deleting
-   or changing one, including adding `@unittest.skip`, pytest skip/xfail, or
-   Rust `#[ignore]`, fails as `protected-tests`; other languages retain the
-   configured path-based add-only policy. `factory-add-only-override` bypasses
+   tickets the attempt gate also compares every existing Python test function,
+   Rust `#[test]` function (including tests inside `src/*.rs`), and SwiftPM XCTest
+   and Swift Testing function under a package's `Tests/` directory with the base.
+   Deleting or changing one, including adding skip/ignore/disabled attributes,
+   fails as `protected-tests`; other languages retain the configured path-based
+   add-only policy. `factory-add-only-override` bypasses
    that function check as well, so manager authorization also works on bug
    tickets. The `factory-protected-override` label bypasses both path and
    function protection; a ticket line `factory-protected-override: <reason>`
@@ -1246,9 +1247,16 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    a later retry, review bounce, or manager FIX, not just the first branch commit.
    The dispatcher finds the earliest first-parent commit after base that adds
    the declared test and requires a subsequent commit. It runs the test at its
-   introduction commit (it must fail) and at HEAD (it must pass);
-   both results are written to the gate report and the gate
-   decision trace. A `No repro test: <reason>` line in the ticket body or an
+   introduction commit (it must fail) and at HEAD (it must pass); both results
+   are written to the gate report and decision trace.
+   Supported repro languages are Python (pytest/unittest), Rust, and SwiftPM
+   (XCTest `test…` methods and Swift Testing `@Test` functions, including
+   parameterized tests and `@Suite` members). Swift IDs use `Suite.function`
+   (or `function` for top-level tests), with a package-qualified alias such as
+   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. The runner reuses
+   the matching configured `swift test` check, preserving its wrapper/options
+   and adding a SwiftPM `--filter`; without one it uses `swift test --package-path`.
+   A `No repro test: <reason>` line in the ticket body or an
    authenticated triage account's `Triage:` comment records the nonempty reason
    and skips only this fail-before/pass-after check. Other commenters and worker
    handoffs cannot grant this exemption; triage comments grant no protected-path
