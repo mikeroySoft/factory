@@ -145,6 +145,21 @@ class WatchLeaseResolutionTest(unittest.TestCase):
         self.assertEqual(len(self.install.run()), 1)
         self.assertEqual(len(self.github.ops("create")), 1)
 
+    def test_applied_manager_retry_resolves_before_next_generation(self) -> None:
+        self.failure(200)
+        self.install.journal(
+            {"event": "manage", "ticket": 200, "at": ago(25), "decision": "RETRY", "round": 6},
+            {"event": "comment", "ticket": 200, "at": ago(25), "kind": "manager", "decision": "RETRY", "comment": 1050},
+        )
+        self.github.issues[200]["labels"] = [{"name": config.LABEL_AGENT}]
+        self.assert_quiet()
+
+    def test_unapplied_manager_decision_does_not_resolve_an_occurrence(self) -> None:
+        self.failure(200)
+        self.install.journal({"event": "manage", "ticket": 200, "at": ago(25), "decision": "RETRY", "round": 6})
+        self.assertEqual(len(self.install.run()), 1)
+        self.assertEqual(len(self.github.ops("create")), 1)
+
     def test_failed_owner_decision_does_not_resolve_an_occurrence(self) -> None:
         self.failure(200)
         self.requeue(200, status="failure")
