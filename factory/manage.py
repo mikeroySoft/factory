@@ -1040,9 +1040,15 @@ def frontier_pass(dry_run: bool = False) -> None:
                     if execution:
                         execution.wait("ci_pending", mode="eligibility", pr=number)
                     continue
-                if cfg.manager_review != "all" or approved or not dispatch._head_evidence_matches(events, n, head) \
-                            or dispatch.manager_approval(events, n, head):
+                if cfg.manager_review != "all" or approved or dispatch.manager_approval(events, n, head):
                     continue
+                if not dispatch._head_evidence_matches(events, n, head):
+                    shared, _ = dispatch.approval_evidence.load_receipt(
+                        cfg, n, head, number, dispatch.gh_json,
+                    )
+                    events = shared + events
+                    if not dispatch._head_evidence_matches(events, n, head):
+                        continue
                 decided = [e for e in events if e.get("event") == "manage" and e.get("pr") == number]
                 if any(e.get("head") == head for e in decided):
                     # One decision per head; a non-APPROVE decision already acted, or waits for a worker.

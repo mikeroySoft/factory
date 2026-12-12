@@ -61,14 +61,15 @@ def snapshot(cfg: Config, ticket: int, head: str, events: list[dict], *, host: s
 
 
 def format_receipt(cfg: Config, ticket: int, events: list[dict]) -> str:
-    """Attach the latest reviewed head's complete policy inputs to its review comment."""
+    """Publish the latest review or manager head's local policy inputs."""
     events = with_receipts(events)
-    review = next((row for row in reversed(events)
-                   if row.get("ticket") == ticket and row.get("event") == "review"), None)
-    if review is None:
+    decision = next((row for row in reversed(events)
+                     if row.get("ticket") == ticket
+                     and row.get("event") in {"review", "manage"}), None)
+    if decision is None:
         return ""
     payload = json.dumps(
-        snapshot(cfg, ticket, review["head"], events),
+        snapshot(cfg, ticket, decision["head"], events),
         separators=(",", ":"), allow_nan=False,
     ).replace("<", "\\u003c")
     if len(payload) > CAP:
@@ -76,23 +77,62 @@ def format_receipt(cfg: Config, ticket: int, events: list[dict]) -> str:
     return PREFIX + payload + "\n-->"
 
 
+# gh applies this before its stdout reaches the caller's 256 KiB read cap.
+# Dense receipt pages are retried at a smaller page size, never silently dropped.
+_RECEIPT_QUERY = (
+    f"{json.dumps(PREFIX)} as $prefix | "
+    'if type == "object" then (if has("comments") then .comments else [] end) else . end | '
+    'if type != "array" then error("invalid approval evidence comments") else . end | '
+    '{count: length, comments: [ .[] | '
+    'if type != "object" then error("invalid approval evidence comment") else . end | '
+    '(if has("authorAssociation") then .authorAssociation else .author_association end) as $association | '
+    'select($association == "OWNER" or $association == "MEMBER" or $association == "COLLABORATOR") | '
+    'select(.body | type == "string") | '
+    '(.body | rindex($prefix)) as $start | select($start != null) | '
+    '(.body[$start + ($prefix | length):]) as $suffix | '
+    '{author_association: $association, body: ($prefix + '
+    f'(if ($suffix | length) <= {CAP + 4} then $suffix else "invalid" end))}} ] }} | '
+    'if (.comments | tojson | utf8bytelength) > 200000 '
+    'then .comments = [] | .overflow = true else . end'
+)
+
+
 def load_receipt(cfg: Config, ticket: int, head: str, pr: int, read) -> tuple[list[dict], str | None]:
-    """Use the caller's bounded GitHub reader, paging beyond gh's first 100 comments."""
-    raw = read(["pr", "view", str(pr), "--repo", cfg.repo, "--json", "comments"])
+    """Filter before capture, then page within the caller's existing read/deadline bounds."""
+    raw = read(["pr", "view", str(pr), "--repo", cfg.repo, "--json", "comments",
+                "--jq", _RECEIPT_QUERY])
     if not isinstance(raw, dict) or not isinstance(raw.get("comments", []), list):
         raise TypeError("invalid approval evidence comments")
     comments = raw.get("comments", [])
-    pages = [comments]
-    if len(comments) >= 100:
-        pages = read(["api", f"repos/{cfg.repo}/issues/{pr}/comments", "--paginate", "--slurp"])
-    return shared_receipt(pages, cfg, ticket, head)
+    count = raw.get("count", len(comments))
+    if type(count) is not int or not 0 <= count <= 100:
+        raise ValueError("invalid approval evidence comment count")
+    if count < 100 and not raw.get("overflow"):
+        return shared_receipt([comments], cfg, ticket, head)
+    for size in (100, 10, 1):
+        pages = []
+        page = 1
+        while True:
+            raw = read(["api", f"repos/{cfg.repo}/issues/{pr}/comments?per_page={size}&page={page}",
+                        "--jq", _RECEIPT_QUERY])
+            if (not isinstance(raw, dict) or not isinstance(raw.get("comments"), list)
+                    or type(raw.get("count")) is not int or not 0 <= raw["count"] <= size):
+                raise ValueError("invalid approval evidence comments page")
+            if raw.get("overflow"):
+                break
+            pages.append(raw["comments"])
+            if raw["count"] < size:
+                return shared_receipt(pages, cfg, ticket, head)
+            page += 1
+    raise ValueError("approval evidence receipt exceeds its read bound")
 
 
 def shared_receipt(pages: object, cfg: Config, ticket: int, head: str) -> tuple[list[dict], str | None]:
-    """Use the latest scoped collaborator receipt, without combining partial snapshots."""
+    """Keep gate snapshots atomic; manager decisions may live on a different host."""
     if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
         raise ValueError("invalid approval evidence comments")
     result = [], None
+    manager = [], None
     for page in pages:
         for comment in page:
             if not isinstance(comment, dict):
@@ -135,5 +175,10 @@ def shared_receipt(pages: object, cfg: Config, ticket: int, head: str) -> tuple[
                     or not isinstance(risks[0].get("matched_rules"), list)
                     or any(not isinstance(rule, str) for rule in risks[0]["matched_rules"])):
                 raise ValueError("approval evidence risk classification is missing")
-            result = rows, host
-    return result
+            manager_rows = [row for row in rows if row["event"] == "manage"]
+            if manager_rows:
+                manager = manager_rows, host
+            # A manager-only host cannot replace the other host's gate/risk snapshot.
+            if not manager_rows or any(row["event"] not in {"risk", "manage"} for row in rows):
+                result = [row for row in rows if row["event"] != "manage"], host
+    return result[0] + manager[0], result[1] or manager[1]

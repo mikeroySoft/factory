@@ -2933,7 +2933,8 @@ def _native_proof(wt: Path, n: int, head: str) -> str:
         excerpt = text[:4000] + ("\n[truncated: proof exceeds 4000 characters]" if len(text) > 4000 else "")
         parts.append(f"### {name}\n{status}\n"
                      + "\n".join(line[:200] for line in digests[:4]) + f"\n\n{excerpt}")
-    body = "\n\n".join(parts)
+    # Worker text must never become a trusted approval receipt under our bot account.
+    body = "\n\n".join(parts).replace("<!-- factory-approval-evidence:", "&lt;!-- factory-approval-evidence:")
     if len(body) > COMMENT_CAP:
         marker = "\n[truncated: additional proof not supplied in comment or packet]"
         body = body[:COMMENT_CAP - len(marker)] + marker
@@ -4204,9 +4205,9 @@ def approve_pr(n: int, head: str) -> bool:
     shared_used = False
     manager_required = bool(cfg.manager and cfg.manager_review == "all")
     local_gate = _head_evidence_matches(events, n, head)
-    if not local_gate:
+    if not local_gate or manager_required and not manager_approval(events, n, head):
         # A local run's incomplete or failed premises remain authoritative.
-        if any(
+        if not local_gate and any(
             event.get("ticket") == n
             and event.get("event") in {"attempt", "refreshed", "gate-fixup", "review"}
             and (event.get("head") == head or event.get("gate_head") == head)
@@ -4219,8 +4220,8 @@ def approve_pr(n: int, head: str) -> bool:
             if pr.get("headRefOid") != head:
                 return False
             shared, host = approval_evidence.load_receipt(cfg, n, head, pr["number"], gh_json)
-        except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
-            log(f"#{n}: exact-head evidence missing locally; shared PR receipt unavailable")
+        except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError, RecursionError):
+            log(f"#{n}: required exact-head evidence missing locally; shared PR receipt unavailable")
             return False
         events = shared + events
         shared_used = True
@@ -4273,7 +4274,7 @@ def approve_pr(n: int, head: str) -> bool:
             evidence_valid = _head_evidence_matches(events, n, head, changed_paths=changed_paths) and (
                 not manager_required or manager_approval(events, n, head)
             )
-        except (subprocess.CalledProcessError, OSError, ValueError, TypeError):
+        except (subprocess.CalledProcessError, OSError, ValueError, TypeError, RecursionError):
             evidence_valid = False
     held = any(label["name"] == "factory-held" for label in fresh.get("labels", []))
     if (

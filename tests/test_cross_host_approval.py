@@ -19,11 +19,23 @@ class CrossHostApprovalTest(unittest.TestCase):
     prepare = approval.McpApprovePrTest.prepare
     apply = approval.McpApprovePrTest.apply
 
+    def comment_page(self, argv):
+        from urllib.parse import parse_qs, urlsplit
+
+        if argv[0] == "pr":
+            comments = self.comments[:100]
+        else:
+            query = parse_qs(urlsplit(argv[1]).query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            comments = self.comments[(page - 1) * size:page * size]
+        return {"count": len(comments), "comments": comments}
+
     def transport(self, argv, **kwargs):
-        if argv[:3] == ["gh", "pr", "view"] and argv[-1] == "comments":
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"comments": self.comments[:100]}), "")
+        if (argv[:3] == ["gh", "pr", "view"] and "--json" in argv
+                and argv[argv.index("--json") + 1] == "comments"):
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.comment_page(argv[1:])), "")
         if argv[:2] == ["gh", "api"] and any("/comments" in arg for arg in argv):
-            return subprocess.CompletedProcess(argv, 0, json.dumps([self.comments]), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.comment_page(argv[1:])), "")
         return approval.McpApprovePrTest.transport(self, argv, **kwargs)
 
     def other_host(self, *, head=approval.HEAD):
@@ -276,7 +288,8 @@ class CrossHostApprovalTest(unittest.TestCase):
                 self.pr["labels"] = [{"name": "keep-me"}]
                 return subprocess.CompletedProcess(argv, 0, "ok", "")
             if (config.LABEL_APPROVED in [label["name"] for label in self.pr["labels"]]
-                    and argv[:3] == ["gh", "pr", "view"] and argv[-1] == "comments"):
+                    and argv[:3] == ["gh", "pr", "view"] and "--json" in argv
+                    and argv[argv.index("--json") + 1] == "comments"):
                 return subprocess.CompletedProcess(argv, 1, "", "unavailable")
             return self.transport(argv, **kwargs)
 
@@ -291,9 +304,10 @@ class CrossHostApprovalTest(unittest.TestCase):
         self.other_host()
         pr = {**self.pr, "files": []}
         def provider(args):
-            if args[-1] == "comments":
-                return {"comments": self.comments}
-            return [self.comments] if args[0] == "api" else pr
+            if (args[0] == "api" or ("--json" in args
+                    and args[args.index("--json") + 1] == "comments")):
+                return self.comment_page(args)
+            return pr
         with patch.multiple(dispatch, cfg=self.cfg, REPO=self.cfg.repo,
                             EVENTS=self.cfg.factory / "events.jsonl", create=True), \
                 patch.object(dispatch, "gh_json", side_effect=provider), \

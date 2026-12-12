@@ -3488,12 +3488,14 @@ No label arrays, comments or other effects are accepted. The approval event
 records the authenticated GitHub actor and `source: "mcp"`; approval policy
 is checked again at apply.
 
-Review comments now carry a bounded, exact-head journal receipt. When local
-evidence is incomplete, approval can read the latest matching PR receipt authored
-by a repository owner, member or collaborator, including one published on another
-host. The same gate, risk, independent-model, mutation and manager checks apply;
-receipts are re-read during apply. Accepted shared premises stay in the local
-approval audit so landing can validate them without inventing worker attempts.
+Review and manager comments carry bounded, exact-head journal receipts. When local
+evidence is incomplete, approval can read matching PR receipts authored by a
+repository owner, member or collaborator, including ones published on another
+host. The latest gate/review snapshot stays atomic; a required manager decision
+may be published independently by the manager host. The same gate, risk,
+independent-model, mutation and manager checks apply; receipts are re-read during
+apply. Accepted shared premises stay in the local approval audit so landing can
+validate them without inventing worker attempts.
 Untrusted, stale or incomplete receipts do not authorize approval. The dispatcher
 keeps refusing locally recorded incomplete or failed runs rather than replacing
 them with shared evidence; its fallback is for absent local execution evidence.
