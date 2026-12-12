@@ -158,13 +158,13 @@ at their first live read of the ticket, before they read a round budget. Factory
 A resume retains the checked-out `agent/N` branch. Fetch updates its remote-tracking
 ref, not that checked-out branch: a clean ancestor fast-forwards, unpublished local
 descendants stay, and divergent histories stop before worker or gate execution.
-`dispatch.ensure_worktree` reports the current generation and intent, the latest
-recorded claim's host when available, both heads and their exclusive commit counts.
-Retained remote-tracking reflog entries distinguish a non-fast-forward update
-from an ordinary remote advance plus local-only commits, even when an earlier
-pass already fetched the change. Missing claim or reflog provenance is reported
-as unavailable; a prior claim host does not identify who rewrote or pushed the
-remote branch. Resume never resets or force-pushes either history. Compare and
+`dispatch.ensure_worktree` reports the current generation and intent, both heads
+and their exclusive commit counts, without inferring a prior claimant from
+host-local journal rows. Remote-tracking reflog entries distinguish a non-fast-forward
+update from an ordinary remote advance plus local-only commits, even when an earlier
+pass already fetched the change. Missing reflog provenance is reported as
+unavailable; the reflog does not identify who rewrote or pushed the remote
+branch. Resume never resets or force-pushes either history. Compare and
 preserve both before an owner-authorized fresh restart.
 
 ## Manager CLOSE and command failures
@@ -316,7 +316,7 @@ model and run a new worker attempt.
 or gate runs. The reason is passed unchanged to `dispatch.escalate`:
 
 - `uncommitted changes; agent/{}: kept HEAD {}, origin/agent/{} {}; worktree kept at {}`
-- `retained local branch diverged from remote agent branch ({} local-only, {} remote-only commits); resume cannot fast-forward; ...` includes generation/intent, prior claim host when recorded, remote-tracking reflog movement when available, both head SHAs, retained path and owner recovery guidance. Missing provenance is explicit; the remote writer is not inferred.
+- `retained local branch diverged from remote agent branch ({} local-only, {} remote-only commits); resume cannot fast-forward; ...` includes generation/intent, remote-tracking reflog movement when available, both head SHAs, retained path and owner recovery guidance. Missing provenance is explicit; the prior claimant and remote writer are not inferred.
 
 `dispatch.process_ticket` records these as `lease_refused`.
 `dispatch.refresh_pr_branch` removes `factory-approved` and records them as
