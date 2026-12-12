@@ -41,7 +41,7 @@ class MergeHeadRequirementsTest(unittest.TestCase):
             "labels": [{"name": config.LABEL_APPROVED}], "reviewDecision": "APPROVED",
             "title": "Preserve no-PR handoff", "files": [{"path": "factory/dispatch.py"}],
         }
-        self.issue = {"labels": []}
+        self.issue = {"title": "Preserve no-PR handoff", "labels": []}
         self.final_hold = False
         self.views = 0
         self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=self.github))
