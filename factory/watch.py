@@ -613,6 +613,10 @@ def _unresolved_leases(
                 resolved_by_ticket[target] = max(resolved_by_ticket[target], datetime.fromisoformat(row["at"]))
             case {"event": "generation"} if ticket in tickets:
                 resolved_by_ticket[ticket] = max(resolved_by_ticket[ticket], datetime.fromisoformat(row["at"]))
+            case {"event": "watch-lease-recovery", "source": "manager", "resolved_at": at} if (
+                ticket in tickets and row.get("repository") == cfg.repo
+            ):
+                resolved_by_ticket[ticket] = max(resolved_by_ticket[ticket], datetime.fromisoformat(at))
             case {"event": "manage", "decision": decision} if (
                 ticket in tickets and not row.get("pr") and decision in generation.RELEASING_DECISIONS
             ):
@@ -641,10 +645,19 @@ def _unresolved_leases(
                 resolved = max(resolved, datetime.fromisoformat(state["closedAt"]))
             else:
                 labels = {label["name"] for label in state["labels"]}
-                if config.LABEL_AGENT in labels and config.LABEL_HUMAN not in labels:
-                    # A choice is journaled before apply; a posted receipt plus the live
-                    # release, not prose resembling a manager comment, proves it applied.
-                    resolved = max(resolved, manager_releases[ticket])
+                # A choice is journaled before apply; a posted receipt plus the live
+                # release, not prose resembling a manager comment, proves it applied.
+                if (
+                    config.LABEL_AGENT in labels and config.LABEL_HUMAN not in labels
+                    and manager_releases[ticket] > resolved
+                ):
+                    resolved = manager_releases[ticket]
+                    # Keep the verified boundary when a later unrelated failure relabels
+                    # the ticket. Receipt time, not observation time, preserves new leases.
+                    dispatch.record(
+                        "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                        source="manager", resolved_at=resolved.isoformat(),
+                    )
                 if any(datetime.fromisoformat(row["at"]) > resolved for row in pending):
                     def read_pages(kind: str, ticket: int = ticket) -> list[dict]:
                         pages = dispatch.gh_json([

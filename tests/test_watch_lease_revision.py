@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 import unittest
+from datetime import datetime
 from unittest import mock
 
 from factory import config, dispatch, generation, watch
@@ -228,6 +229,78 @@ class LeaseRevisionTest(unittest.TestCase):
         self.github.issues[200]["labels"] = [{"name": config.LABEL_AGENT}]
         early = {**receipt, "at": leases.ago(27)}
         self.assertEqual(watch._unresolved_leases(self.install.cfg, [failure, choice, early], False), (set(), set()))
+
+    def test_saved_manager_recovery_replays_inclusively_without_live_labels(self):
+        failure = self.failure(200)
+        at = leases.ago(25)
+        resolution = [
+            {"event": "manage", "ticket": 200, "at": at, "decision": "RETRY"},
+            {"event": "comment", "ticket": 200, "at": at, "kind": "manager",
+             "decision": "RETRY", "comment": 1050},
+        ]
+        self.github.issues[200]["labels"] = [{"name": config.LABEL_AGENT}]
+        dispatch.configure(self.install.cfg)
+        self.assertEqual(watch._unresolved_leases(
+            self.install.cfg, [failure, *resolution], False,
+        ), ({id(failure)}, set()))
+        [recovery] = [
+            row for row in watch.lifecycle.read_events(dispatch.EVENTS)
+            if row.get("event") == "watch-lease-recovery"
+        ]
+        self.assertEqual((recovery["ticket"], recovery["repository"], recovery["source"]),
+                         (200, self.repo, "manager"))
+        self.assertEqual(datetime.fromisoformat(recovery["resolved_at"]),
+                         datetime.fromisoformat(at))
+
+        self.github.issues[200]["labels"] = [{"name": config.LABEL_HUMAN}]
+        self.github.calls.clear()
+        equal = {**failure, "at": at}
+        after = self.failure(200, hours=24)
+        events = [failure, equal, after, recovery]
+        # A saved boundary is local evidence even in a provider-free dry run.
+        self.assertEqual(watch._unresolved_leases(self.install.cfg, events, True),
+                         ({id(failure), id(equal)}, set()))
+        self.assertEqual(self.github.calls, [])
+        # Without the newer lease, even a real pass needs no current provider state.
+        self.github.unavailable = "view"
+        self.assertEqual(watch._unresolved_leases(self.install.cfg, [failure, recovery], False),
+                         ({id(failure)}, set()))
+        self.assertEqual(self.github.calls, [])
+
+    def test_manager_recovery_is_not_recorded_in_dry_run_or_without_applied_labels(self):
+        failure = self.failure(200)
+        resolution = [
+            {"event": "manage", "ticket": 200, "at": leases.ago(25), "decision": "RETRY"},
+            {"event": "comment", "ticket": 200, "at": leases.ago(25), "kind": "manager",
+             "decision": "RETRY", "comment": 1050},
+        ]
+        dispatch.configure(self.install.cfg)
+        self.github.issues[200]["labels"] = [{"name": config.LABEL_AGENT}]
+        self.assertEqual(watch._unresolved_leases(
+            self.install.cfg, [failure, *resolution], True,
+        ), (set(), set()))
+        self.assertEqual(self.github.calls, [])
+        self.github.issues[200]["labels"] = [{"name": config.LABEL_HUMAN}]
+        self.assertEqual(watch._unresolved_leases(
+            self.install.cfg, [failure, *resolution], False,
+        ), (set(), set()))
+        self.assertFalse(any(
+            row.get("event") == "watch-lease-recovery"
+            for row in watch.lifecycle.read_events(dispatch.EVENTS)
+        ))
+
+    def test_saved_manager_recovery_is_bound_to_repository_and_ticket(self):
+        failure = self.failure(200)
+        dispatch.configure(self.install.cfg)
+        for repo, ticket in (("other/repo", 200), (None, 200), (self.repo, 201)):
+            with self.subTest(repo=repo, ticket=ticket):
+                recovery = {
+                    "event": "watch-lease-recovery", "source": "manager",
+                    "repository": repo, "ticket": ticket, "resolved_at": leases.ago(25),
+                }
+                self.assertEqual(watch._unresolved_leases(
+                    self.install.cfg, [failure, recovery], True,
+                ), (set(), set()))
 
     def test_closure_resolves_only_prior_failures(self):
         failure = self.failure(200, 25)
