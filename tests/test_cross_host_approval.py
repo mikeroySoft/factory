@@ -63,7 +63,10 @@ class CrossHostApprovalTest(unittest.TestCase):
                     if row.get("event") == "approved"]
         self.assertEqual([(row["head"], row["source"]) for row in approved],
                          [(approval.HEAD, "mcp")])
-        # Landing must still see the exact-head premises, without counting imported attempts.
+
+    def test_landing_retains_shared_premises_without_importing_remote_attempts(self):
+        self.other_host()
+        self.assertEqual(self.apply(self.prepare())["status"], "success")
         events = lifecycle.read_events(self.cfg.factory / "events.jsonl")
         self.assertTrue(dispatch._head_evidence_matches(events, approval.TICKET, approval.HEAD))
         self.assertFalse(any(row.get("event") == "attempt" for row in events))
