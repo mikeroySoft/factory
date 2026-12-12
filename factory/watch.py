@@ -601,7 +601,7 @@ def _historical_manager_release(
             case "commented", _ if event.get("id") in authors:
                 pending = authors[event["id"]]
                 transitions.clear()
-            case "labeled", "ready-for-human":
+            case ("labeled", "ready-for-human") | ("unlabeled", "ready-for-agent"):
                 pending = None
             case ("labeled", "ready-for-agent") | ("unlabeled", "ready-for-human"):
                 if pending is None:
