@@ -314,6 +314,32 @@ def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
     return json.loads(_gh_read(["gh", *args], env=env).stdout)
 
 
+def gh_json_retry(args: list[str], dry_run: bool = False) -> object:
+    """Retry only the landing listing and watch filing-state read, at most twice."""
+    for attempt in range(2):
+        try:
+            return gh_json(args)
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr or ""
+            status = re.search(r"\bHTTP\s+(\d{3})\b", detail, re.IGNORECASE)
+            transient = (
+                500 <= int(status[1]) < 600 if status else
+                re.search(r"error connecting|dial tcp|connection (?:refused|reset)",
+                          detail, re.IGNORECASE) is not None
+            )
+            if not transient:
+                raise
+            delay = 2 ** attempt
+            reason = stderr_tail(detail)
+            command = shlex.join(["gh", *args])
+            log(f"{command}: retrying in {delay}s: {reason}")
+            if not dry_run:
+                record("github-read-retry", command=command, attempt=attempt + 1,
+                       delay=delay, reason=reason)
+            time.sleep(delay)
+    return gh_json(args)
+
+
 _ISSUE_LIST_SESSION = contextvars.ContextVar("issue_list_session", default=None)
 _ISSUE_METADATA = "number,title,labels,assignees,createdAt"
 
@@ -5017,7 +5043,7 @@ def land_pass(dry_run: bool) -> None:
 
 def merge_pass_locked(dry_run: bool) -> None:
     """Ticket PR merge stage; `factory learn` PRs in the same listing go to `learn.promote_pass` first."""
-    prs = gh_json(
+    prs = gh_json_retry(
         [
             "pr",
             "list",
@@ -5029,7 +5055,8 @@ def merge_pass_locked(dry_run: bool) -> None:
             "1000",
             "--json",
             "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
-        ]
+        ],
+        dry_run=dry_run,
     )
     if len(prs) > 999:
         log("WARN merge: open PR listing reached --limit 1000; older PRs may be omitted")
