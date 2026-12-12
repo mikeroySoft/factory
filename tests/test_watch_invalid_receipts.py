@@ -5,8 +5,9 @@ import json
 import unittest
 
 from factory import config, generation
-from tests import test_watch_lease_revision as revision
 from tests import test_watch_lease_resolution as leases
+from tests import test_watch_lease_revision as revision
+from tests.test_watch import escalate_row
 from tests.test_watch_routing import Install
 
 
@@ -75,7 +76,7 @@ class InvalidLeaseReceiptTest(unittest.TestCase):
                 self.escalation(300)
                 self.escalation(400)
                 self.assert_quiet()
-                self.escalation(200)
+                self.install.journal(escalate_row(200, "lease_refused", "new retained fork", at=leases.ago(1)))
                 [signal] = self.install.run()
                 self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
                 self.assertTrue(all(row["at"] > valid["created_at"] for row in signal["rows"]))
@@ -84,9 +85,8 @@ class InvalidLeaseReceiptTest(unittest.TestCase):
 
     def test_admission_still_refuses_invalid_individual_receipts(self):
         for comment in self.invalid_receipts():
-            with self.subTest(comment=comment):
-                with self.assertRaises((KeyError, TypeError, ValueError)):
-                    generation.shared_requeue([comment], [], self.repo, 200)
+            with self.subTest(comment=comment), self.assertRaises((KeyError, TypeError, ValueError)):
+                generation.shared_requeue([comment], [], self.repo, 200)
 
 
 if __name__ == "__main__":
