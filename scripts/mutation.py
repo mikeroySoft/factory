@@ -741,15 +741,12 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
 
         def worker(copy: Path) -> None:
             nonlocal baseline_limited
-            while True:
-                left = deadline - time.monotonic()
+            while (left := deadline - time.monotonic()) > 0:
                 # Do not dequeue work whose suite cannot finish within the deadline.
                 if left < baseline:
                     if queue and not baseline_limited:
                         baseline_limited = True
                         print("incomplete: remaining budget cannot afford one baseline-sized mutant allowance")
-                    return
-                if left <= 0:
                     return
                 try:
                     mutation = queue.popleft()
