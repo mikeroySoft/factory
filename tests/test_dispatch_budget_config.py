@@ -19,6 +19,7 @@ class DispatchBudgetConfigTest(unittest.TestCase):
     def test_repository_dispatch_budget(self):
         root = Path(__file__).resolve().parents[1]
         # Mutation scratch clones have a local origin; only budget settings are under test.
+        # Retain this isolation (#1225): repository identity is not part of the budget contract.
         self.enterContext(mock.patch.object(config, "remote_slug", return_value="acme/widgets"))
         with mock.patch.object(config, "host_config", return_value={}):
             cfg = config.load(root, worktree=True)
