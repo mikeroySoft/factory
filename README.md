@@ -1418,13 +1418,17 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    together. After baseline completes, each mutant gets
    `min(max(60, 3 * baseline), max(baseline, remaining / 4))` seconds, with
    `remaining` fixed at baseline completion. No mutant starts unless the remaining
-   deadline budget can cover the measured baseline; otherwise proof ends incomplete
-   without running unaffordable work. Configured budgets and deadlines are unchanged.
+   deadline budget can cover the measured baseline; otherwise the run explains the
+   insufficient baseline budget and exits nonzero with incomplete proof, even in
+   report-only mode. This also applies when verification or earlier mutants consume
+   the affordable window. Configured budgets and deadlines are unchanged.
    Per-mutant timeouts count as killed; their count and each mutant's file, line and
    operator appear in the report and completion record.
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
-   after the absolute deadline are also incomplete, not survivors or blocking failures;
-   a baseline that never passes within the deadline and tool failures still fail.
+   after the absolute deadline are incomplete, not survivors. Apart from the
+   insufficient-baseline-budget exception above, they do not cause a nonzero exit;
+   blocking proof still rejects every incomplete record. A baseline that never
+   passes within the deadline and tool failures still fail.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
    Mutation workers default to `os.cpu_count() or 1`, bounded by the sampled mutant

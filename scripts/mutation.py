@@ -7,6 +7,8 @@ every survivor as `path:line: <mutation>`. The default report-only mode exits ze
 after a complete trial even when mutants survive. ``--blocking`` exits nonzero for
 completed survivors on changed lines, except exact reviewed ``--equivalents`` matches.
 Invalid or stale equivalent entries, tool and baseline failures always exit nonzero.
+Insufficient budget for a baseline-sized pending mutant also exits nonzero, even
+in report-only mode; it is incomplete proof, never a passing run.
 Mutants are sampled deterministically (sorted, then shuffled with a fixed
 seed): every changed-line mutant, then unchanged-line fill up to CAP total. One
 absolute deadline, `[gate].timeout` - 60 (or, with an
@@ -742,7 +744,9 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
             while (left := deadline - time.monotonic()) > 0:
                 # Do not dequeue work whose suite cannot finish within the deadline.
                 if left < baseline:
-                    baseline_limited = True
+                    if queue and not baseline_limited:
+                        baseline_limited = True
+                        print("incomplete: remaining budget cannot afford one baseline-sized mutant allowance")
                     return
                 try:
                     mutation = queue.popleft()

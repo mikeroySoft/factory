@@ -67,6 +67,50 @@ class MutationBudgetTest(unittest.TestCase):
         self.assertEqual((record["counts"]["ran"], record["counts"]["not_started"]), (1, 1))
         self.assertEqual(record["counts"]["cut_short"], 0)
 
+    def test_baseline_budget_refusal_is_explained_and_nonzero_in_both_modes(self) -> None:
+        for blocking in (False, True):
+            for remaining, verification_cost, mutant_cost, expected_runs in (
+                (79, 0, 0, 0),  # already unaffordable when the baseline finishes
+                (82, 5, 0, 0),  # post-baseline input verification consumes the margin
+                (100, 0, 80, 1),  # a completed mutant consumes the margin
+            ):
+                with self.subTest(blocking=blocking, remaining=remaining):
+                    runner = test_mutation_duration.RunnerDurationTest()
+                    self.addCleanup(runner.doCleanups)
+                    runner.build()
+                    exclude = mutation.exclude_non_head
+                    exclusions = 0
+
+                    def verify_inputs(*args):
+                        nonlocal exclusions
+                        removed = exclude(*args)
+                        exclusions += 1
+                        if exclusions == 2:  # prepared copy, then post-baseline verification
+                            mutation.time.monotonic.advance(verification_cost)
+                        return removed
+
+                    argv = ["--duration", str(60 + 80 + remaining)]
+                    if blocking:
+                        argv.append("--blocking")
+                    with mock.patch.object(mutation, "exclude_non_head", side_effect=verify_inputs):
+                        code, output, _, seen, record = runner.run_runner(
+                            argv, baseline_cost=80, mutant_cost=mutant_cost,
+                            sampled=([test_mutation_duration.SPEC, test_mutation_duration.SPEC2], 2),
+                        )
+
+                    self.assertEqual(code, 1, output)
+                    self.assertEqual(record["exit"], 1)
+                    self.assertEqual(record["mode"], "blocking" if blocking else "report-only")
+                    self.assertEqual((record["status"], record["reason"]),
+                                     ("incomplete", "baseline-budget"))
+                    self.assertEqual(seen["mutant"], [80.0] * expected_runs)
+                    self.assertEqual((record["counts"]["ran"], record["counts"]["not_started"]),
+                                     (expected_runs, 2 - expected_runs))
+                    self.assertEqual(record["counts"]["cut_short"], 0)
+                    warning = "incomplete: remaining budget cannot afford one baseline-sized mutant allowance"
+                    self.assertEqual(output.count(warning), 1, output)
+                    self.assertLess(output.index(warning), output.index("ran "))
+
     def test_zero_candidates_need_no_baseline_sized_mutant_budget(self) -> None:
         runner = test_mutation_duration.RunnerDurationTest()
         self.addCleanup(runner.doCleanups)
