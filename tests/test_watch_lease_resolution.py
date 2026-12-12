@@ -70,7 +70,7 @@ class WatchLeaseResolutionTest(unittest.TestCase):
         self.assertEqual(self.github.ops("create"), [], "resolved evidence must not open a replacement tracker")
 
     def requeue(self, ticket: int, hours: int = 25, *, status: str = "success") -> None:
-        self.install.journal({"event": "human-decision", "ticket": ticket, "at": ago(hours), "status": status,
+        self.install.journal({"event": "human-decision", "ticket": ticket, "repository": self.repo, "at": ago(hours), "status": status,
                               "actor": "owner", "proposal_id": "d" * 32,
                               "action": {"name": "requeue_agent", "args": {"number": ticket, "intent": "fresh"}}})
         self.github.issues[ticket]["labels"] = [{"name": config.LABEL_AGENT}]
@@ -87,6 +87,24 @@ class WatchLeaseResolutionTest(unittest.TestCase):
         self.failure(100)
         self.requeue(100)
         self.assert_quiet()
+
+    def test_another_repositorys_owner_decision_does_not_resolve_this_ticket(self) -> None:
+        self.failure(200)
+        self.install.journal({"event": "human-decision", "ticket": 200, "repository": "other/repo", "at": ago(25),
+                              "status": "success", "action": {"name": "requeue_agent", "args": {"number": 200, "intent": "fresh"}}})
+        self.assertEqual(len(self.install.run()), 1)
+        self.assertEqual(len(self.github.ops("create")), 1)
+
+    def test_dry_run_does_not_read_provider_recovery_state(self) -> None:
+        self.failure(200)
+        dispatch.configure(self.install.cfg)
+        with (
+            mock.patch.object(watch, "failed_units", return_value=[]),
+            mock.patch.object(watch, "runtime_errors", return_value=[]),
+            mock.patch("builtins.print"),
+        ):
+            self.assertEqual(len(watch.run_pass(self.install.cfg, dry_run=True)), 1)
+        self.assertEqual(self.github.calls, [])
 
     def test_other_host_requeue_is_read_from_provider_evidence(self) -> None:
         self.failure(100)
@@ -189,6 +207,43 @@ class WatchLeaseResolutionTest(unittest.TestCase):
         self.assertEqual(self.github.ops("comment"), [])
         self.assertEqual(len(self.github.ops("create")), 1)
         self.assertEqual([row["ticket"] for signal in filed for row in signal["rows"]], [500])
+
+    def test_resolved_lease_still_counts_in_historical_escalation_rate(self) -> None:
+        now = datetime.now(UTC)
+        self.install.cfg.watch_bands = [
+            config.Band(metric="ready_for_human_rate", window_days=2, rules=(
+                config.BandRule(kind="sigma", tier="act", sigma=3, count=1, span=1),
+            )),
+        ]
+        for days in (1, 2):
+            self.install.journal({
+                "event": "merged", "ticket": 200 + days,
+                "at": (now - timedelta(days=days)).isoformat(),
+            })
+        self.issue(200)
+        failure = escalate_row(200, "lease_refused", "divergent heads", at=now.isoformat())
+        self.install.journal(failure, {
+            "event": "human-decision", "ticket": 200, "status": "success",
+            "at": (now + timedelta(seconds=1)).isoformat(),
+            "action": {"name": "requeue_agent", "args": {"number": 200, "intent": "fresh"}},
+        })
+        [alarm] = self.install.run()
+        self.assertEqual(alarm["kind"], "band")
+        self.assertEqual(alarm["metric"], "ready_for_human_rate")
+        self.assertIn("Current: 1", self.github.ops("create")[0][-1])
+        self.assertIn(failure, alarm["rows"])
+
+    def test_recovery_read_failure_cannot_close_the_tracked_occurrence(self) -> None:
+        failure = self.failure(200)
+        self.install.run()
+        filing = self.install.watch_rows()[-1]
+        self.install.journal({**filing, "at": ago(25), "latest": failure["at"]})
+        self.github.calls.clear()
+        self.github.unavailable = "/timeline"
+        with mock.patch.object(dispatch, "log"):
+            self.install.run()
+        self.assertEqual(self.github.ops("close"), [], "unknown recovery must not close a live tracker")
+        self.assertFalse(any(row.get("closed") for row in self.install.watch_rows()))
 
     def test_recovery_read_failure_defers_without_claiming_resolution(self) -> None:
         for unavailable in ("view", "/timeline", "/comments"):
