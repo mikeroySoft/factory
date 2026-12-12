@@ -261,8 +261,8 @@ case = HostMutationSlotsTest()
 case.setUp()
 case.slots(1)
 root, gate = case.launch()
-case.wait_for(lambda: (root / "started").exists(), gate)
 Path(sys.argv[1]).write_text(str(root) + "\n" + str(gate.pid))
+case.wait_for(lambda: (root / "started").exists(), gate)
 while True:
     time.sleep(1)
 '''
@@ -281,6 +281,7 @@ while True:
                 self.wait_for(receipt.exists, owner)
                 path, pid = receipt.read_text().splitlines()
                 root, gate_pid = Path(path), int(pid)
+                self.wait_for(lambda: (root / "started").exists(), owner)
                 owner.kill()
                 owner.wait(timeout=10)
                 # Gate death alone must not end CHECK; its test owner is gone too.
@@ -304,8 +305,34 @@ while True:
                     runner.reap()
                 self.assertFalse(gate_root.exists(), "orphan helper retained runner root")
             finally:
+                # Also runs against the pre-fix CHECK, which has no owner check.
+                if root is None and receipt.exists():
+                    path, pid = receipt.read_text().splitlines()
+                    root, gate_pid = Path(path), int(pid)
                 if root is not None and root.exists():
                     (root / "release").write_text("0")
+                if gate_pid is not None:
+                    import signal
+                    try:
+                        os.kill(gate_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 if owner.poll() is None:
                     owner.kill()
                 owner.communicate(timeout=10)
+                if root is not None:
+                    deadline = time.monotonic() + 3
+                    while True:
+                        processes = subprocess.check_output(
+                            ["ps", "-axo", "pid=,command="], text=True)
+                        helpers = [line for line in processes.splitlines()
+                                   if str(root / "started") in line]
+                        if not helpers or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(helpers, [], "CHECK survived regression teardown")
+                    slot_path = root.parent / "host-mutation-0.lock"
+                    if slot_path.exists():
+                        with slot_path.open("a") as slot:
+                            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        slot_path.unlink()
