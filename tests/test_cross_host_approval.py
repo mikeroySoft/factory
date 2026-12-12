@@ -6,7 +6,8 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from factory import config, dispatch, lifecycle
+from factory import approval_evidence, config, decisions, dispatch, lifecycle, manage
+from tests import test_frontier as frontier
 from tests import test_mcp_approve_pr as approval
 
 PREFIX = "<!-- factory-approval-evidence:v1\n"
@@ -19,6 +20,8 @@ class CrossHostApprovalTest(unittest.TestCase):
     apply = approval.McpApprovePrTest.apply
 
     def transport(self, argv, **kwargs):
+        if argv[:3] == ["gh", "pr", "view"] and argv[-1] == "comments":
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"comments": self.comments[:100]}), "")
         if argv[:2] == ["gh", "api"] and any("/comments" in arg for arg in argv):
             return subprocess.CompletedProcess(argv, 0, json.dumps([self.comments]), "")
         return approval.McpApprovePrTest.transport(self, argv, **kwargs)
@@ -60,6 +63,111 @@ class CrossHostApprovalTest(unittest.TestCase):
                     if row.get("event") == "approved"]
         self.assertEqual([(row["head"], row["source"]) for row in approved],
                          [(approval.HEAD, "mcp")])
+        # Landing must still see the exact-head premises, without counting imported attempts.
+        events = lifecycle.read_events(self.cfg.factory / "events.jsonl")
+        self.assertTrue(dispatch._head_evidence_matches(events, approval.TICKET, approval.HEAD))
+        self.assertFalse(any(row.get("event") == "attempt" for row in events))
+
+    def test_review_comment_publishes_evidence_consumable_on_the_other_host(self):
+        self.other_host()
+        remote_cfg = config.Config(self.remote.parent.parent, self.cfg.repo, host_name="ultron")
+        captured = []
+
+        def publish(argv, **kwargs):
+            body = (self.remote.parent / f"review-{approval.TICKET}.md").read_text()
+            captured.append(body)
+            return subprocess.CompletedProcess(argv, 0, "https://github.com/acme/widgets/pull/257#issuecomment-2", "")
+
+        with patch.multiple(dispatch, cfg=remote_cfg, FACTORY=self.remote.parent,
+                            EVENTS=self.remote, REPO=self.cfg.repo, _PENDING_REVIEWS={},
+                            _PENDING_SECOND_REVIEWS={}, create=True), \
+                patch.object(dispatch, "run", side_effect=publish):
+            dispatch.pr_comment(approval.TICKET, "Independent review: APPROVE")
+        self.comments[0]["body"] = captured[0]
+        self.assertEqual(self.apply(self.prepare())["status"], "success")
+
+    def test_final_manager_comment_publishes_its_exact_head_approval(self):
+        fixture = frontier.FrontierTest()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.cfg.manager_review = "all"
+        fixture.quiet_provider()
+        fixture.approved_head(frontier.H)
+        fixture.manager_output = "DECISION: APPROVE\nLooks right"
+        manage.frontier_pass()
+        bodies = [argv[argv.index("--body") + 1] for argv in fixture.mutations
+                  if argv[:3] == ["gh", "pr", "comment"]]
+        self.assertTrue(bodies)
+        rows, _ = approval_evidence.shared_receipt([[{
+            "author_association": "COLLABORATOR", "body": bodies[0],
+        }]], fixture.cfg, 79, frontier.H)
+        self.assertTrue(dispatch._head_evidence_matches(rows, 79, frontier.H))
+        self.assertTrue(dispatch.manager_approval(rows, 79, frontier.H))
+
+    def test_receipt_after_first_hundred_comments_is_still_available(self):
+        self.other_host()
+        receipt = self.comments[0]
+        self.comments = [{"body": "discussion", "authorAssociation": "MEMBER"}] * 100 + [receipt]
+        self.assertEqual(self.apply(self.prepare())["status"], "success")
+
+    def test_empty_shared_record_still_refuses(self):
+        self.other_host()
+        self.comments = []
+        result = self.prepare()
+        self.assertEqual(result["error"]["code"], "approval_evidence")
+        self.assertIn("locally", result["error"]["message"])
+        self.assertEqual(self.mutations, [])
+
+    def test_local_failed_gate_overrides_shared_success(self):
+        self.other_host()
+        lifecycle.append(self.cfg.factory / "events.jsonl", {
+            "event": "attempt", "ticket": approval.TICKET, "head": approval.HEAD,
+            "actual_head": approval.HEAD, "gate": "FAIL",
+        })
+        result = self.prepare()
+        self.assertEqual(result["error"]["code"], "approval_evidence")
+        self.assertIn("ultron", result["error"]["message"])
+        self.assertEqual(self.mutations, [])
+
+    def test_malformed_or_partial_receipts_fail_closed(self):
+        self.other_host()
+        for failure in ("json", "scope", "risk", "rows", "nested"):
+            with self.subTest(failure=failure):
+                self.share()
+                if failure == "json":
+                    self.comments[0]["body"] = PREFIX + "{" + "\n-->"
+                else:
+                    value = json.loads(self.comments[0]["body"][len(PREFIX):-4])
+                    if failure == "scope":
+                        value["events"][1]["actual_head"] = "b" * 40
+                    elif failure == "risk":
+                        value["events"].pop(0)
+                    elif failure == "rows":
+                        value["events"] = []
+                    else:
+                        value["events"][1]["gate"] = ["PASS"]
+                    self.comments[0]["body"] = PREFIX + json.dumps(value) + "\n-->"
+                self.assertEqual(self.prepare()["error"]["code"], "approval_evidence")
+                self.assertEqual(self.mutations, [])
+
+    def test_latest_shared_snapshot_cannot_borrow_an_older_review(self):
+        self.other_host()
+        old = self.comments[0]
+        self.rows[-1]["verdict"] = "REVISE"
+        self.share()
+        self.comments.insert(0, old)
+        self.assertEqual(self.prepare()["error"]["code"], "approval_evidence")
+        self.assertEqual(self.mutations, [])
+
+    def test_receipt_publication_is_bounded_and_omits_findings(self):
+        self.other_host()
+        rows = self.rows + [{**self.rows[-1], "findings": "private " * 100_000}]
+        text = approval_evidence.format_receipt(self.cfg, approval.TICKET, rows)
+        self.assertNotIn("private", text)
+        self.assertLess(len(text), approval_evidence.CAP)
+        rows[0]["matched_rules"] = ["x" * approval_evidence.CAP]
+        with self.assertRaises(ValueError):
+            approval_evidence.format_receipt(self.cfg, approval.TICKET, rows)
 
     def test_mcp_refuses_when_no_host_has_exact_head_evidence(self):
         self.other_host(head="b" * 40)
@@ -103,7 +211,7 @@ class CrossHostApprovalTest(unittest.TestCase):
              "mutation_proof": config.MUTATION_PROOF},
         ]
         complete = json.loads(json.dumps(self.rows))
-        for failure in ("second", "model", "scope", "proof", "gate", "actual_head"):
+        for failure in ("second", "model", "scope", "proof", "gate", "actual_head", "mutation", "pr_gate"):
             with self.subTest(failure=failure):
                 self.rows = json.loads(json.dumps(complete))
                 if failure == "second":
@@ -114,6 +222,8 @@ class CrossHostApprovalTest(unittest.TestCase):
                     self.rows[-1].pop("mutation_" + failure)
                 elif failure == "gate":
                     self.rows[1]["gate"] = "FAIL"
+                elif failure in {"mutation", "pr_gate"}:
+                    self.rows[-1][failure] = "FAIL"
                 else:
                     self.rows[2]["actual_head"] = "b" * 40
                 self.share()
@@ -122,6 +232,10 @@ class CrossHostApprovalTest(unittest.TestCase):
         self.rows = complete
         self.share()
         self.assertEqual(self.apply(self.prepare())["status"], "success")
+        self.assertTrue(dispatch._head_evidence_matches(
+            lifecycle.read_events(self.cfg.factory / "events.jsonl"),
+            approval.TICKET, approval.HEAD, proof_required=True,
+        ))
 
     def test_required_manager_evidence_must_also_cross_hosts(self):
         self.other_host()
@@ -132,11 +246,46 @@ class CrossHostApprovalTest(unittest.TestCase):
                           "head": approval.HEAD, "decision": "APPROVE"})
         self.share()
         self.assertEqual(self.apply(self.prepare())["status"], "success")
+        self.assertTrue(dispatch.manager_approval(
+            lifecycle.read_events(self.cfg.factory / "events.jsonl"), approval.TICKET, approval.HEAD,
+        ))
+
+    def test_legacy_shared_evidence_cannot_downgrade_high_risk_changed_paths(self):
+        self.other_host()
+        self.rows[0]["matched_rules"] = ["medium:unclassified legacy head"]
+        self.pr["files"] = [{"path": "factory/dispatch.py"}]
+        self.share()
+        self.assertEqual(self.prepare()["error"]["code"], "approval_evidence")
+        self.assertEqual(self.mutations, [])
+
+    def test_shared_read_failure_after_label_edit_withdraws_approval(self):
+        self.other_host()
+        preview = self.prepare()
+        self.assertNotIn("error", preview, preview)
+
+        def transport(argv, **kwargs):
+            if "--remove-label" in argv:
+                self.mutations.append(argv)
+                self.pr["labels"] = [{"name": "keep-me"}]
+                return subprocess.CompletedProcess(argv, 0, "ok", "")
+            if (config.LABEL_APPROVED in [label["name"] for label in self.pr["labels"]]
+                    and argv[:3] == ["gh", "pr", "view"] and argv[-1] == "comments"):
+                return subprocess.CompletedProcess(argv, 1, "", "unavailable")
+            return self.transport(argv, **kwargs)
+
+        with patch.object(decisions, "_run", side_effect=transport):
+            result = self.apply(preview)
+        self.assertEqual(result["status"], "failure", result)
+        self.assertEqual(self.pr["labels"], [{"name": "keep-me"}])
+        self.assertFalse(any(row.get("event") == "approved" for row in
+                             lifecycle.read_events(self.cfg.factory / "events.jsonl")))
 
     def test_dispatcher_uses_the_same_shared_receipt(self):
         self.other_host()
         pr = {**self.pr, "files": []}
         def provider(args):
+            if args[-1] == "comments":
+                return {"comments": self.comments}
             return [self.comments] if args[0] == "api" else pr
         with patch.multiple(dispatch, cfg=self.cfg, REPO=self.cfg.repo,
                             EVENTS=self.cfg.factory / "events.jsonl", create=True), \

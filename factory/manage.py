@@ -1098,7 +1098,11 @@ def frontier_pass(dry_run: bool = False) -> None:
                 dispatch.record("manage", ticket=n, pr=number, head=head, decision=decision,
                                 round=len(spent) + 1, packet=str(packet))
                 if decision != "CLOSE":
-                    dispatch.run(["gh", "pr", "comment", str(number), "--repo", cfg.repo, "--body", "Factory manager: " + body])
+                    receipt = dispatch.approval_evidence.format_receipt(
+                        cfg, n, lifecycle.read_events(dispatch.EVENTS),
+                    )
+                    dispatch.run(["gh", "pr", "comment", str(number), "--repo", cfg.repo,
+                                  "--body", "Factory manager: " + body + ("\n\n" + receipt if receipt else "")])
                 if decision == "APPROVE":
                     if not dispatch.approve_pr(n, head):
                         dispatch.escalate(n, f"PR #{number}: approval evidence, head, or human review state changed before manager approval", None,

@@ -3488,6 +3488,20 @@ No label arrays, comments or other effects are accepted. The approval event
 records the authenticated GitHub actor and `source: "mcp"`; approval policy
 is checked again at apply.
 
+Review comments now carry a bounded, exact-head journal receipt. When local
+evidence is incomplete, approval can read the latest matching PR receipt authored
+by a repository owner, member or collaborator, including one published on another
+host. The same gate, risk, independent-model, mutation and manager checks apply;
+receipts are re-read during apply. Accepted shared premises stay in the local
+approval audit so landing can validate them without inventing worker attempts.
+Untrusted, stale or incomplete receipts do not authorize approval. The dispatcher
+keeps refusing locally recorded incomplete or failed runs rather than replacing
+them with shared evidence; its fallback is for absent local execution evidence.
+Older review comments without receipts require approval on
+the evidence host or a new review comment published there. Missing-evidence
+diagnostics distinguish local absence from an incomplete shared receipt and name
+its host when available.
+
 ## Read-only Factory Manager console (`factory chat`)
 
 `factory chat` opens a conversational, **read-only** Factory Manager on one

@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from factory import config, dispatch, generation, lifecycle
+from factory import approval_evidence, config, dispatch, generation, lifecycle
 from factory.config import (
     LABEL_AGENT,
     LABEL_APPROVED,
@@ -556,7 +556,7 @@ def _issue_target(cfg: Config, number: int, deadline: float) -> tuple[dict, dict
 
 
 def _pr_target(cfg: Config, number: int, deadline: float) -> tuple[dict, dict]:
-    fields = "number,title,state,isDraft,headRefName,headRefOid,baseRefName,labels,reviewDecision,updatedAt"
+    fields = "number,title,state,isDraft,headRefName,headRefOid,baseRefName,labels,reviewDecision,updatedAt,files"
     raw = _read_json(
         cfg,
         ["gh", "pr", "view", str(number), "--repo", cfg.repo, "--json", fields],
@@ -575,6 +575,9 @@ def _pr_target(cfg: Config, number: int, deadline: float) -> tuple[dict, dict]:
         or not isinstance(raw.get("baseRefName"), str)
         or not isinstance(raw.get("updatedAt"), str)
         or raw.get("reviewDecision") not in {None, "", "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"}
+        or not isinstance(raw.get("files", []), list)
+        or any(not isinstance(item, dict) or not isinstance(item.get("path"), str)
+               for item in raw.get("files", []))
     ):
         raise DecisionError("provider returned an incomplete pull request", "provider_unavailable")
     target = {
@@ -590,6 +593,7 @@ def _pr_target(cfg: Config, number: int, deadline: float) -> tuple[dict, dict]:
         "review_decision": raw.get("reviewDecision") or "",
         "updated_at": raw["updatedAt"],
         "ticket": int(match[1]) if match else None,
+        "changed_paths": [item["path"] for item in raw.get("files", [])],
     }
     return target, raw
 
@@ -645,7 +649,7 @@ def _local_cleanup_target(cfg: Config, number: int, deadline: float) -> dict:
     return target
 
 
-def _approval_policy(cfg: Config, target: dict) -> None:
+def _approval_policy(cfg: Config, target: dict, deadline: float) -> dict | None:
     ticket, head = target.get("ticket"), target.get("head")
     if (
         type(ticket) is not int
@@ -658,10 +662,40 @@ def _approval_policy(cfg: Config, target: dict) -> None:
     ):
         raise DecisionError("PR is outside Factory's exact-head approval scope", "approval_scope")
     events = lifecycle.read_events(cfg.factory / "events.jsonl")
-    if not dispatch._head_evidence_matches(events, ticket, head):
-        raise DecisionError("exact-head gate and independent review evidence is missing", "approval_evidence")
-    if cfg.manager and cfg.manager_review == "all" and not dispatch.manager_approval(events, ticket, head):
-        raise DecisionError("exact-head manager approval evidence is missing", "approval_evidence")
+    proof_required = any(check.when == "pr" and check.proof == config.MUTATION_PROOF
+                         for check in cfg.checks)
+    manager_required = bool(cfg.manager and cfg.manager_review == "all")
+    gate_review = dispatch._head_evidence_matches(
+        events, ticket, head, changed_paths=target.get("changed_paths"), proof_required=proof_required,
+    )
+    manager = not manager_required or dispatch.manager_approval(events, ticket, head)
+    host = None
+    if not gate_review or not manager:
+        try:
+            shared, host = approval_evidence.load_receipt(
+                cfg, ticket, head, target["number"],
+                lambda args: _read_json(cfg, ["gh", *args], deadline),
+            )
+        except (DecisionError, ValueError, TypeError, RecursionError) as exc:
+            raise DecisionError(
+                "exact-head evidence missing locally; shared PR receipt is unavailable or invalid",
+                "approval_evidence",
+            ) from exc
+        events = shared + events
+    location = (f"shared PR receipt from host {host}" if host else "trusted shared PR receipts")
+    if not dispatch._head_evidence_matches(
+        events, ticket, head, changed_paths=target.get("changed_paths"), proof_required=proof_required,
+    ):
+        raise DecisionError(
+            f"exact-head gate and independent review evidence missing locally and incomplete in {location}",
+            "approval_evidence",
+        )
+    if manager_required and not dispatch.manager_approval(events, ticket, head):
+        raise DecisionError(
+            f"exact-head manager approval evidence missing locally and incomplete in {location}",
+            "approval_evidence",
+        )
+    return approval_evidence.snapshot(cfg, ticket, head, events, host=host) if host else None
 
 
 def _sync_routing(request: dict, issue: dict) -> None:
@@ -705,7 +739,7 @@ def _command_step(action: str, argv: list[str], *, cwd: Path | None = None) -> d
 
 
 def _plan_request(
-    cfg: Config, request: dict, actor: str, target: dict, raw: dict | None,
+    cfg: Config, request: dict, actor: str, target: dict, raw: dict | None, deadline: float,
 ) -> list[dict]:
     number, op = request["number"], request["op"]
     steps = []
@@ -731,7 +765,7 @@ def _plan_request(
                 f"{op}_edit", ["gh", op, "edit", str(number), "--repo", cfg.repo, *edit],
             ))
         if LABEL_APPROVED in request.get("add", []):
-            _approval_policy(cfg, target)
+            _approval_policy(cfg, target, deadline)
             steps.append({"kind": "approve", "action": "pr_approve", "target": target})
         if request.get("close"):
             steps.append(_command_step(
@@ -827,7 +861,7 @@ def prepare(
                 merge_lock = True
         if op == "issue":
             _sync_routing(request, raw)
-        planned = _plan_request(cfg, request, actor, target, raw)
+        planned = _plan_request(cfg, request, actor, target, raw, deadline)
         if action and action.get("name") == "requeue_agent" and any(
             label.startswith("host:") for label in request.get("add", []) + target["labels"]
         ):
@@ -1133,7 +1167,7 @@ def _withdraw_approval(cfg: Config, target: dict, deadline: float) -> None:
 
 def _approve(cfg: Config, step: dict, deadline: float) -> dict:
     target = step["target"]
-    _approval_policy(cfg, target)
+    _approval_policy(cfg, target, deadline)
     add = {
         **step,
         "argv": [
@@ -1148,7 +1182,7 @@ def _approve(cfg: Config, step: dict, deadline: float) -> dict:
     except DecisionError as exc:
         raise _AmbiguousCommand("approval result could not be revalidated") from exc
     try:
-        _approval_policy(cfg, fresh)
+        shared = _approval_policy(cfg, fresh, deadline)
         if (
             fresh.get("head") != target.get("head")
             or LABEL_APPROVED not in fresh.get("labels", [])
@@ -1168,6 +1202,7 @@ def _approve(cfg: Config, step: dict, deadline: float) -> dict:
             "review_head": target["head"],
             "actor": step.get("actor"),
             "source": {"mcp": "mcp"}.get(step.get("caller"), "human-decision"),
+            **({"approval_evidence": shared} if shared else {}),
         })
     except OSError as exc:
         try:
@@ -1264,7 +1299,7 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                         raise DecisionError("target changed after prepare", "stale_target")
                 for step in document["steps"]:
                     if step.get("kind") == "approve":
-                        _approval_policy(cfg, step["target"])
+                        _approval_policy(cfg, step["target"], deadline)
                 started_at = _format_time(_now())
                 intent = {
                     "schema_version": 1,

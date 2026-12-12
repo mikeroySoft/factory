@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Exact-head PR approval can use trusted review receipts published by another host, retaining the gate, independent review, mutation and manager requirements and rechecking shared evidence at apply (#1226).
 - Landing's open-PR listing and watch's existing-filing state lookup retry transient GitHub 5xx and connection failures twice, with bounded backoff and journaled reasons. Permanent errors and exhausted retries still fail the pass; budgets and timeouts are unchanged (#1218).
 - Gate reports retain every failing test ID separately from bounded diagnostic tails. macOS gate fixture regressions cover credential-free issue and PR listing (#1209).
 - Worker and reviewer ticket handoffs retain fetch times and source comment IDs, with credential-free local OMP issue reads. Before review, refreshed ticket evidence flags added, edited, or deleted rulings in the review input and gate reports without granting agents GitHub credentials (#1207).

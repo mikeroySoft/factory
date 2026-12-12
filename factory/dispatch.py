@@ -39,7 +39,17 @@ from functools import cache
 from pathlib import Path
 from urllib.parse import quote
 
-from factory import __version__, brief, config, generation, lifecycle, risk, runner, ticket_snapshot
+from factory import (
+    __version__,
+    approval_evidence,
+    brief,
+    config,
+    generation,
+    lifecycle,
+    risk,
+    runner,
+    ticket_snapshot,
+)
 from factory.claims import HostSetupError, host_setup_problem, repository_host_problem
 from factory.config import (
     LABEL_ADD_ONLY_OVERRIDE,
@@ -3775,7 +3785,8 @@ def push_and_pr(
 
 def pr_comment(n: int, text: str) -> None:
     body_file = FACTORY / f"review-{n}.md"
-    body_file.write_text(text + "\n")
+    receipt = approval_evidence.format_receipt(cfg, n, lifecycle.read_events(EVENTS))
+    body_file.write_text(text + ("\n\n" + receipt if receipt else "") + "\n")
     posted = run(
         [
             "gh",
@@ -4106,8 +4117,10 @@ FACTORY_APPROVED = LABEL_APPROVED
 
 def _head_evidence_matches(
     events: list[dict], n: int, head: str, *, changed_paths: list[str] | None = None,
+    proof_required: bool | None = None,
 ) -> bool:
     """True when every tier-specific premise passed for this exact head."""
+    events = approval_evidence.with_receipts(events)
     tier, rules = risk_for_head(n, head, events)
     if (
         rules == ["medium:unclassified legacy head"]
@@ -4158,7 +4171,8 @@ def _head_evidence_matches(
         and pr_gate == "PASS"
         # Opted-in repositories accept only a risk-check decided by the completion record
         # and bound to a gate-validated scope (rows without one, e.g. legacy, never qualify).
-        and (mutation_proof == config.MUTATION_PROOF or not _mutation_proof_opted())
+        and (mutation_proof == config.MUTATION_PROOF
+             or not (_mutation_proof_opted() if proof_required is None else proof_required))
         and all(isinstance(model, str) and model for model in models)
         and len(set(models)) == 3
     )
@@ -4169,7 +4183,7 @@ def manager_approval(events: list[dict], n: int, head: str) -> bool:
     return any(
         e.get("event") == "manage" and e.get("ticket") == n and e.get("head") == head
         and e.get("decision") == "APPROVE"
-        for e in events
+        for e in approval_evidence.with_receipts(events)
     )
 
 
@@ -4182,13 +4196,40 @@ def approve_pr(n: int, head: str) -> bool:
     returns True without approval. A refreshed head needs a fresh decision.
     """
     events = lifecycle.read_events(EVENTS)
-    if not _head_evidence_matches(events, n, head):
-        return False
+    fields = "number,state,headRefOid,baseRefName,reviewDecision,files,labels"
+    pr = None
+    shared_used = False
+    manager_required = bool(cfg.manager and cfg.manager_review == "all")
+    local_gate = _head_evidence_matches(events, n, head)
+    if not local_gate:
+        # A local run's incomplete or failed premises remain authoritative.
+        if any(
+            event.get("ticket") == n
+            and event.get("event") in {"attempt", "refreshed", "gate-fixup", "review"}
+            and (event.get("head") == head or event.get("gate_head") == head)
+            for event in events
+        ):
+            log(f"#{n}: locally recorded exact-head gate/review evidence is incomplete or failed")
+            return False
+        try:
+            pr = gh_json(["pr", "view", f"agent/{n}", "--repo", REPO, "--json", fields])
+            if pr.get("headRefOid") != head:
+                return False
+            shared, host = approval_evidence.load_receipt(cfg, n, head, pr["number"], gh_json)
+        except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
+            log(f"#{n}: exact-head evidence missing locally; shared PR receipt unavailable")
+            return False
+        events = shared + events
+        shared_used = True
+        if not _head_evidence_matches(events, n, head):
+            log(f"#{n}: exact-head gate/review evidence missing locally and incomplete in "
+                f"shared PR receipt{f' from host {host}' if host else ''}")
+            return False
     if cfg.manager and cfg.manager_review == "all" and not manager_approval(events, n, head):
         log(f"#{n}: gate and review passed at {head[:12]}; waiting for manager approval (manager.review = all)")
         return True
-    fields = "number,state,headRefOid,baseRefName,reviewDecision,files,labels"
-    pr = gh_json(["pr", "view", f"agent/{n}", "--repo", REPO, "--json", fields])
+    if pr is None:
+        pr = gh_json(["pr", "view", f"agent/{n}", "--repo", REPO, "--json", fields])
     if any(label["name"] == "factory-held" for label in pr.get("labels", [])):
         log(f"#{n}: approval skipped (factory-held)")
         return True
@@ -4221,9 +4262,20 @@ def approve_pr(n: int, head: str) -> bool:
     if changed.returncode:
         return False
     fresh = gh_json(["pr", "view", str(pr["number"]), "--repo", REPO, "--json", fields])
+    evidence_valid = True
+    if shared_used:
+        try:
+            shared, host = approval_evidence.load_receipt(cfg, n, head, pr["number"], gh_json)
+            events = shared + lifecycle.read_events(EVENTS)
+            evidence_valid = _head_evidence_matches(events, n, head, changed_paths=changed_paths) and (
+                not manager_required or manager_approval(events, n, head)
+            )
+        except (subprocess.CalledProcessError, OSError, ValueError, TypeError):
+            evidence_valid = False
     held = any(label["name"] == "factory-held" for label in fresh.get("labels", []))
     if (
-        held
+        not evidence_valid
+        or held
         or fresh.get("state") != "OPEN"
         or fresh.get("headRefOid") != head
         or fresh.get("baseRefName") != cfg.main
@@ -4239,7 +4291,7 @@ def approve_pr(n: int, head: str) -> bool:
             return False
         if held:
             log(f"#{n}: approval withdrawn (factory-held)")
-        return held
+        return held and evidence_valid
     if not manager_approval(events, n, head):
         from factory import trace
 
@@ -4271,6 +4323,8 @@ def approve_pr(n: int, head: str) -> bool:
     record(
         "approved", ticket=n, pr=pr["number"], head=head,
         gate_head=head, review_head=head,
+        **({"approval_evidence": approval_evidence.snapshot(cfg, n, head, events, host=host)}
+           if shared_used else {}),
     )
     retain_handoff(n, head)
     return True
