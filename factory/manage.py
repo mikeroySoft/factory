@@ -523,12 +523,14 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                 record_fix_failure("review_revise", reason)
             else:
                 dispatch.escalate(n, reason, logfile, code="review_revise")
-        elif not dispatch.approve_pr(n, gate_head):
-            reason = "approval evidence, head, or human review state changed before manager FIX approval"
-            if already_human:
-                record_fix_failure("approval_drift", reason)
-            else:
-                dispatch.escalate(n, reason, logfile, code="approval_drift")
+        else:
+            match dispatch.approve_pr(n, gate_head):
+                case dispatch.ApprovalOutcome.DRIFT:
+                    reason = "approval evidence, head, or human review state changed before manager FIX approval"
+                    if already_human:
+                        record_fix_failure("approval_drift", reason)
+                    else:
+                        dispatch.escalate(n, reason, logfile, code="approval_drift")
         return
 
     if decision == "AUTHORIZE":
@@ -688,9 +690,13 @@ def viability_pass(dry_run: bool = False) -> None:
     if not cfg.manager:
         return
     # A shared issue-number lock also serializes PRs, which share GitHub's namespace.
-    for kind, label in (("pr", LABEL_REVIEW), ("issue", LABEL_VIABILITY)):
-        issues = dispatch.gh_json([kind, "list", "--repo", cfg.repo, "--state", "open", "--label", label,
-                                   "--json", "number,title,labels", "--limit", "1000"])
+    for kind, label, issues in (
+        ("pr", LABEL_REVIEW, dispatch.gh_json([
+            "pr", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_REVIEW,
+            "--json", "number,title,labels", "--limit", "1000",
+        ])),
+        ("issue", LABEL_VIABILITY, dispatch.list_issues(LABEL_VIABILITY, "number,title,labels")),
+    ):
         for candidate in issues:
             labels = {item["name"] for item in candidate.get("labels", [])}
             if label not in labels or labels & VIABILITY_BLOCKED:
@@ -1096,9 +1102,10 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if decision != "CLOSE":
                     dispatch.run(["gh", "pr", "comment", str(number), "--repo", cfg.repo, "--body", "Factory manager: " + body])
                 if decision == "APPROVE":
-                    if not dispatch.approve_pr(n, head):
-                        dispatch.escalate(n, f"PR #{number}: approval evidence, head, or human review state changed before manager approval", None,
-                                          code="approval_drift")
+                    match dispatch.approve_pr(n, head):
+                        case dispatch.ApprovalOutcome.DRIFT:
+                            dispatch.escalate(n, f"PR #{number}: approval evidence, head, or human review state changed before manager approval", None,
+                                              code="approval_drift")
                 elif decision == "FIX":
                     apply_fix(n, issue, data, packet, pr=number, head=head)
                 elif decision == "CLOSE":
@@ -1138,8 +1145,7 @@ def manage_pass(dry_run: bool = False) -> None:
 
 def escalation_pass(dry_run: bool = False) -> None:
     cfg = dispatch.cfg
-    issues = dispatch.gh_json(["issue", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_HUMAN,
-                               "--json", "number,title,labels", "--limit", "1000"])
+    issues = dispatch.list_issues(LABEL_HUMAN, "number,title,labels")
     for issue in issues:
         n = issue["number"]
         lock_path = cfg.factory / "locks" / f"{n}.lock"

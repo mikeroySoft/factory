@@ -16,7 +16,7 @@ from pathlib import Path
 from statistics import pstdev
 from typing import Any
 
-from factory import config, feedback, lifecycle, onboard, risk
+from factory import config, dispatch, feedback, lifecycle, onboard, risk
 from factory.config import LABEL_AGENT, LABEL_HUMAN, USAGE_FIELDS, Config
 
 cfg: Config
@@ -761,8 +761,9 @@ def collect_rows(progress: bool = False) -> list[dict[str, Any]]:
             pulls[int(match.group(1))] = pull_request
     listed: dict[int, str | None] = dict.fromkeys(pulls)
     for label, state in ((LABEL_HUMAN, "escalated"), (LABEL_AGENT, "queued")):
-        for listed_issue in gh("issue", "list", "--state", "open", "--label", label,
-                               "--limit", "1000", "--json", "number"):
+        for listed_issue in dispatch.list_issues(
+            label, "number", repo=REPOSITORY, read=lambda args: gh(*args),
+        ):
             listed.setdefault(listed_issue["number"], state)
     for number in audit:
         listed.setdefault(number, None)
