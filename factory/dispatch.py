@@ -3785,8 +3785,11 @@ def push_and_pr(
 
 def pr_comment(n: int, text: str) -> None:
     body_file = FACTORY / f"review-{n}.md"
+    body_file.write_text(text + "\n")
     receipt = approval_evidence.format_receipt(cfg, n, lifecycle.read_events(EVENTS))
-    body_file.write_text(text + ("\n\n" + receipt if receipt else "") + "\n")
+    if receipt:
+        body_file = FACTORY / f"review-{n}-receipt.md"
+        body_file.write_text(text + "\n\n" + receipt + "\n")
     posted = run(
         [
             "gh",

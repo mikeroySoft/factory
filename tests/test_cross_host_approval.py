@@ -74,7 +74,7 @@ class CrossHostApprovalTest(unittest.TestCase):
         captured = []
 
         def publish(argv, **kwargs):
-            body = (self.remote.parent / f"review-{approval.TICKET}.md").read_text()
+            body = (self.remote.parent / argv[argv.index("--body-file") + 1]).read_text()
             captured.append(body)
             return subprocess.CompletedProcess(argv, 0, "https://github.com/acme/widgets/pull/257#issuecomment-2", "")
 
@@ -83,6 +83,10 @@ class CrossHostApprovalTest(unittest.TestCase):
                             _PENDING_SECOND_REVIEWS={}, create=True), \
                 patch.object(dispatch, "run", side_effect=publish):
             dispatch.pr_comment(approval.TICKET, "Independent review: APPROVE")
+        self.assertEqual(
+            (self.remote.parent / f"review-{approval.TICKET}.md").read_text(),
+            "Independent review: APPROVE\n",
+        )
         self.comments[0]["body"] = captured[0]
         self.assertEqual(self.apply(self.prepare())["status"], "success")
 
