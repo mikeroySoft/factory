@@ -34,7 +34,10 @@ class SecondReviewerDefaultTest(unittest.TestCase):
 
 
 class SecondReviewerCommentTest(unittest.TestCase):
-    setUp = risk_suite.WorkerModelProvenanceTest.setUp
+    def setUp(self) -> None:
+        risk_suite.isolate_journal(self)
+        risk_suite.WorkerModelProvenanceTest.setUp(self)
+
     patched = risk_suite.WorkerModelProvenanceTest.patched
     prepare = risk_suite.WorkerModelProvenanceTest.prepare
     work = risk_suite.WorkerModelProvenanceTest.work
