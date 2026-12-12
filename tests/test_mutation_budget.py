@@ -72,6 +72,8 @@ class MutationBudgetTest(unittest.TestCase):
             for remaining, verification_cost, mutant_cost, expected_runs in (
                 (79, 0, 0, 0),  # already unaffordable when the baseline finishes
                 (82, 5, 0, 0),  # post-baseline input verification consumes the margin
+                (82, 82, 0, 0),  # verification reaches the absolute deadline
+                (82, 85, 0, 0),  # verification exceeds the absolute deadline
                 (100, 0, 80, 1),  # a completed mutant consumes the margin
             ):
                 with self.subTest(blocking=blocking, remaining=remaining):
