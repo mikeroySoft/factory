@@ -361,7 +361,7 @@ class MutationCallerWitness(unittest.TestCase):
         self.assertIn("- mutation: SKIP (no changed factory code)", self.review_reports[0])
         self.assertNotIn("PASS", [mutation for mutation, _ in result["risk"]])
         self.assertEqual(self.summary(result), {
-            "approve": True, "head_accepted": True, "gate_exit": 0, "risk": [("SKIP", "PASS")],
+            "approve": True, "head_accepted": True, "gate_exit": 0, "risk": [("VACUOUS", "PASS")],
         })
 
     def test_custom_mutation_check_without_opt_in_keeps_exit0_behaviour(self) -> None:

@@ -260,6 +260,7 @@ model and run a new worker attempt.
 | `dispatch.merge_pass_locked` | ``PR #{}: CI failed ({}); `{}` label removed`` | CI fail → escalate |
 | `dispatch.runner_unavailable` | ``PR #{}: CI runner unavailable ({}) in run {}; `{}` kept`` | CI no runner after rerun → escalate |
 | `dispatch.merge_pass_locked` | ``PR #{}: missing approval evidence bound to {}; `{}` label removed`` | CI pass, missing evidence → escalate |
+| `dispatch.merge_pass_locked` | ``PR #{}: factory-held blocks merge at {}; `{}` label removed`` | Issue or PR hold at eligibility recheck → escalate (`approval_drift`); exact-head review and owner hold release still required |
 | `dispatch.merge_pass_locked` | ``PR #{}: journaled {} at {}; `{}` label removed`` | Journaled REQUEST_CHANGES or REVISE at the listed head (including COMMENT-posted reviews) → escalate (`review_revise`); `factory-approved` removed |
 | `dispatch.refresh_pr_branch` | ``PR #{}: could not remove stale `{}` approval`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``PR #{}: {}; `{}` label removed`` | refresh → escalate (wraps the reasons below) |

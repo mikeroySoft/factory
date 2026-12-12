@@ -366,6 +366,8 @@ class EvalSuiteTest(unittest.TestCase):
                     return [pr]
                 if args[:2] == ["pr", "view"]:
                     return pr
+                if args == ["issue", "view", "7", "--repo", "acme/widgets", "--json", "labels"]:
+                    return {"labels": []}
                 if args[0] == "api":
                     return {"behind_by": 0}
                 raise AssertionError(args)

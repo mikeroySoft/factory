@@ -58,9 +58,9 @@ class HighRiskCheckMutationTest(unittest.TestCase):
         row = self.risk_check("- mutation: PASS\n", "M\tdocs/guide.md\n")
         self.assertEqual(row["mutation"], "PASS")
 
-    def test_missing_without_factory_code_is_recorded_as_skip(self) -> None:
+    def test_missing_without_factory_code_is_recorded_as_missing(self) -> None:
         row = self.risk_check("", "M\tdocs/guide.md\n")
-        self.assertEqual(row["mutation"], "SKIP")
+        self.assertEqual(row["mutation"], "MISSING")
 
 
 if __name__ == "__main__":

@@ -48,6 +48,9 @@ class HeldApprovalTest(unittest.TestCase):
         })
 
     def view(self, args: list[str]) -> object:
+        if args[:2] == ["issue", "view"]:
+            self.assertEqual(args, ["issue", "view", "7", "--repo", "acme/widgets", "--json", "labels"])
+            return {"labels": []}
         if (default := owner_state_default(args)) is not NotImplemented:
             return default
         self.assertEqual(args[:2], ["pr", "view"])

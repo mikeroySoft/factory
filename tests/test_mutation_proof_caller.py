@@ -238,13 +238,13 @@ class ProofCallerCases(ProofCallerTest):
 
     def test_deletion_only_change_is_a_genuine_skip(self) -> None:
         self.assert_real_runner("D\tfactory/example.py\n", ("SKIP", {
-            "approve": True, "head_accepted": True, "gate_exit": 0, "risk": [("SKIP", "PASS")]}))
+            "approve": True, "head_accepted": True, "gate_exit": 0, "risk": [("VACUOUS", "PASS")]}))
         self.assertEqual(self.scope().line_count, 0)
 
     def test_deletion_only_hunk_in_a_modified_file_is_a_genuine_skip(self) -> None:
         self.fixture = ({"factory/example.py": "value = 1\nextra = 2\n"}, {"factory/example.py": "value = 1\n"})
         self.assert_real_runner(witness.FACTORY_CHANGE, ("SKIP", {
-            "approve": True, "head_accepted": True, "gate_exit": 0, "risk": [("SKIP", "PASS")]}))
+            "approve": True, "head_accepted": True, "gate_exit": 0, "risk": [("VACUOUS", "PASS")]}))
         self.assertEqual(self.scope().files, ())
 
     def assert_applicable(self, changed: str, module: str) -> None:
@@ -276,7 +276,7 @@ class ProofCallerCases(ProofCallerTest):
 
     def test_docs_only_change_is_a_genuine_skip(self) -> None:
         self.assert_real_runner("M\tdocs/guide.md\n", ("SKIP", {
-            "approve": True, "head_accepted": True, "gate_exit": 0, "risk": [("SKIP", "PASS")]}))
+            "approve": True, "head_accepted": True, "gate_exit": 0, "risk": [("VACUOUS", "PASS")]}))
 
     def test_zero_candidates_on_applicable_lines_is_complete_not_skip(self) -> None:
         self.assert_real_runner(witness.FACTORY_CHANGE, ("PASS", {
@@ -321,7 +321,7 @@ class ProofCallerCases(ProofCallerTest):
         second = self.invoke([witness.NO_CHANGE_EXIT0], pr_runs=pr_runs)
         self.assertEqual(len(self.children), 2)  # stale base: not reused
         self.assertEqual(self.children[1].kwargs["env"][mutation.PROOF_BASE_ENV], self.head)
-        self.assertEqual((second["report_status"], second["risk"][-1]), ("SKIP", ("SKIP", "PASS")))
+        self.assertEqual((second["report_status"], second["risk"][-1]), ("SKIP", ("VACUOUS", "PASS")))
 
     def test_report_bound_to_another_head_never_accepts(self) -> None:
         self.configure()
