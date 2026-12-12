@@ -248,20 +248,78 @@ class LeaseRevisionTest(unittest.TestCase):
             for row in watch.lifecycle.read_events(dispatch.EVENTS)
         ))
 
-        # A later, separately receipted complete release can still recover the ticket.
-        later = leases.ago(23)
-        self.github.issues[200]["comments"].append({
-            "id": 1051, "user": {"login": "manager"}, "created_at": later,
-        })
+        # A wrong-actor attempt must not stop observation of a later genuine release.
+        refused, later = leases.ago(24), leases.ago(23)
+        self.github.issues[200]["comments"].extend([
+            {"id": 1051, "user": {"login": "manager"}, "created_at": refused},
+            {"id": 1052, "user": {"login": "manager"}, "created_at": later},
+        ])
         self.github.timeline[200].extend([
-            {**posted, "id": 1051, "created_at": later},
+            {**posted, "id": 1051, "created_at": refused},
+            {**add, "actor": {"login": "stranger"}, "created_at": refused},
+            {**posted, "id": 1052, "created_at": later},
             {**remove, "created_at": later}, {**add, "created_at": later},
         ])
         newer = {**failure, "at": leases.ago(1)}
-        events.extend([newer, {**choice, "at": later},
-                       {**receipt, "comment": 1051, "at": later}])
+        events.extend([
+            newer, {**choice, "at": refused}, {**receipt, "comment": 1051, "at": refused},
+            {**choice, "at": later}, {**receipt, "comment": 1052, "at": later},
+        ])
         self.assertEqual(watch._unresolved_leases(self.install.cfg, events, False),
                          ({id(failure)}, set()))
+
+    def test_reobserved_manager_release_does_not_duplicate_or_regress_recovery_audit(self):
+        for number, (mode, newer_recovery) in enumerate(
+            (("live", False), ("live", True), ("historical", False), ("historical", True)),
+            start=200,
+        ):
+            with self.subTest(mode=mode, newer_recovery=newer_recovery):
+                install = leases.Install(self, self.repo)
+                issue = self.issue(number, label=config.LABEL_AGENT)
+                at = leases.ago(25)
+                old = leases.exit_row("ticket", "mechanism_failure", "lease_refused",
+                                      at=leases.ago(26), ticket=number)
+                install.journal(
+                    old, {"event": "manage", "ticket": number, "at": at, "decision": "RETRY"},
+                    {"event": "comment", "ticket": number, "at": at,
+                     "kind": "manager", "decision": "RETRY", "comment": 1050},
+                )
+                self.assertEqual(install.run(), [])
+                def recovery_audit(install):
+                    return [
+                        row for row in watch.lifecycle.read_events(install.cfg.factory / "events.jsonl")
+                        if row.get("event") == "watch-lease-recovery"
+                    ]
+                saved = recovery_audit(install)
+                self.assertEqual([datetime.fromisoformat(row["resolved_at"]) for row in saved],
+                                 [datetime.fromisoformat(at)])
+                if newer_recovery:
+                    install.journal({
+                        "event": "human-decision", "ticket": number, "repository": self.repo,
+                        "at": leases.ago(24), "status": "success",
+                        "action": {"name": "requeue_agent", "args": {"number": number}},
+                    })
+                issue["comments"] = [{
+                    "id": 1050, "user": {"login": "manager"}, "created_at": at,
+                }]
+                self.github.timeline[number] = [
+                    {"event": "commented", "id": 1050, "created_at": at},
+                    {"event": "unlabeled", "label": {"name": config.LABEL_HUMAN},
+                     "actor": {"login": "manager"}, "created_at": at},
+                    {"event": "labeled", "label": {"name": config.LABEL_AGENT},
+                     "actor": {"login": "manager"}, "created_at": at},
+                ]
+                if mode == "historical":
+                    issue["labels"] = [{"name": config.LABEL_HUMAN}]
+                new = leases.exit_row("ticket", "mechanism_failure", "lease_refused",
+                                      at=leases.ago(1), ticket=number)
+                install.journal(new)
+                self.github.calls.clear()
+                [signal] = install.run()
+                self.assertEqual([row["execution_id"] for row in signal["rows"]], [new["execution_id"]])
+                self.assertEqual(len(self.github.ops("create")), 1)
+                # Reobserving old evidence must not claim another recovery or regress the audit.
+                self.assertEqual(recovery_audit(install), saved)
 
     def test_new_lease_after_historical_recovery_still_reports(self):
         self.failure(200)

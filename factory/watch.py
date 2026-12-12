@@ -611,7 +611,7 @@ def _historical_manager_release(
                     pending = None
                     continue
                 transitions[event["event"]] = at
-                if len(transitions) == 2:
+                if "labeled" in transitions and "unlabeled" in transitions:
                     boundary = max(transitions.values())
                     released = max(released, boundary) if released else boundary
                     pending = None
