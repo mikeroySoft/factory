@@ -632,11 +632,13 @@ A successful owner requeue or a later generation retires only earlier occurrence
 Before publishing, watch also checks the originating issue for closure or a trusted
 shared requeue receipt. That verified recovery remains a historical boundary after
 a later unrelated escalation; it does not authorize replaying fresh intent.
-An applied manager release requires its journaled comment receipt and live release labels.
+An applied manager release requires its journaled comment receipt and live release labels,
+or the matching provider comment and completed release transitions by that comment's author.
+The timeline evidence recovers releases even when no watch pass saw the temporary release labels.
 Once verified, watch records `watch-lease-recovery` with `ticket`, `repository`,
-`source: "manager"`, and `resolved_at` (the manager receipt's timestamp, not the watch
-observation time). This historical boundary survives later unrelated escalations
-without suppressing a new lease refusal after the receipt.
+`source: "manager"`, and `resolved_at` (the validated receipt or completed release timestamp,
+never the watch observation time). This historical boundary survives later unrelated escalations
+without suppressing a new lease refusal after that boundary.
 Unavailable recovery reads log a deferral without commenting, closing, or marking the
 occurrence handled. Dry-run uses local recovery evidence only and makes no GitHub calls.
 Historical escalation-rate metrics retain resolved occurrences.

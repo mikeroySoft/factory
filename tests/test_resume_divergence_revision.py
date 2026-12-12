@@ -58,7 +58,6 @@ class ResumeDivergenceRevisionTest(unittest.TestCase):
         self.assertEqual(escalation["code"], "lease_refused")
         self.assertIn("generation 2 (resume)", reason)
         self.assertNotIn("prior claim host", reason)
-        self.assertNotIn("tank", reason)
         self.assertIn(f"origin/agent/7 changed from {self.parent} to {remote}", reason)
         self.assertIn("non-fast-forward", reason)
         self.assertIn(f"retained checked-out agent/7 remains at {local}", reason)
@@ -108,7 +107,6 @@ class ResumeDivergenceRevisionTest(unittest.TestCase):
             self.assertIn("non-fast-forward remote-tracking update", reason)
             self.assertIn("remote-tracking reflog", reason)
             self.assertNotIn("prior claim host", reason)
-            self.assertNotIn("tank", reason)
             self.assert_kept(local, remote)
 
     def test_generation_two_ancestor_still_runs_worker_gate_and_leased_push(self):

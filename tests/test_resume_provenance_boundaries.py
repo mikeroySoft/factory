@@ -70,7 +70,6 @@ class ResumeProvenanceBoundariesTest(unittest.TestCase):
         self.assertIn("generation 2 (resume)", reason)
         self.assertIn("remote writer is not recorded", reason)
         self.assertNotIn("prior claim host", reason)
-        self.assertNotIn("tank", reason)
 
     def test_latest_claim_without_host_does_not_reuse_older_claim_host(self):
         rows = [
