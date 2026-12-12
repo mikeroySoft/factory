@@ -1,7 +1,7 @@
 """The built-in second reviewer upgrades without replacing host choices."""
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch
