@@ -280,32 +280,38 @@ def deterministic_needs_info(body: str, comments: str) -> str | None:
 
 def gh(*args: str, execution=None) -> str:
     command = ["gh", *args, "--repo", cfg.repo]
-    if execution:
-        with subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=execution.env()
-        ) as proc:
-            try:
-                execution.child(proc.pid)
-                out, err = proc.communicate()
-            except BaseException:
-                proc.kill()
-                proc.wait()
-                raise
-            finally:
-                if proc.poll() is not None:
-                    execution.child_done(proc.pid)
-    else:
-        proc = subprocess.run(command, capture_output=True, text=True, check=False)
-        out, err = proc.stdout, proc.stderr
-    if execution:
-        execution.emit("result", command="gh", returncode=proc.returncode)
-    if proc.returncode != 0:
+    while True:
         if execution:
-            execution.outcome = "unknown"
-            execution.reason = "github_command_failed"
-        print(f"gh {' '.join(args)} failed: {err.strip()}", file=sys.stderr)
-        raise SystemExit(1)
-    return out
+            with subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=execution.env()
+            ) as proc:
+                try:
+                    execution.child(proc.pid)
+                    out, err = proc.communicate()
+                except BaseException:
+                    proc.kill()
+                    proc.wait()
+                    raise
+                finally:
+                    if proc.poll() is not None:
+                        execution.child_done(proc.pid)
+        else:
+            proc = subprocess.run(command, capture_output=True, text=True, check=False)
+            out, err = proc.stdout, proc.stderr
+        if execution:
+            execution.emit("result", command="gh", returncode=proc.returncode)
+        if proc.returncode != 0:
+            from factory import dispatch
+
+            dispatch.configure(cfg)
+            if dispatch._github_rate_wait(command, err, out, None, None):
+                continue
+            if execution:
+                execution.outcome = "unknown"
+                execution.reason = "github_command_failed"
+            print(f"gh {' '.join(args)} failed: {err.strip()}", file=sys.stderr)
+            raise SystemExit(1)
+        return out
 
 
 def system_prompt() -> str:

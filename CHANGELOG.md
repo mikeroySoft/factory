@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- GitHub API throttles in dispatch, triage, manager, handoff and list commands journal bounded, credential-redacted limit diagnostics and wait before retrying the rejected command. Waits do not spend ticket budgets or restart workers, rounds or generations; ordinary GitHub failures retain their existing behavior (#1037).
+  Partial response bodies cannot turn ordinary failures into throttles; stalled diagnostic reads are killed after five seconds and leave unknown fields without blocking the journal or wait.
+  Runtime wait receipts retain the `github_rate_limit` reason and numeric `until` deadline.
+  Stopping a host-claim heartbeat interrupts its throttle waits and retries, so ticket cleanup does not retain its lock or dispatcher slot until GitHub's reset.
 - Landing's open-PR listing and watch's existing-filing state lookup retry transient GitHub 5xx and connection failures twice, with bounded backoff and journaled reasons. Permanent errors and exhausted retries still fail the pass; budgets and timeouts are unchanged (#1218).
 - Held PRs log held completion rather than claiming approval, including when a racing hold withdraws the approval label. Approval drift still escalates (#1219).
 - Landing escalates failed rebases or merges when the unmerged-path query is empty or fails, retaining command diagnostics and pre-abort Git state instead of sending workers unnamed conflicts. Named-conflict routing is unchanged (#1220).

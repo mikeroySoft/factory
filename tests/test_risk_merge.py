@@ -164,6 +164,114 @@ def assert_journal_isolated(
     test.assertGreater(written[0], 0)
 
 
+class BoundedThrottleConsumers(unittest.TestCase):
+    """Risk tests precede feature-map tests in the mutation runner's fail-fast order."""
+
+    def test_failed_git_ancestry_check_returns_false_without_retry(self) -> None:
+        command = ["git", "merge-base", "--is-ancestor", HEAD, NEW_HEAD]
+        failure = subprocess.CompletedProcess(command, 1, "", "")
+        with mock.patch.object(dispatch, "_run", side_effect=[
+            failure, AssertionError("negative Git ancestry check retried"),
+        ]) as attempt:
+            self.assertFalse(dispatch._is_ancestor(Path("."), HEAD, NEW_HEAD))
+        self.assertEqual(attempt.call_count, 1)
+
+    def test_missing_dependency_api_returns_no_blockers_without_retry(self) -> None:
+        command = ["gh", "api", "repos/acme/widgets/issues/7/dependencies/blocked_by"]
+        failure = subprocess.CompletedProcess(command, 1, "", "gh: Not Found (HTTP 404)")
+        with mock.patch.object(dispatch, "REPO", "acme/widgets", create=True), \
+                mock.patch.object(dispatch, "_run", side_effect=[
+                    failure, AssertionError("missing dependency API retried"),
+                ]) as attempt:
+            self.assertEqual(dispatch.open_blockers(7, ""), [])
+        self.assertEqual(attempt.call_count, 1)
+
+    def test_heartbeat_refreshes_before_expiry_and_stops_after_requested_wait(self) -> None:
+        claim = dispatch.HostClaim(7, {"id": 42, "nonce": "same-claim"})
+        elapsed = 0.0
+        refreshed = []
+        scheduled = iter([False, False, True])
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            return next(scheduled)
+
+        def refresh(command):
+            refreshed.append((elapsed, command))
+            self.assertLessEqual(len(refreshed), 2, "stopped heartbeat kept refreshing")
+
+        with mock.patch.object(dispatch, "cfg", SimpleNamespace(
+                claim_ttl_seconds=80, host_name="tank"), create=True), \
+                mock.patch.object(dispatch, "REPO", "acme/widgets", create=True), \
+                mock.patch.object(claim.stopped, "wait", side_effect=wait), \
+                mock.patch.object(dispatch, "owned_host_claim",
+                                  side_effect=[claim.comment, claim.comment,
+                                               AssertionError("stopped heartbeat read ownership")]), \
+                mock.patch.object(dispatch, "run", side_effect=refresh):
+            claim.heartbeat()
+
+        self.assertEqual([at for at, _ in refreshed], [20, 40])
+        for _, command in refreshed:
+            self.assertEqual(command[:6], [
+                "gh", "api", "repos/acme/widgets/issues/comments/42", "--method", "PATCH", "-f",
+            ])
+            self.assertIn("host=tank nonce=same-claim ", command[6])
+
+    def test_heartbeat_never_patches_a_different_owners_nonce(self) -> None:
+        for nonce in ("a", "z"):
+            with self.subTest(nonce=nonce):
+                claim = dispatch.HostClaim(7, {"id": 42, "nonce": "m"})
+                output = io.StringIO()
+                with mock.patch.object(dispatch, "cfg", SimpleNamespace(
+                        claim_ttl_seconds=80, host_name="tank"), create=True), \
+                        mock.patch.object(dispatch, "REPO", "acme/widgets", create=True), \
+                        mock.patch.object(claim.stopped, "wait", side_effect=[
+                            False, AssertionError("displaced heartbeat continued waiting"),
+                        ]), \
+                        mock.patch.object(dispatch, "owned_host_claim", side_effect=[
+                            {"id": 43, "nonce": nonce},
+                            AssertionError("displaced heartbeat reread ownership"),
+                        ]), \
+                        mock.patch.object(dispatch, "run", side_effect=AssertionError(
+                            "displaced heartbeat patched a foreign claim")) as refresh, \
+                        contextlib.redirect_stdout(output):
+                    claim.heartbeat()
+                refresh.assert_not_called()
+                self.assertIn("heartbeat stopped (ownership lost)", output.getvalue())
+
+    def test_heartbeat_recovers_from_read_and_patch_oserrors_on_next_tick(self) -> None:
+        for stage in ("read", "patch"):
+            with self.subTest(stage=stage):
+                claim = dispatch.HostClaim(7, {"id": 42, "nonce": "same-claim"})
+                error = OSError("temporary heartbeat transport failure")
+                output = io.StringIO()
+                reads = [error if stage == "read" else claim.comment, claim.comment,
+                         AssertionError("heartbeat read after stop")]
+                patches = [error, None] if stage == "patch" else [None]
+                with mock.patch.object(dispatch, "cfg", SimpleNamespace(
+                        claim_ttl_seconds=80, host_name="tank"), create=True), \
+                        mock.patch.object(dispatch, "REPO", "acme/widgets", create=True), \
+                        mock.patch.object(claim.stopped, "wait", side_effect=[
+                            False, False, True, AssertionError("heartbeat waited after stop"),
+                        ]), \
+                        mock.patch.object(dispatch, "owned_host_claim", side_effect=reads), \
+                        mock.patch.object(dispatch, "run", side_effect=[
+                            *patches, AssertionError("heartbeat patched after stop"),
+                        ]) as refresh, contextlib.redirect_stdout(output):
+                    try:
+                        claim.heartbeat()
+                    except OSError as exc:
+                        self.fail(f"recoverable {stage} error terminated the heartbeat: {exc}")
+                self.assertEqual(refresh.call_count, len(patches))
+                self.assertEqual(refresh.call_args.args[0][:5], [
+                    "gh", "api", "repos/acme/widgets/issues/comments/42", "--method", "PATCH",
+                ])
+                self.assertIn("nonce=same-claim ", refresh.call_args.args[0][6])
+                self.assertIn("heartbeat failed (temporary heartbeat transport failure)",
+                              output.getvalue())
+
+
 class HighEvidenceTest(unittest.TestCase):
     def test_high_requires_two_distinct_reviews_and_blocking_mutation(self) -> None:
         self.assertTrue(dispatch._head_evidence_matches(high_events(), 7, HEAD))
