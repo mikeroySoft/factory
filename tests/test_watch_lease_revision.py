@@ -87,6 +87,31 @@ class LeaseRevisionTest(unittest.TestCase):
         self.install.journal(escalate_row(200, "gate_failed", "unrelated later failure", at=leases.ago(2)))
         self.assert_quiet()
 
+    def test_verified_manager_recovery_survives_later_human_escalation(self):
+        self.failure(200)
+        self.escalation(200, hours=26)
+        self.install.journal(
+            {"event": "manage", "ticket": 200, "at": leases.ago(25), "decision": "RETRY"},
+            {"event": "comment", "ticket": 200, "at": leases.ago(25),
+             "kind": "manager", "decision": "RETRY", "comment": 1050},
+        )
+        self.github.issues[200]["labels"] = [{"name": config.LABEL_AGENT}]
+        self.assert_quiet()
+
+        self.github.calls.clear()
+        self.github.issues[200]["labels"] = [{"name": config.LABEL_HUMAN}]
+        self.install.journal(escalate_row(200, "gate_failed", "unrelated later failure", at=leases.ago(2)))
+        self.escalation(300)
+        self.escalation(400)
+        self.assert_quiet()
+
+        # A new lease after that release still reports, independently of the old rows.
+        new = self.failure(200, hours=1)
+        [signal] = self.install.run()
+        self.assertEqual(signal["kind"], "lifecycle")
+        self.assertEqual([row["execution_id"] for row in signal["rows"]], [new["execution_id"]])
+        self.assertEqual(len(self.github.ops("create")), 1)
+
     def test_new_lease_after_historical_recovery_still_reports(self):
         self.failure(200)
         self.shared_recovery(200)
