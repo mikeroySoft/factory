@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Gate and mutation storage exhaustion now return exit 75 (`runner_storage_low`) instead of product failure or a killed mutant. Genuine cleanup diagnostics remain visible after failed unittest reports; quoted storage errors in assertion messages remain product failures (#1198).
+
 - Landing's open-PR listing and watch's existing-filing state lookup retry transient GitHub 5xx and connection failures twice, with bounded backoff and journaled reasons. Permanent errors and exhausted retries still fail the pass; budgets and timeouts are unchanged (#1218).
 - Held PRs log held completion rather than claiming approval, including when a racing hold withdraws the approval label. Approval drift still escalates (#1219).
 - Landing escalates failed rebases or merges when the unmerged-path query is empty or fails, retaining command diagnostics and pre-abort Git state instead of sending workers unnamed conflicts. Named-conflict routing is unchanged (#1220).
