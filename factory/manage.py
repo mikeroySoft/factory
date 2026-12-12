@@ -523,12 +523,14 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                 record_fix_failure("review_revise", reason)
             else:
                 dispatch.escalate(n, reason, logfile, code="review_revise")
-        elif not dispatch.approve_pr(n, gate_head):
-            reason = "approval evidence, head, or human review state changed before manager FIX approval"
-            if already_human:
-                record_fix_failure("approval_drift", reason)
-            else:
-                dispatch.escalate(n, reason, logfile, code="approval_drift")
+        else:
+            match dispatch.approve_pr(n, gate_head):
+                case dispatch.ApprovalOutcome.DRIFT:
+                    reason = "approval evidence, head, or human review state changed before manager FIX approval"
+                    if already_human:
+                        record_fix_failure("approval_drift", reason)
+                    else:
+                        dispatch.escalate(n, reason, logfile, code="approval_drift")
         return
 
     if decision == "AUTHORIZE":
@@ -1100,9 +1102,10 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if decision != "CLOSE":
                     dispatch.run(["gh", "pr", "comment", str(number), "--repo", cfg.repo, "--body", "Factory manager: " + body])
                 if decision == "APPROVE":
-                    if not dispatch.approve_pr(n, head):
-                        dispatch.escalate(n, f"PR #{number}: approval evidence, head, or human review state changed before manager approval", None,
-                                          code="approval_drift")
+                    match dispatch.approve_pr(n, head):
+                        case dispatch.ApprovalOutcome.DRIFT:
+                            dispatch.escalate(n, f"PR #{number}: approval evidence, head, or human review state changed before manager approval", None,
+                                              code="approval_drift")
                 elif decision == "FIX":
                     apply_fix(n, issue, data, packet, pr=number, head=head)
                 elif decision == "CLOSE":

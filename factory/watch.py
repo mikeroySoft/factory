@@ -827,8 +827,8 @@ def run_pass(
         issue = None
         if previous is not None:
             repo = previous.get("repo", dispatch.REPO)
-            state = dispatch.gh_json(["issue", "view", str(previous["issue"]), "--repo", repo,
-                                      "--json", "state,closedAt,body"])
+            state = dispatch.gh_json_retry(["issue", "view", str(previous["issue"]), "--repo", repo,
+                                            "--json", "state,closedAt,body"])
             if state["state"].upper() == "OPEN":
                 if repo != engine:
                     continue  # a filing from before routing covers it until it closes
