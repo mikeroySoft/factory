@@ -3,6 +3,10 @@
 ## Unreleased
 
 - Approval and landing share exact-head risk evidence checks: High refuses skipped/missing required PR checks or mutation and fewer than two reviews, with named refusal reasons. Bound zero-line mutation proofs are journaled as `VACUOUS`, N=0 rather than unexecuted `SKIP`; issue/PR `factory-held` blocks approval and merge through the final recheck. Medium's one-primary-review policy is unchanged (#1071).
+- Landing's open-PR listing and watch's existing-filing state lookup retry transient GitHub 5xx and connection failures twice, with bounded backoff and journaled reasons. Permanent errors and exhausted retries still fail the pass; budgets and timeouts are unchanged (#1218).
+- Held PRs log held completion rather than claiming approval, including when a racing hold withdraws the approval label. Approval drift still escalates (#1219).
+- Landing escalates failed rebases or merges when the unmerged-path query is empty or fails, retaining command diagnostics and pre-abort Git state instead of sending workers unnamed conflicts. Named-conflict routing is unchanged (#1220).
+- The default second reviewer now uses `openai-codex/gpt-6.3-astra`. Hosts with `[defaults.review].second_command` in their host config keep their configured value and must update that key themselves (#1224).
 - Gate reports retain every failing test ID separately from bounded diagnostic tails. macOS gate fixture regressions cover credential-free issue and PR listing (#1209).
 - Worker and reviewer ticket handoffs retain fetch times and source comment IDs, with credential-free local OMP issue reads. Before review, refreshed ticket evidence flags added, edited, or deleted rulings in the review input and gate reports without granting agents GitHub credentials (#1207).
   Reviewers receive a current local copy even on hosts without the worker's launch evidence, including staged sync and cross-host refresh reviews.

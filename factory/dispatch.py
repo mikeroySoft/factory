@@ -35,6 +35,7 @@ import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
+from enum import IntEnum, auto
 from functools import cache
 from pathlib import Path
 from urllib.parse import quote
@@ -312,6 +313,32 @@ def _gh_read(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
     return json.loads(_gh_read(["gh", *args], env=env).stdout)
+
+
+def gh_json_retry(args: list[str], dry_run: bool = False) -> object:
+    """Retry only the landing listing and watch filing-state read, at most twice."""
+    for attempt in range(2):
+        try:
+            return gh_json(args)
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr or ""
+            status = re.search(r"\bHTTP\s+(\d{3})\b", detail, re.IGNORECASE)
+            transient = (
+                500 <= int(status[1]) < 600 if status else
+                re.search(r"error connecting|dial tcp|connection (?:refused|reset)",
+                          detail, re.IGNORECASE) is not None
+            )
+            if not transient:
+                raise
+            delay = 2 ** attempt
+            reason = stderr_tail(detail)
+            command = shlex.join(["gh", *args])
+            log(f"{command}: retrying in {delay}s: {reason}")
+            if not dry_run:
+                record("github-read-retry", command=command, attempt=attempt + 1,
+                       delay=delay, reason=reason)
+            time.sleep(delay)
+    return gh_json(args)
 
 
 _ISSUE_LIST_SESSION = contextvars.ContextVar("issue_list_session", default=None)
@@ -4184,38 +4211,43 @@ def manager_approval(events: list[dict], n: int, head: str) -> bool:
     )
 
 
-def approve_pr(n: int, head: str) -> bool:
+class ApprovalOutcome(IntEnum):
+    DRIFT = 0
+    APPROVED = 1
+    HELD = auto()
+    WAITING_MANAGER = auto()
+
+
+def approve_pr(n: int, head: str) -> ApprovalOutcome:
     """Label and record approval only for matching gate, review, and remote head evidence.
 
-    With `manager.review = "all"` the label additionally waits for a manager APPROVE
-    bound to `head`; until the PR frontier obtains one this returns True without
-    labelling (nothing is wrong, so callers must not escalate). A held PR likewise
-    returns True without approval. A refreshed head needs a fresh decision.
+    Held PRs and heads awaiting `manager.review = "all"` return distinct policy-wait
+    outcomes without approval or escalation. A refreshed head needs a fresh decision.
     """
     events = lifecycle.read_events(EVENTS)
     if not _head_evidence_matches(events, n, head):
-        return False
+        return ApprovalOutcome.DRIFT
     if cfg.manager and cfg.manager_review == "all" and not manager_approval(events, n, head):
         log(f"#{n}: gate and review passed at {head[:12]}; waiting for manager approval (manager.review = all)")
-        return True
+        return ApprovalOutcome.WAITING_MANAGER
     fields = "number,state,headRefOid,baseRefName,reviewDecision,files,labels"
     pr = gh_json(["pr", "view", f"agent/{n}", "--repo", REPO, "--json", fields])
     if _approval_held(n, pr):
         log(f"#{n}: approval skipped (factory-held)")
-        return True
+        return ApprovalOutcome.HELD
     changed_paths = [
         item["path"] for item in pr.get("files", [])
         if isinstance(item, dict) and isinstance(item.get("path"), str)
     ]
     if not _head_evidence_matches(events, n, head, changed_paths=changed_paths):
-        return False
+        return ApprovalOutcome.DRIFT
     if (
         pr.get("state") != "OPEN"
         or pr.get("headRefOid") != head
         or pr.get("baseRefName") != cfg.main
         or pr.get("reviewDecision") == "CHANGES_REQUESTED"
     ):
-        return False
+        return ApprovalOutcome.DRIFT
     changed = run(
         [
             "gh",
@@ -4230,7 +4262,7 @@ def approve_pr(n: int, head: str) -> bool:
         check=False,
     )
     if changed.returncode:
-        return False
+        return ApprovalOutcome.DRIFT
     fresh = gh_json(["pr", "view", str(pr["number"]), "--repo", REPO, "--json", fields])
     held = _approval_held(n, fresh)
     if (
@@ -4247,10 +4279,11 @@ def approve_pr(n: int, head: str) -> bool:
         )
         if withdrawn.returncode:
             log(f"#{n}: approval withdrawal failed; {FACTORY_APPROVED} may remain")
-            return False
+            return ApprovalOutcome.DRIFT
         if held:
             log(f"#{n}: approval withdrawn (factory-held)")
-        return held
+            return ApprovalOutcome.HELD
+        return ApprovalOutcome.DRIFT
     if not manager_approval(events, n, head):
         from factory import trace
 
@@ -4284,7 +4317,7 @@ def approve_pr(n: int, head: str) -> bool:
         gate_head=head, review_head=head,
     )
     retain_handoff(n, head)
-    return True
+    return ApprovalOutcome.APPROVED
 
 
 def signoff() -> str:
@@ -4738,10 +4771,33 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         if carries_upstream
         else ("rebase", ["git", "rebase", f"origin/{cfg.main}"])
     )
-    if run(cmd, cwd=wt, check=False).returncode != 0:
-        unmerged = run(["git", "diff", "--name-only", "-z", "--diff-filter=U"], cwd=wt, check=False).stdout
-        conflicts = [path for path in unmerged.split("\0") if path]
+    refreshed = run(cmd, cwd=wt, check=False)
+    if refreshed.returncode != 0:
+        diff_cmd = ["git", "diff", "--name-only", "-z", "--diff-filter=U"]
+        unmerged = run(diff_cmd, cwd=wt, check=False)
+        conflicts = [path for path in unmerged.stdout.split("\0") if path]
+        diagnostic = ""
+        if unmerged.returncode or not conflicts:
+            # rerere.autoupdate can stage every conflict while rebase still exits nonzero.
+            # Staged paths also include clean changes, so they are not a conflict-list fallback.
+            status_cmd = ["git", "status", "--untracked-files=no"]
+            status = run(status_cmd, cwd=wt, check=False)
+            diagnostic = "## Refresh failure diagnostics (before abort)\n\n" + "\n\n".join(
+                f"### `{shlex.join(argv)}` (exit {result.returncode})\n\n"
+                + stderr_tail(result.stdout + "\n" + result.stderr).replace("\0", "\\0")
+                for argv, result in ((cmd, refreshed), (diff_cmd, unmerged), (status_cmd, status))
+            )
         run(["git", verb, "--abort"], cwd=wt, check=False)
+        if diagnostic:
+            why = (
+                f"could not list unmerged paths (git diff exit {unmerged.returncode})"
+                if unmerged.returncode else "no unmerged paths reported (git diff exit 0)"
+            )
+            withdraw(
+                f"{verb} onto moved main failed: {why}; worktree {wt}",
+                "refresh_conflict", extra=diagnostic,
+            )
+            return False
         # Routine worker work (#295): the ticket goes back to the frontier on the same worktree and
         # branch, bounded by `review_rounds` conflict rounds. A human gets it only for a protected
         # path without authority, rounds used up, or a ticket that is no longer open.
@@ -4977,10 +5033,16 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             "pr_checks_failed" if pr_failed else "review_revise",
         )
         return False
-    if not approve_pr(n, head):
-        withdraw("approval evidence, head, or human review state changed before refreshed approval", "approval_drift")
-        return False
-    log(f"#{n}: PR #{pr} {verb}d onto current main, re-gated, and re-approved at {head[:12]}")
+    match approve_pr(n, head):
+        case ApprovalOutcome.DRIFT:
+            withdraw("approval evidence, head, or human review state changed before refreshed approval", "approval_drift")
+            return False
+        case ApprovalOutcome.HELD:
+            log(f"#{n}: held (approval skipped, factory-held) at {head[:12]}")
+        case ApprovalOutcome.WAITING_MANAGER:
+            log(f"#{n}: waiting (manager approval) at {head[:12]}")
+        case ApprovalOutcome.APPROVED:
+            log(f"#{n}: PR #{pr} {verb}d onto current main, re-gated, and re-approved at {head[:12]}")
     return True
 
 
@@ -5054,7 +5116,7 @@ def land_pass(dry_run: bool) -> None:
 
 def merge_pass_locked(dry_run: bool) -> None:
     """Ticket PR merge stage; `factory learn` PRs in the same listing go to `learn.promote_pass` first."""
-    prs = gh_json(
+    prs = gh_json_retry(
         [
             "pr",
             "list",
@@ -5066,7 +5128,8 @@ def merge_pass_locked(dry_run: bool) -> None:
             "1000",
             "--json",
             "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
-        ]
+        ],
+        dry_run=dry_run,
     )
     if len(prs) > 999:
         log("WARN merge: open PR listing reached --limit 1000; older PRs may be omitted")
@@ -6182,11 +6245,17 @@ def process_ticket(
                          code="pr_checks_failed")
             elif verdict != "APPROVE":
                 escalate(n, f"REVISE verdict after {cfg.review_rounds} review round(s)", logfile, code="review_revise")
-            elif approve_pr(n, gate_head):
-                log(f"#{n}: done (approved at {gate_head[:12]})")
             else:
-                escalate(n, "approval evidence, head, or human review state changed before approval", logfile,
-                         code="approval_drift")
+                match approve_pr(n, gate_head):
+                    case ApprovalOutcome.APPROVED:
+                        log(f"#{n}: done (approved at {gate_head[:12]})")
+                    case ApprovalOutcome.HELD:
+                        log(f"#{n}: held (approval skipped, factory-held) at {gate_head[:12]}")
+                    case ApprovalOutcome.WAITING_MANAGER:
+                        log(f"#{n}: waiting (manager approval) at {gate_head[:12]}")
+                    case ApprovalOutcome.DRIFT:
+                        escalate(n, "approval evidence, head, or human review state changed before approval", logfile,
+                                 code="approval_drift")
         except HostSetupError as exc:
             log(f"#{n}: refused ({exc})")
             execution.outcome, execution.reason = "not_admitted", "host_setup"
