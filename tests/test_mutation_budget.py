@@ -81,12 +81,12 @@ class MutationBudgetTest(unittest.TestCase):
                     exclude = mutation.exclude_non_head
                     exclusions = 0
 
-                    def verify_inputs(*args):
+                    def verify_inputs(*args, exclude=exclude, cost=verification_cost):
                         nonlocal exclusions
                         removed = exclude(*args)
                         exclusions += 1
                         if exclusions == 2:  # prepared copy, then post-baseline verification
-                            mutation.time.monotonic.advance(verification_cost)
+                            mutation.time.monotonic.advance(cost)
                         return removed
 
                     argv = ["--duration", str(60 + 80 + remaining)]
