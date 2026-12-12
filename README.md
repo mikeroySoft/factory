@@ -1424,6 +1424,11 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
    after the absolute deadline are also incomplete, not survivors or blocking failures;
    a baseline that never passes within the deadline and tool failures still fail.
+   Gate commands and mutation runs return exit 75 (`runner_storage_low`) when
+   genuine ENOSPC/OSError 28 diagnostics prevent product evidence, including
+   diagnostics retained after timeouts or emitted during cleanup after a failing
+   unittest report. Expected warnings and storage errors quoted in assertion
+   messages remain product failures, not infrastructure evidence.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
    Mutation workers default to `os.cpu_count() or 1`, bounded by the sampled mutant
