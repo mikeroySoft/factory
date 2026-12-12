@@ -1,4 +1,4 @@
-"""#1231 revision: report observed ref movement and claim provenance, not a guessed writer."""
+"""#1231 revision: report observed ref movement, not a claimant guessed from local history."""
 from __future__ import annotations
 
 import unittest
@@ -48,7 +48,7 @@ class ResumeDivergenceRevisionTest(unittest.TestCase):
                 dispatch.ensure_worktree(7)
         return str(refused.exception)
 
-    def test_process_ticket_names_generation_prior_host_and_observed_remote_rewrite(self):
+    def test_process_ticket_names_generation_and_remote_rewrite_without_guessing_prior_host(self):
         self.prepare()
         self.generation_two()
         local, remote = self.rewrite_remote()
@@ -57,7 +57,8 @@ class ResumeDivergenceRevisionTest(unittest.TestCase):
         reason = escalation["reason"]
         self.assertEqual(escalation["code"], "lease_refused")
         self.assertIn("generation 2 (resume)", reason)
-        self.assertIn("prior claim host ultron", reason)
+        self.assertNotIn("prior claim host", reason)
+        self.assertNotIn("tank", reason)
         self.assertIn(f"origin/agent/7 changed from {self.parent} to {remote}", reason)
         self.assertIn("non-fast-forward", reason)
         self.assertIn(f"retained checked-out agent/7 remains at {local}", reason)
@@ -70,7 +71,7 @@ class ResumeDivergenceRevisionTest(unittest.TestCase):
         local, remote = self.rewrite_remote()
         reason = self.refusal()
         self.assertIn("generation 0 (resume)", reason)
-        self.assertIn("prior claim host unavailable", reason)
+        self.assertNotIn("prior claim host", reason)
         self.assertNotIn("cross-host", reason)
         self.assertIn(f"origin/agent/7 changed from {self.parent} to {remote}", reason)
         self.assert_kept(local, remote)
@@ -106,7 +107,8 @@ class ResumeDivergenceRevisionTest(unittest.TestCase):
             self.assertIn(f"origin/agent/7 changed from {self.parent} to {remote}", reason)
             self.assertIn("non-fast-forward remote-tracking update", reason)
             self.assertIn("remote-tracking reflog", reason)
-            self.assertIn("prior claim host ultron", reason)
+            self.assertNotIn("prior claim host", reason)
+            self.assertNotIn("tank", reason)
             self.assert_kept(local, remote)
 
     def test_generation_two_ancestor_still_runs_worker_gate_and_leased_push(self):
@@ -132,6 +134,7 @@ class ResumeDivergenceRevisionTest(unittest.TestCase):
         gate.assert_not_called()
         escalation = self.events_named("escalate")[-1]
         self.assertEqual(escalation["code"], "refresh_head")
-        self.assertIn("prior claim host ultron", escalation["reason"])
+        self.assertNotIn("prior claim host", escalation["reason"])
+        self.assertIn("remote writer is not recorded", escalation["reason"])
         self.assertIn("generation 2 (resume)", escalation["reason"])
         self.assert_kept(local, remote)

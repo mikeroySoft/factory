@@ -58,21 +58,19 @@ class ResumeProvenanceBoundariesTest(unittest.TestCase):
                 dispatch.ensure_worktree(self.ticket)
             return str(refused.exception)
 
-    def test_claim_provenance_is_latest_claim_for_equal_noninterned_ticket_id(self):
+    def test_local_claim_history_cannot_identify_an_intervening_remote_claimant(self):
         rows = [
             {"ticket": int("1231"), "event": "generation", "generation": 2, "intent": "resume"},
-            {"ticket": int("1231"), "event": "claimed", "host": "earlier-host"},
-            {"ticket": int("1231"), "event": "claimed", "host": "ultron"},
-            {"ticket": int("1231"), "event": "attempt", "host": "attempt-host"},
-            {"ticket": int("1231"), "event": "z-unrelated", "host": "unrelated-host"},
-            {"ticket": 7, "event": "claimed", "host": "other-ticket-host"},
-            {"ticket": 2000, "event": "claimed", "host": "larger-ticket-host"},
+            {"ticket": int("1231"), "event": "claimed", "host": "tank"},
+            {"ticket": int("1231"), "event": "attempt", "host": "tank"},
+            {"ticket": 7, "event": "claimed", "host": "tank"},
+            {"ticket": 2000, "event": "claimed", "host": "tank"},
         ]
         reason = self.refusal(events=json.loads(json.dumps(rows)))
         self.assertIn("generation 2 (resume)", reason)
-        self.assertIn("prior claim host ultron", reason)
-        for wrong in ("earlier-host", "attempt-host", "unrelated-host", "other-ticket-host", "larger-ticket-host"):
-            self.assertNotIn(wrong, reason)
+        self.assertIn("remote writer is not recorded", reason)
+        self.assertNotIn("prior claim host", reason)
+        self.assertNotIn("tank", reason)
 
     def test_latest_claim_without_host_does_not_reuse_older_claim_host(self):
         rows = [
@@ -80,7 +78,8 @@ class ResumeProvenanceBoundariesTest(unittest.TestCase):
             {"ticket": int("1231"), "event": "claimed"},
         ]
         reason = self.refusal(events=rows)
-        self.assertIn("prior claim host unavailable", reason)
+        self.assertNotIn("prior claim host", reason)
+        self.assertIn("remote writer is not recorded", reason)
         self.assertNotIn("old-host", reason)
         self.assertNotIn("cross-host", reason)
 

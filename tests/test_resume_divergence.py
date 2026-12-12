@@ -20,7 +20,7 @@ class ResumeDivergenceTest(unittest.TestCase):
     def generation_two(self):
         for row in (
             {"event": "generation", "ticket": 7, "generation": 1, "intent": "resume"},
-            {"event": "claimed", "ticket": 7, "host": "ultron", "base": self.parent},
+            {"event": "claimed", "ticket": 7, "host": "tank", "base": self.parent},
             {"event": "escalate", "ticket": 7, "code": "gate_failed", "reason": "gate failed"},
             {"event": "generation", "ticket": 7, "generation": 2, "intent": "resume", "source": "label"},
         ):
@@ -46,7 +46,8 @@ class ResumeDivergenceTest(unittest.TestCase):
         self.assertIn("4 local-only", reason)
         self.assertIn("12 remote-only", reason)
         self.assertIn("resume cannot fast-forward", reason)
-        self.assertIn("cross-host", reason)
+        self.assertNotIn("prior claim host", reason)
+        self.assertIn("remote writer is not recorded", reason)
         self.assertIn("fresh", reason)
         self.assertIn(local, reason)
         self.assertIn(remote, reason)
