@@ -13,7 +13,8 @@ class ScopedAddOnlyActionTest(unittest.TestCase):
         test_actions.ActionPathsTest.setUp(self)
         dispatch.configure(self.cfg)
         self.args = {
-            "number": 7, "ruling_id": "ruling-1228", "scope": ["tests/test_parser.py:42"],
+            "number": 7, "ruling_id": "ruling-1228",
+            "scope": ["base:tests/test_parser.py:42", "tests/test_parser.py:42"],
             "comment": "Correct an obsolete assertion",
         }
 

@@ -992,7 +992,7 @@ def _rust_tests(path: str, source: str) -> dict[str, dict]:
             "display": f"{path}:{name}",
             "path": path,
             "lines": (
-                range(source.count("\n", 0, match.start()) + 1, source.count("\n", 0, end) + 1),
+                range(source.count("\n", 0, match.start()) + 1, source.count("\n", 0, end) + 2),
                 *(range(source.count("\n", 0, source.rfind(attrs, 0, start)) + 1,
                         source.count("\n", 0, source.rfind(attrs, 0, start)) + 1 + attrs.count("\n"))
                   for start, stop, attrs in modules if attrs and start < match.start() < stop),
@@ -1028,7 +1028,7 @@ def _scoped_changes(base: str, scope: list[str]):
         raise ValueError(common.stdout + common.stderr)
     ref = common.stdout.strip()
     before, after = {}, {}
-    if any(not selector.endswith((".py", ".rs")) for selector, _ in parsed):
+    if any(not selector.endswith((".py", ".rs")) for _, selector, _ in parsed):
         before, error = _tests_at(ref)
         after, after_error = _tests_at("HEAD")
         if error or after_error:
@@ -1063,19 +1063,16 @@ def _scoped_changes(base: str, scope: list[str]):
     fields = raw.stdout.split("\0")
     metadata = {path: meta.lstrip(":").split()
                 for meta, path in zip(fields[::2], fields[1::2])}
-    for selector, line in parsed:
-        matches = {}
-        for records in (before, after):
-            for key, record in records.items():
-                if _matches_test_id(selector, record):
-                    matches.setdefault(key, []).append(record)
+    for side, selector, line in parsed:
+        target, version, records = (old, ref, before) if side == "base" else (new, "HEAD", after)
+        matches = [record for record in records.values() if _matches_test_id(selector, record)]
         if matches:
             if len(matches) != 1:
                 raise ValueError(f"ambiguous test scope: {selector}")
-            records = next(iter(matches.values()))
-            if not any(line in span for record in records for span in record["lines"]):
+            record = matches[0]
+            if not any(line in span for span in record["lines"]):
                 raise ValueError(f"scope outside test: {selector}:{line}")
-            path = records[0]["path"]
+            path = record["path"]
         else:
             path = selector
         if (not any(fnmatch.fnmatchcase(path, g) for g in allowed)
@@ -1086,17 +1083,9 @@ def _scoped_changes(base: str, scope: list[str]):
             if status != "M" or old_mode != new_mode or old_mode not in {"100644", "100755"}:
                 raise ValueError(f"scope requires an in-place regular-file edit: {path}")
         paths.add(path)
-        valid_line = False
-        for target, version, records in ((old, ref, before), (new, "HEAD", after)):
-            lines = lines_at(version, path)
-            if line <= len(lines) and (not matches or any(
-                record["path"] == path and _matches_test_id(selector, record)
-                and any(line in span for span in record["lines"]) for record in records.values()
-            )):
-                target.setdefault(path, set()).add(line)
-                valid_line = True
-        if not valid_line:
+        if line > len(lines_at(version, path)):
             raise ValueError(f"scope outside file: {selector}:{line}")
+        target.setdefault(path, set()).add(line)
     for path in paths:
         a, b = lines_at(ref, path), lines_at("HEAD", path)
         changes[path] = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
@@ -1329,7 +1318,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--add-only-override", action="store_true",
                         help="manager- or human-authorized edits to add-only paths")
     parser.add_argument("--add-only-scope", action="append", default=None, metavar="SELECTOR:LINE",
-                        help="exact authorized line (repeatable; requires --add-only-override)")
+                        help="HEAD insertion, or base:SELECTOR:LINE deletion "
+                             "(repeatable; requires --add-only-override)")
     parser.add_argument("--add-only-allow", action="append", default=[], type=parse_add_only_allow,
                         metavar="PATH=BLOB",
                         help="externally reviewed add-only edit (repeatable): PATH may change in place only "

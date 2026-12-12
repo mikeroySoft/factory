@@ -36,7 +36,8 @@ class ScopedAddOnlyGateTest(unittest.TestCase):
     def test_replacement_needs_both_line_coordinates(self):
         source = "def test_old():\n    x = 1\n    assert False\n"
         self.check_edit(source, ["tests/test_old.py:3"], False, False)
-        self.check_edit(source, ["tests/test_old.py:2", "tests/test_old.py:3"], True)
+        self.check_edit(source, ["base:tests/test_old.py:2", "tests/test_old.py:2",
+                                 "tests/test_old.py:3"], True)
 
     def test_unscoped_other_test_edit_is_not_exempt(self):
         self.check_edit("def test_old():\n    x = 1\n    assert False\n", ["tests/test_old.py:2"], False, False)
@@ -55,7 +56,9 @@ class ScopedAddOnlyGateTest(unittest.TestCase):
         source = "@changed\nclass Tests:\n    def test_old(self):\n        assert False\n"
         self.check_edit(source, ["tests/test_old.py::Tests::test_old:1"],
                         False, False, baseline)
-        self.check_edit(source, ["tests/test_old.py::Tests::test_old:1",
+        self.check_edit(source, ["base:tests/test_old.py::Tests::test_old:1",
+                                 "tests/test_old.py::Tests::test_old:1",
+                                 "base:tests/test_old.py::Tests::test_old:4",
                                  "tests/test_old.py::Tests::test_old:4"],
                         True, True, baseline)
 
@@ -87,8 +90,18 @@ class ScopedAddOnlyGateTest(unittest.TestCase):
         for selector in ("tests/test_old.py", "tests/test_old.py::test_old"):
             with self.subTest(selector=selector):
                 self.check_edit(source, [f"{selector}:2"], False, False)
-                self.check_edit(source, [f"base:{selector}:2"], False)
+                self.check_edit(source, [f"base:{selector}:2"], False, False)
                 self.check_edit(source, [f"base:{selector}:2", f"{selector}:2"], True)
+
+    def test_line_bounds_are_checked_only_in_the_cited_revision(self):
+        baseline = "def test_old():\n    assert True\n    assert 1\n"
+        source = "def test_old():\n    assert True\n"
+        for selector in ("tests/test_old.py", "tests.test_old.test_old"):
+            with self.subTest(selector=selector):
+                self.check_edit(source, [f"base:{selector}:3"], True, True, baseline)
+                self.check_edit(source, [f"{selector}:3"], False, False, baseline)
+                self.check_edit(baseline, [f"{selector}:3"], True)
+                self.check_edit(baseline, [f"base:{selector}:3"], False, False)
 
     def test_rust_closing_line_can_be_authorized_by_test_id(self):
         for baseline, source, line in (
@@ -107,7 +120,7 @@ class ScopedAddOnlyGateTest(unittest.TestCase):
                 path.write_text(source)
                 git(repo, "add", "-A")
                 git(repo, "commit", "-qm", "rust replacement")
-                scope = [f"base:crate::old:{line}", f"crate::old:{line}"]
+                scope = [f"base:base::old:{line}", f"base::old:{line}"]
                 with working_directory(repo):
                     self.assertTrue(gate.check_existing_tests(
                         "origin/main", add_only_scope=scope)[0])

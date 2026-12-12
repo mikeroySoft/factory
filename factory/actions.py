@@ -87,7 +87,11 @@ def _request(args: dict, **effect: object) -> list[dict]:
 # Sync refusal for requeue_agent comes from decisions._sync_routing on the add of ready-for-agent.
 ACTIONS = {
     "authorize_add_only": {
-        "description": "Authorize exact existing-test lines under a recorded ruling and explicit scope.",
+        "description": (
+            "Authorize exact existing-test lines under a recorded ruling. Scope entries are "
+            "SELECTOR:LINE for HEAD insertions or base:SELECTOR:LINE for base deletions; "
+            "replacements require both entries. SELECTOR is a repository-relative file or test ID."
+        ),
         "schema": _schema(required={
             "ruling_id": {"type": "string"},
             "scope": {"type": "array", "items": {"type": "string"}, "minItems": 1},

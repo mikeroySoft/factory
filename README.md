@@ -3511,12 +3511,15 @@ separately to resume an escalated ticket.
 Each entry is a repository-relative `file:line` or a test ID followed by `:line`
 (for example `tests.test_parser.ParserTest.test_parse:42` or
 `tests/test_parser.py::ParserTest::test_parse:42`). Lines are absolute file line
-numbers: insertions use HEAD coordinates, deletions use base coordinates, and
-replacements require both removed and added lines to be cited. A test-ID entry
-must name a line inside that test. The newest grant replaces, rather than unions
+numbers: plain entries authorize only HEAD insertions. Prefix an entry with
+`base:` to authorize a deletion at a base coordinate (for example
+`base:tests/test_parser.py:42`). Replacements require separate base and HEAD
+entries, even when their line numbers are identical. A test-ID entry must name a
+line inside that test in the cited revision. The newest grant replaces, rather than unions
 with, older scopes. Structural changes and protected paths are never authorized.
 Local gate reproduction uses `--add-only-override` and repeatable
-`--add-only-scope SELECTOR:LINE`; dispatch supplies these from shared evidence.
+`--add-only-scope SELECTOR:LINE` (or `--add-only-scope base:SELECTOR:LINE`);
+dispatch supplies these from shared evidence.
 
 ## Read-only Factory Manager console (`factory chat`)
 

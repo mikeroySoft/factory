@@ -7,8 +7,8 @@ from datetime import datetime
 PREFIX = "Factory add-only authorization: "
 
 
-def parse_scope(scope: object) -> list[tuple[str, int]]:
-    """Selectors are repository-relative files or test IDs, with absolute file lines."""
+def parse_scope(scope: object) -> list[tuple[str, str, int]]:
+    """Plain selectors cite HEAD lines; base:SELECTOR:LINE cites only removed lines."""
     if not isinstance(scope, list) or not 0 < len(scope) <= 1000:
         raise ValueError("authorization scope must contain 1 to 1000 line entries")
     result = []
@@ -16,12 +16,15 @@ def parse_scope(scope: object) -> list[tuple[str, int]]:
         if not isinstance(entry, str) or len(entry) > 500:
             raise ValueError("authorization scope entries must be selector:line strings")
         selector, colon, line = entry.rpartition(":")
+        side = "head"
+        if selector.startswith("base:") and not selector.startswith("base::"):
+            side, selector = "base", selector[len("base:"):]
         if (not colon or not selector or not line.isascii() or not line.isdecimal()
                 or not 0 < int(line) < 2**31 or "\\" in selector
                 or any(ord(char) < 32 or ord(char) == 127 for char in entry)
                 or any(part in {"", ".", ".."} for part in selector.split("/"))):
             raise ValueError(f"invalid authorization scope entry: {entry!r}")
-        result.append((selector, int(line)))
+        result.append((side, selector, int(line)))
     if len(set(result)) != len(result):
         raise ValueError("authorization scope contains duplicate entries")
     return result
