@@ -129,15 +129,21 @@ def shared_requeue(
             continue
         if comment.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}:
             continue
-        decision = json.loads(body[len(SHARED_PREFIX):])
-        actor = comment["user"]["login"]
-        if (
-            decision["repository"] != repo or decision["ticket"] != n
-            or decision["actor"] != actor or decision["intent"] not in INTENTS
-            or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
-        ):
-            raise ValueError("invalid shared requeue decision")
-        decisions[comment["id"]] = decision
+        try:
+            decision = json.loads(body[len(SHARED_PREFIX):])
+            actor = comment["user"]["login"]
+            if (
+                decision["repository"] != repo or decision["ticket"] != n
+                or decision["actor"] != actor or decision["intent"] not in INTENTS
+                or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
+            ):
+                raise ValueError("invalid shared requeue decision")
+            decisions[comment["id"]] = decision
+        except (KeyError, TypeError, ValueError):
+            if not historical:
+                raise
+            # Invalid individual receipts prove no recovery; provider failures still defer.
+            continue
     pending = released = None
     for event in timeline:
         match event.get("event"), (event.get("label") or {}).get("name"):
