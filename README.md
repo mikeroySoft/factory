@@ -806,7 +806,9 @@ AUTHORIZE uses `{"justification":"...","guidance":"..."}` to record why an
 existing add-only file must change, add `factory-add-only-override`, and return
 the ticket to `ready-for-agent`. It is limited to required add-only edits or
 removal of obsolete wording-only assertions, and never authorizes protected
-paths. The normal gate and independent review run again. FIX uses
+paths. Optional `ruling_id` and `scope` fields constrain the grant to cited lines,
+using the same policy as the confirmed `authorize_add_only` action below.
+The normal gate and independent review run again. FIX uses
 `{"worker":"ci-fix","guidance":"..."}` to run exactly one selected worker round
 in the kept `agent/<n>` worktree for its open PR, ignoring other ticket labels.
 A kept head ahead of the remote PR head is pushed first
@@ -1226,9 +1228,14 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    every Rust `#[test]` function (including tests inside `src/*.rs`) with the base. Deleting
    or changing one, including adding `@unittest.skip`, pytest skip/xfail, or
    Rust `#[ignore]`, fails as `protected-tests`; other languages retain the
-   configured path-based add-only policy. `factory-add-only-override` bypasses
-   that function check as well, so manager authorization also works on bug
-   tickets. The `factory-protected-override` label bypasses both path and
+   configured path-based add-only policy. An unscoped legacy `factory-add-only-override`
+   bypasses that function check as well, so manager authorization also works on bug
+   tickets. A recorded scoped grant instead exempts only its cited changed lines;
+   existing tests outside that scope remain protected, including on non-bug tickets.
+   The dispatcher reads the latest unedited collaborator authorization receipt from
+   the ticket's complete comments; an invalid trusted receipt or failed read blocks
+   the gate rather than falling back to the legacy override.
+   The `factory-protected-override` label bypasses both path and
    function protection; a ticket line `factory-protected-override: <reason>`
    bypasses only function protection on bug tickets. An `upstream sync:`
    ticket's worker otherwise gets no override; only upstream-authored content
@@ -3473,6 +3480,7 @@ two MCP tools call that same function. Nothing else composes these label edits.
 | `resolve_and_close` | `number`, `reason` (`completed` or `not planned`), `comment?` | issue open | close with that reason |
 | `add_needs_triage` | `number`, `comment?` | issue open, no pipeline label (`needs-triage`, `ready-for-agent`, `ready-for-human`, `needs-info`), not an `upstream sync:` issue | add `needs-triage` |
 | `approve_pr` | PR `number`, `ruling_id?` (string) | PR open, not draft or `factory-held`, targets configured `main`, no changes-requested review; existing exact-head gate, independent review and required manager evidence | add only `factory-approved` through `decisions.apply` → `_approve` → `_approval_policy` |
+| `authorize_add_only` | issue `number`, `ruling_id`, `scope` (nonempty array of line entries), `comment?` | issue open, not an initiative or upstream-sync ticket; shared manager AUTHORIZE policy | record scoped authorization, then add `factory-add-only-override`; routing stays unchanged |
 
 Preconditions run against the exact target the proposal binds to, so `apply`'s
 stale-target check guarantees they still held when the effect ran. Refusals are
@@ -3490,6 +3498,25 @@ waiver; it is stored in the action arguments on journal rows and receipts.
 No label arrays, comments or other effects are accepted. The approval event
 records the authenticated GitHub actor and `source: "mcp"`; approval policy
 is checked again at apply.
+
+For scoped add-only authorization, prepare `{"action": "authorize_add_only",
+"args": {"number": 1208, "ruling_id": "r6-1550",
+"scope": ["tests/test_dashboard_port.py:211", "tests/test_dashboard_port.py:272",
+"tests/test_dashboard_port_bind.py:116"]}}`, then confirm the stored proposal
+with `factory_apply_action` (or the dashboard decision HTTP endpoints above).
+The authorization comment and decision receipt retain the ruling, exact scope,
+authenticated actor and UTC time. This grants permission only; use `requeue_agent`
+separately to resume an escalated ticket.
+
+Each entry is a repository-relative `file:line` or a test ID followed by `:line`
+(for example `tests.test_parser.ParserTest.test_parse:42` or
+`tests/test_parser.py::ParserTest::test_parse:42`). Lines are absolute file line
+numbers: insertions use HEAD coordinates, deletions use base coordinates, and
+replacements require both removed and added lines to be cited. A test-ID entry
+must name a line inside that test. The newest grant replaces, rather than unions
+with, older scopes. Structural changes and protected paths are never authorized.
+Local gate reproduction uses `--add-only-override` and repeatable
+`--add-only-scope SELECTOR:LINE`; dispatch supplies these from shared evidence.
 
 ## Read-only Factory Manager console (`factory chat`)
 

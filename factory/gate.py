@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextvars
+import difflib
 import fcntl
 import fnmatch
 import json
@@ -24,7 +25,7 @@ import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
-from factory import config, lifecycle, mutation_scope, runner
+from factory import add_only, config, lifecycle, mutation_scope, runner
 from factory.config import CONFIG_NAME, Config
 
 cfg: Config
@@ -752,6 +753,7 @@ def check_protected_paths(
     base: str, upstream: list[str] = (), add_only_override: bool = False,
     allow: dict[str, str] | None = None, allow_base: str | None = None,
     transition: tuple[str, str, str] | None = None, transition_base: str | None = None,
+    add_only_scope: list[str] | None = None,
 ) -> tuple[bool, str, str]:
     """(passed, reason, detail): reason is `protected_paths`, or `add_only_paths` when
     every hit is an add-only glob whose change was not purely additive. With `upstream`
@@ -762,6 +764,12 @@ def check_protected_paths(
     `_verify_allows` accepts every entry; any refusal fails the whole check. `transition`
     ((path, pre, post), with `transition_base`) exempts only that path's protected hit, only
     for the reviewed tuple `_verify_transition` accepts; otherwise the check fails."""
+    scoped = None
+    if add_only_scope is not None:
+        try:
+            scoped = _scoped_changes(base, add_only_scope)
+        except ValueError as exc:
+            return False, "add_only_paths", str(exc)
     listing = timed(["git", "ls-tree", "--name-only", base, "--", CONFIG_NAME])
     if listing.returncode:
         # A new repository has no base commit yet; no worker diff exists to guard.
@@ -831,7 +839,17 @@ def check_protected_paths(
         for line in numstat.stdout.split("\0"):
             if line:
                 added, deleted, path = line.split("\t")
-                if added == "-" or deleted == "-" or (not add_only_override and deleted != "0"):
+                permitted = add_only_override
+                if scoped is not None:
+                    old, new, changes, _ = scoped
+                    permitted = permitted and path in changes and all(
+                        (tag not in {"delete", "replace"}
+                         or all(n in old.get(path, ()) for n in range(i + 1, j + 1)))
+                        and (tag != "replace"
+                             or all(n in new.get(path, ()) for n in range(k + 1, l + 1)))
+                        for tag, i, j, k, l in changes.get(path, ())
+                    )
+                if added == "-" or deleted == "-" or (deleted != "0" and not permitted):
                     not_additive.append(path)
     if not hits and not not_additive:
         return True, "", ""
@@ -869,7 +887,11 @@ def _python_tests(path: str, source: str) -> dict[str, dict]:
         nodes: list[ast.stmt],
         parents: tuple[str, ...] = (),
         enclosing_source: str = "",
+        enclosing_lines: tuple[range, ...] = (),
     ) -> None:
+        enclosing_lines = (*enclosing_lines, *(
+            range(node.lineno, node.end_lineno + 1) for node in nodes if is_pytestmark(node)
+        ))
         scope_source = enclosing_source + "".join(
             "".join(lines[node.lineno - 1:node.end_lineno])
             for node in nodes
@@ -884,6 +906,7 @@ def _python_tests(path: str, source: str) -> dict[str, dict]:
                     node.body,
                     (*parents, node.name),
                     scope_source + "".join(lines[start - 1:node.lineno - 1]),
+                    (*enclosing_lines, range(start, node.lineno)),
                 )
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
                 start = min(
@@ -900,6 +923,7 @@ def _python_tests(path: str, source: str) -> dict[str, dict]:
                     "display": f"{path}:{qualified}",
                     "path": path,
                     "qualified": qualified,
+                    "lines": (*enclosing_lines, range(start, node.end_lineno + 1)),
                 }
     visit(tree.body)
     return found
@@ -966,6 +990,13 @@ def _rust_tests(path: str, source: str) -> dict[str, dict]:
             "aliases": {name},
             "language": "rust",
             "display": f"{path}:{name}",
+            "path": path,
+            "lines": (
+                range(source.count("\n", 0, match.start()) + 1, source.count("\n", 0, end) + 1),
+                *(range(source.count("\n", 0, source.rfind(attrs, 0, start)) + 1,
+                        source.count("\n", 0, source.rfind(attrs, 0, start)) + 1 + attrs.count("\n"))
+                  for start, stop, attrs in modules if attrs and start < match.start() < stop),
+            ),
         }
     return found
 
@@ -989,7 +1020,92 @@ def _tests_at(ref: str) -> tuple[dict[str, dict], str]:
     return found, ""
 
 
-def check_existing_tests(base: str, exempt: frozenset[str] = frozenset()) -> tuple[bool, str]:
+def _scoped_changes(base: str, scope: list[str]):
+    """Resolve explicit grants, then retain exact old/new coordinates for each diff."""
+    parsed = add_only.parse_scope(scope)
+    common = timed(["git", "merge-base", base, "HEAD"])
+    if common.returncode:
+        raise ValueError(common.stdout + common.stderr)
+    ref = common.stdout.strip()
+    before, after = {}, {}
+    if any(not selector.endswith((".py", ".rs")) for selector, _ in parsed):
+        before, error = _tests_at(ref)
+        after, after_error = _tests_at("HEAD")
+        if error or after_error:
+            raise ValueError(error or after_error)
+    policy = timed(["git", "show", f"{ref}:{CONFIG_NAME}"])
+    if policy.returncode:
+        raise ValueError(policy.stdout + policy.stderr)
+    try:
+        rules = tomllib.loads(policy.stdout).get("gate", {})
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(str(exc)) from exc
+    allowed = rules.get("add_only_paths", [])
+    protected = rules.get("protected_paths", [])
+    old, new, changes, sources = {}, {}, {}, {}
+    blobs = {}
+
+    def lines_at(version, path):
+        key = (version, path)
+        if key not in blobs:
+            blob = timed(["git", "show", f"{version}:{path}"])
+            if blob.returncode:
+                raise ValueError(f"scope requires an existing text file: {path}")
+            if "\0" in blob.stdout:
+                raise ValueError(f"binary scope: {path}")
+            blobs[key] = blob.stdout.splitlines(keepends=True)
+        return blobs[key]
+
+    paths = set()
+    raw = timed(["git", "diff", "--no-renames", "--raw", "-z", f"{ref}...HEAD"])
+    if raw.returncode:
+        raise ValueError(raw.stdout + raw.stderr)
+    fields = raw.stdout.split("\0")
+    metadata = {path: meta.lstrip(":").split()
+                for meta, path in zip(fields[::2], fields[1::2])}
+    for selector, line in parsed:
+        matches = {}
+        for records in (before, after):
+            for key, record in records.items():
+                if _matches_test_id(selector, record):
+                    matches.setdefault(key, []).append(record)
+        if matches:
+            if len(matches) != 1:
+                raise ValueError(f"ambiguous test scope: {selector}")
+            records = next(iter(matches.values()))
+            if not any(line in span for record in records for span in record["lines"]):
+                raise ValueError(f"scope outside test: {selector}:{line}")
+            path = records[0]["path"]
+        else:
+            path = selector
+        if (not any(fnmatch.fnmatchcase(path, g) for g in allowed)
+                or any(fnmatch.fnmatchcase(path, g) for g in protected)):
+            raise ValueError(f"scope is not an add-only path: {selector}")
+        if path in metadata:
+            old_mode, new_mode, _, _, status = metadata[path]
+            if status != "M" or old_mode != new_mode or old_mode not in {"100644", "100755"}:
+                raise ValueError(f"scope requires an in-place regular-file edit: {path}")
+        paths.add(path)
+        valid_line = False
+        for target, version, records in ((old, ref, before), (new, "HEAD", after)):
+            lines = lines_at(version, path)
+            if line <= len(lines) and (not matches or any(
+                record["path"] == path and _matches_test_id(selector, record)
+                and any(line in span for span in record["lines"]) for record in records.values()
+            )):
+                target.setdefault(path, set()).add(line)
+                valid_line = True
+        if not valid_line:
+            raise ValueError(f"scope outside file: {selector}:{line}")
+    for path in paths:
+        a, b = lines_at(ref, path), lines_at("HEAD", path)
+        changes[path] = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+        sources[path] = (a, b)
+    return old, new, changes, sources
+
+
+def check_existing_tests(base: str, exempt: frozenset[str] = frozenset(),
+                         add_only_scope: list[str] | None = None) -> tuple[bool, str]:
     """`exempt`: paths whose exact content was externally approved (`--add-only-allow`); test
     functions in them may change, every other existing test may not."""
     common = timed(["git", "merge-base", base, "HEAD"])
@@ -1001,6 +1117,27 @@ def check_existing_tests(base: str, exempt: frozenset[str] = frozenset()) -> tup
     after, error = _tests_at("HEAD")
     if error:
         return False, error
+    if add_only_scope is not None:
+        try:
+            old, new, changes, sources = _scoped_changes(base, add_only_scope)
+        except ValueError as exc:
+            return False, str(exc)
+        for path, operations in changes.items():
+            a, b = sources[path]
+            restored = []
+            for tag, i, j, k, l in operations:
+                if tag == "equal":
+                    restored.extend(b[k:l])
+                else:
+                    restored.extend(a[n] for n in range(i, j) if n + 1 in old.get(path, set()))
+                    restored.extend(b[n] for n in range(k, l) if n + 1 not in new.get(path, set()))
+            source = "".join(restored)
+            try:
+                records = _python_tests(path, source) if path.endswith(".py") else _rust_tests(path, source)
+            except SyntaxError:
+                return False, f"{path}: scoped restoration is invalid"
+            after = {key: record for key, record in after.items() if record.get("path") != path}
+            after.update(records)
     changed = [
         f"{record['display']}: {'deleted' if key not in after else 'modified'}"
         for key, record in before.items()
@@ -1191,6 +1328,8 @@ def main(argv: list[str]) -> int:
                         help="ticket-authorized existing-test override")
     parser.add_argument("--add-only-override", action="store_true",
                         help="manager- or human-authorized edits to add-only paths")
+    parser.add_argument("--add-only-scope", action="append", default=None, metavar="SELECTOR:LINE",
+                        help="exact authorized line (repeatable; requires --add-only-override)")
     parser.add_argument("--add-only-allow", action="append", default=[], type=parse_add_only_allow,
                         metavar="PATH=BLOB",
                         help="externally reviewed add-only edit (repeatable): PATH may change in place only "
@@ -1225,6 +1364,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--mutation-duration", type=mutation_duration, default=None,
                         metavar="SECONDS", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.add_only_scope is not None and not args.add_only_override:
+        parser.error("--add-only-scope needs --add-only-override")
     if args.mutation_duration is not None and not args.mutation_proof:
         parser.error("--mutation-duration needs --mutation-proof")
     allowed = [path for path, _ in args.add_only_allow]
@@ -1292,6 +1433,7 @@ def execute(args: argparse.Namespace, execution) -> int:
                 args.base, args.upstream, args.add_only_override,
                 dict(args.add_only_allow), args.add_only_allow_base,
                 args.protected_transition, args.protected_transition_base,
+                add_only_scope=args.add_only_scope if args.add_only_override else None,
             )
             if passed and args.protected_transition:
                 path, pre, post = REVIEWED_TRANSITION
@@ -1306,10 +1448,14 @@ def execute(args: argparse.Namespace, execution) -> int:
                                   "## protected-paths failure\n\n```diff\n" + detail + "\n```\n")
                 print(f"report: {report}\ngate FAIL: protected-paths")
                 return 1
-        if args.bug and not (
-            args.protected_override or args.test_override or args.add_only_override
+        if (args.bug or (args.add_only_override and args.add_only_scope is not None)) and not (
+            args.protected_override or args.test_override or
+            (args.add_only_override and args.add_only_scope is None)
         ):
-            passed, detail = check_existing_tests(args.base, frozenset(dict(args.add_only_allow)))
+            passed, detail = check_existing_tests(
+                args.base, frozenset(dict(args.add_only_allow)),
+                add_only_scope=args.add_only_scope if args.add_only_override else None,
+            )
             if not passed:
                 execution.outcome, execution.reason = "project_escalation", "protected_tests"
                 report = Path(args.report)

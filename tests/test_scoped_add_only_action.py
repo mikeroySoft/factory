@@ -4,19 +4,25 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from factory import config, decisions, manage
+from factory import config, decisions, dispatch, manage
 from tests import test_actions
 
 
 class ScopedAddOnlyActionTest(unittest.TestCase):
-    setUp = test_actions.ActionPathsTest.setUp
+    def setUp(self):
+        test_actions.ActionPathsTest.setUp(self)
+        dispatch.configure(self.cfg)
+        self.args = {
+            "number": 7, "ruling_id": "ruling-1228", "scope": ["tests/test_parser.py:42"],
+            "comment": "Correct an obsolete assertion",
+        }
+
     transport = test_actions.ActionPathsTest.transport
     via_dashboard = test_actions.ActionPathsTest.via_dashboard
     via_mcp = test_actions.ActionPathsTest.via_mcp
     apply_dashboard = test_actions.ActionPathsTest.apply_dashboard
     apply_mcp = test_actions.ActionPathsTest.apply_mcp
     refusals = test_actions.ActionPathsTest.refusals
-    args = {"number": 7, "ruling_id": "ruling-1228", "scope": ["tests/test_parser.py:42"], "comment": "Correct an obsolete assertion"}
 
     def test_confirmed_actions_record_scoped_audit_before_label(self):
         for surface in ("dashboard", "mcp"):
@@ -51,6 +57,33 @@ class ScopedAddOnlyActionTest(unittest.TestCase):
     def test_invalid_scope_and_missing_ruling_are_rejected(self):
         for change in ({"scope": []}, {"ruling_id": ""}):
             self.assertEqual(self.refusals("authorize_add_only", {**self.args, **change})[0], "invalid_args")
+
+    def test_authorization_refuses_closed_initiative_and_sync_targets(self):
+        for patch in (
+            {"state": "CLOSED"},
+            {"labels": [{"name": config.LABEL_INITIATIVE}]},
+            {"title": manage.dispatch.SYNC_TITLE + " drift"},
+        ):
+            original = dict(self.issue)
+            self.issue.update(patch)
+            self.assertIn(self.refusals("authorize_add_only", self.args)[0], {"precondition_failed", "routing_refused"})
+            self.issue = original
+
+    def test_manager_scoped_receipt_precedes_label(self):
+        data = {"justification": "Correct assertion", "guidance": "Only line 42",
+                "ruling_id": "ruling-1228", "scope": self.args["scope"]}
+        with mock.patch.object(manage.dispatch, "run") as run, \
+             mock.patch.object(manage.dispatch, "host_claim_login", return_value="alice"), \
+             mock.patch.object(manage.dispatch, "comment_receipt"), \
+             mock.patch.object(manage.dispatch, "record"):
+            manage.apply(7, {}, "AUTHORIZE", "", data, Path("packet"))
+        comment, edit = run.call_args_list[:2]
+        argv = comment.args[0]
+        audit = json.loads(argv[argv.index("--body") + 1].removeprefix("Factory add-only authorization: "))
+        self.assertEqual((audit["actor"], audit["scope"], audit["ruling_id"]),
+                         ("alice", self.args["scope"], "ruling-1228"))
+        self.assertTrue(audit["at"].endswith("Z"))
+        self.assertIn(config.LABEL_ADD_ONLY_OVERRIDE, edit.args[0])
 
     def test_generic_decision_cannot_add_override(self):
         with self.assertRaises(decisions.DecisionError):

@@ -96,5 +96,30 @@ class ScopedDispatchTest(unittest.TestCase):
         self.assertEqual(add_only.read_scope([self.comment, newer], "acme/widgets", 7), [self.scope[0]])
 
 
+class ScopedReceiptBoundaryTest(unittest.TestCase):
+    def test_invalid_entry_formats_cannot_be_authorized(self):
+        from factory import add_only
+
+        for scope in (None, [], ["../test.py:1"], ["/test.py:1"], ["test.py:0"],
+                      ["test.py:1", "test.py:01"], ["test.py:1\\n"], ["test.py:-1"]):
+            with self.subTest(scope=scope), self.assertRaises(ValueError):
+                add_only.parse_scope(scope)
+
+    def test_unreadable_provider_evidence_blocks_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dispatch.configure(config.Config(root, "acme/widgets"))
+            for pages in (None, {}, [None], [[None]]):
+                with self.subTest(pages=pages), \
+                        mock.patch.object(dispatch, "gh_json", return_value=pages), \
+                        mock.patch.object(dispatch, "run", return_value=subprocess.CompletedProcess(
+                            [], 0, "a" * 40, ""
+                        )) as run, mock.patch.object(dispatch, "_record_gate_decision"):
+                    ok, report = dispatch.run_gate(root, 7, add_only_override=True)
+                    self.assertFalse(ok, report)
+                    self.assertIn("authorization", report.lower())
+                    self.assertFalse(any("gate" in call.args[0] for call in run.call_args_list))
+
+
 if __name__ == "__main__":
     unittest.main()
