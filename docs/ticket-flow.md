@@ -79,6 +79,7 @@ flowchart TB
   RFA -->|"its PR's red CI completed before the release: no escalation, waits for a worker: manage.frontier_pass"| CLAIM
   RFA -->|"its PR's CI red after the release, or idle stale_days counted from the release: manage.frontier_pass, manage.released_at"| ESC
   CLAIM -->|"dispatch.process_ticket"| WR
+  CLAIM -->|"retained branch diverges from fetched agent/N: preserve both histories, lease_refused: dispatch.ensure_worktree"| ESC
   WR -->|"gate FAIL or worker stuck, attempts left, report fed back: dispatch.process_ticket"| WR
   WR -->|"gate FAIL or stuck max_attempts, protected paths, or budget with unfinished handoff: dispatch.process_ticket"| ESC
   WR -->|"gate PASS, including expired clean finish: dispatch.worker_round"| PUSH
@@ -154,6 +155,18 @@ projected by `factory/generation.py`). The land, manager and ticket stages each 
 at their first live read of the ticket, before they read a round budget. Factory
 `RFA` edges journal their release first and never open one. See
 [Owner requeues and ticket generations](../README.md#owner-requeues-and-ticket-generations).
+
+A resume retains the checked-out `agent/N` branch. Fetch updates its remote-tracking
+ref, not that checked-out branch: a clean ancestor fast-forwards, unpublished local
+descendants stay, and divergent histories stop before worker or gate execution.
+`dispatch.ensure_worktree` reports the current generation and intent, the latest
+recorded claim's host when available, both heads and their exclusive commit counts.
+Retained remote-tracking reflog entries distinguish a non-fast-forward update
+from an ordinary remote advance plus local-only commits, even when an earlier
+pass already fetched the change. Missing claim or reflog provenance is reported
+as unavailable; a prior claim host does not identify who rewrote or pushed the
+remote branch. Resume never resets or force-pushes either history. Compare and
+preserve both before an owner-authorized fresh restart.
 
 ## Manager CLOSE and command failures
 
@@ -304,7 +317,7 @@ model and run a new worker attempt.
 or gate runs. The reason is passed unchanged to `dispatch.escalate`:
 
 - `uncommitted changes; agent/{}: kept HEAD {}, origin/agent/{} {}; worktree kept at {}`
-- `diverged history; agent/{}: kept HEAD {}, origin/agent/{} {}; worktree kept at {}`
+- `retained local branch diverged from remote agent branch ({} local-only, {} remote-only commits); resume cannot fast-forward; ...` includes generation/intent, prior claim host when recorded, remote-tracking reflog movement when available, both head SHAs, retained path and owner recovery guidance. Missing provenance is explicit; the remote writer is not inferred.
 
 `dispatch.process_ticket` records these as `lease_refused`.
 `dispatch.refresh_pr_branch` removes `factory-approved` and records them as

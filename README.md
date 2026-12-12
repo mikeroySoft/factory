@@ -623,13 +623,16 @@ journal rows named only the failed check and pass/fail result; they did not
 contain a structured, parseable test ID.
 
 
-Lease refusals are ticket-scoped exceptions to global reason fingerprints: both
-`lease_refused` lifecycle failures and escalations use a fingerprint of the originating
-repository and ticket, never the old `escalation:lease_refused` tracker. A successful
-owner requeue or a later generation retires only earlier occurrences. Before publishing,
-watch also checks the originating issue for closure or a trusted shared requeue receipt;
-an applied manager release requires its journaled comment receipt and live release labels.
-Unresolved occurrences still report, including a new failure after recovery.
+Lease refusals are exceptions to global reason fingerprints. Lifecycle failures use
+the originating repository and ticket. Escalations still require three distinct
+unresolved tickets within seven days and produce one signal scoped to those tickets,
+never a comment on the old `escalation:lease_refused` tracker. Reported occurrences
+cannot count toward another cohort; genuinely new unresolved repeats can.
+A successful owner requeue or a later generation retires only earlier occurrences.
+Before publishing, watch also checks the originating issue for closure or a trusted
+shared requeue receipt. That verified recovery remains a historical boundary after
+a later unrelated escalation; it does not authorize replaying fresh intent.
+An applied manager release requires its journaled comment receipt and live release labels.
 Unavailable recovery reads log a deferral without commenting, closing, or marking the
 occurrence handled. Dry-run uses local recovery evidence only and makes no GitHub calls.
 Historical escalation-rate metrics retain resolved occurrences.

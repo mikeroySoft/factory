@@ -203,10 +203,14 @@ class WatchLeaseResolutionTest(unittest.TestCase):
             self.requeue(ticket)
         self.issue(500)
         self.install.journal(escalate_row(500, "lease_refused", "new divergent heads", at=ago(1)))
+        self.assert_quiet()  # resolved history cannot promote a single ticket to a repeated defect
+        for ticket in (600, 700):
+            self.issue(ticket)
+            self.install.journal(escalate_row(ticket, "lease_refused", "new divergent heads", at=ago(1)))
         filed = self.install.run()
         self.assertEqual(self.github.ops("comment"), [])
         self.assertEqual(len(self.github.ops("create")), 1)
-        self.assertEqual([row["ticket"] for signal in filed for row in signal["rows"]], [500])
+        self.assertEqual([row["ticket"] for signal in filed for row in signal["rows"]], [500, 600, 700])
 
     def test_resolved_lease_still_counts_in_historical_escalation_rate(self) -> None:
         now = datetime.now(UTC)

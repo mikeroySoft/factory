@@ -5,7 +5,7 @@ import unittest
 from contextlib import chdir
 from unittest import mock
 
-from factory import config, dispatch, lifecycle
+from factory import config, dispatch
 from tests import test_resume_divergence as divergence
 from tests import test_worktree_resume as resume
 

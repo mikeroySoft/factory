@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import unittest
 from unittest import mock
 
@@ -71,8 +72,12 @@ class LeaseRevisionTest(unittest.TestCase):
         [first] = self.install.run()
         self.github.calls.clear()
         self.escalation(500)
+        self.assert_quiet()
+        self.escalation(600)
+        self.escalation(700)
         [second] = self.install.run()
         self.assertNotEqual(first["fingerprint"], second["fingerprint"])
+        self.assertEqual({row["ticket"] for row in second["rows"]}, {500, 600, 700})
         self.assertEqual(self.github.ops("comment"), [])
         self.assertEqual(len(self.github.ops("create")), 1)
 
@@ -91,7 +96,7 @@ class LeaseRevisionTest(unittest.TestCase):
         self.assertEqual(len(self.github.ops("create")), 1)
 
     def test_untrusted_or_wrong_actor_release_never_retires_failure(self):
-        for association, actor in (("NONE", "owner"), ("OWNER", "stranger")):
+        for association, actor in (("NONE", "owner"), ("OWNER", "stranger"), ("OWNER", "aaa")):
             with self.subTest(association=association, actor=actor):
                 self.failure(200)
                 self.shared_recovery(200, association=association, actor=actor)
@@ -121,10 +126,228 @@ class LeaseRevisionTest(unittest.TestCase):
                 self.assertEqual(deferred, set())
 
     def test_lease_reproduce_command_selects_real_reason_or_code_rows(self):
-        self.failure(200)
+        failure = self.failure(200)
+        self.install.journal(escalate_row(200, "lease_refused", "fork", at=leases.ago(1)))
+        self.install.journal(escalate_row(300, "gate_failed", "other failure", at=leases.ago(1)))
         [signal] = self.install.run()
-        self.assertIn("lease_refused", signal["command"])
-        self.assertNotIn("'\"reason\":\"lease_refuse\"'", signal["command"])
+        result = subprocess.run(signal["command"], shell=True, cwd=self.install.cfg.root,
+                                text=True, capture_output=True, check=True)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["execution_id"], failure["execution_id"])
+        self.assertEqual(rows[1]["code"], "lease_refused")
+
+    def test_recovery_boundary_includes_equal_timestamp_but_not_new_failure(self):
+        at = leases.ago(25)
+        before, equal, after = self.failure(200, 26), self.failure(200, 25), self.failure(200, 24)
+        # Pin equality exactly rather than depending on separate clock reads.
+        events = [before, {**equal, "at": at}, after, {
+            "event": "human-decision", "at": at, "status": "success",
+            "action": {"name": "requeue_agent", "args": {"number": 200}},
+        }]
+        dispatch.configure(self.install.cfg)
+        ignored, deferred = watch._unresolved_leases(self.install.cfg, events, False)
+        self.assertEqual(ignored, {id(events[0]), id(events[1])})
+        self.assertEqual(deferred, set())
+
+    def test_provider_recovery_does_not_replay_fresh_for_admission(self):
+        self.failure(200)
+        timeline = self.shared_recovery(200)
+        comments = self.github.issues[200]["comments"]
+        self.assertIsNone(generation.shared_requeue(comments, timeline, self.repo, 200))
+        release = generation.shared_requeue(comments, timeline, self.repo, 200, historical=True)
+        self.assertEqual(release["released_at"], timeline[1]["created_at"])
+        # An unauthenticated later release cannot erase an already verified recovery.
+        timeline.append({"event": "labeled", "label": {"name": config.LABEL_AGENT},
+                         "actor": {"login": "stranger"}, "created_at": leases.ago(1)})
+        self.assert_quiet()
+
+    def test_recovery_failure_cannot_close_a_reported_repeat_cohort(self):
+        for ticket in (200, 300, 400):
+            self.escalation(ticket, hours=26)
+        [signal] = self.install.run()
+        filing = self.install.watch_rows()[-1]
+        self.install.journal({**filing, "at": leases.ago(25)})
+        self.github.calls.clear()
+        self.github.unavailable = "/timeline"
+        with mock.patch.object(dispatch, "log"):
+            self.install.run()
+        self.assertEqual(self.github.ops("close"), [])
+        self.assertFalse(any(r.get("closed") for r in self.install.watch_rows()))
+        self.assertEqual(filing["lease_tickets"], [200, 300, 400])
+        self.assertEqual(filing["fingerprint"], signal["fingerprint"])
+
+    def test_other_repository_recovery_cannot_retire_local_failures(self):
+        failure = self.failure(200)
+        for repo in ("aaa/repo", "zzz/repo"):
+            with self.subTest(repo=repo):
+                events = [failure, {
+                    "event": "human-decision", "at": leases.ago(25), "repository": repo,
+                    "status": "success", "action": {"name": "requeue_agent", "args": {"number": 200}},
+                }]
+                dispatch.configure(self.install.cfg)
+                self.assertEqual(watch._unresolved_leases(self.install.cfg, events, False), (set(), set()))
+
+    def test_manager_receipt_boundary_and_live_release_are_both_required(self):
+        failure = self.failure(200)
+        at = leases.ago(25)
+        choice = {"event": "manage", "ticket": 200, "at": at, "decision": "RETRY"}
+        receipt = {"event": "comment", "ticket": 200, "at": at, "kind": "manager", "decision": "RETRY", "comment": 1050}
+        dispatch.configure(self.install.cfg)
+        for labels in ([config.LABEL_AGENT], [], [config.LABEL_HUMAN], [config.LABEL_AGENT, config.LABEL_HUMAN]):
+            with self.subTest(labels=labels):
+                self.github.issues[200]["labels"] = [{"name": label} for label in labels]
+                ignored, deferred = watch._unresolved_leases(self.install.cfg, [failure, choice, receipt], False)
+                self.assertEqual(ignored, {id(failure)} if labels == [config.LABEL_AGENT] else set())
+                self.assertEqual(deferred, set())
+        self.github.issues[200]["labels"] = [{"name": config.LABEL_AGENT}]
+        early = {**receipt, "at": leases.ago(27)}
+        self.assertEqual(watch._unresolved_leases(self.install.cfg, [failure, choice, early], False), (set(), set()))
+
+    def test_closure_resolves_only_prior_failures(self):
+        failure = self.failure(200, 25)
+        self.github.issues[200].update(state="CLOSED", closedAt=failure["at"])
+        dispatch.configure(self.install.cfg)
+        self.assertEqual(watch._unresolved_leases(self.install.cfg, [failure], False), ({id(failure)}, set()))
+        newer = self.failure(200, 24)
+        ignored, deferred = watch._unresolved_leases(self.install.cfg, [failure, newer], False)
+        self.assertEqual(ignored, {id(failure)})
+        self.assertEqual(deferred, set())
+
+    def test_nonlease_rows_and_ticketless_lease_rows_keep_their_original_reporting(self):
+        for row in (
+            {"event": "attempt", "ticket": 200, "reason": "lease_refused"},
+            {"event": "escalate", "ticket": 200, "code": "gate_failed", "reason": "lease_refused"},
+            {"event": "lifecycle", "kind": "exit", "outcome": "completed", "reason": "lease_refused"},
+        ):
+            self.assertFalse(watch._lease_failure(row))
+        dispatch.configure(self.install.cfg)
+        rows = [
+            {"event": "lifecycle", "kind": "exit", "outcome": "mechanism_failure", "ticket": None,
+             "reason": "lease_refused", "at": leases.ago(1)},
+            {"event": "lifecycle", "kind": "exit", "outcome": "mechanism_failure", "ticket": 200,
+             "reason": "KeyError: other failure", "at": leases.ago(1)},
+        ]
+        with mock.patch.object(watch, "failed_units", return_value=[]), mock.patch.object(watch, "runtime_errors", return_value=[]):
+            signals = watch.signals(self.install.cfg, rows)
+        self.assertEqual({signal["fingerprint"] for signal in signals}, {
+            watch.fingerprint("lifecycle", "lease_refused"), watch.fingerprint("lifecycle", "KeyError: other failure"),
+        })
+        self.assertEqual({signal["stage"] for signal in signals}, {"None"})
+
+    def test_applied_recovery_is_not_deferred_by_unneeded_provider_reads(self):
+        for boundary in ("generation", "manager"):
+            for hours in (25, 26):
+                with self.subTest(boundary=boundary, hours=hours):
+                    failure = self.failure(200, hours)
+                    at = failure["at"] if hours == 25 else leases.ago(25)
+                    if boundary == "generation":
+                        resolution = [{"event": "generation", "ticket": 200, "at": at}]
+                        self.github.unavailable = "view"
+                    else:
+                        resolution = [
+                            {"event": "manage", "ticket": 200, "at": at, "decision": "RETRY"},
+                            {"event": "comment", "ticket": 200, "at": at, "kind": "manager", "decision": "RETRY", "comment": 1050},
+                        ]
+                        self.github.issues[200]["labels"] = [{"name": config.LABEL_AGENT}]
+                        self.github.unavailable = "/timeline"
+                    dispatch.configure(self.install.cfg)
+                    ignored, deferred = watch._unresolved_leases(self.install.cfg, [failure, *resolution], False)
+                    self.assertEqual(ignored, {id(failure)})
+                    self.assertEqual(deferred, set(), "already verified recovery must not defer closure")
+
+    def test_pr_manager_decision_and_nonreleasing_choice_do_not_retire_ticket_failure(self):
+        failure = self.failure(200)
+        self.github.issues[200]["labels"] = [{"name": config.LABEL_AGENT}]
+        for choice in ({"decision": "RETRY", "pr": 99}, {"decision": "FIX"}, {"decision": "ESCALATE"}):
+            with self.subTest(choice=choice):
+                events = [failure,
+                    {"event": "manage", "ticket": 200, "at": leases.ago(25), **choice},
+                    {"event": "comment", "ticket": 200, "at": leases.ago(24), "kind": "manager", "decision": choice["decision"], "comment": 1050},
+                ]
+                dispatch.configure(self.install.cfg)
+                self.assertEqual(watch._unresolved_leases(self.install.cfg, events, False), (set(), set()))
+
+    def test_comment_before_manager_choice_cannot_retire_failure(self):
+        failure = self.failure(200, 28)
+        self.github.issues[200]["labels"] = [{"name": config.LABEL_AGENT}]
+        events = [
+            failure,
+            {"event": "manage", "ticket": 200, "at": leases.ago(25), "decision": "RETRY"},
+            {"event": "comment", "ticket": 200, "at": leases.ago(26), "kind": "manager", "decision": "RETRY", "comment": 1050},
+        ]
+        dispatch.configure(self.install.cfg)
+        self.assertEqual(watch._unresolved_leases(self.install.cfg, events, False), (set(), set()))
+
+    def test_unrelated_failure_is_not_suppressed_when_lease_recovery_is_unavailable(self):
+        self.failure(200)
+        row = {"event": "lifecycle", "kind": "exit", "outcome": "mechanism_failure", "ticket": 300,
+               "reason": "KeyError: unrelated", "at": leases.ago(1)}
+        self.install.journal(row)
+        self.github.unavailable = "view"
+        with mock.patch.object(dispatch, "log"):
+            [signal] = self.install.run()
+        self.assertEqual(signal["key"], "KeyError: unrelated")
+        self.assertEqual(signal["rows"][0]["ticket"], 300)
+
+    def test_deferred_lease_does_not_block_closing_unrelated_tracker(self):
+        self.failure(200)
+        self.github.unavailable = "view"
+        self.issue(300, body="Fingerprint: unrelated", label=config.LABEL_TRIAGE)
+        self.install.journal({"event": "watch", "fingerprint": "unrelated", "issue": 300, "repo": self.repo,
+                              "at": leases.ago(26), "latest": leases.ago(27)})
+        # Only lease issue reads fail, not the unrelated tracker's closing read.
+        original = self.github.__call__
+        def provider(cmd, **kwargs):
+            if cmd[1:4] == ["issue", "view", "300"]:
+                self.github.unavailable = None
+                try:
+                    return original(cmd, **kwargs)
+                finally:
+                    self.github.unavailable = "view"
+            return original(cmd, **kwargs)
+        with mock.patch.object(dispatch, "run", provider), mock.patch.object(dispatch, "log"):
+            self.install.run()
+        self.assertEqual([cmd[3] for cmd in self.github.ops("close")], ["300"])
+
+    def test_commenting_install_never_closes_another_install_tracker(self):
+        self.issue(300, body="Fingerprint: other-host", label=config.LABEL_TRIAGE)
+        self.install.journal({"event": "watch", "fingerprint": "other-host", "issue": 300, "repo": self.repo,
+                              "at": leases.ago(26), "latest": leases.ago(27), "commented": True})
+        self.assert_quiet()
+        self.assertEqual(self.github.ops("close"), [])
+
+    def test_ineligible_filing_does_not_prevent_closing_a_later_quiet_tracker(self):
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                self.github.calls.clear()
+                self.issue(300, body="Fingerprint: first", label=config.LABEL_TRIAGE)
+                self.issue(400, body="Fingerprint: second", label=config.LABEL_TRIAGE)
+                self.install.journal(
+                    {"event": "watch", "fingerprint": "first", "issue": 300, "repo": self.repo,
+                     "at": leases.ago(26), "latest": leases.ago(27), "commented": not closed, "closed": closed},
+                    {"event": "watch", "fingerprint": "second", "issue": 400, "repo": self.repo,
+                     "at": leases.ago(26), "latest": leases.ago(27)},
+                )
+                self.install.run()
+                self.assertEqual([cmd[3] for cmd in self.github.ops("close")], ["400"])
+
+    def test_ticketless_failure_does_not_prevent_resolving_later_ticketed_failure(self):
+        self.install.journal({"event": "lifecycle", "kind": "exit", "outcome": "mechanism_failure",
+                              "reason": "lease_refused", "ticket": None, "at": leases.ago(26)})
+        self.failure(200)
+        self.requeue(200)
+        [signal] = self.install.run()
+        self.assertEqual([row["ticket"] for row in signal["rows"]], [None])
+
+    def test_repeated_lease_reproduce_command_selects_only_lease_escalations(self):
+        for ticket in (200, 300, 400):
+            self.escalation(ticket)
+        self.install.journal(escalate_row(500, "gate_failed", "other failure", at=leases.ago(1)))
+        [signal] = self.install.run()
+        result = subprocess.run(signal["command"], shell=True, cwd=self.install.cfg.root,
+                                text=True, capture_output=True, check=True)
+        self.assertEqual({json.loads(line)["ticket"] for line in result.stdout.splitlines()}, {200, 300, 400})
 
     def test_dry_run_threshold_is_provider_free(self):
         self.escalation(200)
