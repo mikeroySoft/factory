@@ -584,10 +584,48 @@ def _lease_failure(row: dict) -> bool:
     return False
 
 
+def _historical_manager_release(
+    comments: list[dict], timeline: list[dict], receipts: set[int],
+) -> datetime | None:
+    """An applied release, not merely a receipted manager comment."""
+    authors = {
+        comment["id"]: (comment["user"]["login"], datetime.fromisoformat(comment["created_at"]))
+        for comment in comments
+        if comment.get("id") in receipts and (comment.get("user") or {}).get("login")
+    }
+    pending = None
+    transitions: dict[str, datetime] = {}
+    released = None
+    for event in timeline:
+        match event.get("event"), (event.get("label") or {}).get("name"):
+            case "commented", _ if event.get("id") in authors:
+                pending = authors[event["id"]]
+                transitions.clear()
+            case "labeled", "ready-for-human":
+                pending = None
+            case ("labeled", "ready-for-agent") | ("unlabeled", "ready-for-human"):
+                if pending is None:
+                    continue
+                at = datetime.fromisoformat(event["created_at"])
+                if (event.get("actor") or {}).get("login") != pending[0] or at < pending[1]:
+                    pending = None
+                    continue
+                transitions[event["event"]] = at
+                if len(transitions) == 2:
+                    boundary = max(transitions.values())
+                    released = max(released, boundary) if released else boundary
+                    pending = None
+    return released
+
+
 def _unresolved_leases(
     cfg: config.Config, events: list[dict], dry_run: bool,
 ) -> tuple[set[int], set[str]]:
-    """Lease row identities to omit from signals, without rewriting historical metrics."""
+    """Lease rows to omit from signals without rewriting historical metrics.
+
+    Real passes journal validated manager recovery boundaries for later local replay.
+    Dry runs only read existing local evidence; they never query GitHub or journal recovery.
+    """
     tickets: dict[int, list[dict]] = {}
     repeated = {id(row) for row in repeated_escalations(events).get("lease_refused", [])}
     for row in events:
@@ -603,6 +641,7 @@ def _unresolved_leases(
         return set(), deferred
     resolved_by_ticket = dict.fromkeys(tickets, datetime.min.replace(tzinfo=UTC))
     manager_releases = resolved_by_ticket.copy()
+    manager_receipts: dict[int, set[int]] = {ticket: set() for ticket in tickets}
     choices: dict[tuple[int, str], datetime] = {}
     for row in events:
         ticket = row.get("ticket")
@@ -626,6 +665,7 @@ def _unresolved_leases(
                 and choices[ticket, decision] <= datetime.fromisoformat(row["at"])
             ):
                 manager_releases[ticket] = max(manager_releases[ticket], datetime.fromisoformat(row["at"]))
+                manager_receipts[ticket].add(comment)
     ignored: set[int] = set()
     for ticket, failures in tickets.items():
         resolved = resolved_by_ticket[ticket]
@@ -665,6 +705,15 @@ def _unresolved_leases(
                         ])
                         return [item for page in pages for item in page]
                     timeline, comments = read_pages("timeline"), read_pages("comments")
+                    manager_boundary = _historical_manager_release(
+                        comments, timeline, manager_receipts[ticket],
+                    )
+                    if manager_boundary and manager_boundary > resolved:
+                        resolved = manager_boundary
+                        dispatch.record(
+                            "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                            source="manager", resolved_at=resolved.isoformat(),
+                        )
                     release = generation.shared_requeue(comments, timeline, cfg.repo, ticket, historical=True)
                     if release:
                         resolved = max(resolved, datetime.fromisoformat(release["released_at"]))

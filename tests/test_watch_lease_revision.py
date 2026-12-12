@@ -127,22 +127,102 @@ class LeaseRevisionTest(unittest.TestCase):
             "id": 1050, "body": "Factory manager: retry with corrected guidance",
             "user": {"login": "manager"}, "created_at": at,
         }]
+        boundary = leases.ago(24)
         self.github.timeline[200] = [
             {"event": "commented", "id": 1050, "created_at": at},
-            {"event": "labeled", "label": {"name": config.LABEL_AGENT},
+            {"event": "unlabeled", "label": {"name": config.LABEL_HUMAN},
              "actor": {"login": "manager"}, "created_at": at},
+            {"event": "labeled", "label": {"name": config.LABEL_AGENT},
+             "actor": {"login": "manager"}, "created_at": boundary},
             {"event": "labeled", "label": {"name": config.LABEL_HUMAN},
              "actor": {"login": "manager"}, "created_at": leases.ago(2)},
         ]
         self.escalation(300)
         self.escalation(400)
         self.assert_quiet()
+        [recovery] = [
+            row for row in watch.lifecycle.read_events(dispatch.EVENTS)
+            if row.get("event") == "watch-lease-recovery"
+        ]
+        self.assertEqual(datetime.fromisoformat(recovery["resolved_at"]),
+                         datetime.fromisoformat(boundary))
 
         new = self.failure(200, hours=1)
         [signal] = self.install.run()
         self.assertEqual(signal["kind"], "lifecycle")
         self.assertEqual([row["execution_id"] for row in signal["rows"]], [new["execution_id"]])
         self.assertEqual(len(self.github.ops("create")), 1)
+
+    def test_historical_manager_recovery_requires_receipt_author_and_complete_release(self):
+        failure = self.failure(200)
+        at = leases.ago(25)
+        choice = {"event": "manage", "ticket": 200, "at": at, "decision": "RETRY"}
+        receipt = {"event": "comment", "ticket": 200, "at": at,
+                   "kind": "manager", "decision": "RETRY", "comment": 1050}
+        posted = {"event": "commented", "id": 1050, "created_at": at}
+        remove = {"event": "unlabeled", "label": {"name": config.LABEL_HUMAN},
+                  "actor": {"login": "manager"}, "created_at": at}
+        add = {"event": "labeled", "label": {"name": config.LABEL_AGENT},
+               "actor": {"login": "manager"}, "created_at": at}
+        self.github.issues[200]["comments"] = [{
+            "id": 1050, "body": "Anything: receipt identity, not prose, proves its provenance.",
+            "user": {"login": "manager"}, "created_at": at,
+        }]
+        dispatch.configure(self.install.cfg)
+        cases = [
+            ("no choice", [failure, receipt], [posted, remove, add]),
+            ("no receipt", [failure, choice], [posted, remove, add]),
+            ("wrong receipt", [failure, choice, {**receipt, "comment": 1051}], [posted, remove, add]),
+            ("PR choice", [failure, {**choice, "pr": 99}, receipt], [posted, remove, add]),
+            ("wrong ticket receipt", [failure, choice, {**receipt, "ticket": 201}], [posted, remove, add]),
+            ("wrong timeline comment", [failure, choice, receipt], [{**posted, "id": 1051}, remove, add]),
+            ("missing comment event", [failure, choice, receipt], [remove, add]),
+            ("missing label addition", [failure, choice, receipt], [posted, remove]),
+            ("missing human removal", [failure, choice, receipt], [posted, add]),
+            ("wrong label actor", [failure, choice, receipt],
+             [posted, remove, {**add, "actor": {"login": "stranger"}}]),
+            ("wrong removal actor", [failure, choice, receipt],
+             [posted, {**remove, "actor": {"login": "stranger"}}, add]),
+            ("label before comment", [failure, choice, receipt], [add, posted, remove]),
+            ("intervening escalation", [failure, choice, receipt],
+             [posted, remove, {**add, "label": {"name": config.LABEL_HUMAN}}, add]),
+            ("backdated release", [failure, choice, receipt],
+             [posted, remove, {**add, "created_at": leases.ago(27)}]),
+        ]
+        for name, events, timeline in cases:
+            with self.subTest(name=name):
+                self.github.timeline[200] = timeline
+                self.assertEqual(watch._unresolved_leases(self.install.cfg, events, False),
+                                 (set(), set()))
+        self.assertFalse(any(
+            row.get("event") == "watch-lease-recovery"
+            for row in watch.lifecycle.read_events(dispatch.EVENTS)
+        ))
+
+        self.github.timeline[200] = [posted, remove, add]
+        for user in ({}, {"login": "other"}):
+            with self.subTest(user=user):
+                self.github.issues[200]["comments"][0]["user"] = user
+                self.assertEqual(watch._unresolved_leases(
+                    self.install.cfg, [failure, choice, receipt], False,
+                ), (set(), set()))
+        self.github.issues[200]["comments"][0]["user"] = {"login": "manager"}
+
+        # Both GitHub edit orderings complete the same release, inclusively at its boundary.
+        equal = {**failure, "at": at}
+        newer = {**failure, "at": leases.ago(24)}
+        for transitions in ([remove, add], [add, remove]):
+            with self.subTest(transitions=transitions):
+                self.github.timeline[200] = [posted, *transitions]
+                self.assertEqual(watch._unresolved_leases(
+                    self.install.cfg, [failure, equal, newer, choice, receipt], False,
+                ), ({id(failure), id(equal)}, set()))
+        # Reconstructing a release is still forbidden in provider-free dry runs.
+        self.github.calls.clear()
+        self.assertEqual(watch._unresolved_leases(
+            self.install.cfg, [failure, choice, receipt], True,
+        ), (set(), set()))
+        self.assertEqual(self.github.calls, [])
 
     def test_new_lease_after_historical_recovery_still_reports(self):
         self.failure(200)
