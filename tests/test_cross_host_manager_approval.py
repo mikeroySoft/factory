@@ -52,6 +52,15 @@ class CrossHostManagerApprovalTest(unittest.TestCase):
                 patch.object(dispatch, "record"), patch.object(dispatch, "retain_handoff"):
             return dispatch.approve_pr(approval.TICKET, approval.HEAD)
 
+    def test_ticket_manager_decision_without_head_does_not_hide_review_receipt(self):
+        self.other_host()
+        rows = self.rows + [{"event": "manage", "ticket": approval.TICKET, "decision": "RETRY"}]
+        body = approval_evidence.format_receipt(self.cfg, approval.TICKET, rows)
+        shared, _ = approval_evidence.shared_receipt([[{
+            "author_association": "COLLABORATOR", "body": body,
+        }]], self.cfg, approval.TICKET, approval.HEAD)
+        self.assertTrue(dispatch._head_evidence_matches(shared, approval.TICKET, approval.HEAD))
+
     def test_manager_only_receipt_combines_with_atomic_gate_snapshot_in_either_order(self):
         self.split_hosts()
         for comments in (self.comments, list(reversed(self.comments))):

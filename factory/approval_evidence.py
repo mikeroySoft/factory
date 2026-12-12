@@ -64,7 +64,7 @@ def format_receipt(cfg: Config, ticket: int, events: list[dict]) -> str:
     """Publish the latest review or manager head's local policy inputs."""
     events = with_receipts(events)
     decision = next((row for row in reversed(events)
-                     if row.get("ticket") == ticket
+                     if row.get("ticket") == ticket and row.get("head")
                      and row.get("event") in {"review", "manage"}), None)
     if decision is None:
         return ""
