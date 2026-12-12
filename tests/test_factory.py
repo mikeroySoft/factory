@@ -3908,10 +3908,12 @@ class DispatchTest(unittest.TestCase):
                     "number": 17, "state": "OPEN", "headRefOid": expected,
                     "baseRefName": "stable", "reviewDecision": "",
                 },
+                {"labels": []},
                 {
                     "number": 17, "state": "OPEN", "headRefOid": expected,
                     "baseRefName": "main", "reviewDecision": "",
                 },
+                {"labels": []},
             ]
             with mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=views)), \
                     mock.patch.object(
@@ -3954,8 +3956,10 @@ class DispatchTest(unittest.TestCase):
             views = [
                 {"number": 17, "state": "OPEN", "headRefOid": expected,
                  "baseRefName": "main", "reviewDecision": ""},
+                {"labels": []},
                 {"number": 17, "state": "OPEN", "headRefOid": "new-head",
                  "baseRefName": "main", "reviewDecision": ""},
+                {"labels": []},
             ]
             with mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=views)), \
                     mock.patch.object(
