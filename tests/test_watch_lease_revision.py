@@ -224,6 +224,45 @@ class LeaseRevisionTest(unittest.TestCase):
         ), (set(), set()))
         self.assertEqual(self.github.calls, [])
 
+    def test_agent_label_removal_cancels_pending_manager_release(self):
+        failure = self.failure(200)
+        at = leases.ago(25)
+        choice = {"event": "manage", "ticket": 200, "at": at, "decision": "RETRY"}
+        receipt = {"event": "comment", "ticket": 200, "at": at,
+                   "kind": "manager", "decision": "RETRY", "comment": 1050}
+        posted = {"event": "commented", "id": 1050, "created_at": at}
+        add = {"event": "labeled", "label": {"name": config.LABEL_AGENT},
+               "actor": {"login": "manager"}, "created_at": at}
+        undo = {**add, "event": "unlabeled"}
+        remove = {**undo, "label": {"name": config.LABEL_HUMAN}}
+        self.github.issues[200]["comments"] = [{
+            "id": 1050, "user": {"login": "manager"}, "created_at": at,
+        }]
+        self.github.timeline[200] = [posted, add, undo, remove]
+        dispatch.configure(self.install.cfg)
+        events = [failure, choice, receipt]
+        self.assertEqual(watch._unresolved_leases(self.install.cfg, events, False),
+                         (set(), set()))
+        self.assertFalse(any(
+            row.get("event") == "watch-lease-recovery"
+            for row in watch.lifecycle.read_events(dispatch.EVENTS)
+        ))
+
+        # A later, separately receipted complete release can still recover the ticket.
+        later = leases.ago(23)
+        self.github.issues[200]["comments"].append({
+            "id": 1051, "user": {"login": "manager"}, "created_at": later,
+        })
+        self.github.timeline[200].extend([
+            {**posted, "id": 1051, "created_at": later},
+            {**remove, "created_at": later}, {**add, "created_at": later},
+        ])
+        newer = {**failure, "at": leases.ago(1)}
+        events.extend([newer, {**choice, "at": later},
+                       {**receipt, "comment": 1051, "at": later}])
+        self.assertEqual(watch._unresolved_leases(self.install.cfg, events, False),
+                         ({id(failure)}, set()))
+
     def test_new_lease_after_historical_recovery_still_reports(self):
         self.failure(200)
         self.shared_recovery(200)
