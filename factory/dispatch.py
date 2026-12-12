@@ -983,17 +983,21 @@ def frontier() -> list[dict]:
         n = issue["number"]
         if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
             issue["held"] = "initiative record"
-        elif cfg.host_name and (held := host_claim_hold(n, issue, claims := host_claims(n))):
-            issue["held"] = held
-        elif issue["assignees"] and not (cfg.host_name and claims):
-            issue["held"] = "assigned"
         else:
-            # Only candidates surviving metadata admission need blockers and Plan bindings.
-            issue["body"] = selection_body(issue)
-            if blockers := open_blockers(n, issue.get("body", "")):
-                issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
+            if _ISSUE_LIST_SESSION.get() is not None:
+                # Discovery is pass-wide; both assignment holds must use live assignees.
+                issue.update(gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"]))
+            if cfg.host_name and (held := host_claim_hold(n, issue, claims := host_claims(n))):
+                issue["held"] = held
+            elif issue["assignees"] and not (cfg.host_name and claims):
+                issue["held"] = "assigned"
             else:
-                continue
+                # Only candidates surviving metadata admission need blockers and Plan bindings.
+                issue["body"] = selection_body(issue)
+                if blockers := open_blockers(n, issue.get("body", "")):
+                    issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
+                else:
+                    continue
         log(f"#{n}: skipped ({issue['held']})")
     return issues
 
