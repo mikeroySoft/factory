@@ -36,10 +36,12 @@ class InvalidLeaseReceiptTest(unittest.TestCase):
             for user in ({}, None)
         ]
 
-    def test_invalid_receipt_does_not_hide_new_unresolved_cohort(self):
+    def test_invalid_receipts_do_not_hide_new_unresolved_cohorts(self):
         for comment in self.invalid_receipts():
             with self.subTest(comment=comment):
                 self.install = Install(self, self.repo)
+                self.github.issues.clear()
+                self.github.timeline.clear()
                 self.github.calls.clear()
                 for ticket in (200, 300, 400):
                     self.escalation(ticket)
@@ -60,6 +62,8 @@ class InvalidLeaseReceiptTest(unittest.TestCase):
         for invalid_first in (True, False):
             with self.subTest(invalid_first=invalid_first):
                 self.install = Install(self, self.repo)
+                self.github.issues.clear()
+                self.github.timeline.clear()
                 self.github.calls.clear()
                 self.escalation(200, hours=26)
                 self.shared_recovery(200)
