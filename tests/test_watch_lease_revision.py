@@ -113,6 +113,37 @@ class LeaseRevisionTest(unittest.TestCase):
         self.assertEqual([row["execution_id"] for row in signal["rows"]], [new["execution_id"]])
         self.assertEqual(len(self.github.ops("create")), 1)
 
+    def test_manager_recovery_before_first_watch_survives_later_human_escalation(self):
+        self.failure(200)
+        self.escalation(200, hours=26)
+        at = leases.ago(25)
+        self.install.journal(
+            {"event": "manage", "ticket": 200, "at": at, "decision": "RETRY"},
+            {"event": "comment", "ticket": 200, "at": at,
+             "kind": "manager", "decision": "RETRY", "comment": 1050},
+            escalate_row(200, "gate_failed", "unrelated later failure", at=leases.ago(2)),
+        )
+        self.github.issues[200]["comments"] = [{
+            "id": 1050, "body": "Factory manager: retry with corrected guidance",
+            "user": {"login": "manager"}, "created_at": at,
+        }]
+        self.github.timeline[200] = [
+            {"event": "commented", "id": 1050, "created_at": at},
+            {"event": "labeled", "label": {"name": config.LABEL_AGENT},
+             "actor": {"login": "manager"}, "created_at": at},
+            {"event": "labeled", "label": {"name": config.LABEL_HUMAN},
+             "actor": {"login": "manager"}, "created_at": leases.ago(2)},
+        ]
+        self.escalation(300)
+        self.escalation(400)
+        self.assert_quiet()
+
+        new = self.failure(200, hours=1)
+        [signal] = self.install.run()
+        self.assertEqual(signal["kind"], "lifecycle")
+        self.assertEqual([row["execution_id"] for row in signal["rows"]], [new["execution_id"]])
+        self.assertEqual(len(self.github.ops("create")), 1)
+
     def test_new_lease_after_historical_recovery_still_reports(self):
         self.failure(200)
         self.shared_recovery(200)
