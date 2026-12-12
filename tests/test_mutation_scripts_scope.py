@@ -1,10 +1,10 @@
 """Scripts-only PRs must participate in the shared mutation proof contract."""
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 
 from factory import gate, mutation_scope
 from scripts import mutation
-from tests.test_mutation_proof import RunnerHarness, SPEC
+from tests.test_mutation_proof import SPEC, RunnerHarness
 from tests.test_mutation_scope import commit, git
 
 
