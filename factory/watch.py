@@ -25,7 +25,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from statistics import mean, pstdev
 
-from factory import config, dispatch, lifecycle, runtime_events, stats
+from factory import config, dispatch, generation, lifecycle, runtime_events, stats
 
 LABELS = "bug,needs-triage"
 MAX_ISSUES = 5
@@ -575,8 +575,102 @@ def _diagnose(cfg: config.Config, signal: dict) -> None:
 
 
 
+def _lease_failure(row: dict) -> bool:
+    return (
+        row.get("event") == "escalate" and row.get("code") == "lease_refused"
+        or _failing(row) and row.get("reason") == "lease_refused"
+    )
+
+
+def _unresolved_leases(
+    cfg: config.Config, events: list[dict], dry_run: bool,
+) -> tuple[set[int], set[str]]:
+    """Lease row identities to omit from signals, without rewriting historical metrics."""
+    tickets: dict[int, list[dict]] = {}
+    for row in events:
+        if _lease_failure(row) and isinstance(row.get("ticket"), int):
+            tickets.setdefault(row["ticket"], []).append(row)
+    deferred: set[str] = set()
+    if not tickets:
+        return set(), deferred
+    resolved_by_ticket = dict.fromkeys(tickets, datetime.min.replace(tzinfo=UTC))
+    manager_releases = resolved_by_ticket.copy()
+    choices: dict[tuple[int, str], datetime] = {}
+    for row in events:
+        kind = row.get("event")
+        if kind == "human-decision":
+            action = row.get("action") or {}
+            target = (action.get("args") or {}).get("number")
+            if (
+                target in tickets
+                and row.get("repository", cfg.repo) == cfg.repo
+                and row.get("status") == "success"
+                and action.get("name") == "requeue_agent"
+            ):
+                resolved_by_ticket[target] = max(resolved_by_ticket[target], datetime.fromisoformat(row["at"]))
+        if kind not in {"generation", "manage", "comment"}:
+            continue
+        ticket = row.get("ticket")
+        if ticket not in tickets:
+            continue
+        at = datetime.fromisoformat(row["at"])
+        choice = (ticket, row.get("decision"))
+        if kind == "generation":
+            resolved_by_ticket[ticket] = max(resolved_by_ticket[ticket], at)
+        elif kind == "manage" and not row.get("pr") and row.get("decision") in generation.RELEASING_DECISIONS:
+            choices[choice] = at
+        elif (
+            kind == "comment" and row.get("kind") == "manager"
+            and row.get("comment") and choice in choices and choices[choice] <= at
+        ):
+            manager_releases[ticket] = max(manager_releases[ticket], at)
+    ignored: set[int] = set()
+    for ticket, failures in tickets.items():
+        resolved = resolved_by_ticket[ticket]
+        pending = [row for row in failures if datetime.fromisoformat(row["at"]) > resolved]
+        ignored.update(id(row) for row in failures if datetime.fromisoformat(row["at"]) <= resolved)
+        if not pending or dry_run:
+            continue
+        try:
+            state = dispatch.gh_json([
+                "issue", "view", str(ticket), "--repo", cfg.repo, "--json", "state,closedAt,labels",
+            ])
+            if state["state"].upper() == "CLOSED":
+                resolved = max(resolved, datetime.fromisoformat(state["closedAt"]))
+            else:
+                labels = {label["name"] for label in state["labels"]}
+                if config.LABEL_AGENT in labels and config.LABEL_HUMAN not in labels:
+                    # A choice is journaled before apply; a posted receipt plus the live
+                    # release, not prose resembling a manager comment, proves it applied.
+                    resolved = max(resolved, manager_releases[ticket])
+                if any(datetime.fromisoformat(row["at"]) > resolved for row in pending):
+                    def read_pages(kind: str, ticket: int = ticket) -> list[dict]:
+                        pages = dispatch.gh_json([
+                            "api", f"repos/{cfg.repo}/issues/{ticket}/{kind}", "--paginate", "--slurp",
+                        ])
+                        return [item for page in pages for item in page]
+                    timeline, comments = read_pages("timeline"), read_pages("comments")
+                    if generation.shared_requeue(comments, timeline, cfg.repo, ticket):
+                        release = next(
+                            row for row in reversed(timeline)
+                            if row.get("event") == "labeled"
+                            and (row.get("label") or {}).get("name") == config.LABEL_AGENT
+                        )
+                        resolved = max(resolved, datetime.fromisoformat(release["created_at"]))
+            ignored.update(id(row) for row in pending if datetime.fromisoformat(row["at"]) <= resolved)
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
+            dispatch.log(f"watch: lease resolution unavailable for {cfg.repo}#{ticket}: {exc}; deferring")
+            ignored.update(id(row) for row in pending)
+            deferred.update({
+                fingerprint("lease_refused", f"{cfg.repo}#{ticket}"),
+                fingerprint("lifecycle", "lease_refused"), "escalation:lease_refused",
+            })
+    return ignored, deferred
+
+
 def signals(
     cfg: config.Config, events: list[dict], now: datetime | None = None,
+    *, ignored_leases: set[int] | None = None,
 ) -> list[dict]:
     """Every observed failure, newest journal evidence first within each fingerprint."""
     found: dict[str, dict] = {}
@@ -606,17 +700,28 @@ def signals(
         if row.get("event") == "triage_stalled"
     }
     for row in events:
-        if not _failing(row):
+        lease = _lease_failure(row)
+        if lease and ignored_leases and id(row) in ignored_leases:
             continue
-        stage, reason = str(row.get("stage")), str(row.get("reason"))
+        if not lease and not _failing(row):
+            continue
+        stage = str(row.get("stage") or "ticket")
+        reason = "lease_refused" if lease else str(row.get("reason"))
         if reason in STREAKED_REASONS and (row.get("ticket"), reason) not in stalled:
             continue
-        key = fingerprint("lifecycle", reason)
+        key = (
+            fingerprint("lease_refused", f"{cfg.repo}#{row['ticket']}")
+            if lease and isinstance(row.get("ticket"), int)
+            else fingerprint("lifecycle", reason)
+        )
         signal = found.setdefault(key, {
             "fingerprint": key, "kind": "lifecycle", "stage": {}, "key": reason, "rows": [],
             "excerpt": None, "log": None, "latest": "",
             "command": "zcat -f .factory/events.jsonl* | grep -F "
-            f"{shlex.quote(json.dumps({'reason': reason}, separators=(',', ':'))[1:-1])}",
+            + (
+                shlex.quote(json.dumps(reason)) if lease else
+                shlex.quote(json.dumps({'reason': reason}, separators=(',', ':'))[1:-1])
+            ),
         })
         signal["stage"][stage] = None  # ordered set of every stage the reason hit
         signal["rows"].append(row)
@@ -649,6 +754,8 @@ def signals(
                       "excerpt": excerpt, "log": None, "latest": None,
                       "command": "factory dashboard --runtime-json | jq '.errors, .failures'"}
     for code, rows in repeated_escalations(events).items():
+        if code == "lease_refused":
+            continue  # each unresolved lease occurrence is tracked on its own ticket above
         key = f"escalation:{code}"
         found[key] = {"fingerprint": key, "kind": "escalation", "stage": "repeated", "key": code,
                       "rows": rows, "log": None,
@@ -772,7 +879,8 @@ def run_pass(
     opened = {(r["fingerprint"], r["issue"], r.get("repo", dispatch.REPO))
               for r in rows if not r.get("commented") and not r.get("closed")}
     engine, install = cfg.watch_engine_repo, cfg.repo
-    current = signals(cfg, events, now)
+    ignored_leases, deferred_leases = _unresolved_leases(cfg, events, dry_run)
+    current = signals(cfg, events, now, ignored_leases=ignored_leases)
     observations = {
         row["fingerprint"]: row for row in events
         if row.get("event") == "watch-band" and isinstance(row.get("fingerprint"), str)
@@ -871,7 +979,7 @@ def run_pass(
         if closed >= MAX_ISSUES:
             break
         repo = previous.get("repo", dispatch.REPO)
-        if previous.get("closed") or (fp, previous["issue"], repo) not in opened:
+        if previous.get("closed") or (fp, previous["issue"], repo) not in opened or fp in deferred_leases:
             continue
         # A signal stays in the journal window long after it stops happening, so judge by the
         # newest evidence, not presence; `latest is None` means it is failing right now.
