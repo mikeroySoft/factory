@@ -2288,11 +2288,6 @@ def ensure_worktree(n: int, *, preserved: str | None = None) -> Path:
         ).stdout.split()
         events = lifecycle.read_events(EVENTS)
         current = generation.current(events, n)
-        prior_claim = next((row for row in reversed(events)
-                            if row.get("ticket") == n and row.get("event") == "claimed"), {})
-        host = prior_claim.get("host")
-        provenance = (f"prior claim host {host} (cross-host writer not established)"
-                      if host else "prior claim host unavailable")
         # A pass may have fetched before admission, so inspect the retained ref update,
         # not just changes made by this call's fetch. Reflogs do not identify a remote writer.
         reflog = run([
@@ -2311,7 +2306,7 @@ def ensure_worktree(n: int, *, preserved: str | None = None) -> Path:
         raise WorktreeRefused(
             "retained local branch diverged from remote agent branch "
             f"({local_only} local-only, {remote_only} remote-only commits); resume cannot fast-forward; "
-            f"generation {current.number} ({current.intent}); {provenance}; {movement}; "
+            f"generation {current.number} ({current.intent}); {movement}; "
             f"retained checked-out {branch} remains at {head}; remote writer is not recorded; {context}. "
             "Compare both histories and preserve both heads before an owner-authorized fresh restart; "
             "resume never resets the kept worktree or overwrites the remote."

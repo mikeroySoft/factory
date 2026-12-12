@@ -633,6 +633,10 @@ Before publishing, watch also checks the originating issue for closure or a trus
 shared requeue receipt. That verified recovery remains a historical boundary after
 a later unrelated escalation; it does not authorize replaying fresh intent.
 An applied manager release requires its journaled comment receipt and live release labels.
+Once verified, watch records `watch-lease-recovery` with `ticket`, `repository`,
+`source: "manager"`, and `resolved_at` (the manager receipt's timestamp, not the watch
+observation time). This historical boundary survives later unrelated escalations
+without suppressing a new lease refusal after the receipt.
 Unavailable recovery reads log a deferral without commenting, closing, or marking the
 occurrence handled. Dry-run uses local recovery evidence only and makes no GitHub calls.
 Historical escalation-rate metrics retain resolved occurrences.
@@ -904,9 +908,10 @@ fast-forwards a clean local ancestor to `origin/agent/<n>`, journaling `worktree
 with `from_head` and `to_head`. Equal heads and unpublished local-ahead commits
 are kept. Dirty or diverged worktrees escalate before the worker or gate, naming
 both heads and preserving the worktree. A diverged retained branch reports local-only
-and remote-only commit counts, identifies a cross-host update or rewritten history
-as the possible cause, and asks the owner to compare and preserve both heads before
-authorizing a fresh restart; fetching a rewritten remote does not move the local branch.
+and remote-only commit counts, generation/intent, and observed remote-tracking reflog
+movement without guessing the prior claimant or remote writer from a host-local journal.
+It asks the owner to compare and preserve both heads before authorizing a fresh restart;
+fetching a rewritten remote does not move the local branch.
 Generated `.factory/` and `.factory-prompt.md` artifacts do not count as worker edits. The lease and
 `claimed.base` use the synchronized head. No reset or recut is used for resume.
 With `fresh`, `agent/<n>` is recut from main at the generation's first claim,
