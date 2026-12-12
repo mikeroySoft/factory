@@ -43,6 +43,9 @@ def _validate(schema: dict, args: object) -> dict:
         spec = properties[key]
         if spec["type"] == "integer":
             ok = type(value) is int and spec["minimum"] <= value <= spec["maximum"]
+        elif spec["type"] == "array":
+            ok = (isinstance(value, list) and bool(value)
+                  and all(isinstance(item, str) and "\x00" not in item for item in value))
         else:
             ok = (isinstance(value, str) and "\x00" not in value
                   and len(value) <= spec.get("maxLength", len(value))
@@ -83,6 +86,15 @@ def _request(args: dict, **effect: object) -> list[dict]:
 
 # Sync refusal for requeue_agent comes from decisions._sync_routing on the add of ready-for-agent.
 ACTIONS = {
+    "authorize_add_only": {
+        "description": "Authorize exact existing-test lines under a recorded ruling and explicit scope.",
+        "schema": _schema(required={
+            "ruling_id": {"type": "string"},
+            "scope": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        }),
+        "check": None,
+        "compile": lambda args: [{"op": "authorize_add_only", **args}],
+    },
     "requeue_agent": {
         "description": (
             f"Move an open {LABEL_HUMAN} issue back to {LABEL_AGENT} and unassign the actor; refuses upstream-sync "
