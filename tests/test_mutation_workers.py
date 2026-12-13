@@ -12,10 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
-from scripts import mutation
-from tests.test_mutation_proof import SPEC, TestOutcome, outcome
 from factory import gate
-from tests.test_mutation_proof import SCOPE
+from scripts import mutation
+from tests import test_mutation_proof
+from tests.test_mutation_proof import SPEC, TestOutcome, outcome
 
 CAP_ENV = "FACTORY_MUTATION_MAX_WORKERS"
 # Keep the existing timeout-kill matrix at the normal allowance; squeeze only the regression.
@@ -173,7 +173,9 @@ class DeadlineClampedWorkersTest(unittest.TestCase):
                     self.assertIn("0 timeouts (included in killed)", report)
                     if blocking:
                         proof = mutation.proof_record(exit_code=code, **record)
-                        verdict, why = gate.read_mutation_proof(proof, code, SCOPE)
+                        verdict, why = gate.read_mutation_proof(
+                            proof, code, test_mutation_proof.SCOPE,
+                        )
                         self.assertEqual((verdict, why), ("FAIL", "incomplete (deadline)"))
                     result = (code, record, seen)
                     if reference is None:
@@ -194,9 +196,12 @@ class DeadlineClampedWorkersTest(unittest.TestCase):
                     (36, 36, 0, 0),
                 )
                 self.assertIn("36 timeouts (included in killed)", report)
-                proof = mutation.proof_record(exit_code=code,
-                                              **{**record, "scope": SCOPE.receipt()})
-                self.assertEqual(gate.read_mutation_proof(proof, code, SCOPE)[0], "PASS")
+                proof = mutation.proof_record(
+                    exit_code=code, **{**record, "scope": test_mutation_proof.SCOPE.receipt()},
+                )
+                self.assertEqual(
+                    gate.read_mutation_proof(proof, code, test_mutation_proof.SCOPE)[0], "PASS",
+                )
 
 
 if __name__ == "__main__":
