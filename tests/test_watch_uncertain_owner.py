@@ -256,6 +256,30 @@ class UncertainOwnerLeaseTest(unittest.TestCase):
         self.assertEqual([row for row in lifecycle.read_events(dispatch.EVENTS)
                           if row.get("event") == "watch-lease-recovery"], saved)
 
+    def test_older_owner_release_cannot_regress_a_newer_saved_recovery_audit(self):
+        self.escalation(200)
+        self.uncertain_requeue()
+        saved = {
+            "event": "watch-lease-recovery", "ticket": 200, "repository": self.repo,
+            "source": "manager", "resolved_at": leases.ago(24), "at": leases.ago(23),
+        }
+        self.install.journal(saved)
+        self.escalation(200, 1)
+        self.escalation(300, 1)
+        self.escalation(400, 1)
+        [signal] = self.install.run()
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertTrue(all(datetime.fromisoformat(row["at"]) > datetime.fromisoformat(saved["resolved_at"])
+                            for row in signal["rows"]))
+        self.assertEqual(
+            [row for row in lifecycle.read_events(dispatch.EVENTS)
+             if row.get("event") == "watch-lease-recovery"],
+            [saved],
+            "older provider recovery must not emit a regressed recovery receipt",
+        )
+        self.assertEqual(len(self.github.ops("create")), 1)
+        self.assertEqual(self.github.ops("comment"), [])
+
     def test_uncertain_owner_provider_failure_defers_and_dry_run_is_local_only(self):
         self.escalation(200)
         self.uncertain_requeue()

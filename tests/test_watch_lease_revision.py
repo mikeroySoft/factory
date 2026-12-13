@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 import unittest
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from unittest import mock
 
 from factory import config, dispatch, generation, watch
@@ -54,6 +54,60 @@ class LeaseRevisionTest(unittest.TestCase):
         for ticket in (200, 300, 400):
             self.escalation(ticket, hours=8 * 24)
         self.assert_quiet()
+
+    def test_old_lifecycle_lease_still_observes_and_replays_closure_recovery(self):
+        self.failure(200, hours=8 * 24)
+        boundary = leases.ago(8 * 24 - 1)
+        self.github.issues[200].update(state="CLOSED", closedAt=boundary)
+        self.assert_quiet()
+
+        self.github.issues[200].update(state="OPEN", closedAt=None)
+        self.github.unavailable = "view"
+        self.assert_quiet()
+        [recovery] = [
+            row for row in watch.lifecycle.read_events(self.install.cfg.factory / "events.jsonl")
+            if row.get("event") == "watch-lease-recovery"
+        ]
+        self.assertEqual(datetime.fromisoformat(recovery["resolved_at"]),
+                         datetime.fromisoformat(boundary))
+
+    def test_escalation_at_exact_repeat_cutoff_observes_own_ticket_recovery(self):
+        now = datetime.now(UTC)
+        cutoff = (now - timedelta(days=watch.REPEAT_DAYS)).isoformat().replace("+00:00", "Z")
+        self.issue(200).update(state="CLOSED", closedAt=cutoff)
+        self.install.journal(escalate_row(200, "lease_refused", "resolved at cutoff", at=cutoff))
+        for ticket in (300, 400):
+            self.escalation(ticket)
+        with mock.patch.object(watch, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            self.assert_quiet()
+        self.escalation(200)
+        self.github.issues[200].update(state="OPEN", closedAt=None)
+        [signal] = self.install.run()
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertNotIn("resolved at cutoff", [row["reason"] for row in signal["rows"]])
+
+    def test_expired_escalation_provider_failure_does_not_block_quiet_tracker_closure(self):
+        self.escalation(200, hours=8 * 24)
+        self.github.issues[100].update(
+            body="Fingerprint: escalation:lease_refused", labels=[{"name": config.LABEL_TRIAGE}],
+        )
+        self.install.journal({
+            "event": "watch", "fingerprint": "escalation:lease_refused",
+            "issue": 100, "repo": self.repo, "latest": leases.ago(8 * 24),
+            "at": leases.ago(8 * 24 - 1),
+        })
+
+        def provider(cmd, **kwargs):
+            if cmd[1:4] == ["issue", "view", "200"]:
+                raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 403: unavailable")
+            return self.github(cmd, **kwargs)
+
+        with mock.patch.object(dispatch, "run", side_effect=provider):
+            self.assertEqual(self.install.run(), [])
+        self.assertEqual([cmd[3] for cmd in self.github.ops("close")], ["100"])
+        self.assertEqual(self.github.ops("create"), [])
+        self.assertEqual(self.github.ops("comment"), [])
 
     def test_observed_closure_survives_reopen_without_hiding_new_leases(self):
         self.failure(200, hours=26)
