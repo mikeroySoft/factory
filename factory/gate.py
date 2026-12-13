@@ -1020,6 +1020,7 @@ _UNITTEST_ONE = """import importlib.util, sys, unittest
 path, name = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("_factory_repro", path)
 module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromName(name, module))
 raise SystemExit(not result.wasSuccessful())

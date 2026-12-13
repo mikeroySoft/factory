@@ -94,6 +94,29 @@ def run_gate(repo: Path, *args: str) -> tuple[int, str]:
 
 
 class BugReproductionGateTest(unittest.TestCase):
+    def test_reproduction_can_patch_its_own_loaded_module(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = repository(Path(directory))
+            (repo / "tests" / "test_regression.py").write_text(
+                "import unittest\n"
+                "from unittest import mock\n"
+                "from value import value\n\n"
+                "enabled = False\n\n"
+                "class RegressionTest(unittest.TestCase):\n"
+                "    def test_value(self):\n"
+                "        with mock.patch(f'{__name__}.enabled', True):\n"
+                "            self.assertTrue(enabled and value())\n"
+            )
+            commit(repo, "reproduce bug")
+            (repo / "value.py").write_text("def value():\n    return True\n")
+            commit(repo, "fix bug")
+
+            code, report = run_gate(repo, "--bug", "--repro-test", TEST_ID)
+
+            self.assertEqual(code, 0, report)
+            self.assertIn("- bug-repro-before: EXPECTED FAIL", report)
+            self.assertIn("- bug-repro-head: PASS", report)
+
     def test_bug_ticket_records_failing_test_before_and_passing_test_at_head(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = repository(Path(directory))
