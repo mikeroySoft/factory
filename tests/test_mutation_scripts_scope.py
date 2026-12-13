@@ -25,6 +25,29 @@ class ScriptsScopeTest(RunnerHarness):
         self.assertEqual(record["counts"]["ran"], 1)
         self.assertEqual(self.verdict(code), "PASS")
 
+    def test_producer_passes_scripts_only_changed_lines_to_sampler(self):
+        import os
+        from unittest import mock
+
+        from tests.test_mutation_proof import KILLED, fake_runner
+
+        spec = SimpleNamespace(**{**vars(SPEC), "module_path": Path("scripts/example.py")})
+
+        def sample(lines, scratch):
+            self.assertEqual(lines, {"scripts/example.py": {1}})
+            return [spec], 1
+
+        with mock.patch.dict(os.environ, {
+            mutation.PROOF_ENV: str(self.proof),
+            mutation.PROOF_BASE_ENV: self.base,
+        }), fake_runner(KILLED), mock.patch.object(mutation, "sample", side_effect=sample) as sampler:
+            code = mutation.main(["--blocking"])
+
+        sampler.assert_called_once()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.record()["counts"]["ran"], 1)
+        self.assertEqual(self.verdict(code), "PASS")
+
     def test_reader_rejects_factory_only_skip_receipt(self):
         stale = mutation_scope.Scope(self.base, self.base, self.head, ())
         receipt = mutation.proof_record(mode="blocking", status="skip",
