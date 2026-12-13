@@ -101,6 +101,29 @@ class UncertainOwnerLeaseTest(unittest.TestCase):
         self.assertEqual(len(signal["rows"]), 3)
         self.assertEqual(next(row["reason"] for row in signal["rows"] if row["ticket"] == 200), "new fork")
 
+    def test_completed_owner_attempt_cannot_resolve_a_later_lease_from_unmatched_labels(self):
+        self.escalation(200)
+        timeline = self.uncertain_requeue()
+        boundary = timeline[-1]["created_at"]
+        new_lease = escalate_row(200, "lease_refused", "new unresolved fork", at=leases.ago(24))
+        self.install.journal(new_lease)
+        self.github.timeline[200] = timeline + [
+            {**row, "created_at": leases.ago(23)} for row in timeline
+        ]  # A later label edit has no new matching owner decision attempt.
+        self.escalation(300, 1)
+        self.escalation(400, 1)
+
+        signals = self.install.run()
+        self.assertEqual(len(signals), 1, "the unmatched label edit must not hide the new lease cohort")
+        [signal] = signals
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertEqual([row for row in signal["rows"] if row["ticket"] == 200], [new_lease])
+        [recovery] = [row for row in lifecycle.read_events(dispatch.EVENTS)
+                      if row.get("event") == "watch-lease-recovery"]
+        self.assertEqual((recovery["source"], recovery["resolved_at"]), ("owner", boundary))
+        self.assertEqual(self.github.ops("comment"), [])
+        self.assertEqual(len(self.github.ops("create")), 1)
+
     def test_uncertain_status_or_live_labels_alone_do_not_prove_owner_release(self):
         self.escalation(200)
         timeline = self.uncertain_requeue()
