@@ -44,7 +44,7 @@ map or a path in it does not exist; update the map in the same change.
 | Large reviewer payload transport | `factory/dispatch.py` | `tests/test_review_payload.py`, `tests/test_review_transport_boundaries.py` | `test` |
 | Held/draft merge vetoes | `factory/dispatch.py`, `factory/learn.py`, `factory/release.py` | `tests/test_ticket_merge_holds.py`, `tests/test_lessons_merge_holds.py`, `tests/test_release_merge_holds.py` | `test` |
 | Required CI merge eligibility | `factory/dispatch.py`, `factory/learn.py` | `tests/test_readiness.py`, `tests/test_learn.py` | `test` |
-| Host-scoped landing | `factory/config.py`, `factory/dispatch.py`, `factory/onboard.py` | `tests/test_land_host.py` | `test` |
+|Host-scoped landing|`factory/config.py`, `factory/dispatch.py`, `factory/onboard.py`|`tests/test_land_host.py`, `tests/test_foreign_conflict.py`|`test`|
 | Independent landing timer | `factory/dispatch.py`, `factory/onboard.py` | `tests/test_land_timer.py` | `test` |
 | Transient landing and watch filing-state reads | `factory/dispatch.py`, `factory/watch.py` | `tests/test_land_watch_read_retry.py` | `test` |
 | Host-scoped release, review-intake, manager and learn | `factory/config.py`, `factory/dispatch.py`, `factory/manage.py`, `factory/learn.py`, `factory/onboard.py` | `tests/test_release_host.py` | `test` |
