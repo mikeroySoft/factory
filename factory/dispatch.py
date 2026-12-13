@@ -5141,6 +5141,28 @@ def merge_pass_locked(dry_run: bool) -> None:
         if cfg.host_name is not None:
             elected = elected_host_claim(host_claims(n))
             if elected is not None and elected["host"] != cfg.host_name:
+                if mergeable == "CONFLICTING" and not initiative_kind(n):
+                    fresh = gh_json([
+                        "pr", "view", str(pr_num), "--repo", REPO, "--json",
+                        "state,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision,mergeable",
+                    ])
+                    labels = {label["name"] for label in fresh.get("labels", [])}
+                    if (
+                        fresh.get("state") == "OPEN"
+                        and fresh.get("headRefName") == f"agent/{n}"
+                        and fresh.get("headRefOid") == listed_head
+                        and fresh.get("baseRefName") == cfg.main
+                        and not fresh.get("isDraft")
+                        and FACTORY_APPROVED in labels
+                        and "factory-held" not in labels
+                        and fresh.get("reviewDecision") != "CHANGES_REQUESTED"
+                        and fresh.get("mergeable") == "CONFLICTING"
+                    ):
+                        if dry_run:
+                            log(f"PR #{pr_num}: would refresh foreign-host conflict")
+                        else:
+                            refresh_pr_branch(n, pr_num, True, conflict_only=True)
+                        continue
                 log(f"PR #{pr_num}: skipped, elected claim belongs to host {elected['host']}")
                 continue
         with nullcontext() if dry_run else lifecycle.scope(
