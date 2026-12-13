@@ -7,6 +7,8 @@ every survivor as `path:line: <mutation>`. The default report-only mode exits ze
 after a complete trial even when mutants survive. ``--blocking`` exits nonzero for
 completed survivors on changed lines, except exact reviewed ``--equivalents`` matches.
 Invalid or stale equivalent entries, tool and baseline failures always exit nonzero.
+Insufficient budget for a baseline-sized pending mutant also exits nonzero, even
+in report-only mode; it is incomplete proof, never a passing run.
 Mutants are sampled deterministically (sorted, then shuffled with a fixed
 seed): every changed-line mutant, then unchanged-line fill up to CAP total. One
 absolute deadline, `[gate].timeout` - 60 (or, with an
@@ -726,17 +728,26 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         if drifted("baseline-changed-inputs", root, *copies, rescope=True):
             return 1
         remaining = deadline - baseline_finished
-        timeout = min(max(60.0, 3 * baseline), remaining / 4)
+        baseline_limited = remaining < baseline
+        timeout = min(max(60.0, 3 * baseline), max(baseline, remaining / 4))
         print(f"baseline: {baseline:.0f}s, per-mutant timeout {timeout:.0f}s, "
               f"{remaining:.0f}s left before the deadline")
+        if baseline_limited and mutations:
+            print("incomplete: remaining budget cannot afford one baseline-sized mutant allowance")
 
         queue = collections.deque(mutations)  # popleft is atomic under the GIL
         results = []
         cut = []  # budget-limited runs: neither killed nor survived
 
         def worker(copy: Path) -> None:
-            # A timeout below baseline cannot disprove a survivor or equivalent.
+            nonlocal baseline_limited
             while (left := deadline - time.monotonic()) > 0:
+                # Do not dequeue work whose suite cannot finish within the deadline.
+                if left < baseline:
+                    if queue and not baseline_limited:
+                        baseline_limited = True
+                        print("incomplete: remaining budget cannot afford one baseline-sized mutant allowance")
+                    return
                 try:
                     mutation = queue.popleft()
                 except IndexError:
@@ -746,20 +757,20 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                     [local], test_command(copy, str(mutation.module_path)), min(timeout, left),
                 )
                 if result.output == "timeout" and (
-                    timeout < baseline or left < timeout or time.monotonic() >= deadline
+                    left < timeout or time.monotonic() >= deadline
                 ):
                     cut.append(mutation)
-                    if timeout >= baseline:
-                        return
+                    return
                 else:
                     results.append((mutation, result))
 
         # Cosmic Ray 8.7 otherwise discards signal return codes as ordinary kills.
         # Install once around the worker pool, never per worker (shared module state).
         from unittest.mock import patch
-        with patch("cosmic_ray.mutating.run_tests", mutant_tests, create=True), \
-                ThreadPoolExecutor(workers) as pool:
-            list(pool.map(worker, copies))
+        if not baseline_limited:
+            with patch("cosmic_ray.mutating.run_tests", mutant_tests, create=True), \
+                    ThreadPoolExecutor(workers) as pool:
+                list(pool.map(worker, copies))
 
     survivors = [(m, r) for m, r in results if r.test_outcome == TestOutcome.SURVIVED]
     accepted = {mutation_key(m, r) for m, r in survivors} & reviewed.keys()
@@ -818,7 +829,7 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         ("incomplete", f"deadline; {tally['broken']} tool-broken" if tally["broken"] else "deadline")
         if cut else
         ("error", "tool-broken") if tally["broken"]
-        else ("incomplete", "deadline") if queue
+        else ("incomplete", "baseline-budget" if baseline_limited else "deadline") if queue
         else ("incomplete", "hot-not-run") if len(results) < hot
         else ("error", "stale-equivalents") if stale
         else ("complete", "blocking-survivors" if args.blocking and hot_survivors
@@ -839,7 +850,7 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         print(f"mutation check broke on {len(broken)} mutants; first at "
               f"{mutation.module_path}:{mutation.start_pos[0]}:\n{(result.output or '')[-3000:]}")
         return 1
-    if stale or (args.blocking and hot_survivors):
+    if stale or (args.blocking and hot_survivors) or (baseline_limited and queue):
         return 1
     return 0
 

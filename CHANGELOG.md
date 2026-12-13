@@ -3,10 +3,14 @@
 ## Unreleased
 
 - Approval and landing share exact-head risk evidence checks: High refuses skipped/missing required PR checks or mutation and fewer than two reviews, with named refusal reasons. Bound zero-line mutation proofs are journaled as `VACUOUS`, N=0 rather than unexecuted `SKIP`; issue/PR `factory-held` blocks approval and merge through the final recheck. Medium's one-primary-review policy is unchanged (#1071).
+- Mutation allowances never fall below the measured baseline. Runs with insufficient remaining budget leave mutants unstarted, explain the refusal and exit nonzero with incomplete proof even in report-only mode, including when verification or earlier mutants consume the affordable window. Configured budgets and deadlines are unchanged (#1217).
+- PR-tier mutation proofs include changed `scripts/*.py` lines alongside `factory/*.py`, using the same trusted scope for producer and gate verification without increasing sampling or duration limits (#982).
+
 - Landing's open-PR listing and watch's existing-filing state lookup retry transient GitHub 5xx and connection failures twice, with bounded backoff and journaled reasons. Permanent errors and exhausted retries still fail the pass; budgets and timeouts are unchanged (#1218).
 - Held PRs log held completion rather than claiming approval, including when a racing hold withdraws the approval label. Approval drift still escalates (#1219).
 - Landing escalates failed rebases or merges when the unmerged-path query is empty or fails, retaining command diagnostics and pre-abort Git state instead of sending workers unnamed conflicts. Named-conflict routing is unchanged (#1220).
 - The default second reviewer now uses `openai-codex/gpt-6.3-astra`. Hosts with `[defaults.review].second_command` in their host config keep their configured value and must update that key themselves (#1224).
+- Admission refreshes read current assignees before assignment and host-claim holds, so a GitHub unassign takes effect within the same dispatcher pass without repeating issue discovery (#1221).
 - Gate reports retain every failing test ID separately from bounded diagnostic tails. macOS gate fixture regressions cover credential-free issue and PR listing (#1209).
 - Worker and reviewer ticket handoffs retain fetch times and source comment IDs, with credential-free local OMP issue reads. Before review, refreshed ticket evidence flags added, edited, or deleted rulings in the review input and gate reports without granting agents GitHub credentials (#1207).
   Reviewers receive a current local copy even on hosts without the worker's launch evidence, including staged sync and cross-host refresh reviews.
@@ -27,6 +31,7 @@
 - PR-tier mutation proof runs every changed-line mutant, limiting only unchanged-line fill to the 200-candidate sample target. Reports disclose the full changed-line total, refuse incomplete coverage, and retain each timeout-scored mutant's file, line and operator in the completion record and gate report (#1074).
 - OMP reviewer launches use prompt files instead of argv, avoiding `E2BIG` for payloads larger than `ARG_MAX` in ticket and PR reviews (#1085). This failure blocked #875 / PR #883 and likely any large-diff review; #875's pin, bar, and resume are unchanged.
 - Mutation test commands terminated by signals or exits 137/143 now produce error proofs and fail the gate, rather than counting as caught mutants or disproving reviewed equivalents. Ordinary failures and timeout scoring are unchanged (#1039).
+- Landing and automatic merges refuse `factory-held` and draft PRs, including lessons/CURATE and releases, with fresh pre-merge checks before approval or merging (#783).
 - `factory stats --week --self-work [--json]` reports observed per-repository worker attempt and known-spend shares, missing journal/cost coverage, and Factory watch filing share using existing watch receipts and a GitHub creation-cohort denominator (#758).
   The creation-cohort read explicitly targets Factory even from a product checkout; GitHub failures leave the filing share unknown without losing journal attempt/spend shares.
 - `factory install` adds an independent two-minute landing timer running `factory dispatch --land-only`, so ticket workers and long gates no longer delay upstream sync, merge or refresh. It retains the existing landing checks, merge lock, host ownership, dispatcher identity, drain admission and paused-unit behavior (#926).

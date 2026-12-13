@@ -1644,6 +1644,9 @@ def _restored_score(cfg: config.Config, pr: dict, events: list[dict]) -> dict | 
 
 def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> None:
     n, branch, head = pr["number"], pr["headRefName"], pr["headRefOid"]
+    if pr.get("isDraft") or any(label["name"] == "factory-held" for label in pr.get("labels", [])):
+        dispatch.log(f"PR #{n}: {branch} held or draft; not merging")
+        return
     if any(
         row.get("event") == "merged" and row.get("pr") == n and row.get("head") == head
         for row in events
@@ -1751,6 +1754,16 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
         return
     if dry_run:
         dispatch.log(f"PR #{n}: would merge {branch}")
+        return
+    fresh = dispatch.gh_json([
+        "pr", "view", str(n), "--repo", cfg.repo, "--json", "headRefOid,labels,isDraft",
+    ])
+    if (
+        fresh["headRefOid"] != head
+        or fresh["isDraft"]
+        or any(label["name"] == "factory-held" for label in fresh["labels"])
+    ):
+        dispatch.log(f"PR #{n}: {branch} head changed, held or draft; not merging")
         return
     with lifecycle.scope(dispatch.EVENTS, "merge"):
         try:
