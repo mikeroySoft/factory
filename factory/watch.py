@@ -653,15 +653,18 @@ def _unresolved_leases(
     Dry runs only read existing local evidence; they never query GitHub or journal recovery.
     """
     tickets: dict[int, list[dict]] = {}
-    repeated = {id(row) for row in repeated_escalations(events).get("lease_refused", [])}
-    for row in events:
+    positions: dict[int, int] = {}
+    cutoff = datetime.now(UTC) - timedelta(days=REPEAT_DAYS)
+    for position, row in enumerate(events):
         if not _lease_failure(row):
             continue
         ticket = row.get("ticket")
         if not isinstance(ticket, int):
             continue
-        if _failing(row) or id(row) in repeated:
+        # Observe recovery before cohort admission, including a lone escalation.
+        if _failing(row) or datetime.fromisoformat(row["at"]) >= cutoff:
             tickets.setdefault(ticket, []).append(row)
+            positions[id(row)] = position
     deferred: set[str] = set()
     if not tickets:
         return set(), deferred
@@ -671,7 +674,8 @@ def _unresolved_leases(
     choices: dict[tuple[int, str], datetime] = {}
     owner_starts: dict[tuple[int, str, str], datetime] = {}
     owner_attempts: dict[int, list[tuple[str, datetime]]] = {ticket: [] for ticket in tickets}
-    for row in events:
+    generations: dict[int, tuple[datetime, int]] = {}
+    for position, row in enumerate(events):
         ticket = row.get("ticket")
         match row:
             case {"event": "human-decision", "status": "success", "action": {
@@ -689,7 +693,8 @@ def _unresolved_leases(
                 elif status == "uncertain" and key in owner_starts and owner_starts[key] <= at:
                     owner_attempts[target].append((actor, owner_starts[key]))
             case {"event": "generation"} if ticket in tickets:
-                resolved_by_ticket[ticket] = max(resolved_by_ticket[ticket], datetime.fromisoformat(row["at"]))
+                boundary = datetime.fromisoformat(row["at"]), position
+                generations[ticket] = max(generations.get(ticket, boundary), boundary)
             case {"event": "watch-lease-recovery", "source": source, "resolved_at": at} if (
                 source in {"manager", "owner", "closure"} and ticket in tickets and row.get("repository") == cfg.repo
             ):
@@ -709,7 +714,12 @@ def _unresolved_leases(
         resolved = resolved_by_ticket[ticket]
         pending = []
         for row in failures:
-            if datetime.fromisoformat(row["at"]) <= resolved:
+            at = datetime.fromisoformat(row["at"])
+            # Local journal order distinguishes a fast resume refusal from its
+            # preceding generation when both were recorded in the same second.
+            if at <= resolved or (
+                ticket in generations and (at, positions[id(row)]) <= generations[ticket]
+            ):
                 ignored.add(id(row))
             else:
                 pending.append(row)

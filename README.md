@@ -629,7 +629,11 @@ unresolved tickets within seven days and produce one signal scoped to those tick
 never a comment on the old `escalation:lease_refused` tracker. Reported occurrences
 cannot count toward another cohort, including evidence already covered by a legacy
 `escalation:lease_refused` filing's newest-evidence timestamp; genuinely new unresolved repeats can.
+Watch checks recovery for each in-window lease escalation even before a three-ticket
+cohort forms, so observing a lone ticket's closure also survives a later reopening.
 A successful owner requeue or a later generation retires only earlier occurrences.
+For local generation rows, journal order breaks equal-timestamp ties: a refusal after
+the generation in the same second is a new occurrence, not part of that recovery.
 An uncertain owner requeue retires earlier occurrences only after watch verifies both
 release-label transitions by the decision actor after its journaled start. Live labels
 or uncertain status alone are insufficient; the completed transition time is retained
