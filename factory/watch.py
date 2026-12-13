@@ -618,12 +618,38 @@ def _historical_manager_release(
     return released
 
 
+def _historical_owner_release(
+    timeline: list[dict], attempts: list[tuple[str, datetime]],
+) -> datetime | None:
+    """Verify a timed-out local owner edit without assuming uncertain means applied."""
+    released = None
+    for actor, started in attempts:
+        transitions: dict[str, datetime] = {}
+        for event in timeline:
+            # GitHub timestamps have second precision; local decision rows may not.
+            at = datetime.fromisoformat(event["created_at"])
+            if at < started.replace(microsecond=0):
+                continue
+            match event.get("event"), (event.get("label") or {}).get("name"):
+                case ("labeled", "ready-for-human") | ("unlabeled", "ready-for-agent"):
+                    break
+                case ("labeled", "ready-for-agent") | ("unlabeled", "ready-for-human"):
+                    if (event.get("actor") or {}).get("login") != actor:
+                        break
+                    transitions[event["event"]] = at
+                    if "labeled" in transitions and "unlabeled" in transitions:
+                        boundary = max(transitions.values())
+                        released = max(released, boundary) if released else boundary
+                        break
+    return released
+
+
 def _unresolved_leases(
     cfg: config.Config, events: list[dict], dry_run: bool,
 ) -> tuple[set[int], set[str]]:
     """Lease rows to omit from signals without rewriting historical metrics.
 
-    Real passes journal validated manager recovery boundaries for later local replay.
+    Real passes journal validated recovery boundaries for later local replay.
     Dry runs only read existing local evidence; they never query GitHub or journal recovery.
     """
     tickets: dict[int, list[dict]] = {}
@@ -643,6 +669,8 @@ def _unresolved_leases(
     manager_releases = resolved_by_ticket.copy()
     manager_receipts: dict[int, set[int]] = {ticket: set() for ticket in tickets}
     choices: dict[tuple[int, str], datetime] = {}
+    owner_starts: dict[tuple[int, str, str], datetime] = {}
+    owner_attempts: dict[int, list[tuple[str, datetime]]] = {ticket: [] for ticket in tickets}
     for row in events:
         ticket = row.get("ticket")
         match row:
@@ -650,10 +678,20 @@ def _unresolved_leases(
                 "name": "requeue_agent", "args": {"number": target},
             }} if target in tickets and row.get("repository", cfg.repo) == cfg.repo:
                 resolved_by_ticket[target] = max(resolved_by_ticket[target], datetime.fromisoformat(row["at"]))
+            case {"event": "human-decision", "status": status, "proposal_id": decision,
+                  "actor": actor, "action": {"name": "requeue_agent", "args": {"number": target}}} if (
+                target in tickets and row.get("repository") == cfg.repo and actor and decision
+            ):
+                key = target, decision, actor
+                at = datetime.fromisoformat(row["at"])
+                if status == "started":
+                    owner_starts[key] = at
+                elif status == "uncertain" and key in owner_starts and owner_starts[key] <= at:
+                    owner_attempts[target].append((actor, owner_starts[key]))
             case {"event": "generation"} if ticket in tickets:
                 resolved_by_ticket[ticket] = max(resolved_by_ticket[ticket], datetime.fromisoformat(row["at"]))
-            case {"event": "watch-lease-recovery", "source": "manager", "resolved_at": at} if (
-                ticket in tickets and row.get("repository") == cfg.repo
+            case {"event": "watch-lease-recovery", "source": source, "resolved_at": at} if (
+                source in {"manager", "owner"} and ticket in tickets and row.get("repository") == cfg.repo
             ):
                 resolved_by_ticket[ticket] = max(resolved_by_ticket[ticket], datetime.fromisoformat(at))
             case {"event": "manage", "decision": decision} if (
@@ -705,6 +743,13 @@ def _unresolved_leases(
                         ])
                         return [item for page in pages for item in page]
                     timeline, comments = read_pages("timeline"), read_pages("comments")
+                    owner_boundary = _historical_owner_release(timeline, owner_attempts[ticket])
+                    if owner_boundary and owner_boundary > resolved:
+                        resolved = owner_boundary
+                        dispatch.record(
+                            "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                            source="owner", resolved_at=resolved.isoformat(),
+                        )
                     manager_boundary = _historical_manager_release(
                         comments, timeline, manager_receipts[ticket],
                     )
