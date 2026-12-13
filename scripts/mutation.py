@@ -550,6 +550,48 @@ def mutant_tests(command: str, timeout: float):
         return TestOutcome.INCOMPETENT, traceback.format_exc()
 
 
+def resume_directory(scope, mutations, blocking: bool) -> Path:
+    """Separate every exact-head scope, producer, runtime and enumerated mutant set."""
+    import hashlib
+    identities = [
+        (str(m.module_path), m.operator_name, m.occurrence, m.start_pos, m.end_pos)
+        for m in mutations
+    ]
+    identity = {
+        "scope": scope.receipt(), "blocking": blocking, "mutations": identities,
+        "producer": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "python": sys.version, "checkout": str(Path.cwd().resolve()),
+    }
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    directory = Path.home() / ".cache" / "factory" / "mutation-resume" / key
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def restore_results(directory: Path, mutations, test_outcome):
+    """Only terminal results are checkpointed; incomplete work is always retried."""
+    from types import SimpleNamespace
+
+    results = []
+    pending = []
+    for index, mutation in enumerate(mutations):
+        try:
+            record = json.loads((directory / f"{index}.json").read_text())
+            result = SimpleNamespace(
+                test_outcome=test_outcome(record["test_outcome"]),
+                output=record["output"], diff=record["diff"],
+            )
+            if result.test_outcome not in (test_outcome.KILLED, test_outcome.SURVIVED):
+                raise ValueError("nonterminal checkpoint")
+            if not isinstance(result.output, str) or not isinstance(result.diff, (str, type(None))):
+                raise TypeError("invalid checkpoint")
+        except (OSError, ValueError, KeyError, TypeError):
+            pending.append(mutation)
+        else:
+            results.append((mutation, result))
+    return results, pending
+
+
 def main(argv: list[str] | None = None) -> int:
     # Popped before any work: baseline, mutant and --test-module children inherit
     # os.environ, and must never learn where the completion record goes or its base.
@@ -570,6 +612,9 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     base commit, and None (not named) is an error record."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--blocking", action="store_true")
+    parser.add_argument("--resume", action="store_true",
+                        default=os.environ.pop("FACTORY_MUTATION_RESUME", None) == "1",
+                        help="reuse completed exact-head proof results from the host cache")
     parser.add_argument("--equivalents", metavar="FILE", help="reviewed equivalent-mutants JSON file")
     parser.add_argument("--check-equivalents", action="store_true",
                         help="validate reviewed source/context without selecting or running mutants")
@@ -735,8 +780,12 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         if baseline_limited and mutations:
             print("incomplete: remaining budget cannot afford one baseline-sized mutant allowance")
 
-        queue = collections.deque(mutations)  # popleft is atomic under the GIL
-        results = []
+        checkpoint = resume_directory(scope, mutations, args.blocking) if args.resume and scope else None
+        results, pending = restore_results(checkpoint, mutations, TestOutcome) if checkpoint else ([], mutations)
+        indices = {id(m): index for index, m in enumerate(mutations)}
+        if results:
+            print(f"resumed {len(results)} of {len(mutations)} exact-head mutant results")
+        queue = collections.deque(pending)  # popleft is atomic under the GIL
         cut = []  # budget-limited runs: neither killed nor survived
 
         def worker(copy: Path) -> None:
@@ -763,6 +812,13 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                     return
                 else:
                     results.append((mutation, result))
+                    if checkpoint and result.test_outcome in (TestOutcome.KILLED, TestOutcome.SURVIVED):
+                        with tempfile.NamedTemporaryFile(mode="w", dir=checkpoint, delete=False) as stream:
+                            json.dump({
+                                "test_outcome": result.test_outcome.value,
+                                "output": result.output, "diff": result.diff,
+                            }, stream)
+                        os.replace(stream.name, checkpoint / f"{indices[id(mutation)]}.json")
 
         # Cosmic Ray 8.7 otherwise discards signal return codes as ordinary kills.
         # Install once around the worker pool, never per worker (shared module state).

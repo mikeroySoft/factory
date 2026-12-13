@@ -417,7 +417,8 @@ def _trusted_mutation_command(
         raise mutation_scope.ScopeError("unsupported trusted mutation command")
     launcher = directory / "launch.py"
     launcher.write_text(
-        "import runpy, sys\n"
+        "import os, runpy, sys\n"
+        "os.environ['FACTORY_MUTATION_RESUME'] = '1'\n"
         f"sys.path[:0] = [{str(directory)!r}, *{paths!r}]\n"
         f"runpy.run_path({str(directory / 'scripts/mutation.py')!r}, run_name='__main__')\n"
     )

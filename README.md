@@ -18,6 +18,15 @@ directory; the dispatcher itself is stateless and safe to re-run.
                 needs-info                          ready-for-human      factory-approved
 ```
 
+PR-tier mutation proofs automatically resume completed mutant results on the same
+checkout and exact head, scope, producer and Python version. Checkpoints live in
+`~/.cache/factory/mutation-resume/`, outside the reviewed checkout; deleting them
+forces a fresh run. Every attempt still validates tracked inputs and runs the
+baseline. Unstarted, deadline-cut and broken mutants are retried, while survivors
+and identified timeouts remain in the combined verdict. The full selected set,
+existing deadlines and exact-head PASS requirements are unchanged. Direct proof
+runner invocations can opt in with `--resume`; non-proof runs never reuse results.
+
 ## Install
 
 Two ways in; both end with the same `factory` CLI on your machine.
