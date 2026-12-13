@@ -55,6 +55,68 @@ class LeaseRevisionTest(unittest.TestCase):
             self.escalation(ticket, hours=8 * 24)
         self.assert_quiet()
 
+    def test_observed_closure_survives_reopen_without_hiding_new_leases(self):
+        self.failure(200, hours=26)
+        self.escalation(200, hours=26)
+        boundary = leases.ago(25)
+        self.github.issues[200].update(state="CLOSED", closedAt=boundary)
+        self.assert_quiet()
+
+        self.github.issues[200].update(state="OPEN", closedAt=None)
+        for ticket in (300, 400):
+            self.escalation(ticket)
+        # A refusal at the closure timestamp is resolved inclusively, even on reopen.
+        self.install.journal(escalate_row(200, "lease_refused", "at closure", at=boundary))
+        self.assert_quiet()
+        self.assert_quiet()  # Recovery must survive another journal replay.
+
+        self.escalation(200)
+        [signal] = self.install.run()
+        self.assertEqual(signal["kind"], "escalation")
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertTrue(all(datetime.fromisoformat(row["at"]) > datetime.fromisoformat(boundary)
+                            for row in signal["rows"]))
+        self.assertEqual(len(self.github.ops("create")), 1)
+        self.assertEqual(self.github.ops("comment"), [])
+
+    def test_in_window_legacy_filing_does_not_duplicate_reported_cohort(self):
+        boundary = leases.ago(25)
+        for ticket in (200, 300):
+            self.escalation(ticket, hours=26)
+        self.issue(400)
+        self.install.journal(
+            escalate_row(400, "lease_refused", "last reported fork", at=boundary),
+            {"event": "watch", "fingerprint": "escalation:lease_refused",
+             "issue": 100, "repo": self.repo, "commented": True,
+             "latest": boundary, "at": leases.ago(24)},
+        )
+        self.github.issues[100]["body"] = "Fingerprint: escalation:lease_refused\n\nOld tracker"
+        self.assert_quiet()
+        self.assert_quiet()
+
+    def test_legacy_filing_excludes_only_evidence_at_or_before_its_latest(self):
+        for ticket in (200, 300, 400):
+            self.escalation(ticket, hours=26)
+        self.install.journal({
+            "event": "watch", "fingerprint": "escalation:lease_refused",
+            "issue": 100, "repo": self.repo, "commented": True,
+            "latest": leases.ago(25), "at": leases.ago(1),
+        })
+        self.github.issues[100]["body"] = "Fingerprint: escalation:lease_refused\n\nOld tracker"
+        # Unreported refusals may predate posting time, but follow its evidence cutoff.
+        for ticket in (200, 300):
+            self.escalation(ticket, hours=2)
+        self.assert_quiet()  # Old evidence must not supply the third ticket.
+        self.escalation(400, hours=2)
+        [signal] = self.install.run()
+        self.assertEqual(signal["kind"], "escalation")
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertTrue(all(datetime.fromisoformat(row["at"]) > datetime.fromisoformat(leases.ago(3))
+                            for row in signal["rows"]))
+        self.assertEqual(len(self.github.ops("create")), 1)
+        self.assertEqual(self.github.ops("comment"), [])
+        self.assertNotEqual(signal["fingerprint"], "escalation:lease_refused")
+
     def test_resolved_tickets_do_not_count_toward_new_repeat_threshold(self):
         for ticket in (200, 300, 400):
             self.escalation(ticket, hours=26)
