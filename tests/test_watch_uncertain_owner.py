@@ -13,9 +13,13 @@ from tests.test_watch import escalate_row
 
 
 class UncertainOwnerLeaseTest(unittest.TestCase):
-    setUp = leases.WatchLeaseResolutionTest.setUp
     issue = leases.WatchLeaseResolutionTest.issue
     assert_quiet = leases.WatchLeaseResolutionTest.assert_quiet
+
+    def setUp(self):
+        leases.WatchLeaseResolutionTest.setUp(self)
+        self.enterContext(mock.patch.object(watch, "failed_units", return_value=[]))
+        self.enterContext(mock.patch.object(watch, "runtime_errors", return_value=[]))
 
     def escalation(self, ticket: int, hours: int = 26) -> None:
         if ticket not in self.github.issues:
@@ -100,32 +104,134 @@ class UncertainOwnerLeaseTest(unittest.TestCase):
     def test_uncertain_status_or_live_labels_alone_do_not_prove_owner_release(self):
         self.escalation(200)
         timeline = self.uncertain_requeue()
+        self.escalation(300, 1)
+        self.escalation(400, 1)
         dispatch.configure(self.install.cfg)
         events = lifecycle.read_events(dispatch.EVENTS)
+
+        def assert_unresolved(rows):
+            self.github.calls.clear()
+            ignored, deferred = watch._unresolved_leases(self.install.cfg, rows, False)
+            self.assertEqual((ignored, deferred), (set(), set()))
+            self.assertTrue(any(
+                arg.endswith("/issues/200/timeline")
+                for call in self.github.calls for arg in call
+            ), "the admitted lease cohort must exercise provider recovery validation")
+            [signal] = watch.signals(self.install.cfg, rows, ignored_leases=ignored)
+            self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+
         for name, transitions in (
             ("missing", []),
             ("partial", timeline[:1]),
             ("partial add", timeline[1:]),
-            ("wrong actor", [{**row, "actor": {"login": "other"}} for row in timeline]),
+            ("wrong actor before owner", [{**row, "actor": {"login": "another"}} for row in timeline]),
+            ("wrong actor after owner", [{**row, "actor": {"login": "stranger"}} for row in timeline]),
+            ("wrong actor then valid labels",
+             [{**timeline[0], "actor": {"login": "stranger"}}, *timeline]),
             ("before decision", [{**row, "created_at": leases.ago(27)} for row in timeline]),
-            ("interrupted", [timeline[0], {**timeline[1], "label": {"name": config.LABEL_HUMAN}}, timeline[1]]),
-            ("agent removed", [timeline[1], {**timeline[1], "event": "unlabeled"}, timeline[0]]),
+            ("only removal before decision",
+             [{**timeline[0], "created_at": leases.ago(27)}, timeline[1]]),
+            ("interrupted", [timeline[0], {**timeline[1], "label": {"name": config.LABEL_HUMAN}}, *timeline]),
+            ("agent removed", [timeline[1], {**timeline[1], "event": "unlabeled"}, *timeline]),
         ):
             with self.subTest(name=name):
                 self.github.timeline[200] = transitions
-                self.assertEqual(watch._unresolved_leases(self.install.cfg, events, False), (set(), set()))
+                assert_unresolved(events)
         self.github.timeline[200] = timeline
         for name, changed in (
             ("no started row", [row for row in events if row.get("status") != "started"]),
-            ("wrong repository", [{**row, "repository": "other/repo"} if row.get("event") == "human-decision" else row for row in events]),
+            ("failed start", [{**row, "status": "failure"} if row.get("status") == "started" else row for row in events]),
+            ("wrong repository before ours", [{**row, "repository": "another/repo"} if row.get("event") == "human-decision" else row for row in events]),
+            ("wrong repository after ours", [{**row, "repository": "other/repo"} if row.get("event") == "human-decision" else row for row in events]),
+            ("missing repository", [{key: value for key, value in row.items() if key != "repository"} for row in events]),
             ("wrong actor receipt", [{**row, "actor": "other"} if row.get("status") == "uncertain" else row for row in events]),
+            ("missing actor", [{**row, "actor": ""} if row.get("event") == "human-decision" else row for row in events]),
             ("wrong decision receipt", [{**row, "proposal_id": "f" * 32} if row.get("status") == "uncertain" else row for row in events]),
+            ("missing decision", [{**row, "proposal_id": ""} if row.get("event") == "human-decision" else row for row in events]),
             ("failed receipt", [{**row, "status": "failure"} if row.get("status") == "uncertain" else row for row in events]),
+            ("unknown receipt status", [{**row, "status": "unknown"} if row.get("status") == "uncertain" else row for row in events]),
+            ("receipt before start", [{**row, "at": leases.ago(27)} if row.get("status") == "uncertain" else row for row in events]),
         ):
             with self.subTest(name=name):
-                self.assertEqual(watch._unresolved_leases(self.install.cfg, changed, False), (set(), set()))
+                self.github.timeline[200] = [
+                    {**row, "actor": {"login": ""}} for row in timeline
+                ] if name == "missing actor" else timeline
+                assert_unresolved(changed)
+        self.github.timeline[200] = timeline
         self.assertFalse(any(row.get("event") == "watch-lease-recovery"
                              for row in lifecycle.read_events(dispatch.EVENTS)))
+        # The same admitted cohort with intact evidence must retire ticket 200's old lease.
+        ignored, deferred = watch._unresolved_leases(self.install.cfg, events, False)
+        self.assertEqual(deferred, set())
+        self.assertEqual({row["ticket"] for row in events if id(row) in ignored}, {200})
+        self.assertEqual(watch.signals(self.install.cfg, events, ignored_leases=ignored), [])
+
+    def test_owner_release_in_start_second_and_equal_receipt_time_is_verified(self):
+        self.escalation(200)
+        timeline = self.uncertain_requeue()
+        self.escalation(300, 1)
+        self.escalation(400, 1)
+        dispatch.configure(self.install.cfg)
+        events = lifecycle.read_events(dispatch.EVENTS)
+        started = next(row["at"] for row in events if row.get("status") == "started")
+        # GitHub rounds to seconds; a start may have microseconds or be exact.
+        for microseconds in (0, 123456):
+            with self.subTest(microseconds=microseconds):
+                at = datetime.fromisoformat(started).replace(microsecond=microseconds)
+                rows = [{**row, "at": at.isoformat()} if row.get("event") == "human-decision"
+                        else row for row in events]
+                self.github.timeline[200] = [
+                    {**row, "created_at": at.replace(microsecond=0).isoformat()}
+                    for row in timeline
+                ]
+                ignored, deferred = watch._unresolved_leases(self.install.cfg, rows, False)
+                self.assertEqual(deferred, set())
+                self.assertEqual({row["ticket"] for row in rows if id(row) in ignored}, {200})
+                self.assertEqual(watch.signals(self.install.cfg, rows, ignored_leases=ignored), [])
+
+    def test_old_timeline_events_do_not_stop_a_later_complete_owner_release(self):
+        self.escalation(200)
+        timeline = self.uncertain_requeue()
+        self.github.timeline[200] = [
+            {**row, "created_at": leases.ago(27)} for row in timeline
+        ] + timeline
+        self.escalation(300, 1)
+        self.escalation(400, 1)
+        self.assert_quiet()
+
+    def test_reobserved_owner_release_does_not_duplicate_or_regress_recovery(self):
+        self.escalation(200)
+        self.uncertain_requeue()
+        self.escalation(300, 1)
+        self.escalation(400, 1)
+        self.assert_quiet()
+        saved = [row for row in lifecycle.read_events(dispatch.EVENTS)
+                 if row.get("event") == "watch-lease-recovery"]
+        self.assertEqual(len(saved), 1)
+        # A later failure requires provider revalidation even with a saved boundary.
+        self.escalation(200, 1)
+        rows = lifecycle.read_events(dispatch.EVENTS)
+        ignored, deferred = watch._unresolved_leases(self.install.cfg, rows, False)
+        self.assertEqual(deferred, set())
+        [signal] = watch.signals(self.install.cfg, rows, ignored_leases=ignored)
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertEqual([row for row in lifecycle.read_events(dispatch.EVENTS)
+                          if row.get("event") == "watch-lease-recovery"], saved)
+        # Newer recovery must not be replaced by the older provider owner release.
+        self.install.journal(
+            {"event": "generation", "ticket": 200, "at": leases.ago(23), "generation": 2},
+            escalate_row(200, "lease_refused", "also resolved by generation", at=leases.ago(24)),
+        )
+        dispatch.configure(self.install.cfg)
+        rows = lifecycle.read_events(dispatch.EVENTS)
+        ignored, deferred = watch._unresolved_leases(self.install.cfg, rows, False)
+        self.assertEqual(deferred, set())
+        [signal] = watch.signals(self.install.cfg, rows, ignored_leases=ignored)
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertTrue(all(datetime.fromisoformat(row["at"]) > datetime.fromisoformat(leases.ago(2))
+                            for row in signal["rows"]))
+        self.assertEqual([row for row in lifecycle.read_events(dispatch.EVENTS)
+                          if row.get("event") == "watch-lease-recovery"], saved)
 
     def test_uncertain_owner_provider_failure_defers_and_dry_run_is_local_only(self):
         self.escalation(200)
