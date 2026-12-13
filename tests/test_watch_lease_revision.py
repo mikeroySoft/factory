@@ -79,6 +79,82 @@ class LeaseRevisionTest(unittest.TestCase):
         self.assertEqual(len(self.github.ops("create")), 1)
         self.assertEqual(self.github.ops("comment"), [])
 
+    def test_lone_closed_escalation_stays_resolved_when_a_cohort_forms_after_reopen(self):
+        self.escalation(200, hours=26)
+        boundary = leases.ago(25)
+        self.github.issues[200].update(state="CLOSED", closedAt=boundary)
+        self.assert_quiet()
+
+        self.github.issues[200].update(state="OPEN", closedAt=None)
+        for ticket in (300, 400):
+            self.escalation(ticket)
+        self.assert_quiet()
+        self.assert_quiet()
+
+        self.escalation(200)
+        [signal] = self.install.run()
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertTrue(all(datetime.fromisoformat(row["at"]) > datetime.fromisoformat(boundary)
+                            for row in signal["rows"]))
+        self.assertEqual(len(self.github.ops("create")), 1)
+        self.assertEqual(self.github.ops("comment"), [])
+
+    def test_same_second_generation_retires_only_preceding_journal_occurrences(self):
+        at = datetime.fromisoformat(leases.ago(1)).replace(microsecond=0).isoformat()
+        for ticket in (200, 300, 400):
+            self.issue(ticket)
+        self.install.journal(
+            escalate_row(200, "lease_refused", "old fork", at=at),
+            {"event": "generation", "ticket": 200, "at": at, "generation": 2,
+             "intent": "resume", "source": "requeue_agent"},
+            escalate_row(200, "lease_refused", "new fork after resume", at=at),
+            escalate_row(300, "lease_refused", "another fork", at=at),
+            escalate_row(400, "lease_refused", "third fork", at=at),
+        )
+        dispatch.configure(self.install.cfg)
+        with (
+            mock.patch.object(watch, "failed_units", return_value=[]),
+            mock.patch.object(watch, "runtime_errors", return_value=[]),
+            mock.patch("builtins.print"),
+        ):
+            [preview] = watch.run_pass(self.install.cfg, dry_run=True)
+        self.assertEqual(self.github.calls, [])
+        [signal] = self.install.run()
+        for observed in (preview, signal):
+            self.assertEqual({row["ticket"] for row in observed["rows"]}, {200, 300, 400})
+            self.assertEqual([row["reason"] for row in observed["rows"] if row["ticket"] == 200],
+                             ["new fork after resume"])
+        self.assertEqual(len(self.github.ops("create")), 1)
+        self.assertEqual(self.github.ops("comment"), [])
+
+    def test_reobserved_closure_does_not_duplicate_or_regress_recovery_audit(self):
+        for hours in (25, 24):
+            with self.subTest(saved_boundary_hours=hours):
+                install = leases.Install(self, self.repo)
+                self.issue(200)
+                boundary = leases.ago(25)
+                saved = {
+                    "event": "watch-lease-recovery", "ticket": 200, "repository": self.repo,
+                    "source": "closure", "resolved_at": boundary if hours == 25 else leases.ago(hours),
+                    "at": leases.ago(23),
+                }
+                new = leases.exit_row("ticket", "mechanism_failure", "lease_refused",
+                                      at=leases.ago(1), ticket=200)
+                install.journal(
+                    leases.exit_row("ticket", "mechanism_failure", "lease_refused",
+                                    at=leases.ago(26), ticket=200),
+                    saved, new,
+                )
+                self.github.issues[200].update(state="CLOSED", closedAt=boundary)
+                [signal] = install.run()
+                self.assertEqual([row["execution_id"] for row in signal["rows"]], [new["execution_id"]])
+                recoveries = [
+                    row for row in watch.lifecycle.read_events(install.cfg.factory / "events.jsonl")
+                    if row.get("event") == "watch-lease-recovery"
+                ]
+                self.assertEqual(recoveries, [saved])
+                self.github.calls.clear()
+
     def test_in_window_legacy_filing_does_not_duplicate_reported_cohort(self):
         boundary = leases.ago(25)
         for ticket in (200, 300):
