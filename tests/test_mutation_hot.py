@@ -87,7 +87,7 @@ class HotProofTest(RunnerHarness):
         total = mutation.CAP + 7
         for result, clock, cut in (
             (KILLED, NOT_STARTED_CLOCK, 0),
-            (outcome(TestOutcome.KILLED, "timeout"), [0, 0, 0, 0.1, 0.2, 0.9, 2, 2], 1),
+            (outcome(TestOutcome.KILLED, "timeout"), [0, 0, 0, 0.1, 0.2, 0.875, 2, 2], 1),
         ):
             with self.subTest(cut=cut):
                 code, output, _ = self.runner(["--blocking"], result, clock=clock,
