@@ -14,11 +14,13 @@ from unittest import mock
 
 from factory import gate
 from scripts import mutation
-from tests.test_mutation_proof import SCOPE, SPEC, TestOutcome, outcome
+from tests import test_mutation_proof
+from tests.test_mutation_proof import SPEC, TestOutcome, outcome
 
 CAP_ENV = "FACTORY_MUTATION_MAX_WORKERS"
 # Keep the existing timeout-kill matrix at the normal allowance; squeeze only the regression.
 WORKER_GATE_TIMEOUT = 301
+SCOPE = test_mutation_proof.SCOPE
 
 
 class MutationWorkersTest(unittest.TestCase):
