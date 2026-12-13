@@ -627,7 +627,8 @@ Lease refusals are exceptions to global reason fingerprints. Lifecycle failures 
 the originating repository and ticket. Escalations still require three distinct
 unresolved tickets within seven days and produce one signal scoped to those tickets,
 never a comment on the old `escalation:lease_refused` tracker. Reported occurrences
-cannot count toward another cohort; genuinely new unresolved repeats can.
+cannot count toward another cohort, including evidence already covered by a legacy
+`escalation:lease_refused` filing's newest-evidence timestamp; genuinely new unresolved repeats can.
 A successful owner requeue or a later generation retires only earlier occurrences.
 An uncertain owner requeue retires earlier occurrences only after watch verifies both
 release-label transitions by the decision actor after its journaled start. Live labels
@@ -640,8 +641,9 @@ An applied manager release requires its journaled comment receipt and live relea
 or the matching provider comment and completed release transitions by that comment's author.
 The timeline evidence recovers releases even when no watch pass saw the temporary release labels.
 Once verified, watch records `watch-lease-recovery` with `ticket`, `repository`,
-`source: "manager"` or `"owner"`, and `resolved_at` (the validated receipt or completed release timestamp,
-never the watch observation time). This historical boundary survives later unrelated escalations
+`source: "manager"`, `"owner"` or `"closure"`, and `resolved_at` (the validated receipt,
+completed release or issue closure timestamp, never the watch observation time).
+This historical boundary survives later unrelated escalations or an issue reopening
 without suppressing a new lease refusal after that boundary.
 Unavailable recovery reads log a deferral without commenting, closing, or marking the
 occurrence handled. Dry-run uses local recovery evidence only and makes no GitHub calls.

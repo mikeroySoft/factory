@@ -117,6 +117,27 @@ class LeaseRevisionTest(unittest.TestCase):
         self.assertEqual(self.github.ops("comment"), [])
         self.assertNotEqual(signal["fingerprint"], "escalation:lease_refused")
 
+    def test_legacy_tracker_closing_time_does_not_hide_unreported_recurrence(self):
+        for ticket in (200, 300, 400):
+            self.escalation(ticket, hours=26)
+        self.install.journal(
+            {"event": "watch", "fingerprint": "escalation:lease_refused",
+             "issue": 100, "repo": self.repo, "commented": True,
+             "latest": leases.ago(25), "at": leases.ago(24)},
+            {"event": "watch", "fingerprint": "escalation:lease_refused",
+             "issue": 100, "repo": self.repo, "closed": True,
+             "latest": leases.ago(1), "at": leases.ago(1)},
+        )
+        self.github.issues[100].update(state="CLOSED", closedAt=leases.ago(1))
+        for ticket in (200, 300, 400):
+            self.escalation(ticket, hours=2)
+        [signal] = self.install.run()
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertTrue(all(datetime.fromisoformat(row["at"]) > datetime.fromisoformat(leases.ago(3))
+                            for row in signal["rows"]))
+        self.assertEqual(len(self.github.ops("create")), 1)
+        self.assertEqual(self.github.ops("comment"), [])
+
     def test_resolved_tickets_do_not_count_toward_new_repeat_threshold(self):
         for ticket in (200, 300, 400):
             self.escalation(ticket, hours=26)

@@ -691,7 +691,7 @@ def _unresolved_leases(
             case {"event": "generation"} if ticket in tickets:
                 resolved_by_ticket[ticket] = max(resolved_by_ticket[ticket], datetime.fromisoformat(row["at"]))
             case {"event": "watch-lease-recovery", "source": source, "resolved_at": at} if (
-                source in {"manager", "owner"} and ticket in tickets and row.get("repository") == cfg.repo
+                source in {"manager", "owner", "closure"} and ticket in tickets and row.get("repository") == cfg.repo
             ):
                 resolved_by_ticket[ticket] = max(resolved_by_ticket[ticket], datetime.fromisoformat(at))
             case {"event": "manage", "decision": decision} if (
@@ -720,7 +720,13 @@ def _unresolved_leases(
                 "issue", "view", str(ticket), "--repo", cfg.repo, "--json", "state,closedAt,labels",
             ])
             if state["state"].upper() in {"CLOSED"}:
-                resolved = max(resolved, datetime.fromisoformat(state["closedAt"]))
+                boundary = datetime.fromisoformat(state["closedAt"])
+                if boundary > resolved:
+                    resolved = boundary
+                    dispatch.record(
+                        "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                        source="closure", resolved_at=resolved.isoformat(),
+                    )
             else:
                 labels = {label["name"] for label in state["labels"]}
                 # A choice is journaled before apply; a posted receipt plus the live
@@ -860,16 +866,22 @@ def signals(
                       "excerpt": excerpt, "log": None, "latest": None,
                       "command": "factory dashboard --runtime-json | jq '.errors, .failures'"}
     reported_leases: dict[int, str] = {}
+    legacy_lease_latest = ""
     for row in events:
         match row:
             case {"event": "watch", "lease_tickets": lease_tickets}:
                 for ticket in lease_tickets:
                     reported_leases[ticket] = max(reported_leases.get(ticket, ""), row["latest"])
+            case {"event": "watch", "fingerprint": "escalation:lease_refused", "latest": str(latest)} if not row.get("closed"):
+                # Legacy filings covered every lease escalation through their evidence cutoff.
+                legacy_lease_latest = max(legacy_lease_latest, latest)
     escalation_events = [
         row for row in events
         if not (ignored_leases and id(row) in ignored_leases)
-        and not (_lease_failure(row) and str(row.get("at") or "") <= reported_leases.get(row.get("ticket"), ""))
-    ] if ignored_leases or reported_leases else events
+        and not (_lease_failure(row) and str(row.get("at") or "") <= max(
+            legacy_lease_latest, reported_leases.get(row.get("ticket"), ""),
+        ))
+    ] if ignored_leases or reported_leases or legacy_lease_latest else events
     for code, rows in repeated_escalations(escalation_events).items():
         key = f"escalation:{code}"
         signal = {"kind": "escalation", "stage": "repeated", "key": code,
