@@ -133,6 +133,66 @@ class LeaseRevisionTest(unittest.TestCase):
         self.assertEqual(len(self.github.ops("create")), 1)
         self.assertEqual(self.github.ops("comment"), [])
 
+    def test_unobserved_closure_survives_reopen_and_preserves_later_refusals(self):
+        self.escalation(200, hours=26)
+        boundary = leases.ago(25)
+        self.github.timeline[200] = [
+            {"event": "closed", "created_at": boundary},
+            {"event": "reopened", "created_at": leases.ago(24)},
+        ]
+        for ticket in (300, 400):
+            self.escalation(ticket)
+        self.install.journal(escalate_row(200, "lease_refused", "at closure", at=boundary))
+        self.assert_quiet()
+
+        # The recovered closure must replay locally even when provider reads fail.
+        self.github.unavailable = "view"
+        self.assert_quiet()
+        self.github.unavailable = None
+        self.escalation(200)
+        [signal] = self.install.run()
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertTrue(all(datetime.fromisoformat(row["at"]) > datetime.fromisoformat(boundary)
+                            for row in signal["rows"]))
+        self.assertEqual(len(self.github.ops("create")), 1)
+        self.assertEqual(self.github.ops("comment"), [])
+
+    def test_successful_owner_receipt_cannot_hide_same_second_post_generation_refusal(self):
+        for microsecond in (0, 100000):
+            with self.subTest(receipt_microsecond=microsecond):
+                install = leases.Install(self, self.repo)
+                at = datetime.fromisoformat(leases.ago(1)).replace(microsecond=0)
+                for ticket in (200, 300, 400):
+                    self.issue(ticket)
+                install.journal(
+                    escalate_row(200, "lease_refused", "old fork", at=at.isoformat()),
+                    {"event": "human-decision", "ticket": 200, "repository": self.repo,
+                     "status": "success", "at": at.replace(microsecond=microsecond).isoformat(),
+                     "action": {"name": "requeue_agent", "args": {"number": 200}}},
+                    {"event": "generation", "ticket": 200, "at": at.isoformat(),
+                     "generation": 2, "intent": "resume", "source": "requeue_agent"},
+                    escalate_row(200, "lease_refused", "new fork after resume", at=at.isoformat()),
+                    escalate_row(300, "lease_refused", "another fork", at=at.isoformat()),
+                    escalate_row(400, "lease_refused", "third fork", at=at.isoformat()),
+                )
+                dispatch.configure(install.cfg)
+                with (
+                    mock.patch.object(watch, "failed_units", return_value=[]),
+                    mock.patch.object(watch, "runtime_errors", return_value=[]),
+                    mock.patch("builtins.print"),
+                ):
+                    previews = watch.run_pass(install.cfg, dry_run=True)
+                self.assertEqual(self.github.calls, [])
+                self.assertEqual(len(previews), 1, "the post-generation refusal must remain unresolved")
+                [signal] = install.run()
+                for observed in (*previews, signal):
+                    self.assertEqual({row["ticket"] for row in observed["rows"]}, {200, 300, 400})
+                    self.assertEqual([row["reason"] for row in observed["rows"] if row["ticket"] == 200],
+                                     ["new fork after resume"])
+                self.assertEqual(len(self.github.ops("create")), 1)
+                self.assertEqual(self.github.ops("comment"), [])
+                self.github.calls.clear()
+
     def test_lone_closed_escalation_stays_resolved_when_a_cohort_forms_after_reopen(self):
         self.escalation(200, hours=26)
         boundary = leases.ago(25)
