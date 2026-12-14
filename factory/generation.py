@@ -194,11 +194,16 @@ def shared_conflict_rounds(
                 body = comment.get("body") or ""
                 first, _, context = body.partition("\n")
                 if event["id"] in factory_receipts:
-                    escalated, owner = False, None
-                    if not first.startswith("Factory manager: ") and (
-                        match := re.match(r"## Refresh conflict, round ([1-9][0-9]*)\n", context)
-                    ):
-                        rounds = max(rounds, int(match[1]))
+                    owner = None
+                    if first.startswith("Factory manager: "):
+                        # Advice alone is not a release. Only the manager's own
+                        # relabel preserves this escalation's spent budget.
+                        if escalated:
+                            escalated = login
+                    else:
+                        escalated = False
+                        if match := re.match(r"## Refresh conflict, round ([1-9][0-9]*)\n", context):
+                            rounds = max(rounds, int(match[1]))
                 if event.get("id") in decisions:
                     owner = decisions[event["id"]]["actor"]
             case "labeled", "ready-for-human":
@@ -207,7 +212,9 @@ def shared_conflict_rounds(
                 actor = (event.get("actor") or {}).get("login")
                 if (
                     owner is not None and actor == owner
-                    or escalated and actor
+                    or escalated and actor and (
+                        escalated is True or actor.casefold() != escalated
+                    )
                 ):
                     rounds = 0
                     released = True

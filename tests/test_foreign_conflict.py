@@ -766,3 +766,79 @@ class ForeignConflictTest(TestCase):
         self.assertNotIn("conflict-9-", git(self.root, "worktree", "list", "--porcelain"))
         gate.assert_not_called()
         review.assert_not_called()
+
+    def test_equal_distinct_host_names_keep_conflict_on_owned_worktree(self):
+        from datetime import UTC, datetime
+
+        self.cfg.host_name = bytearray("tank", "ascii").decode()
+        self.cfg.land_host = None
+        host = bytearray("tank", "ascii").decode()
+        self.assertEqual(host, self.cfg.host_name)
+        self.assertIsNot(host, self.cfg.host_name)
+        self.github.issue_labels.add(f"host:{host}")
+        now = datetime.now(UTC)
+        claim = {"id": 1000, "host": host, "nonce": "owned-tank",
+                 "created": now, "heartbeat": now}
+        original = owner_state_json(side_effect=self.github.gh_json)
+
+        def github(args):
+            if args[:3] == ["api", "--paginate", "--slurp"]:
+                return [[]]
+            if args[0] == "api" and "POST" in args and args[1].endswith("/comments"):
+                return {"id": 1}
+            result = original(args)
+            if args[:2] == ["pr", "list"]:
+                return [{**pr, "mergeable": "CONFLICTING"} for pr in result]
+            if args[:2] == ["pr", "view"]:
+                return {**result, "mergeable": "CONFLICTING"}
+            return result
+
+        with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=github), \
+                mock.patch.object(dispatch, "host_claims", return_value=[claim]):
+            dispatch.land_pass(False)
+
+        [event] = self.events("conflict-requeue")
+        self.assertEqual((event["ticket"], event["pr"], event["round"]), (9, 102, 1))
+        wt = dispatch.FACTORY / "wt-9"
+        self.assertTrue(wt.is_dir())
+        self.assertEqual(fixture.git(wt, "branch", "--show-current"), "agent/9")
+        self.assertEqual(fixture.git(wt, "rev-parse", "HEAD"), self.approved_head)
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertEqual(self.events("escalate"), [])
+        self.assertEqual(self.github.assignees, [])
+        self.assertNotIn(f"host:{host}", self.github.issue_labels)
+        self.assertFalse(self.github.merged)
+
+    def test_skipped_conflicting_initiative_does_not_block_later_foreign_round(self):
+        from datetime import UTC, datetime
+
+        self.cfg.host_name = "tank"
+        self.cfg.land_host = None
+        now = datetime.now(UTC)
+        claim = {"host": "ultron", "nonce": "live-ultron", "created": now, "heartbeat": now}
+        initiative = {**self.github.pr(), "number": 101, "headRefName": "agent/8",
+                      "mergeable": "CONFLICTING"}
+        original = owner_state_json(side_effect=self.github.gh_json)
+
+        def github(args):
+            if args[:3] == ["api", "--paginate", "--slurp"]:
+                return [[]]
+            if args[0] == "api" and "POST" in args and args[1].endswith("/comments"):
+                return {"id": 1}
+            if args[:2] == ["pr", "list"]:
+                return [initiative, {**self.github.pr(), "mergeable": "CONFLICTING"}]
+            result = original(args)
+            if args[:2] == ["pr", "view"]:
+                return {**result, "mergeable": "CONFLICTING"}
+            return result
+
+        with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=github), \
+                mock.patch.object(dispatch, "host_claims", return_value=[claim]), \
+                mock.patch.object(dispatch, "initiative_kind", side_effect=lambda n: n == 8):
+            dispatch.land_pass(False)
+
+        [event] = self.events("conflict-requeue")
+        self.assertEqual((event["ticket"], event["pr"], event["round"]), (9, 102, 1))
+        self.assertEqual(self.events("escalate"), [])
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertFalse(self.github.merged)

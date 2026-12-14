@@ -546,3 +546,25 @@ class ConflictHistoryAccountingRegressionTest(unittest.TestCase):
         receipt = comment(1, "Factory conflict round:\n## Refresh conflict, round 3\n\nPR #102 conflicts.")
         with self.assertRaises(ValueError):
             generation.shared_conflict_rounds([receipt], [], LOGIN)
+
+    def test_manager_advice_without_escalation_cannot_reset_rounds(self):
+        old = conflict(1, 3)
+        advice = comment(2, "Factory manager: Owner must decide how to proceed.")
+        timeline = [commented(old), commented(advice), labeled(config.LABEL_AGENT, "alice")]
+        self.assertEqual(generation.shared_conflict_rounds([old, advice], timeline, LOGIN), 3)
+
+    def test_new_escalation_after_manager_advice_allows_same_login_human_release(self):
+        old = conflict(1, 3)
+        advice = comment(2, "Factory manager: Owner must decide how to proceed.")
+        timeline = [commented(old), commented(advice), labeled(config.LABEL_HUMAN),
+                    labeled(config.LABEL_AGENT, LOGIN.upper())]
+        self.assertEqual(generation.shared_conflict_rounds([old, advice], timeline, LOGIN), 0)
+
+    def test_manager_release_actor_is_casefolded_and_later_escalation_resets_it(self):
+        old = conflict(1, 3)
+        release = comment(2, "Factory manager: Retry the worker.")
+        timeline = [commented(old), labeled(config.LABEL_HUMAN), commented(release),
+                    labeled(config.LABEL_AGENT, LOGIN.upper())]
+        self.assertEqual(generation.shared_conflict_rounds([old, release], timeline, LOGIN), 3)
+        timeline.extend([labeled(config.LABEL_HUMAN), labeled(config.LABEL_AGENT, LOGIN.upper())])
+        self.assertEqual(generation.shared_conflict_rounds([old, release], timeline, LOGIN), 0)
