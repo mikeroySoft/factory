@@ -674,14 +674,15 @@ def _unresolved_leases(
     choices: dict[tuple[int, str], datetime] = {}
     owner_starts: dict[tuple[int, str, str], datetime] = {}
     owner_attempts: dict[int, list[tuple[str, datetime]]] = {ticket: [] for ticket in tickets}
-    generations: dict[int, tuple[datetime, int]] = {}
+    local_releases: dict[int, tuple[datetime, int]] = {}
     for position, row in enumerate(events):
         ticket = row.get("ticket")
         match row:
             case {"event": "human-decision", "status": "success", "action": {
                 "name": "requeue_agent", "args": {"number": target},
             }} if target in tickets and row.get("repository", cfg.repo) == cfg.repo:
-                resolved_by_ticket[target] = max(resolved_by_ticket[target], datetime.fromisoformat(row["at"]))
+                boundary = datetime.fromisoformat(row["at"]).replace(microsecond=0), position
+                local_releases[target] = max(local_releases.get(target, boundary), boundary)
             case {"event": "human-decision", "status": status, "proposal_id": decision,
                   "actor": actor, "action": {"name": "requeue_agent", "args": {"number": target}}} if (
                 target in tickets and row.get("repository") == cfg.repo and actor and decision
@@ -693,8 +694,8 @@ def _unresolved_leases(
                 elif status == "uncertain" and key in owner_starts and owner_starts[key] <= at:
                     owner_attempts[target].append((actor, owner_starts[key]))
             case {"event": "generation"} if ticket in tickets:
-                boundary = datetime.fromisoformat(row["at"]), position
-                generations[ticket] = max(generations.get(ticket, boundary), boundary)
+                boundary = datetime.fromisoformat(row["at"]).replace(microsecond=0), position
+                local_releases[ticket] = max(local_releases.get(ticket, boundary), boundary)
             case {"event": "watch-lease-recovery", "source": source, "resolved_at": at} if (
                 source in {"manager", "owner", "closure"} and ticket in tickets and row.get("repository") == cfg.repo
             ):
@@ -715,10 +716,12 @@ def _unresolved_leases(
         pending = []
         for row in failures:
             at = datetime.fromisoformat(row["at"])
-            # Local journal order distinguishes a fast resume refusal from its
-            # preceding generation when both were recorded in the same second.
+            # Owner receipts may have microseconds while dispatch rows do not.
+            # Within a second, journal order distinguishes old failures from new
+            # refusals after a successful release and its consumed generation.
             if at <= resolved or (
-                ticket in generations and (at, positions[id(row)]) <= generations[ticket]
+                ticket in local_releases
+                and (at.replace(microsecond=0), positions[id(row)]) <= local_releases[ticket]
             ):
                 ignored.add(id(row))
             else:
@@ -759,6 +762,17 @@ def _unresolved_leases(
                         ])
                         return [item for page in pages for item in page]
                     timeline, comments = read_pages("timeline"), read_pages("comments")
+                    closure_boundary = max(
+                        (datetime.fromisoformat(event["created_at"]) for event in timeline
+                         if event.get("event") == "closed"),
+                        default=resolved,
+                    )
+                    if closure_boundary > resolved:
+                        resolved = closure_boundary
+                        dispatch.record(
+                            "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                            source="closure", resolved_at=resolved.isoformat(),
+                        )
                     owner_boundary = _historical_owner_release(timeline, owner_attempts[ticket])
                     if owner_boundary and owner_boundary > resolved:
                         resolved = owner_boundary

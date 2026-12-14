@@ -160,6 +160,8 @@ class LeaseRevisionTest(unittest.TestCase):
     def test_successful_owner_receipt_cannot_hide_same_second_post_generation_refusal(self):
         for microsecond in (0, 100000):
             with self.subTest(receipt_microsecond=microsecond):
+                self.github = leases.LeaseGitHub()
+                self.enterContext(mock.patch.object(dispatch, "run", self.github))
                 install = leases.Install(self, self.repo)
                 at = datetime.fromisoformat(leases.ago(1)).replace(microsecond=0)
                 for ticket in (200, 300, 400):
@@ -191,7 +193,6 @@ class LeaseRevisionTest(unittest.TestCase):
                                      ["new fork after resume"])
                 self.assertEqual(len(self.github.ops("create")), 1)
                 self.assertEqual(self.github.ops("comment"), [])
-                self.github.calls.clear()
 
     def test_lone_closed_escalation_stays_resolved_when_a_cohort_forms_after_reopen(self):
         self.escalation(200, hours=26)
