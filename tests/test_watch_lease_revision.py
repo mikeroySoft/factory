@@ -947,6 +947,7 @@ class LeaseRevisionTest(unittest.TestCase):
         timeline = self.shared_recovery(200, hours=1)
         for event in timeline[:2]:
             event["created_at"] = at
+        timeline[-1]["created_at"] = (datetime.fromisoformat(at) + timedelta(seconds=1)).isoformat()
         self.github.issues[200]["comments"][0]["created_at"] = at
         old = escalate_row(200, "lease_refused", "old fork", at=at)
         new = escalate_row(200, "lease_refused", "new fork after resume", at=at)
@@ -1039,7 +1040,9 @@ class LeaseRevisionTest(unittest.TestCase):
                     {"event": "reopened", "created_at": leases.ago(23)},
                     {"event": "assigned", "created_at": leases.ago(0)},
                 ]
-                [signal] = install.run()
+                signals = install.run()
+                self.assertEqual(len(signals), 1, "unrelated timeline activity cannot resolve the new lease")
+                [signal] = signals
                 self.assertEqual([row["execution_id"] for row in signal["rows"]], [new["execution_id"]])
                 self.assertEqual(
                     [row for row in watch.lifecycle.read_events(install.cfg.factory / "events.jsonl")

@@ -207,11 +207,11 @@ def _tail(path: str | None) -> str | None:
 
 def repeated_escalations(events: list[dict]) -> dict[str, list[dict]]:
     """Escalation rows per code that fired on >= REPEAT_MIN distinct tickets in the last REPEAT_DAYS days."""
-    cutoff = (datetime.now(UTC) - timedelta(days=REPEAT_DAYS)).isoformat().replace("+00:00", "Z")
+    cutoff = datetime.now(UTC) - timedelta(days=REPEAT_DAYS)
     by_code: dict[str, list[dict]] = {}
     for row in events:
         if (row.get("event") == "escalate" and "code" in row and row["code"] not in OUTCOME_CODES
-                and str(row.get("at") or "") >= cutoff):
+                and row.get("at") and datetime.fromisoformat(row["at"]) >= cutoff):
             by_code.setdefault(row["code"], []).append(row)  # rows without a code are `unknown`: never filed
     return {code: rows for code, rows in by_code.items()
             if len({r.get("ticket") for r in rows}) >= REPEAT_MIN}
@@ -675,13 +675,17 @@ def _unresolved_leases(
     owner_starts: dict[tuple[int, str, str], datetime] = {}
     owner_attempts: dict[int, list[tuple[str, datetime]]] = {ticket: [] for ticket in tickets}
     local_releases: dict[int, tuple[datetime, int]] = {}
+    # Inclusive failure watermarks retain same-second ordering through provider replay.
+    last_failures = dict.fromkeys(tickets, -1)
     for position, row in enumerate(events):
         ticket = row.get("ticket")
+        if id(row) in positions:
+            last_failures[ticket] = position
         match row:
             case {"event": "human-decision", "status": "success", "action": {
                 "name": "requeue_agent", "args": {"number": target},
             }} if target in tickets and row.get("repository", cfg.repo) == cfg.repo:
-                boundary = datetime.fromisoformat(row["at"]).replace(microsecond=0), position
+                boundary = datetime.fromisoformat(row["at"]).replace(microsecond=0), last_failures[target]
                 local_releases[target] = max(local_releases.get(target, boundary), boundary)
             case {"event": "human-decision", "status": status, "proposal_id": decision,
                   "actor": actor, "action": {"name": "requeue_agent", "args": {"number": target}}} if (
@@ -694,7 +698,7 @@ def _unresolved_leases(
                 elif status == "uncertain" and key in owner_starts and owner_starts[key] <= at:
                     owner_attempts[target].append((actor, owner_starts[key]))
             case {"event": "generation"} if ticket in tickets:
-                boundary = datetime.fromisoformat(row["at"]).replace(microsecond=0), position
+                boundary = datetime.fromisoformat(row["at"]).replace(microsecond=0), last_failures[ticket]
                 local_releases[ticket] = max(local_releases.get(ticket, boundary), boundary)
             case {"event": "watch-lease-recovery", "source": source, "resolved_at": at} if (
                 source in {"manager", "owner", "closure"} and ticket in tickets and row.get("repository") == cfg.repo
@@ -713,16 +717,18 @@ def _unresolved_leases(
     ignored: set[int] = set()
     for ticket, failures in tickets.items():
         resolved = resolved_by_ticket[ticket]
+
+        def recovered(row: dict, resolved: datetime) -> bool:
+            at = datetime.fromisoformat(row["at"])
+            local = local_releases.get(row["ticket"])
+            # A provider timestamp for the same release cannot erase known journal order.
+            if local and resolved <= local[0]:
+                return (at.replace(microsecond=0), positions[id(row)]) <= local
+            return at <= resolved
+
         pending = []
         for row in failures:
-            at = datetime.fromisoformat(row["at"])
-            # Owner receipts may have microseconds while dispatch rows do not.
-            # Within a second, journal order distinguishes old failures from new
-            # refusals after a successful release and its consumed generation.
-            if at <= resolved or (
-                ticket in local_releases
-                and (at.replace(microsecond=0), positions[id(row)]) <= local_releases[ticket]
-            ):
+            if recovered(row, resolved):
                 ignored.add(id(row))
             else:
                 pending.append(row)
@@ -755,7 +761,7 @@ def _unresolved_leases(
                         "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
                         source="manager", resolved_at=resolved.isoformat(),
                     )
-                if any(datetime.fromisoformat(row["at"]) > resolved for row in pending):
+                if any(not recovered(row, resolved) for row in pending):
                     def read_pages(kind: str, ticket: int = ticket) -> list[dict]:
                         pages = dispatch.gh_json([
                             "api", f"repos/{cfg.repo}/issues/{ticket}/{kind}", "--paginate", "--slurp",
@@ -790,9 +796,13 @@ def _unresolved_leases(
                             source="manager", resolved_at=resolved.isoformat(),
                         )
                     release = generation.shared_requeue(comments, timeline, cfg.repo, ticket, historical=True)
-                    if release:
-                        resolved = max(resolved, datetime.fromisoformat(release["released_at"]))
-            ignored.update(id(row) for row in pending if datetime.fromisoformat(row["at"]) <= resolved)
+                    if release and (boundary := datetime.fromisoformat(release["released_at"])) > resolved:
+                        resolved = boundary
+                        dispatch.record(
+                            "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                            source="owner", resolved_at=resolved.isoformat(),
+                        )
+            ignored.update(id(row) for row in pending if recovered(row, resolved))
         except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
             dispatch.log(f"watch: lease resolution unavailable for {cfg.repo}#{ticket}: {exc}; deferring")
             ignored.update(id(row) for row in pending)
