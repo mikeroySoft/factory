@@ -940,6 +940,146 @@ class LeaseRevisionTest(unittest.TestCase):
             self.assertEqual(watch.run_pass(self.install.cfg, dry_run=True), [])
         self.assertEqual(self.github.calls, [])
 
+    def test_provider_release_preserves_same_second_post_generation_refusal(self):
+        at = datetime.fromisoformat(leases.ago(1)).replace(microsecond=0).isoformat()
+        for ticket in (200, 300, 400):
+            self.issue(ticket)
+        timeline = self.shared_recovery(200, hours=1)
+        for event in timeline[:2]:
+            event["created_at"] = at
+        self.github.issues[200]["comments"][0]["created_at"] = at
+        old = escalate_row(200, "lease_refused", "old fork", at=at)
+        new = escalate_row(200, "lease_refused", "new fork after resume", at=at)
+        self.install.journal(
+            old,
+            {"event": "generation", "ticket": 200, "at": at, "generation": 2,
+             "intent": "fresh", "source": "requeue_agent", "decision": "d" * 32},
+            new,
+            escalate_row(300, "lease_refused", "another fork", at=at),
+            escalate_row(400, "lease_refused", "third fork", at=at),
+        )
+        # Recovery from the same release must not overwrite known journal order.
+        signals = self.install.run()
+        self.assertEqual(len(signals), 1, "provider recovery must preserve the new unresolved cohort")
+        [signal] = signals
+        self.assertEqual({row["ticket"] for row in signal["rows"]}, {200, 300, 400})
+        self.assertEqual([row for row in signal["rows"] if row["ticket"] == 200], [new])
+        self.assertEqual(self.github.ops("comment"), [])
+        self.assertEqual(len(self.github.ops("create")), 1)
+        # Replaying the verified provider boundary must preserve that ordering too.
+        dispatch.configure(self.install.cfg)
+        rows = watch.lifecycle.read_events(dispatch.EVENTS)
+        ignored, deferred = watch._unresolved_leases(self.install.cfg, rows, True)
+        self.assertEqual([row["reason"] for row in rows
+                          if row.get("ticket") == 200 and watch._lease_failure(row) and id(row) not in ignored],
+                         ["new fork after resume"])
+        self.assertEqual(deferred, set())
+
+    def test_shared_owner_recovery_replays_after_receipt_invalidated_or_removed(self):
+        self.failure(200)
+        self.shared_recovery(200)
+        self.assert_quiet()
+        for ticket in (300, 400):
+            self.escalation(ticket)
+        comment = self.github.issues[200]["comments"][0]
+        comment["body"] = generation.SHARED_PREFIX + "{}"
+        self.assert_quiet()
+        self.github.issues[200]["comments"] = []
+        self.assert_quiet()
+        # The durable boundary retires only the old lease, not a later refusal.
+        new = self.failure(200, hours=1)
+        [signal] = self.install.run()
+        self.assertEqual([row["execution_id"] for row in signal["rows"]], [new["execution_id"]])
+        self.assertEqual(len(self.github.ops("create")), 1)
+
+    def test_repeat_window_uses_chronological_whole_second_cutoff(self):
+        base = datetime.now(UTC).replace(microsecond=0)
+        for clock_microsecond, row_microsecond, expected in (
+            (500000, 0, False),  # A production whole-second row is already expired.
+            (0, 0, True),       # Exactly at the cutoff is inclusive.
+            (0, 1, True),       # A fractional row is newer, despite sorting before Z.
+        ):
+            with self.subTest(clock_microsecond=clock_microsecond, row_microsecond=row_microsecond):
+                now = base.replace(microsecond=clock_microsecond)
+                at = (base - timedelta(days=watch.REPEAT_DAYS)).replace(
+                    microsecond=row_microsecond,
+                ).isoformat().replace("+00:00", "Z")
+                rows = [escalate_row(ticket, "lease_refused", "fork", at=at)
+                        for ticket in (200, 300, 400)]
+                with (
+                    mock.patch.object(watch, "datetime", wraps=datetime) as clock,
+                    mock.patch.object(watch, "failed_units", return_value=[]),
+                    mock.patch.object(watch, "runtime_errors", return_value=[]),
+                ):
+                    clock.now.return_value = now
+                    signals = watch.signals(self.install.cfg, rows)
+                self.assertEqual([signal["lease_tickets"] for signal in signals],
+                                 [[200, 300, 400]] if expected else [])
+
+    def test_historical_closure_cannot_regress_recovery_or_use_unrelated_events(self):
+        for saved_hours in (25, 24):
+            with self.subTest(saved_hours=saved_hours):
+                install = leases.Install(self, self.repo)
+                self.issue(200)
+                boundary = leases.ago(25)
+                saved = {
+                    "event": "watch-lease-recovery", "ticket": 200, "repository": self.repo,
+                    "source": "closure", "resolved_at": boundary if saved_hours == 25 else leases.ago(24),
+                    "at": leases.ago(23),
+                }
+                new = leases.exit_row("ticket", "mechanism_failure", "lease_refused",
+                                     at=leases.ago(1), ticket=200)
+                install.journal(
+                    leases.exit_row("ticket", "mechanism_failure", "lease_refused",
+                                   at=leases.ago(26), ticket=200),
+                    saved, new,
+                )
+                self.github.timeline[200] = [
+                    {"event": "closed", "created_at": boundary},
+                    {"event": "reopened", "created_at": leases.ago(23)},
+                    {"event": "assigned", "created_at": leases.ago(0)},
+                ]
+                [signal] = install.run()
+                self.assertEqual([row["execution_id"] for row in signal["rows"]], [new["execution_id"]])
+                self.assertEqual(
+                    [row for row in watch.lifecycle.read_events(install.cfg.factory / "events.jsonl")
+                     if row.get("event") == "watch-lease-recovery"],
+                    [saved],
+                )
+                self.github.calls.clear()
+
+    def test_historical_manager_release_cannot_regress_newer_owner_recovery(self):
+        self.failure(200)
+        at = leases.ago(25)
+        saved = {
+            "event": "watch-lease-recovery", "ticket": 200, "repository": self.repo,
+            "source": "owner", "resolved_at": leases.ago(24), "at": leases.ago(23),
+        }
+        self.install.journal(
+            {"event": "manage", "ticket": 200, "at": at, "decision": "RETRY"},
+            {"event": "comment", "ticket": 200, "at": at, "kind": "manager",
+             "decision": "RETRY", "comment": 1050},
+            saved,
+        )
+        self.github.issues[200]["comments"] = [{
+            "id": 1050, "user": {"login": "manager"}, "created_at": at,
+        }]
+        self.github.timeline[200] = [
+            {"event": "commented", "id": 1050, "created_at": at},
+            {"event": "unlabeled", "label": {"name": config.LABEL_HUMAN},
+             "actor": {"login": "manager"}, "created_at": at},
+            {"event": "labeled", "label": {"name": config.LABEL_AGENT},
+             "actor": {"login": "manager"}, "created_at": at},
+        ]
+        new = self.failure(200, hours=1)
+        [signal] = self.install.run()
+        self.assertEqual([row["execution_id"] for row in signal["rows"]], [new["execution_id"]])
+        self.assertEqual(
+            [row for row in watch.lifecycle.read_events(dispatch.EVENTS)
+             if row.get("event") == "watch-lease-recovery"],
+            [saved],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
