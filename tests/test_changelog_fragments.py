@@ -210,7 +210,7 @@ class MigrationTest(unittest.TestCase):
             [
                 "git",
                 "show",
-                "86a3608e1c814e044beae55fb592e59e9ef32707:CHANGELOG.md",
+                "a0757c1da042aa0a4eadde679b8ee0e9fa61ab57:CHANGELOG.md",
             ],
             cwd=ROOT,
             check=True,
