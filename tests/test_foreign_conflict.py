@@ -422,7 +422,10 @@ class ForeignConflictTest(TestCase):
 
         def run(cmd, *args, **kwargs):
             if cmd[:3] == ["gh", "pr", "edit"] and "--remove-label" in cmd:
-                return subprocess.CompletedProcess(cmd, 1, "", "withdrawal failed")
+                failed = subprocess.CompletedProcess(cmd, 1, "", "withdrawal failed")
+                if kwargs.get("check", True):
+                    failed.check_returncode()
+                return failed
             return original_run(cmd, *args, **kwargs)
 
         with mock.patch.object(self.github, "run", side_effect=run):
