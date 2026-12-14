@@ -721,9 +721,12 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
             # Provider comment order binds the decision to its preceding election,
             # not a later claim whose PR must retain its own completion hold.
             owner_requeues.append((comment, elected_host_claim(claims)))
+        first = (comment.get("body") or "").split("\n", 1)[0]
+        if not first.startswith(("Factory claim:", "Factory requeue:",
+                                 "Factory dispatcher escalating:")):
+            continue
         if (comment.get("user") or {}).get("login", "").casefold() != host_claim_login():
             continue
-        first = (comment.get("body") or "").split("\n", 1)[0]
         escalated = first.startswith("Factory dispatcher escalating:")
         if escalated:
             first = comment["body"].split("\n", 2)[1] if "\n" in comment["body"] else ""
