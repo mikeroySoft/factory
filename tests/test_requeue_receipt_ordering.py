@@ -175,7 +175,7 @@ class RequeueReceiptOrderingTest(unittest.TestCase):
         before = copy.deepcopy((self.github.issue, self.github.comments, self.github.open_prs))
         for malformed in ({"message": "unavailable"}, [None], [[None]]):
             with self.subTest(endpoint=endpoint, response=malformed):
-                def read(args):
+                def read(args, malformed=malformed):
                     if any(arg.endswith("/issues/8/comments") for arg in args):
                         return [[]]
                     if any(arg.endswith(f"/issues/7/{endpoint}") for arg in args):
