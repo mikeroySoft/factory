@@ -169,6 +169,16 @@ def shared_conflict_rounds(
     decisions = _shared_decisions(comments, repo, n)
     by_id = {comment["id"]: comment for comment in comments}
     login = login.casefold()
+    factory_receipts = {
+        comment_id for comment_id, comment in by_id.items()
+        if (comment.get("user") or {}).get("login", "").casefold() == login
+        and re.match(
+            r"(?:Factory requeue: nonce=\S+(?:\n|$)"
+            r"|Factory conflict round:\n## Refresh conflict, round [1-9][0-9]*\n"
+            r"|Factory manager: )",
+            comment.get("body") or "",
+        )
+    }
     seen = set()
     rounds = 0
     escalated = released = False
@@ -183,13 +193,11 @@ def shared_conflict_rounds(
                 seen.add(event["id"])
                 body = comment.get("body") or ""
                 first, _, context = body.partition("\n")
-                if (
-                    (comment.get("user") or {}).get("login", "").casefold() == login
-                    and re.fullmatch(r"Factory requeue: nonce=\S+", first)
-                ):
+                if event["id"] in factory_receipts:
                     escalated, owner = False, None
-                    if match := re.match(r"## Refresh conflict, round ([1-9][0-9]*)\n", context):
-                        rounds = max(rounds, int(match[1]))
+                    if not first.startswith("Factory manager: "):
+                        if match := re.match(r"## Refresh conflict, round ([1-9][0-9]*)\n", context):
+                            rounds = max(rounds, int(match[1]))
                 if event.get("id") in decisions:
                     owner = decisions[event["id"]]["actor"]
             case "labeled", "ready-for-human":
@@ -198,7 +206,7 @@ def shared_conflict_rounds(
                 actor = (event.get("actor") or {}).get("login")
                 if (
                     owner is not None and actor == owner
-                    or escalated and actor and actor.casefold() != login
+                    or escalated and actor
                 ):
                     rounds = 0
                     released = True
@@ -207,24 +215,20 @@ def shared_conflict_rounds(
                         if event.get("created_at") else None
                     )
                 escalated, owner = False, None
-    for comment_id, comment in by_id.items():
-        if comment_id not in seen and (
-            comment_id in decisions
-            or (
-                (comment.get("user") or {}).get("login", "").casefold() == login
-                and re.match(r"Factory requeue: nonce=\S+\n", comment.get("body") or "")
-            )
-        ):
+    for comment_id in by_id:
+        if comment_id not in seen and (comment_id in decisions or comment_id in factory_receipts):
             raise ValueError("shared requeue receipt missing from provider timeline")
     # A host may only observe a guarded release after it has already recorded newer
     # rounds. The late local generation marker must not hide those receipts.
     local = local_events or []
     if not released:
         local = current(local, n).rows
-    return max(rounds, max((
-        row["round"] for row in local
-        if row.get("ticket") == n and row.get("event") == "conflict-requeue"
-        and (not released or (
-            released_at is not None and datetime.fromisoformat(row["at"]) >= released_at
-        ))
-    ), default=0))
+    for row in local:
+        if (
+            row.get("ticket") == n and row.get("event") == "conflict-requeue"
+            and (not released or (
+                released_at is not None and datetime.fromisoformat(row["at"]) >= released_at
+            ))
+        ):
+            rounds = max(rounds, row["round"])
+    return rounds
