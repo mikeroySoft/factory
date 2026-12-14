@@ -875,19 +875,22 @@ events one projected, bounded page at a time, so either host can requeue, large 
 payloads do not block preparation, and later manager failures do not hide the pin.
 Unpinned tickets stay unpinned; unavailable history refuses preparation.
 
-Host-pinned requeues and requeues retaining an assignee publish a
-`Factory requeue decision:` comment before changing labels. The dispatcher reads all
-shared comments and the issue timeline
+Host-pinned requeues and requeues of assigned tickets (including those unassigning
+the actor) publish a `Factory requeue decision:` comment before changing labels.
+Host-configured dispatchers read shared intent even after the assignee is removed;
+landing, manager and ticket admission use the same decision identity.
+The dispatcher reads all shared comments and the issue timeline
 to match the decision to its author's `ready-for-agent` transition, even without a local
 escalation record or surviving host label. Each decision opens at most one local
-generation; later label transitions do not replay it. Malformed shared intent retains
-the claim's hold during discovery; unreadable or malformed intent escalates at admission
+generation; later label transitions do not replay it. Unreadable or malformed shared
+intent retains the claim's hold during discovery; it escalates if it reaches admission
 before a worker starts, rather than falling back to resume.
 
 A confirmed `requeue_agent` receipt also releases the preceding expired claim's
-open-PR admission hold, including an assigned ticket with a held draft PR. Live
-claims and later elections remain held; reposting a decision without a new confirmed
-release cannot free a later election. An owner requeue does not resolve an interrupted
+open-PR admission hold on its owning dispatcher, including an assigned ticket with
+a held draft PR. Other dispatchers keep the open-PR hold so the owning host can check
+for interruption. Live claims and later elections remain held; reposting a decision
+without a new confirmed release cannot free a later election. An owner requeue does not resolve an interrupted
 attempt: expiry still escalates with its claim nonce and retained history.
 Requeue does not clear the PR's hold or draft state, bypass gates, or authorize
 approval or merging.

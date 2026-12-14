@@ -56,16 +56,36 @@ class RequeueReceiptBoundariesTest(unittest.TestCase):
 
     def same_login_requeue(self):
         self.github.issue["labels"] = [{"name": "ready-for-human"}]
+        self.github.issue["assignees"] = [{"login": "factory-bot"}]
+        self.old["user"]["login"] = "factory-bot"
+        self.enterContext(mock.patch.object(self.module, "host_claim_login", return_value="factory-bot"))
+        provider, run = self.github.json, self.github.run
+
+        def json_read(host, args):
+            result = provider(host, args)
+            if args[0] == "api" and "--method" in args and args[args.index("--method") + 1] == "POST":
+                result["user"]["login"] = "factory-bot"
+            return result
+
+        def run_as_bot(host, argv, *args, **kwargs):
+            argv = list(argv)
+            for flag in ("--add-assignee", "--remove-assignee"):
+                if flag in argv and argv[argv.index(flag) + 1] == "@me":
+                    argv[argv.index(flag) + 1] = "factory-bot"
+            return run(host, argv, *args, **kwargs)
+
+        self.enterContext(mock.patch.object(self.github, "json", side_effect=json_read))
+        self.enterContext(mock.patch.object(self.github, "run", side_effect=run_as_bot))
 
         def transport(argv, **kwargs):
             if argv[:2] == ["gh", "api"] and "user" in argv:
-                return subprocess.CompletedProcess(argv, 0, "@me\n", "")
+                return subprocess.CompletedProcess(argv, 0, "factory-bot\n", "")
             result = self.transport(argv, **kwargs)
             if argv[:3] == ["gh", "issue", "comment"]:
-                self.github.comments[-1]["user"]["login"] = "@me"
-                self.github.issue["comments"][-1]["author"]["login"] = "@me"
+                self.github.comments[-1]["user"]["login"] = "factory-bot"
+                self.github.issue["comments"][-1]["author"]["login"] = "factory-bot"
             elif argv[:3] == ["gh", "issue", "edit"] and "--add-label" in argv:
-                self.timeline[-1]["actor"]["login"] = "@me"
+                self.timeline[-1]["actor"]["login"] = "factory-bot"
             return result
 
         with mock.patch.object(decisions, "_run", side_effect=transport):
@@ -105,7 +125,7 @@ class RequeueReceiptBoundariesTest(unittest.TestCase):
         for failure in (OSError("timeline unavailable"),
                         subprocess.CalledProcessError(1, ["gh", "api"], stderr="unavailable")):
             with self.subTest(failure=type(failure).__name__):
-                def read(args):
+                def read(args, failure=failure):
                     if any(arg.endswith("/issues/8/comments") for arg in args):
                         return [[]]
                     if any(arg.endswith("/timeline") for arg in args):
