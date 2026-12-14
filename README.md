@@ -85,6 +85,12 @@ never opens a new release PR. It does not run ticket admission, worker probes,
 review intake, manager or learning, and cannot be combined with `--ticket`.
 No landing approval, exact-head CI, freshness or host ownership requirement changes.
 
+Landing and automatic merges refuse draft PRs and PRs carrying `factory-held`,
+including ticket, lessons/CURATE, and release PRs. Labels and draft state are
+re-read before merging; lessons PRs are checked before adding `factory-approved`.
+GitHub has no atomic label-conditioned merge, so a hold applied after the final
+read can still race the merge.
+
 `doctor` checks the configured dashboard bind address and port; `install --dashboard`
 refuses a foreign or unidentified holder before writing units. Each factory needs
 its own `[repo."owner/name".dashboard] port` in the host config. The preflight cannot
@@ -1430,14 +1436,19 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    total; a complete proof must have run at least that many mutants.
    The gate timeout minus 60 seconds covers preparation, baseline, and mutants
    together. After baseline completes, each mutant gets
-   `min(max(60, 3 * baseline), remaining / 4)` seconds, with `remaining` fixed at
-   baseline completion. Per-mutant timeouts count as killed; their count and each
-   mutant's file, line and operator appear in the report and completion record.
-   A per-mutant cap below baseline duration leaves the run incomplete and cannot
-   disprove reviewed equivalents. Workers continue with remaining mutants after such cuts.
+   `min(max(60, 3 * baseline), max(baseline, remaining / 4))` seconds, with
+   `remaining` fixed at baseline completion. No mutant starts unless the remaining
+   deadline budget can cover the measured baseline; otherwise the run explains the
+   insufficient baseline budget and exits nonzero with incomplete proof, even in
+   report-only mode. This also applies when verification or earlier mutants consume
+   the affordable window. Configured budgets and deadlines are unchanged.
+   Per-mutant timeouts count as killed; their count and each mutant's file, line and
+   operator appear in the report and completion record.
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
-   after the absolute deadline are also incomplete, not survivors or blocking failures;
-   a baseline that never passes within the deadline and tool failures still fail.
+   after the absolute deadline are incomplete, not survivors. Apart from the
+   insufficient-baseline-budget exception above, they do not cause a nonzero exit;
+   blocking proof still rejects every incomplete record. A baseline that never
+   passes within the deadline and tool failures still fail.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
    Mutation workers default to `os.cpu_count() or 1`, bounded by the sampled mutant
