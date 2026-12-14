@@ -32,7 +32,7 @@ def isolate(command: list[str], *, readonly: tuple[Path, ...] = ()) -> list[str]
         # A private procfs also prevents /proc/<host-pid>/{root,fd,mem} bypasses.
         mounts = [arg for path in readonly for arg in ("--ro-bind", str(path), str(path))]
         return [binary, "--die-with-parent", "--unshare-user", "--unshare-pid",
-                "--bind", "/", "/", "--proc", "/proc", "--tmpfs", str(root),
+                "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", str(root),
                 *mounts, "--", *command]
     if sys.platform == "darwin":
         profile = ('(version 1)(allow default)(deny file-read* file-write* (subpath '
