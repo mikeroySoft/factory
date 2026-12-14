@@ -476,6 +476,27 @@ class CrossHostConflictHistoryTest(unittest.TestCase):
         self.assertEqual(self.github.head(), self.approved_head)
         self.assertFalse(self.github.merged)
 
+    def test_plain_human_release_after_manager_advice_resets_conflict_budget(self):
+        self.publish_rounds_on_foreign_host(self.cfg.review_rounds)
+        self.land_on("tank")
+        with mock.patch.object(dispatch, "EVENTS", self.tmp / "tank-events.jsonl"):
+            dispatch.record("manage", ticket=9, decision="HUMAN", round=1)
+            manage.apply(9, self.github.issue(), "HUMAN", "Owner must decide how to proceed.",
+                         None, self.tmp / "manager-packet.md")
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.github.issue_labels.discard(config.LABEL_HUMAN)
+        self.github.issue_labels.add(config.LABEL_AGENT)
+        self.timeline.append(labeled(config.LABEL_AGENT, "alice"))
+
+        rows = self.land_on("third-host")
+
+        self.assertEqual([row["round"] for row in rows
+                          if row.get("event") == "conflict-requeue"], [1])
+        self.assertEqual([row for row in rows if row.get("event") == "escalate"], [])
+        self.assertIn("## Refresh conflict, round 1", self.comments[-1]["body"])
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertFalse(self.github.merged)
+
 
 class ConflictHistoryAccountingRegressionTest(unittest.TestCase):
     def test_noninterned_ticket_local_receipt_counts_at_exact_owner_release_time(self):
