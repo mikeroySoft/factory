@@ -307,3 +307,29 @@ class CrossHostConflictHistoryTest(unittest.TestCase):
         self.assertEqual([row for row in returning if row.get("event") == "escalate"], [])
         self.assertIn("## Refresh conflict, round 2", self.comments[-1]["body"])
         self.assertEqual(self.github.head(), self.approved_head)
+
+    def assert_local_limit_survives_agent_labels(self, releases):
+        self.provider_history()
+        # Legacy local receipts need not have a matching shared conflict comment.
+        with mock.patch.object(dispatch, "EVENTS", self.tmp / "tank-events.jsonl"):
+            dispatch.record("conflict-requeue", ticket=9, pr=102,
+                            round=self.cfg.review_rounds, files=["shared.txt"])
+        for _ in range(releases):
+            self.timeline.extend([
+                {"event": "unlabeled", "label": {"name": config.LABEL_AGENT}},
+                labeled(config.LABEL_AGENT, "alice"),
+            ])
+        rows = self.land_on("tank")
+        self.assertEqual([row["round"] for row in rows if row.get("event") == "conflict-requeue"], [3])
+        [escalation] = [row for row in rows if row.get("event") == "escalate"]
+        self.assertEqual(escalation["code"], "refresh_conflict")
+        self.assertIn("after 3 conflict-resolution round(s)", escalation["reason"])
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertFalse(self.github.merged)
+
+    def test_initial_agent_label_preserves_exhausted_local_conflict_budget(self):
+        self.assert_local_limit_survives_agent_labels(1)
+
+    def test_repeated_agent_labels_preserve_exhausted_local_conflict_budget(self):
+        self.assert_local_limit_survives_agent_labels(2)
