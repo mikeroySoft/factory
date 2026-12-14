@@ -316,6 +316,7 @@ class InlineDecisionOwnerTest(CliCase):
                             '[defaults.bot_owners.roles]\n"Factory PM" = "mikeroysoft-grok"\n')
         else:
             host.unlink(missing_ok=True)
+        self.responses[f"repos/{REPO}"] = {"json": {"owner": {"type": "Organization"}}}
         self.ordinary["body"] = body
         return self.run_plan("route", "7", "--reason", "unknown", "--json")["route"]
 
