@@ -875,9 +875,10 @@ events one projected, bounded page at a time, so either host can requeue, large 
 payloads do not block preparation, and later manager failures do not hide the pin.
 Unpinned tickets stay unpinned; unavailable history refuses preparation.
 
-Host-pinned requeues, requeues retaining another assignee, and host-configured
-requeues unassigning their actor publish a `Factory requeue decision:` comment
-before changing labels. Ordinary unpinned single-host requeues that remove only
+Host-pinned requeues, requeues retaining another assignee, and all host-configured
+requeues publish a `Factory requeue decision:` comment before changing labels,
+including repeated requeues after the actor was unassigned.
+Ordinary unpinned single-host requeues that remove only
 their actor keep the existing local-journal path.
 Host-configured dispatchers read shared intent even after the assignee is removed;
 landing, manager and ticket admission use the same decision identity.
@@ -893,7 +894,8 @@ open-PR admission hold on its owning dispatcher, including an assigned ticket wi
 a held draft PR. Other dispatchers keep the open-PR hold so the owning host can check
 for interruption. Live claims and later elections remain held; reposting a decision
 without a new confirmed release cannot free a later election. An owner requeue does not resolve an interrupted
-attempt: expiry still escalates with its claim nonce and retained history.
+attempt: expiry still escalates with its claim nonce and retained history, even if
+the owner receipt is malformed or its timeline is unavailable.
 Requeue does not clear the PR's hold or draft state, bypass gates, or authorize
 approval or merging.
 
@@ -1908,7 +1910,10 @@ comment; human removals and later edits still hold automatic management.
 
 Expired claims are admitted through the frontier only when no other hold exists.
 A human assignee remains a hold. An open `agent/<ticket>` PR also remains a hold
-for foreign claims or completed attempts. When the elected own-host claim expires
+for foreign claims or completed attempts, except that a confirmed owner requeue
+releases the preceding completed claim's hold on its owning dispatcher
+(see [Owner requeues and ticket generations](#owner-requeues-and-ticket-generations)).
+When the elected own-host claim expires
 without completion or escalation, the next pass instead escalates to `ready-for-human`
 under the ticket lock and posts a nonce-bearing `Factory requeue` comment.
 Missing local attempt evidence is recoverable, including a kill before `claimed`

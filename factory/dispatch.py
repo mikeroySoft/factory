@@ -739,7 +739,9 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
         if claim["nonce"] in requeues:
             claim["requeue"] = requeues[claim["nonce"]]
     claims.sort(key=lambda row: (row["created"], row["id"]))
-    if owner_requeues and not live_host_claims(claims):
+    # Interrupted own-host elections recover independently of owner-decision evidence.
+    if (owner_requeues and not live_host_claims(claims)
+            and interrupted_host_claim(n, claims) is None):
         try:
             pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/timeline"])
             shared = generation.shared_requeue(
