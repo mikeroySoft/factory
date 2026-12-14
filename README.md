@@ -1841,10 +1841,15 @@ without a manager, and act only on this host's own `escalate` rows. A PR claimed
 only by the other host has no local `claimed` or `escalate` row, so those passes
 leave it alone.
 
-Independently, the ticket merge stage skips PRs whose elected claim belongs to
-another host, even after that claim expires. It neither refreshes those branches
-nor consumes local approval evidence, removes `factory-approved`, or escalates
-them. PRs without a claim retain ordinary eligibility checks.
+Independently, normal ticket landing remains pinned to the elected claim's host,
+even after that claim expires. An approved conflicting PR is the exception:
+another landing host can probe its freshly validated remote head in a disposable
+detached worktree and publish a conflict round, without using retained local work
+or pushing or merging the branch. It rechecks the head, approval, holds, draft and
+review veto before withdrawing approval. Conflict rounds follow authenticated
+GitHub requeue history across hosts and reset on an owner-requeued generation;
+protected paths, closed tickets and exhausted rounds still escalate. Clean probes
+leave approval intact. PRs without a claim retain ordinary eligibility checks.
 
 Before any GitHub mutation, dispatch reads `gh api rate_limit` and requires at
 least **100 remaining** in both GraphQL and REST (`core`). Below either floor,

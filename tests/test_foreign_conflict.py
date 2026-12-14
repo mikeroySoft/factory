@@ -386,3 +386,93 @@ class ForeignConflictTest(TestCase):
         self.assertEqual(self.github.head(), self.approved_head)
         self.assertEqual(self.events("escalate"), [])
         self.assertNotIn("conflict-9-", git(self.root, "worktree", "list", "--porcelain"))
+
+    def test_unavailable_shared_conflict_history_defers_without_withdrawing_approval(self):
+        import subprocess
+
+        self.cfg.host_name = "tank"
+        original = owner_state_json(side_effect=self.github.gh_json)
+        for endpoint, response in (
+            ("comments", {"bad": "page"}),
+            ("timeline", [[None]]),
+            ("timeline", subprocess.CalledProcessError(1, ["gh"], stderr="unavailable")),
+        ):
+            with self.subTest(endpoint=endpoint, response=response):
+                def github(args, endpoint=endpoint, response=response):
+                    if args[:3] == ["api", "--paginate", "--slurp"]:
+                        if args[-1].endswith(f"/{endpoint}"):
+                            if isinstance(response, Exception):
+                                raise response
+                            return response
+                        return [[]]
+                    return original(args)
+
+                with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=github):
+                    self.assertIs(dispatch.refresh_pr_branch(9, 102, True, conflict_only=True), False)
+                self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+                self.assertEqual(self.events("conflict-requeue"), [])
+                self.assertEqual(self.events("escalate"), [])
+                self.assertEqual(self.github.head(), self.approved_head)
+                self.assertNotIn("conflict-9-", fixture.git(self.root, "worktree", "list", "--porcelain"))
+
+    def test_failed_approval_withdrawal_cannot_publish_a_conflict_round(self):
+        import subprocess
+
+        original_run = self.github.run
+
+        def run(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "pr", "edit"] and "--remove-label" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "withdrawal failed")
+            return original_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(self.github, "run", side_effect=run):
+            published = self.foreign_land()
+        [event] = self.events("escalate")
+        self.assertEqual(event["code"], "gh_failed")
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(published, [])
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.github.head(), self.approved_head)
+
+    def test_remote_push_before_detached_refresh_defers_with_false_result(self):
+        git = fixture.git
+        original_run = self.github.run
+        pushed = []
+
+        def run(cmd, *args, **kwargs):
+            if cmd == ["git", "fetch", "origin"] and kwargs.get("cwd").name == "probe":
+                git(self.origin, "checkout", "-q", "agent/9")
+                (self.origin / "replacement.txt").write_text("replacement before refresh\n")
+                git(self.origin, "add", "replacement.txt")
+                git(self.origin, "commit", "-qm", "replacement head")
+                pushed.append(self.github.head())
+                git(self.origin, "checkout", "-q", "main")
+            return original_run(cmd, *args, **kwargs)
+
+        with self.patched(), mock.patch.object(dispatch, "run", side_effect=run):
+            self.assertIs(dispatch.refresh_pr_branch(9, 102, True, conflict_only=True), False)
+        self.assertEqual(self.github.head(), pushed[0])
+        self.assertNotEqual(pushed[0], self.approved_head)
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.events("escalate"), [])
+
+    def test_clean_probe_local_ref_namespace_failure_does_not_withdraw_approval(self):
+        git = fixture.git
+        git(self.root, "branch", "agent/9/wip")
+        retained = git(self.root, "rev-parse", "agent/9/wip")
+        git(self.origin, "checkout", "-q", "agent/9")
+        git(self.origin, "reset", "--hard", "main")
+        (self.origin / "feature.txt").write_text("clean remote feature\n")
+        git(self.origin, "add", "feature.txt")
+        git(self.origin, "commit", "-qm", "clean remote")
+        head = self.github.head()
+        git(self.origin, "checkout", "-q", "main")
+        with self.patched(), mock.patch.object(dispatch, "run_gate") as gate:
+            self.assertIs(dispatch.refresh_pr_branch(9, 102, True, conflict_only=True), False)
+        self.assertEqual(self.github.head(), head)
+        self.assertEqual(git(self.root, "rev-parse", "agent/9/wip"), retained)
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.events("escalate"), [])
+        gate.assert_not_called()

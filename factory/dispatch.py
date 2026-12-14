@@ -4524,6 +4524,28 @@ def _review_rounds_used(n: int) -> int:
     return sum(row.get("event") in {"review-rework", "risk-requeue"} for row in _generation_rows(n))
 
 
+def _shared_issue_rows(n: int, endpoint: str) -> list[dict]:
+    pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/{endpoint}"])
+    if not isinstance(pages, list) or any(
+        not isinstance(page, list) or any(not isinstance(row, dict) for row in page)
+        for page in pages
+    ):
+        raise ValueError(f"invalid shared requeue {endpoint}")
+    return [row for page in pages for row in page]
+
+
+def _conflict_rounds_used(n: int) -> int:
+    rows = [row for row in _generation_rows(n) if row.get("event") == "conflict-requeue"]
+    rounds = max([len(rows), *(row.get("round", 0) for row in rows)])
+    if cfg.host_name:
+        comments = _shared_issue_rows(n, "comments")
+        rounds = generation.shared_conflict_rounds(
+            comments, _shared_issue_rows(n, "timeline"),
+            host_claim_login() if comments else "", repo=REPO, n=n, local_rounds=rounds,
+        )
+    return rounds
+
+
 def observe_owner_requeue(n: int, issue: dict) -> bool:
     """Open a generation when a human released `n`'s latest escalation.
 
@@ -4538,19 +4560,10 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
     opened = generation.owner_requeue(lifecycle.read_events(EVENTS), n)
     if any(label.startswith("host:") for label in labels):
         try:
-            def shared_rows(endpoint: str) -> list[dict]:
-                pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/{endpoint}"])
-                if not isinstance(pages, list) or any(
-                    not isinstance(page, list) or any(not isinstance(row, dict) for row in page)
-                    for page in pages
-                ):
-                    raise ValueError(f"invalid shared requeue {endpoint}")
-                return [row for page in pages for row in page]
-
-            comments = shared_rows("comments")
+            comments = _shared_issue_rows(n, "comments")
             shared = None
             if any((row.get("body") or "").startswith(generation.SHARED_PREFIX) for row in comments):
-                shared = generation.shared_requeue(comments, shared_rows("timeline"), REPO, n)
+                shared = generation.shared_requeue(comments, _shared_issue_rows(n, "timeline"), REPO, n)
             if shared:
                 events = lifecycle.read_events(EVENTS)
                 if any(row.get("event") == "generation" and row.get("ticket") == n
@@ -4661,11 +4674,45 @@ def refresh_requeue_context(n: int) -> str:
     )
 
 
+def _branch_carries_upstream(n: int) -> bool:
+    """Choose merge only when rebasing would discard upstream history not yet in main."""
+    if UPSTREAM is None:
+        return False
+    run(["git", "fetch", UPSTREAM, cfg.main], cwd=ROOT)
+    mb = run(
+        ["git", "merge-base", f"origin/agent/{n}", f"{UPSTREAM}/{cfg.main}"], cwd=ROOT,
+    ).stdout.strip()
+    return run(
+        ["git", "merge-base", "--is-ancestor", mb, f"origin/{cfg.main}"],
+        cwd=ROOT, check=False,
+    ).returncode != 0
+
+
 def refresh_pr_branch(
-    n: int, pr: int, carries_upstream: bool, *, conflict_only: bool = False,
-    _probe: Path | None = None,
+    n: int, pr: int, carries_upstream: bool | None, conflict_only: bool = False,
+    _probe: Path | None = None, expected_head: str | None = None,
 ) -> bool:
     """Refresh, gate, push, and independently review the resulting immutable head."""
+    def probe_eligible(head: str) -> bool:
+        target = gh_json([
+            "pr", "view", str(pr), "--repo", REPO, "--json",
+            "state,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision,mergeable",
+        ])
+        labels = {label["name"] for label in target.get("labels", [])}
+        return (
+            target.get("state") == "OPEN"
+            and target.get("headRefName") == f"agent/{n}"
+            and target.get("headRefOid") == head
+            and target.get("baseRefName") == cfg.main
+            and not target.get("isDraft")
+            and FACTORY_APPROVED in labels
+            and "factory-held" not in labels
+            and target.get("reviewDecision") != "CHANGES_REQUESTED"
+            and (expected_head is None or (
+                head == expected_head and target.get("mergeable") == "CONFLICTING"
+            ))
+        )
+
     if conflict_only and _probe is None:
         with _REMOTE_REFS:
             run(["git", "fetch", "origin"], cwd=ROOT)
@@ -4674,35 +4721,21 @@ def refresh_pr_branch(
             run(["git", "fetch", "origin",
                  f"+refs/heads/agent/{n}:refs/remotes/origin/agent/{n}"], cwd=ROOT)
             head = run(["git", "rev-parse", f"origin/agent/{n}"], cwd=ROOT).stdout.strip()
-        target = gh_json([
-            "pr", "view", str(pr), "--repo", REPO, "--json",
-            "state,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
-        ])
-        labels = {label["name"] for label in target.get("labels", [])}
-        if (
-            target.get("state") != "OPEN"
-            or target.get("headRefName") != f"agent/{n}"
-            or target.get("headRefOid") != head
-            or target.get("baseRefName") != cfg.main
-            or target.get("isDraft")
-            or FACTORY_APPROVED not in labels
-            or "factory-held" in labels
-            or target.get("reviewDecision") == "CHANGES_REQUESTED"
-        ):
+        if not probe_eligible(head):
             return False
-        # Keep the existing fresh-ticket checkout behavior, but never adopt retained local work.
-        if not (FACTORY / f"wt-{n}").exists() and run(
-            ["git", "rev-parse", "--verify", f"refs/heads/agent/{n}"], cwd=ROOT, check=False,
-        ).returncode:
-            run(["git", "worktree", "add", str(FACTORY / f"wt-{n}"),
-                 "-b", f"agent/{n}", head], cwd=ROOT)
+        if carries_upstream is None:
+            carries_upstream = _branch_carries_upstream(n)
+        FACTORY.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f"conflict-{n}-", dir=FACTORY) as directory:
             wt = Path(directory) / "probe"
             run(["git", "worktree", "add", "--detach", str(wt), head], cwd=ROOT)
             try:
-                return refresh_pr_branch(n, pr, carries_upstream, conflict_only=True, _probe=wt)
+                return refresh_pr_branch(
+                    n, pr, carries_upstream, conflict_only=True, _probe=wt,
+                    expected_head=expected_head,
+                )
             finally:
-                run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
+                run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT)
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
     if target.get("baseRefName") != cfg.main:
         log(f"PR #{pr}: targets {target.get('baseRefName')!r}, not {cfg.main!r}; not refreshing")
@@ -4761,6 +4794,8 @@ def refresh_pr_branch(
         )
 
     def remove_approval() -> bool:
+        if conflict_only and not probe_eligible(local_head):
+            return False
         removed = run(
             ["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED],
             check=False,
@@ -4802,13 +4837,15 @@ def refresh_pr_branch(
                 for argv, result in ((cmd, refreshed), (diff_cmd, unmerged), (status_cmd, status))
             )
         run(["git", verb, "--abort"], cwd=wt, check=False)
-        if conflict_only and not remove_approval():
-            return False
+        ticket_path = FACTORY / f"wt-{n}"
+        ticket_worktree = str(ticket_path) + ("" if ticket_path.exists() else " (absent)")
         worktree_context = (
-            f"approved remote head {remote_head}; ticket worktree {FACTORY / f'wt-{n}'}"
+            f"approved remote head {remote_head}; ticket worktree {ticket_worktree}"
             if conflict_only else f"worktree {wt}"
         )
         if diagnostic:
+            if conflict_only and not remove_approval():
+                return False
             why = (
                 f"could not list unmerged paths (git diff exit {unmerged.returncode})"
                 if unmerged.returncode else "no unmerged paths reported (git diff exit 0)"
@@ -4826,7 +4863,13 @@ def refresh_pr_branch(
         if not observe_owner_requeue(n, issue):
             return False
         labels = {label["name"] for label in issue.get("labels", [])}
-        rounds = sum(e.get("event") == "conflict-requeue" for e in _generation_rows(n))
+        try:
+            rounds = _conflict_rounds_used(n)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+            log(f"PR #{pr}: conflict history unavailable ({exc}); retrying next pass")
+            return False
+        if conflict_only and not remove_approval():
+            return False
         protected = [] if LABEL_PROTECTED_OVERRIDE in labels else [
             path for path in conflicts if any(fnmatch.fnmatchcase(path, glob) for glob in cfg.protected_paths)
         ]
@@ -4850,6 +4893,12 @@ def refresh_pr_branch(
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
     if conflict_only:
+        # Preserve fresh clean checkouts, but never make conflict detection depend on one.
+        if not (FACTORY / f"wt-{n}").exists() and run(
+            ["git", "rev-parse", "--verify", f"refs/heads/agent/{n}"], cwd=ROOT, check=False,
+        ).returncode:
+            run(["git", "worktree", "add", str(FACTORY / f"wt-{n}"),
+                 "-b", f"agent/{n}", remote_head], cwd=ROOT, check=False)
         return False
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     empty = run(
@@ -5185,27 +5234,13 @@ def merge_pass_locked(dry_run: bool) -> None:
             elected = elected_host_claim(host_claims(n))
             if elected is not None and elected["host"] != cfg.host_name:
                 if mergeable == "CONFLICTING" and not initiative_kind(n):
-                    fresh = gh_json([
-                        "pr", "view", str(pr_num), "--repo", REPO, "--json",
-                        "state,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision,mergeable",
-                    ])
-                    labels = {label["name"] for label in fresh.get("labels", [])}
-                    if (
-                        fresh.get("state") == "OPEN"
-                        and fresh.get("headRefName") == f"agent/{n}"
-                        and fresh.get("headRefOid") == listed_head
-                        and fresh.get("baseRefName") == cfg.main
-                        and not fresh.get("isDraft")
-                        and FACTORY_APPROVED in labels
-                        and "factory-held" not in labels
-                        and fresh.get("reviewDecision") != "CHANGES_REQUESTED"
-                        and fresh.get("mergeable") == "CONFLICTING"
-                    ):
-                        if dry_run:
-                            log(f"PR #{pr_num}: would refresh foreign-host conflict")
-                        else:
-                            refresh_pr_branch(n, pr_num, True, conflict_only=True)
-                        continue
+                    if dry_run:
+                        log(f"PR #{pr_num}: would refresh foreign-host conflict")
+                    else:
+                        refresh_pr_branch(
+                            n, pr_num, None, conflict_only=True, expected_head=listed_head,
+                        )
+                    continue
                 log(f"PR #{pr_num}: skipped, elected claim belongs to host {elected['host']}")
                 continue
         with nullcontext() if dry_run else lifecycle.scope(
@@ -5371,22 +5406,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                     )
                 return
             run(["git", "fetch", "origin", cfg.main, f"agent/{n}"], cwd=ROOT)
-            if UPSTREAM is None:
-                carries_upstream = False
-            else:
-                run(["git", "fetch", UPSTREAM, cfg.main], cwd=ROOT)
-                mb = run(
-                    ["git", "merge-base", f"origin/agent/{n}", f"{UPSTREAM}/{cfg.main}"],
-                    cwd=ROOT,
-                ).stdout.strip()
-                carries_upstream = (
-                    run(
-                        ["git", "merge-base", "--is-ancestor", mb, f"origin/{cfg.main}"],
-                        cwd=ROOT,
-                        check=False,
-                    ).returncode
-                    != 0
-                )
+            carries_upstream = _branch_carries_upstream(n)
             if behind:
                 record_merge_decision(
                     n, pr_num, "refresh branch",

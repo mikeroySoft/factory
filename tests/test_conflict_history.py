@@ -9,7 +9,6 @@ from unittest import mock
 from factory import config, dispatch, generation, lifecycle
 from tests import test_refresh_conflict as refresh
 
-
 LOGIN = "factory"
 
 
@@ -91,6 +90,25 @@ class SharedConflictRoundsTest(unittest.TestCase):
                 if actor:
                     timeline.append(labeled(config.LABEL_AGENT, actor))
                 self.assertEqual(generation.shared_conflict_rounds([old, decision], timeline, LOGIN), 3)
+
+
+class SharedConflictHistoryValidationTest(unittest.TestCase):
+    def test_guarded_boundary_rejects_another_ticket_or_repository(self):
+        old, decision = conflict(1, 3), guarded()
+        timeline = [commented(old), commented(decision), labeled(config.LABEL_AGENT, "alice")]
+        for repo, n in (("other/repository", 9), ("acme/widgets", 10)):
+            with self.subTest(repo=repo, n=n), self.assertRaises(ValueError):
+                generation.shared_conflict_rounds([old, decision], timeline, LOGIN, repo=repo, n=n)
+
+    def test_malformed_trusted_guarded_receipt_refuses_to_discard_history(self):
+        old = conflict(1, 3)
+        invalid = comment(2, generation.SHARED_PREFIX + "{", login="alice", association="OWNER")
+        with self.assertRaises(ValueError):
+            generation.shared_conflict_rounds([old, invalid], [commented(old), commented(invalid)], LOGIN)
+
+    def test_missing_provider_timeline_receipt_refuses_to_discard_history(self):
+        with self.assertRaises(ValueError):
+            generation.shared_conflict_rounds([conflict(1, 3)], [], LOGIN)
 
 
 class CrossHostConflictHistoryTest(unittest.TestCase):
@@ -203,3 +221,16 @@ class CrossHostConflictHistoryTest(unittest.TestCase):
         rows = self.land_on("tank")
         self.assertEqual([row["round"] for row in rows if row.get("event") == "conflict-requeue"], [2])
         self.assertEqual([row for row in rows if row.get("event") == "escalate"], [])
+
+    def test_returning_host_discards_local_rounds_before_another_hosts_owner_release(self):
+        self.publish_rounds_on_foreign_host(self.cfg.review_rounds)
+        self.timeline.append(labeled(config.LABEL_HUMAN))
+        self.publish("Factory dispatcher escalating: exhausted\nFactory requeue: nonce=live-builder\n")
+        self.timeline.append(labeled(config.LABEL_AGENT, "alice"))
+        first = self.land_on("tank")
+        self.assertEqual([row["round"] for row in first if row.get("event") == "conflict-requeue"], [1])
+        returning = self.land_on("ultron")
+        self.assertEqual([row["round"] for row in returning if row.get("event") == "conflict-requeue"], [1, 2, 3, 2])
+        self.assertEqual([row for row in returning if row.get("event") == "escalate"], [])
+        self.assertIn("## Refresh conflict, round 2", self.comments[-1]["body"])
+        self.assertEqual(self.github.head(), self.approved_head)

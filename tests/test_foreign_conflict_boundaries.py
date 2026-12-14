@@ -26,6 +26,8 @@ class ForeignConflictBoundaryTest(TestCase):
         original_json = owner_state_json(side_effect=self.github.gh_json)
 
         def github(args):
+            if args[:3] == ["api", "--paginate", "--slurp"]:
+                return [[]]
             if args[0] == "api" and args[1].endswith("/comments") and "POST" in args:
                 commands.append(["gh", *args])
                 return {"id": 1}
@@ -191,3 +193,13 @@ class ForeignConflictBoundaryTest(TestCase):
         self.foreign_pass(candidates=[first, self.github.pr()])
         [event] = self.events("conflict-requeue")
         self.assertEqual((event["ticket"], event["pr"]), (9, 102))
+
+    def test_nonveto_review_decisions_allow_foreign_conflict_round(self):
+        for decision in ("APPROVED", "REVIEW_REQUIRED"):
+            with self.subTest(decision=decision):
+                fixture.RefreshConflictTest.setUp(self)
+                self.foreign_pass(change={"reviewDecision": text(decision)})
+                [event] = self.events("conflict-requeue")
+                self.assertEqual((event["ticket"], event["pr"]), (9, 102))
+                self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+                self.assertEqual(self.events("escalate"), [])

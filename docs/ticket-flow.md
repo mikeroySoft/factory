@@ -155,6 +155,14 @@ at their first live read of the ticket, before they read a round budget. Factory
 `RFA` edges journal their release first and never open one. See
 [Owner requeues and ticket generations](../README.md#owner-requeues-and-ticket-generations).
 
+Named hosts also count conflict rounds from authenticated GitHub requeue comments
+in provider timeline order (`generation.shared_conflict_rounds`). An applied guarded
+owner decision, or an owner release after escalation without a factory requeue,
+resets the shared budget and any older host-local floor. Switching landing hosts
+does not restart rounds. Foreign conflict probes use the same merge/rebase policy
+as normal refresh and revalidate the approved remote head and vetoes immediately
+before withdrawing approval; retained local checkouts cannot block the probe.
+
 ## Manager CLOSE and command failures
 
 `manage.apply` treats `gh pr view agent/<ticket>` reporting "no pull requests

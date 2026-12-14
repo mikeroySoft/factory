@@ -114,8 +114,7 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
     }
 
 
-def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
-    """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
+def _shared_decisions(comments: list[dict], repo: str | None, n: int | None) -> dict:
     decisions = {}
     for comment in comments:
         body = comment.get("body") or ""
@@ -126,12 +125,19 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
         decision = json.loads(body[len(SHARED_PREFIX):])
         actor = comment["user"]["login"]
         if (
-            decision["repository"] != repo or decision["ticket"] != n
+            (repo is not None and decision["repository"] != repo)
+            or (n is not None and decision["ticket"] != n)
             or decision["actor"] != actor or decision["intent"] not in INTENTS
             or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
         ):
             raise ValueError("invalid shared requeue decision")
         decisions[comment["id"]] = decision
+    return decisions
+
+
+def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
+    """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
+    decisions = _shared_decisions(comments, repo, n)
     pending = released = None
     for event in timeline:
         match event.get("event"), (event.get("label") or {}).get("name"):
@@ -146,3 +152,61 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
                 ).get("login") == pending["actor"] else None
                 pending = None
     return released
+
+
+def shared_conflict_rounds(
+    comments: list[dict], timeline: list[dict], login: str,
+    *, repo: str | None = None, n: int | None = None, local_rounds: int = 0,
+) -> int:
+    """Highest authenticated conflict round in the provider-visible owner generation.
+
+    Factory releases preserve budgets; an applied guarded owner decision or an unexplained
+    release after ready-for-human restarts them, discarding the host-local floor too.
+    Timeline order, not comment timestamps or page order, places those boundaries.
+    Repeated receipts never spend a round twice.
+    """
+    decisions = _shared_decisions(comments, repo, n)
+    by_id = {comment["id"]: comment for comment in comments}
+    login = login.casefold()
+    seen = set()
+    rounds = local_rounds
+    escalated = factory_release = False
+    owner = None
+    for event in timeline:
+        match event.get("event"), (event.get("label") or {}).get("name"):
+            case "commented", _:
+                comment = by_id.get(event.get("id"))
+                if comment is None:
+                    continue
+                seen.add(event["id"])
+                body = comment.get("body") or ""
+                first, _, context = body.partition("\n")
+                if (
+                    (comment.get("user") or {}).get("login", "").casefold() == login
+                    and re.fullmatch(r"Factory requeue: nonce=\S+", first)
+                ):
+                    factory_release, owner = True, None
+                    if match := re.match(r"## Refresh conflict, round ([1-9][0-9]*)\n", context):
+                        rounds = max(rounds, int(match[1]))
+                if event.get("id") in decisions:
+                    owner = decisions[event["id"]]["actor"]
+                    factory_release = False
+            case "labeled", "ready-for-human":
+                escalated, factory_release, owner = True, False, None
+            case "labeled", "ready-for-agent":
+                if (
+                    owner is not None and (event.get("actor") or {}).get("login") == owner
+                    or escalated and not factory_release
+                ):
+                    rounds = 0
+                escalated, factory_release, owner = False, False, None
+    for comment_id, comment in by_id.items():
+        if comment_id not in seen and (
+            comment_id in decisions
+            or (
+                (comment.get("user") or {}).get("login", "").casefold() == login
+                and re.match(r"Factory requeue: nonce=\S+\n", comment.get("body") or "")
+            )
+        ):
+            raise ValueError("shared requeue receipt missing from provider timeline")
+    return rounds
