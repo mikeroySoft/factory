@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime
 
 INTENTS = ("resume", "fresh")
 SHARED_PREFIX = "Factory requeue decision: "
@@ -114,8 +115,7 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
     }
 
 
-def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
-    """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
+def _shared_decisions(comments: list[dict], repo: str | None, n: int | None) -> dict:
     decisions = {}
     for comment in comments:
         body = comment.get("body") or ""
@@ -126,12 +126,19 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
         decision = json.loads(body[len(SHARED_PREFIX):])
         actor = comment["user"]["login"]
         if (
-            decision["repository"] != repo or decision["ticket"] != n
+            (repo is not None and decision["repository"] != repo)
+            or (n is not None and decision["ticket"] != n)
             or decision["actor"] != actor or decision["intent"] not in INTENTS
             or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
         ):
             raise ValueError("invalid shared requeue decision")
         decisions[comment["id"]] = decision
+    return decisions
+
+
+def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
+    """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
+    decisions = _shared_decisions(comments, repo, n)
     pending = released = None
     for event in timeline:
         match event.get("event"), (event.get("label") or {}).get("name"):
@@ -146,3 +153,83 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
                 ).get("login") == pending["actor"] else None
                 pending = None
     return released
+
+
+def shared_conflict_rounds(
+    comments: list[dict], timeline: list[dict], login: str,
+    *, repo: str | None = None, n: int | None = None, local_events: list[dict] | None = None,
+) -> int:
+    """Highest authenticated conflict round in the provider-visible owner generation.
+
+    Factory releases preserve budgets; an applied guarded owner decision or a non-factory
+    release after ready-for-human restarts them. Provider timeline order places boundaries;
+    local receipts dated before the latest boundary are discarded, not later local work.
+    Repeated receipts never spend a round twice.
+    """
+    decisions = _shared_decisions(comments, repo, n)
+    by_id = {comment["id"]: comment for comment in comments}
+    login = login.casefold()
+    factory_receipts = {
+        comment_id for comment_id, comment in by_id.items()
+        if (comment.get("user") or {}).get("login", "").casefold() == login
+        and re.match(
+            r"(?:Factory requeue: nonce=\S+(?:\n|$)"
+            r"|Factory conflict round:\n## Refresh conflict, round [1-9][0-9]*\n"
+            r"|Factory manager: )",
+            comment.get("body") or "",
+        )
+    }
+    seen = set()
+    rounds = 0
+    escalated = released = False
+    released_at = None
+    owner = None
+    for event in timeline:
+        match event.get("event"), (event.get("label") or {}).get("name"):
+            case "commented", _:
+                comment = by_id.get(event.get("id"))
+                if comment is None:
+                    continue
+                seen.add(event["id"])
+                body = comment.get("body") or ""
+                first, _, context = body.partition("\n")
+                if event["id"] in factory_receipts:
+                    escalated, owner = False, None
+                    if not first.startswith("Factory manager: ") and (
+                        match := re.match(r"## Refresh conflict, round ([1-9][0-9]*)\n", context)
+                    ):
+                        rounds = max(rounds, int(match[1]))
+                if event.get("id") in decisions:
+                    owner = decisions[event["id"]]["actor"]
+            case "labeled", "ready-for-human":
+                escalated, owner = True, None
+            case "labeled", "ready-for-agent":
+                actor = (event.get("actor") or {}).get("login")
+                if (
+                    owner is not None and actor == owner
+                    or escalated and actor
+                ):
+                    rounds = 0
+                    released = True
+                    released_at = (
+                        datetime.fromisoformat(event["created_at"])
+                        if event.get("created_at") else None
+                    )
+                escalated, owner = False, None
+    for comment_id in by_id:
+        if comment_id not in seen and (comment_id in decisions or comment_id in factory_receipts):
+            raise ValueError("shared requeue receipt missing from provider timeline")
+    # A host may only observe a guarded release after it has already recorded newer
+    # rounds. The late local generation marker must not hide those receipts.
+    local = local_events or []
+    if not released:
+        local = current(local, n).rows
+    for row in local:
+        if (
+            row.get("ticket") == n and row.get("event") == "conflict-requeue"
+            and (not released or (
+                released_at is not None and datetime.fromisoformat(row["at"]) >= released_at
+            ))
+        ):
+            rounds = max(rounds, row["round"])
+    return rounds

@@ -1841,10 +1841,25 @@ without a manager, and act only on this host's own `escalate` rows. A PR claimed
 only by the other host has no local `claimed` or `escalate` row, so those passes
 leave it alone.
 
-Independently, the ticket merge stage skips PRs whose elected claim belongs to
-another host, even after that claim expires. It neither refreshes those branches
-nor consumes local approval evidence, removes `factory-approved`, or escalates
-them. PRs without a claim retain ordinary eligibility checks.
+Independently, normal ticket landing remains pinned to the elected claim's host,
+even after that claim expires. An approved conflicting PR is the exception:
+foreign conflicts are processed before ordinary landing, so a local refresh or merge
+cannot end the pass before their conflict rounds. Another landing host can probe
+a freshly validated remote head in a disposable
+detached worktree and publish a conflict round, without using retained local work
+or pushing or merging the branch. It rechecks the head, approval, holds, draft and
+review veto before withdrawing approval. Conflict rounds follow authenticated
+GitHub requeue history across hosts and reset on an owner-requeued generation;
+protected paths, closed tickets and exhausted rounds still escalate. Manager releases
+preserve the budget; replaying an owner release discards only older local rounds.
+A human relabel after escalation resets the budget even when the human and dispatcher
+use the same GitHub login; authenticated factory-release evidence distinguishes them.
+Without an elected claim, a named host publishes a `Factory conflict round:` receipt
+before relabeling, so later hosts still inherit the spent rounds without invented claims.
+The probe checks three-way merge conflicts even when rebase would skip shared patches;
+worker instructions retain the normal merge/rebase policy. Clean probes leave approval
+intact and create no retained ticket checkout or branch. PRs without a claim retain
+ordinary eligibility checks.
 
 Before any GitHub mutation, dispatch reads `gh api rate_limit` and requires at
 least **100 remaining** in both GraphQL and REST (`core`). Below either floor,

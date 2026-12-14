@@ -155,6 +155,21 @@ at their first live read of the ticket, before they read a round budget. Factory
 `RFA` edges journal their release first and never open one. See
 [Owner requeues and ticket generations](../README.md#owner-requeues-and-ticket-generations).
 
+Named hosts also count conflict rounds from authenticated GitHub requeue comments
+in provider timeline order (`generation.shared_conflict_rounds`). An applied guarded
+owner decision, or an owner release after escalation without a factory requeue,
+resets the shared budget and any older host-local floor, retaining later local rounds.
+Manager releases preserve the budget, even without a requeue comment; human relabels
+reset it even under the dispatcher's login when no factory-release evidence intervenes.
+Claimless named-host rounds publish authenticated `Factory conflict round:` comments
+before relabeling, so switching landing hosts does not restart rounds. Eligible foreign
+conflicts are probed before the ordinary single-refresh/merge path can end the pass.
+Disposable foreign probes check three-way merge conflicts
+even when rebase would skip shared patches; worker instructions retain the normal
+merge/rebase policy. Probes revalidate the approved remote head and vetoes immediately
+before withdrawing approval, never create retained ticket checkouts, and cannot be
+blocked by existing local work.
+
 ## Manager CLOSE and command failures
 
 `manage.apply` treats `gh pr view agent/<ticket>` reporting "no pull requests
@@ -264,11 +279,17 @@ model and run a new worker attempt.
 | `dispatch.refresh_pr_branch` | ``PR #{}: could not remove stale `{}` approval`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``PR #{}: {}; `{}` label removed`` | refresh → escalate (wraps the reasons below) |
 | `dispatch.refresh_pr_branch` | ``kept worktree head {} differs from remote head {}`` | refresh → escalate |
+| `dispatch.refresh_pr_branch` | ``conflict history unavailable: {}`` | Normal refresh already withdrew approval: unreadable shared conflict budget → escalate (`refresh_conflict`) with a handoff rather than orphan the unapproved PR; foreign probes defer with approval intact |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main failed: could not list unmerged paths (git diff exit {}); worktree {}`` | Failed conflict-path query → escalate (`refresh_conflict`), pre-abort command diagnostics and Git status in the packet |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main failed: no unmerged paths reported (git diff exit 0); worktree {}`` | Empty conflict-path query, including rerere auto-staging → escalate (`refresh_conflict`) rather than issue an unnamed-conflict brief |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (protected paths without `{}`); worktree {}`` | refresh → escalate immediately, conflict file list in the packet |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (after {} conflict-resolution round(s)); worktree {}`` | refresh → escalate once `review_rounds` conflict requeues are used up, conflict file list in the packet |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (ticket is not open); worktree {}`` | refresh → escalate (ticket is no longer open) |
+| `dispatch.refresh_pr_branch` | ``{} onto moved main failed: could not list unmerged paths (git diff exit {}); approved remote head {}; ticket worktree {}`` | Foreign-host conflict probe could not list paths → escalate with diagnostics, approved remote head and retained ticket checkout path |
+| `dispatch.refresh_pr_branch` | ``{} onto moved main failed: no unmerged paths reported (git diff exit 0); approved remote head {}; ticket worktree {}`` | Foreign-host conflict probe reported no paths → escalate with diagnostics, not an unnamed-conflict brief |
+| `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (protected paths without `{}`); approved remote head {}; ticket worktree {}`` | Foreign-host conflict probe → escalate immediately with conflict files and approved remote head; retained local work is untouched |
+| `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (after {} conflict-resolution round(s)); approved remote head {}; ticket worktree {}`` | Foreign-host conflict probe → escalate at the existing conflict-round limit with conflict files and approved remote head |
+| `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (ticket is not open); approved remote head {}; ticket worktree {}`` | Foreign-host conflict probe → escalate rather than requeue a closed ticket; retained local work is untouched |
 | `dispatch.refresh_pr_branch` | ``nothing ahead of {} after {}; refusing to push`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``gate failed after {} onto moved main`` | refresh → escalate when the first gate's head or worktree evidence is invalid |
 | `dispatch.refresh_pr_branch` | ``gate failed after {} onto moved main (protected or add-only paths without authority)`` | refresh → escalate immediately without a re-run when the first report is an unauthorized protected/add-only failure |
