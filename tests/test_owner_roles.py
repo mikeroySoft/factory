@@ -170,6 +170,16 @@ class OwnerRolesTest(unittest.TestCase):
                 ):
                     config.load(self.cli.repo, worktree=True)
 
+    def test_bold_inline_factory_pm_handoff_routes_declared_owner(self):
+        self.cli.state["issue"]["body"] = "**Decision owner**: Factory PM"
+        self.cli.manage()
+        body = self.cli.requests()[0]["body"]
+        self.assertIn(f"@{BOT} — you own this decision (decision_owner)", body)
+        self.assertNotIn("unassigned", body)
+        event = self.cli.events("handoff")[0]
+        self.assertEqual(event["target"], f"@{BOT}")
+        self.assertEqual(event["route"]["status"], "selected")
+
     def test_non_string_role_keys_are_configuration_errors(self):
         with self.assertRaisesRegex(config.ConfigError, "bot_owners.roles"):
             config.bot_owner_settings({"fallback": BOT, "roles": {1: BOT}})
