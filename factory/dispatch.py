@@ -703,9 +703,15 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
         raise HostSetupError(problem)
     claims = []
     requeues = {}
+    owner_requeues = []
     context = ""
     for page in pages:
         for comment in page:
+            if (claims and (comment.get("body") or "").startswith(generation.SHARED_PREFIX)
+                    and comment.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}):
+                # Provider comment order binds the decision to its preceding election,
+                # not a later claim whose PR must retain its own completion hold.
+                owner_requeues.append((comment, elected_host_claim(claims)))
             if (comment.get("user") or {}).get("login", "").casefold() != host_claim_login():
                 continue
             first = (comment.get("body") or "").split("\n", 1)[0]
@@ -733,6 +739,17 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
         if claim["nonce"] in requeues:
             claim["requeue"] = requeues[claim["nonce"]]
     claims.sort(key=lambda row: (row["created"], row["id"]))
+    if owner_requeues:
+        pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/timeline"])
+        shared = generation.shared_requeue(
+            [comment for comment, _ in owner_requeues],
+            [row for page in pages for row in page], REPO, n,
+        )
+        if shared:
+            for comment, owner in owner_requeues:
+                decision = json.loads(comment["body"][len(generation.SHARED_PREFIX):])
+                if decision["decision"] == shared["decision"]:
+                    owner.setdefault("requeue", "")
     elected = elected_host_claim(claims)
     return claims, elected.get("requeue", "") if elected else context
 

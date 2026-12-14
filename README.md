@@ -882,6 +882,11 @@ record. Each decision opens at most one local generation; later label transition
 not replay it. Unreadable or malformed shared intent escalates before a worker starts,
 rather than falling back to resume.
 
+A confirmed `requeue_agent` receipt also releases the preceding expired claim's
+open-PR admission hold, including an assigned ticket with a held draft PR. Live
+claims and later elections remain held. Requeue does not clear the PR's hold or
+draft state, bypass gates, or authorize approval or merging.
+
 `requeue_agent` takes an optional `intent`. With `resume` (the default, and what a
 plain relabel means), the branch, worktree and refresh context are kept. Before
 reusing a worktree (or its local branch), dispatch fetches origin and explicitly
