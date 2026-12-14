@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Approved conflicting PRs can receive a conflict round from another landing host without allowing that host to push or merge clean foreign-owned work (#1240).
+- Approved conflicting PRs can receive a conflict round from another landing host without allowing that host to push or merge clean foreign-owned work. Conflict probes use the approved remote head independently of retained local commits or dirty files, preserving local work (#1240).
 
 - Mutation allowances never fall below the measured baseline. Runs with insufficient remaining budget leave mutants unstarted, explain the refusal and exit nonzero with incomplete proof even in report-only mode, including when verification or earlier mutants consume the affordable window. Configured budgets and deadlines are unchanged (#1217).
 - PR-tier mutation proofs include changed `scripts/*.py` lines alongside `factory/*.py`, using the same trusted scope for producer and gate verification without increasing sampling or duration limits (#982).

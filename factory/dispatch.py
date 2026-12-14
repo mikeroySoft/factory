@@ -4663,6 +4663,40 @@ def refresh_requeue_context(n: int) -> str:
 
 def refresh_pr_branch(n: int, pr: int, carries_upstream: bool, *, conflict_only: bool = False) -> bool:
     """Refresh, gate, push, and independently review the resulting immutable head."""
+    if conflict_only:
+        with _REMOTE_REFS:
+            run(["git", "fetch", "origin"], cwd=ROOT)
+            run(["git", "fetch", "origin",
+                 f"+refs/heads/agent/{n}:refs/remotes/origin/agent/{n}"], cwd=ROOT)
+            head = run(["git", "rev-parse", f"origin/agent/{n}"], cwd=ROOT).stdout.strip()
+        target = gh_json([
+            "pr", "view", str(pr), "--repo", REPO, "--json",
+            "state,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
+        ])
+        labels = {label["name"] for label in target.get("labels", [])}
+        if (
+            target.get("state") != "OPEN"
+            or target.get("headRefName") != f"agent/{n}"
+            or target.get("headRefOid") != head
+            or target.get("baseRefName") != cfg.main
+            or target.get("isDraft")
+            or FACTORY_APPROVED not in labels
+            or "factory-held" in labels
+            or target.get("reviewDecision") == "CHANGES_REQUESTED"
+        ):
+            return False
+        # Keep the existing fresh-ticket checkout behavior, but never adopt retained local work.
+        if not (FACTORY / f"wt-{n}").exists() and run(
+            ["git", "rev-parse", "--verify", f"refs/heads/agent/{n}"], cwd=ROOT, check=False,
+        ).returncode:
+            ensure_worktree(n)
+        with tempfile.TemporaryDirectory(prefix=f"conflict-{n}-", dir=FACTORY) as directory:
+            wt = Path(directory) / "probe"
+            run(["git", "worktree", "add", "--detach", str(wt), head], cwd=ROOT)
+            try:
+                return _refresh_pr_worktree(wt, n, pr, carries_upstream, conflict_only=True)
+            finally:
+                run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
     if target.get("baseRefName") != cfg.main:
         log(f"PR #{pr}: targets {target.get('baseRefName')!r}, not {cfg.main!r}; not refreshing")
@@ -4673,7 +4707,12 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool, *, conflict_only:
         run(["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED], check=False)
         escalate(n, str(exc), None, code="refresh_head")
         return False
+    return _refresh_pr_worktree(wt, n, pr, carries_upstream, conflict_only=False)
 
+
+def _refresh_pr_worktree(
+    wt: Path, n: int, pr: int, carries_upstream: bool, *, conflict_only: bool,
+) -> bool:
     def restore_pr_head(refreshed_head: str) -> str:
         """Keep the unpushed candidate as evidence before restoring the live PR head."""
         evidence_ref = f"refs/factory-evidence/{n}-refreshed-{refreshed_head[:12]}"

@@ -193,3 +193,45 @@ class ForeignConflictTest(TestCase):
 
     def test_dirty_retained_worktree_clean_remote_probe_preserves_approval(self):
         self.retained_conflict_pass("dirty", remote_conflicts=False)
+
+    def test_conflict_probe_refuses_changed_remote_head_or_approval(self):
+        wt = dispatch.ensure_worktree(9)
+        (wt / "shared.txt").write_text("retained dirty file\n")
+        original = owner_state_json(side_effect=self.github.gh_json)
+        for changed in (
+            {"headRefOid": "changed"},
+            {"state": "CLOSED"},
+            {"headRefName": "agent/10"},
+            {"baseRefName": "other"},
+            {"isDraft": True},
+            {"labels": [{"name": "factory-approved"}, {"name": "factory-held"}]},
+            {"labels": []},
+            {"reviewDecision": "CHANGES_REQUESTED"},
+        ):
+            with self.subTest(changed=changed):
+                def github(args, changed=changed):
+                    result = original(args)
+                    return {**result, **changed} if args[:2] == ["pr", "view"] else result
+
+                with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=github):
+                    self.assertFalse(dispatch.refresh_pr_branch(9, 102, True, conflict_only=True))
+                self.assertEqual(self.events("conflict-requeue"), [])
+                self.assertEqual(self.events("escalate"), [])
+                self.assertEqual(self.github.head(), self.approved_head)
+                self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+                self.assertEqual((wt / "shared.txt").read_text(), "retained dirty file\n")
+
+    def test_detached_conflict_probe_still_enforces_round_limit(self):
+        wt = dispatch.ensure_worktree(9)
+        (wt / "shared.txt").write_text("retained dirty file\n")
+        for round_number in range(1, self.cfg.review_rounds + 1):
+            dispatch.record("conflict-requeue", ticket=9, pr=102,
+                            round=round_number, files=["shared.txt"])
+        with self.patched():
+            self.assertFalse(dispatch.refresh_pr_branch(9, 102, True, conflict_only=True))
+        [event] = self.events("escalate")
+        self.assertEqual(event["code"], "refresh_conflict")
+        self.assertIn("after 3 conflict-resolution round(s)", event["reason"])
+        self.assertEqual(len(self.events("conflict-requeue")), self.cfg.review_rounds)
+        self.assertEqual((wt / "shared.txt").read_text(), "retained dirty file\n")
+        self.assertEqual(self.github.head(), self.approved_head)
