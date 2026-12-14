@@ -69,6 +69,7 @@ PROOF_ENV = "FACTORY_MUTATION_PROOF"
 PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the gate's resolved caller base commit
 PROOF_PROTOCOL = "factory-mutation-proof"
 PROOF_VERSION = 1
+CHECKPOINT_ISOLATION_VERSION = 1
 PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_survivors",
                 "not_started", "cut_short", "broken")
 

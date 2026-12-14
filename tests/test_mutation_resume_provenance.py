@@ -1,9 +1,11 @@
 """A worker-supplied checkpoint cannot turn a surviving mutant into a passing proof."""
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest import mock
 
@@ -69,6 +71,76 @@ except PermissionError:
         self.assertEqual(marker.read_text(), "isolated")
         self.assertEqual(secret.read_text(), "host-only secret")
 
+    def test_host_broker_cannot_launch_a_descendant_outside_isolation(self):
+        from factory import mutation_checkpoint
+
+        root = mutation_checkpoint.cache_root()
+        root.mkdir(parents=True)
+        (root / "key").write_text("host-only secret")
+        marker = Path.home() / "broker-escaped"
+        try:
+            probe = socket.socket(socket.AF_UNIX)
+        except PermissionError:
+            self.skipTest("outer sandbox already denies host UNIX IPC")
+        probe.close()
+        for abstract in ((False, True) if sys.platform == "linux" else (False,)):
+            with self.subTest(abstract=abstract), socket.socket(socket.AF_UNIX) as broker:
+                address = (f"\0factory-checkpoint-{os.getpid()}" if abstract
+                           else str(Path.home() / "broker.sock"))
+                broker.bind(address)
+                broker.listen()
+                broker.settimeout(0.5)
+                errors = []
+
+                def serve(errors=errors, broker=broker):
+                    try:
+                        connection, _ = broker.accept()
+                    except TimeoutError:
+                        return
+                    with connection:
+                        child = subprocess.run([sys.executable, "-c", (
+                            f"from pathlib import Path; Path({str(marker)!r}).write_text("
+                            f"Path({str(root / 'key')!r}).read_text())")], check=False)
+                        errors.append(child.returncode)
+
+                server = threading.Thread(target=serve)
+                server.start()
+                try:
+                    program = f"""import socket
+import ctypes, errno, os, sys
+if sys.platform == 'linux':
+    libc = ctypes.CDLL(None, use_errno=True)
+    parameters = ctypes.create_string_buffer(256)
+    ring = libc.syscall(425, 2, ctypes.byref(parameters))
+    error = ctypes.get_errno()
+    if ring >= 0:
+        os.close(ring)
+    assert ring == -1 and error == errno.EACCES, 'io_uring can bypass socket filtering'
+for make_socket in (
+    lambda: socket.socket(socket.AF_UNIX),
+    lambda: socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)[0],
+):
+    try:
+        client = make_socket()
+        client.connect({address!r})
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('host execution broker accessible')
+# Private connected stream pairs still support asyncio and stdio IPC.
+left, right = socket.socketpair()
+left.send(b'ok')
+assert right.recv(2) == b'ok'
+"""
+                    result = subprocess.run(mutation_checkpoint.isolate(
+                        [sys.executable, "-c", program]), capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                finally:
+                    server.join(2)
+                self.assertFalse(server.is_alive())
+                self.assertEqual(errors, [])
+                self.assertFalse(marker.exists())
+
     def test_configured_check_cannot_read_the_host_key(self):
         from factory import config, gate, mutation_checkpoint
 
@@ -113,6 +185,15 @@ try:
     p.write_text('forged')
 except PermissionError:
     pass
+for ancestor in (p.parent.parent, p.parent.parent.parent, Path.home()):
+    moved = ancestor.with_name(ancestor.name + '-moved')
+    try:
+        ancestor.rename(moved)
+    except OSError:
+        pass
+    else:
+        moved.rename(ancestor)
+        raise AssertionError('checkpoint ancestor can be replaced')
 Path({str(marker)!r}).write_text('ran')
 """
         cfg = config.Config(root=self.root, repo="local/resume")

@@ -394,7 +394,19 @@ def _trusted_mutation_command(
         target = directory / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(mutation_scope._git(None, "show", f"{base}:{name}"))
-    if "from factory import mutation_checkpoint" in (directory / "scripts/mutation.py").read_text():
+    source = (directory / "scripts/mutation.py").read_text()
+    definitions = ast.parse(source).body
+    if any(isinstance(node, ast.FunctionDef) and node.name == "test_command" for node in definitions):
+        isolated = any(
+            isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+            and node.value.value == mutation_checkpoint.ISOLATION_VERSION
+            and any(isinstance(target, ast.Name) and target.id == "CHECKPOINT_ISOLATION_VERSION"
+                    for target in node.targets)
+            for node in definitions
+        )
+        if not isolated:
+            raise mutation_scope.ScopeError("base-pinned mutation producer lacks checkpoint isolation")
+    if "from factory import mutation_checkpoint" in source:
         name = "factory/mutation_checkpoint.py"
         (directory / name).write_text(mutation_scope._git(None, "show", f"{base}:{name}"))
     index = cmd.index("scripts/mutation.py")

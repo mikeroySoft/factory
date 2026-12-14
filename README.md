@@ -23,10 +23,15 @@ checkout and exact head, scope, producer and Python version. Checkpoints and the
 host signing key live in `~/.cache/factory/mutation-resume/`; deleting the key
 invalidates old results. Unsigned or modified results are retried. Agents,
 configured checks and baseline/mutant tests cannot access that host store:
-Linux requires Bubblewrap (`bwrap`) with user namespaces; macOS uses
-`sandbox-exec`. Missing isolation fails closed. Trusted producer files are
-read-only inside test descendants. The gate validates scope with the producer's
-base-pinned helper and refuses a helper that omits installed-policy lines.
+Linux requires Bubblewrap (`bwrap`) with user namespaces and seccomp on x86-64
+or ARM64; macOS uses `sandbox-exec`. Cache ancestors cannot be replaced and
+host UNIX execution brokers are blocked (macOS also blocks Mach lookups).
+Outbound IP connections and private stream socket pairs remain available on
+Linux. Missing isolation fails closed. Trusted producer files are read-only
+inside test descendants. A trusted base producer without the isolation protocol
+is rejected: deploying the gate alone does not authorize reviewed-head producer
+code. The gate validates scope with the producer's base-pinned helper and
+refuses a helper that omits installed-policy lines.
 
 Every attempt still validates tracked inputs and runs the baseline. Unstarted,
 deadline-cut and broken mutants are retried. Survivors and identified timeouts

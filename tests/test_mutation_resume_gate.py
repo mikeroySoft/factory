@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from factory import gate
+from factory import gate, mutation_scope
 from tests.test_mutation_scope import build_repo, commit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +71,7 @@ class MutationResumeGateTest(unittest.TestCase):
                 "class ExampleTest(unittest.TestCase):\n"
                 "    def test_value(self): self.assertEqual(value, 1)\n",
         })
+        self.files = files
         self.base, self.head = build_repo(self.root, files, {"factory/example.py": "value = 1\n"})
 
     def invoke(self, name, duration):
@@ -80,6 +81,23 @@ class MutationResumeGateTest(unittest.TestCase):
                               "--blocking-mutation", "--mutation-duration", duration,
                               "--report", str(report)])
         return code, report.read_text()
+
+    def test_actual_legacy_producer_is_rejected_before_running_head_tests(self):
+        # The kept implementation before authentication/isolation, not a head stub.
+        legacy = mutation_scope._git(
+            ROOT, "show", "75500843527ef431f4a13a29317f3e427b5c7490:scripts/mutation.py")
+        marker = self.root.parent / "legacy-baseline-ran"
+        self.root = self.root.parent / "legacy-repo"
+        files = {**self.files, "scripts/mutation.py": legacy}
+        self.base, self.head = build_repo(self.root, files, {
+            "factory/example.py": "value = 1\n",
+            "tests/test_example.py": self.files["tests/test_example.py"]
+                + f"\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n",
+        })
+        code, report = self.invoke("legacy", "80")
+        self.assertEqual(code, 1, report)
+        self.assertIn("base-pinned mutation producer lacks checkpoint isolation", report)
+        self.assertFalse(marker.exists())
 
     def test_gate_does_not_accept_fabricated_terminal_results(self):
         self.head = commit(self.root, {"tests/test_example.py":
