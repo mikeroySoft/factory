@@ -4661,9 +4661,12 @@ def refresh_requeue_context(n: int) -> str:
     )
 
 
-def refresh_pr_branch(n: int, pr: int, carries_upstream: bool, *, conflict_only: bool = False) -> bool:
+def refresh_pr_branch(
+    n: int, pr: int, carries_upstream: bool, *, conflict_only: bool = False,
+    _probe: Path | None = None,
+) -> bool:
     """Refresh, gate, push, and independently review the resulting immutable head."""
-    if conflict_only:
+    if conflict_only and _probe is None:
         with _REMOTE_REFS:
             run(["git", "fetch", "origin"], cwd=ROOT)
             if not _remote_agent_head(ROOT, n):
@@ -4697,7 +4700,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool, *, conflict_only:
             wt = Path(directory) / "probe"
             run(["git", "worktree", "add", "--detach", str(wt), head], cwd=ROOT)
             try:
-                return _refresh_pr_worktree(wt, n, pr, carries_upstream, conflict_only=True)
+                return refresh_pr_branch(n, pr, carries_upstream, conflict_only=True, _probe=wt)
             finally:
                 run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
     target = gh_json(["pr", "view", str(pr), "--repo", REPO, "--json", "baseRefName"])
@@ -4705,17 +4708,12 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool, *, conflict_only:
         log(f"PR #{pr}: targets {target.get('baseRefName')!r}, not {cfg.main!r}; not refreshing")
         return False
     try:
-        wt = ensure_worktree(n)
+        wt = _probe if _probe is not None else ensure_worktree(n)
     except WorktreeRefused as exc:
         run(["gh", "pr", "edit", str(pr), "--repo", REPO, "--remove-label", FACTORY_APPROVED], check=False)
         escalate(n, str(exc), None, code="refresh_head")
         return False
-    return _refresh_pr_worktree(wt, n, pr, carries_upstream, conflict_only=False)
 
-
-def _refresh_pr_worktree(
-    wt: Path, n: int, pr: int, carries_upstream: bool, *, conflict_only: bool,
-) -> bool:
     def restore_pr_head(refreshed_head: str) -> str:
         """Keep the unpushed candidate as evidence before restoring the live PR head."""
         evidence_ref = f"refs/factory-evidence/{n}-refreshed-{refreshed_head[:12]}"
