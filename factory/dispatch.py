@@ -4666,6 +4666,8 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool, *, conflict_only:
     if conflict_only:
         with _REMOTE_REFS:
             run(["git", "fetch", "origin"], cwd=ROOT)
+            if not _remote_agent_head(ROOT, n):
+                return False
             run(["git", "fetch", "origin",
                  f"+refs/heads/agent/{n}:refs/remotes/origin/agent/{n}"], cwd=ROOT)
             head = run(["git", "rev-parse", f"origin/agent/{n}"], cwd=ROOT).stdout.strip()
@@ -4689,7 +4691,8 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool, *, conflict_only:
         if not (FACTORY / f"wt-{n}").exists() and run(
             ["git", "rev-parse", "--verify", f"refs/heads/agent/{n}"], cwd=ROOT, check=False,
         ).returncode:
-            ensure_worktree(n)
+            run(["git", "worktree", "add", str(FACTORY / f"wt-{n}"),
+                 "-b", f"agent/{n}", head], cwd=ROOT)
         with tempfile.TemporaryDirectory(prefix=f"conflict-{n}-", dir=FACTORY) as directory:
             wt = Path(directory) / "probe"
             run(["git", "worktree", "add", "--detach", str(wt), head], cwd=ROOT)
@@ -4803,13 +4806,17 @@ def _refresh_pr_worktree(
         run(["git", verb, "--abort"], cwd=wt, check=False)
         if conflict_only and not remove_approval():
             return False
+        worktree_context = (
+            f"approved remote head {remote_head}; ticket worktree {FACTORY / f'wt-{n}'}"
+            if conflict_only else f"worktree {wt}"
+        )
         if diagnostic:
             why = (
                 f"could not list unmerged paths (git diff exit {unmerged.returncode})"
                 if unmerged.returncode else "no unmerged paths reported (git diff exit 0)"
             )
             withdraw(
-                f"{verb} onto moved main failed: {why}; worktree {wt}",
+                f"{verb} onto moved main failed: {why}; {worktree_context}",
                 "refresh_conflict", extra=diagnostic,
             )
             return False
@@ -4833,7 +4840,7 @@ def _refresh_pr_worktree(
         )
         if why:
             files = "## Conflicting files\n\n" + ("\n".join(f"- `{path}`" for path in conflicts) or "(none listed)")
-            withdraw(f"{verb} onto moved main conflicts ({why}); worktree {wt}", "refresh_conflict", extra=files)
+            withdraw(f"{verb} onto moved main conflicts ({why}); {worktree_context}", "refresh_conflict", extra=files)
             return False
         record_merge_decision(
             n, pr, "conflict-requeue",
@@ -4845,7 +4852,6 @@ def _refresh_pr_worktree(
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
     if conflict_only:
-        run(["git", "reset", "--hard", remote_head], cwd=wt)
         return False
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     empty = run(

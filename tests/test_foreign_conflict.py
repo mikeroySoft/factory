@@ -235,3 +235,30 @@ class ForeignConflictTest(TestCase):
         self.assertEqual(len(self.events("conflict-requeue")), self.cfg.review_rounds)
         self.assertEqual((wt / "shared.txt").read_text(), "retained dirty file\n")
         self.assertEqual(self.github.head(), self.approved_head)
+
+    def test_conflict_probe_defers_when_remote_ticket_branch_disappears(self):
+        wt = dispatch.ensure_worktree(9)
+        fixture.git(self.origin, "update-ref", "-d", "refs/heads/agent/9")
+        with self.patched():
+            self.assertFalse(dispatch.refresh_pr_branch(9, 102, True, conflict_only=True))
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.events("escalate"), [])
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(fixture.git(wt, "rev-parse", "HEAD"), self.approved_head)
+
+    def test_conflict_probe_escalation_points_to_surviving_ticket_worktree(self):
+        wt = dispatch.ensure_worktree(9)
+        (wt / "shared.txt").write_text("retained dirty file\n")
+        self.cfg.protected_paths = ["shared.txt"]
+        with self.patched():
+            self.assertFalse(dispatch.refresh_pr_branch(9, 102, True, conflict_only=True))
+        [event] = self.events("escalate")
+        self.assertEqual(event["code"], "refresh_conflict")
+        self.assertIn(str(wt), event["reason"])
+        self.assertIn(self.approved_head, event["reason"])
+        self.assertNotIn("conflict-9-", event["reason"])
+        self.assertEqual((wt / "shared.txt").read_text(), "retained dirty file\n")
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(list(dispatch.FACTORY.glob("conflict-9-*")), [])
+        self.assertNotIn("conflict-9-", fixture.git(self.root, "worktree", "list", "--porcelain"))
