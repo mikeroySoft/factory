@@ -84,62 +84,124 @@ except PermissionError:
             self.skipTest("outer sandbox already denies host UNIX IPC")
         probe.close()
         for abstract in ((False, True) if sys.platform == "linux" else (False,)):
-            with self.subTest(abstract=abstract), socket.socket(socket.AF_UNIX) as broker:
-                address = (f"\0factory-checkpoint-{os.getpid()}" if abstract
-                           else str(Path.home() / "broker.sock"))
-                broker.bind(address)
-                broker.listen()
-                broker.settimeout(0.5)
-                errors = []
+            for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                with self.subTest(abstract=abstract, kind=kind), socket.socket(socket.AF_UNIX, kind) as broker:
+                    address = (f"\0factory-checkpoint-{os.getpid()}" if abstract
+                               else str(Path.home() / f"broker-{int(kind)}.sock"))
+                    broker.bind(address)
+                    if kind == socket.SOCK_STREAM:
+                        broker.listen()
+                    broker.settimeout(0.5)
+                    # Positive control: this really is an accessible host broker.
+                    with socket.socket(socket.AF_UNIX, kind) as control:
+                        control.connect(address)
+                        if kind == socket.SOCK_STREAM:
+                            connection, _ = broker.accept()
+                            connection.close()
+                        else:
+                            control.send(b"probe")
+                            self.assertEqual(broker.recv(5), b"probe")
+                    errors = []
 
-                def serve(errors=errors, broker=broker):
-                    try:
-                        connection, _ = broker.accept()
-                    except TimeoutError:
-                        return
-                    with connection:
+                    def serve(errors=errors, broker=broker, kind=kind):
+                        try:
+                            if kind == socket.SOCK_STREAM:
+                                connection, _ = broker.accept()
+                                connection.close()
+                            else:
+                                broker.recv(1)
+                        except TimeoutError:
+                            return
                         child = subprocess.run([sys.executable, "-c", (
                             f"from pathlib import Path; Path({str(marker)!r}).write_text("
                             f"Path({str(root / 'key')!r}).read_text())")], check=False)
                         errors.append(child.returncode)
 
-                server = threading.Thread(target=serve)
-                server.start()
-                try:
-                    program = f"""import socket
-import ctypes, errno, os, sys
-if sys.platform == 'linux':
-    libc = ctypes.CDLL(None, use_errno=True)
-    parameters = ctypes.create_string_buffer(256)
-    ring = libc.syscall(425, 2, ctypes.byref(parameters))
-    error = ctypes.get_errno()
-    if ring >= 0:
-        os.close(ring)
-    assert ring == -1 and error == errno.EACCES, 'io_uring can bypass socket filtering'
-for make_socket in (
-    lambda: socket.socket(socket.AF_UNIX),
-    lambda: socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)[0],
-):
+                    server = threading.Thread(target=serve)
+                    server.start()
+                    try:
+                        program = f"""import errno, socket
+factories = [lambda: socket.socket(socket.AF_UNIX, {int(kind)})]
+if {int(kind)} == socket.SOCK_DGRAM:
+    factories.append(lambda: socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)[0])
+for make_socket in factories:
     try:
         client = make_socket()
         client.connect({address!r})
-    except PermissionError:
-        pass
+        client.send(b'go')
+    except OSError as error:
+        assert error.errno in (errno.EACCES, errno.EPERM, errno.ECONNREFUSED), error
     else:
         raise AssertionError('host execution broker accessible')
-# Private connected stream pairs still support asyncio and stdio IPC.
 left, right = socket.socketpair()
 left.send(b'ok')
 assert right.recv(2) == b'ok'
 """
-                    result = subprocess.run(mutation_checkpoint.isolate(
-                        [sys.executable, "-c", program]), capture_output=True, text=True, check=False)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                finally:
-                    server.join(2)
-                self.assertFalse(server.is_alive())
-                self.assertEqual(errors, [])
-                self.assertFalse(marker.exists())
+                        result = subprocess.run(mutation_checkpoint.isolate(
+                            [sys.executable, "-c", program]), capture_output=True, text=True, check=False)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    finally:
+                        server.join(2)
+                    self.assertFalse(server.is_alive())
+                    self.assertEqual(errors, [])
+                    self.assertFalse(marker.exists())
+
+    def test_private_unix_ipc_multiprocessing_and_devices_remain_usable(self):
+        from factory import mutation_checkpoint
+
+        devices = [str(path) for path in (
+            Path("/dev/null"), Path("/dev/kfd"), Path("/dev/dri/renderD128"),
+        ) if path.exists()]
+        expected = {path: os.stat(path).st_rdev for path in devices}
+        program = f"""import multiprocessing, os, socket, tempfile
+from pathlib import Path
+if __name__ == '__main__':
+    with multiprocessing.Pool(2) as pool:
+        assert pool.map(abs, [-1, -2]) == [1, 2]
+    path = str(Path(tempfile.gettempdir()) / 'private.sock')
+    with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+        server.bind(path)
+        server.listen()
+        client.connect(path)
+        connection, _ = server.accept()
+        with connection:
+            client.send(b'ok')
+            assert connection.recv(2) == b'ok'
+    assert {{path: os.stat(path).st_rdev for path in {devices!r}}} == {expected!r}
+"""
+        result = subprocess.run(mutation_checkpoint.isolate([sys.executable, "-c", program]),
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_crashed_tests_are_not_terminal_mutant_kills(self):
+        import shlex
+        from types import SimpleNamespace
+
+        from factory import mutation_checkpoint
+        from scripts import mutation
+
+        modules = {"cosmic_ray.work_item": SimpleNamespace(TestOutcome=TestOutcome)}
+        with mock.patch.dict(sys.modules, modules):
+            for sig in ("SIGSEGV", "SIGABRT", "SIGTERM"):
+                with self.subTest(sig=sig):
+                    program = ("import os,resource,signal; resource.setrlimit(resource.RLIMIT_CORE,(0,0)); "
+                               f"os.kill(os.getpid(),signal.{sig})")
+                    command = mutation_checkpoint.isolate([sys.executable, "-c", program])
+                    result, output = mutation.mutant_tests(shlex.join(command), 5)
+                    self.assertEqual(result, TestOutcome.INCOMPETENT, output)
+            for code in (1, 139):
+                command = mutation_checkpoint.isolate(
+                    [sys.executable, "-c", f"raise SystemExit({code})"])
+                result, output = mutation.mutant_tests(shlex.join(command), 5)
+                self.assertEqual(result, TestOutcome.KILLED, output)
+
+    def test_unsupported_linux_architecture_is_an_operational_error(self):
+        from factory import mutation_checkpoint
+
+        with mock.patch.object(mutation_checkpoint.sys, "platform", "linux"), \
+                mock.patch.object(mutation_checkpoint.platform, "machine", return_value="other"), \
+                self.assertRaisesRegex(OSError, "unsupported on other"):
+            mutation_checkpoint.isolate(["true"])
 
     def test_configured_check_cannot_read_the_host_key(self):
         from factory import config, gate, mutation_checkpoint

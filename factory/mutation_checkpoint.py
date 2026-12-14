@@ -1,17 +1,22 @@
 """Authenticated mutation results, isolated from agents and test descendants."""
 from __future__ import annotations
 
-import errno
+import ctypes
+import fcntl
 import hashlib
 import hmac
 import json
 import os
 import platform
+import resource
 import shutil
+import signal
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 ISOLATION_VERSION = 1
@@ -21,64 +26,94 @@ def cache_root() -> Path:
     return (Path.home() / ".cache/factory/mutation-resume").resolve()
 
 
-def _socket_filter(root: Path) -> Path:
-    """Keep outbound IP, but deny host UNIX execution brokers (including abstract sockets)."""
-    architecture, number, pair = {
-        "x86_64": (0xC000003E, 41, 53), "aarch64": (0xC00000B7, 198, 199),
-    }[platform.machine()]
-    # seccomp_data: arch at 4, syscall number at 0, first argument at 16.
-    # Reject foreign/x32 ABIs so their alternate socket syscalls cannot bypass this.
-    instructions = [(0x20, 0, 0, 4), (0x15, 1, 0, architecture), (0x06, 0, 0, 0x80000000),
-                    (0x20, 0, 0, 0), (0x35, 0, 1, 0x40000000),
-                    (0x06, 0, 0, 0x50000 | errno.ENOSYS),
-                    (0x15, 0, 1, 425), (0x06, 0, 0, 0x50000 | errno.EACCES),
-                    (0x15, 0, 3, number),
-                    (0x20, 0, 0, 16), (0x15, 0, 6, 1),
-                    (0x06, 0, 0, 0x50000 | errno.EACCES),
-                    (0x15, 0, 4, pair), (0x20, 0, 0, 24), (0x54, 0, 0, 0xF),
-                    (0x15, 1, 0, 1), (0x06, 0, 0, 0x50000 | errno.EACCES),
-                    (0x06, 0, 0, 0x7FFF0000)]
-    # io_uring_setup (425 on both ABIs) must also be denied: IORING_OP_SOCKET
-    # otherwise creates UNIX sockets without passing through the socket syscall.
-    # Connected stream pairs are needed by asyncio; datagram pairs could reconnect
-    # to a host broker without a new socket() call, so only stream pairs are allowed.
-    data = b"".join(struct.pack("HBBI", *instruction) for instruction in instructions)
-    path = root / "sandbox.bpf"
-    with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
-        stream.write(data)
-    os.replace(stream.name, path)
-    return path
-
-
 def isolate(command: list[str], *, readonly: tuple[Path, ...] = ()) -> list[str]:
-    """Hide the store from an agent/check and all its descendants, or fail closed."""
+    """Hide the store and host execution brokers, preserving private local IPC."""
+    if sys.platform not in ("linux", "darwin"):
+        raise OSError(f"mutation checkpoint isolation unsupported on {sys.platform}")
+    if sys.platform == "linux" and platform.machine() not in ("x86_64", "aarch64"):
+        raise OSError(f"mutation checkpoint isolation unsupported on {platform.machine()}")
+    return [sys.executable, "-I", "-S", str(Path(__file__).resolve()), "--sandbox",
+            json.dumps([str(path) for path in readonly]), *command]
+
+
+def _landlock(scratch: Path) -> None:
+    """ABI 9 pathname UNIX restrictions plus scoped abstract sockets, inherited by exec.
+
+    Unlike filtering socket(), this allows multiprocessing and private UNIX servers.
+    Kernel mediation also covers io_uring connections; it cannot bypass this domain.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def syscall(number, *args):
+        result = libc.syscall(number, *args)
+        if result < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return result
+
+    if syscall(444, None, 0, 1) < 9:  # landlock_create_ruleset(..., VERSION)
+        raise OSError("mutation checkpoint isolation requires Landlock ABI 9")
+    refer, resolve_unix = 1 << 13, 1 << 16
+    attributes = ctypes.create_string_buffer(struct.pack("QQQ", refer | resolve_unix, 0, 1))
+    ruleset = syscall(444, ctypes.byref(attributes), 24, 0)
+    try:
+        # Handling any filesystem right implicitly denies cross-directory rename;
+        # grant REFER globally so unrelated filesystem behavior remains unchanged.
+        for path, rights in ((Path("/"), refer), (scratch, refer | resolve_unix)):
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            try:
+                rule = ctypes.create_string_buffer(struct.pack("=Qi", rights, fd))
+                syscall(445, ruleset, 1, ctypes.byref(rule), 0)
+            finally:
+                os.close(fd)
+        if libc.prctl(38, 1, 0, 0, 0):  # PR_SET_NO_NEW_PRIVS
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        syscall(446, ruleset, 0)  # landlock_restrict_self
+    finally:
+        os.close(ruleset)
+
+
+def _sandbox(command: list[str], readonly: tuple[Path, ...]) -> int:
     root = cache_root()
     root.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "linux":
-        binary = shutil.which("bwrap", path=os.defpath)
-        if binary is None:
-            raise OSError("mutation checkpoint isolation requires bubblewrap (bwrap)")
-        # Every ancestor is a mountpoint: renaming a parent cannot move the mask
-        # away and expose a newly created, attacker-controlled store at its old path.
-        ancestors = [arg for path in reversed(root.parents) if path != Path("/")
-                     for arg in ("--bind", str(path), str(path))]
-        mounts = [arg for path in readonly for arg in ("--ro-bind", str(path), str(path))]
-        args = [binary, "--die-with-parent", "--unshare-user", "--unshare-pid",
-                "--bind", "/", "/", *ancestors, "--dev", "/dev", "--proc", "/proc",
-                "--tmpfs", str(root), *mounts, "--seccomp", "3", "--", *command]
-        # Open before entering the sandbox; the filter then lives under the hidden store.
-        return ["/bin/sh", "-c", 'exec 3<"$1"; shift; exec "$@"', "factory-isolate",
-                str(_socket_filter(root)), *args]
-    if sys.platform == "darwin":
-        profile = ('(version 1)(allow default)(deny file-read* file-write* (subpath '
-                   + json.dumps(str(root)) + '))')
-        profile += "".join('(deny file-write* (literal ' + json.dumps(str(path)) + '))'
-                           for path in root.parents if path != Path("/"))
-        profile += "(deny network-outbound (remote unix-socket))(deny mach-lookup)(deny job-creation)"
-        profile += "".join('(deny file-write* (subpath ' + json.dumps(str(path)) + '))'
-                           for path in readonly)
-        return ["/usr/bin/sandbox-exec", "-p", profile, *command]
-    raise OSError(f"mutation checkpoint isolation unsupported on {sys.platform}")
+    # A fresh private socket hierarchy permits normal test IPC but contains no
+    # host broker. The supervisor removes the empty host mountpoint after exit.
+    with tempfile.TemporaryDirectory(prefix="factory-runner-private-ipc-") as directory, ExitStack() as cleanup:
+        scratch = Path(directory).resolve()
+        descriptor = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+        cleanup.callback(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if sys.platform == "linux":
+            binary = shutil.which("bwrap", path=os.defpath)
+            if binary is None:
+                raise OSError("mutation checkpoint isolation requires bubblewrap (bwrap)")
+            ancestors = [arg for path in reversed(root.parents) if path != Path("/")
+                         for arg in ("--bind", str(path), str(path))]
+            mounts = [arg for path in readonly for arg in ("--ro-bind", str(path), str(path))]
+            args = [binary, "--die-with-parent", "--unshare-user", "--unshare-pid",
+                    "--bind", "/", "/", *ancestors, "--dev-bind", "/dev", "/dev",
+                    "--proc", "/proc", "--tmpfs", str(root), "--tmpfs", str(scratch), *mounts,
+                    "--setenv", "TMPDIR", str(scratch), "--setenv", "TMP", str(scratch),
+                    "--setenv", "TEMP", str(scratch),
+                    "--", sys.executable, "-I", "-S", str(Path(__file__).resolve()),
+                    "--landlock", str(scratch), *command]
+        else:
+            profile = ('(version 1)(allow default)(deny file-read* file-write* (subpath '
+                       + json.dumps(str(root)) + '))')
+            profile += "".join('(deny file-write* (literal ' + json.dumps(str(path)) + '))'
+                               for path in root.parents if path != Path("/"))
+            profile += "(deny network-outbound (remote unix-socket))(deny mach-lookup)(deny job-creation)"
+            profile += '(allow network-outbound (subpath ' + json.dumps(str(scratch)) + '))'
+            for service in ("com.apple.dnssd.service", "com.apple.system.opendirectoryd.libinfo",
+                            "com.apple.trustd", "com.apple.trustd.agent",
+                            "com.apple.SecurityServer", "com.apple.securityd"):
+                profile += '(allow mach-lookup (global-name ' + json.dumps(service) + '))'
+            profile += "".join('(deny file-write* (subpath ' + json.dumps(str(path)) + '))'
+                               for path in readonly)
+            args = ["/usr/bin/sandbox-exec", "-p", profile, *command]
+        environment = dict(os.environ, TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
+        return subprocess.run(args, env=environment, check=False).returncode
 
 
 class Checkpoint:
@@ -120,3 +155,20 @@ class Checkpoint:
         with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as stream:
             json.dump({"result": result, "mac": self._mac(index, result)}, stream)
         os.replace(stream.name, self.directory / f"{index}.json")
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--landlock":
+        _landlock(Path(sys.argv[2]))
+        code = subprocess.run(sys.argv[3:], check=False).returncode
+        # bwrap otherwise folds SIGSEGV into ordinary exit 139 (a false kill).
+        # 137 is already an incomplete process result in the mutation protocol.
+        raise SystemExit(137 if code < 0 else code)
+    code = _sandbox(sys.argv[3:], tuple(Path(p) for p in json.loads(sys.argv[2])))
+    if code < 0 or code in (137, 143):
+        sig = -code if code < 0 else code - 128
+        if sig not in (signal.SIGKILL, signal.SIGSTOP):
+            signal.signal(sig, signal.SIG_DFL)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # no duplicate supervisor core
+        os.kill(os.getpid(), sig)
+    raise SystemExit(code)
