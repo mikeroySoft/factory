@@ -52,6 +52,7 @@ class ForeignConflictTest(TestCase):
         git(self.origin, "commit", "-qm", "clean feature")
         head = self.github.head()
         git(self.origin, "checkout", "-q", "main")
+        dispatch.ensure_worktree(9)
         with self.patched(), mock.patch.object(dispatch, "run_gate") as gate:
             dispatch.refresh_pr_branch(9, 102, True, conflict_only=True)
         self.assertEqual(self.github.head(), head)
@@ -564,3 +565,105 @@ class ForeignConflictTest(TestCase):
         self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
         self.assertEqual(self.events("conflict-requeue"), [])
         self.assertEqual(self.github.head(), self.approved_head)
+
+    def test_clean_probe_leaves_absent_checkout_resumable_after_remote_force_push(self):
+        git = fixture.git
+        self.cfg.host_name = "tank"
+        self.github.issue_labels.add("host:ultron")
+        git(self.origin, "checkout", "-q", "agent/9")
+        git(self.origin, "reset", "--hard", "main")
+        (self.origin / "feature.txt").write_text("original approved feature\n")
+        git(self.origin, "add", "feature.txt")
+        git(self.origin, "commit", "-qm", "original approved feature")
+        head = self.github.head()
+        git(self.origin, "checkout", "-q", "main")
+        wt = dispatch.FACTORY / "wt-9"
+        self.assertFalse(wt.exists())
+        self.assertEqual(git(self.root, "for-each-ref", "--format=%(refname)",
+                             "refs/heads/agent/9"), "")
+
+        with self.patched(), mock.patch.object(dispatch, "run_gate") as gate, \
+                mock.patch.object(dispatch, "review") as review:
+            self.assertIs(dispatch.refresh_pr_branch(9, 102, False, conflict_only=True), False)
+
+        self.assertFalse(wt.exists())
+        self.assertEqual(git(self.root, "for-each-ref", "--format=%(refname)",
+                             "refs/heads/agent/9"), "")
+        self.assertEqual(self.github.head(), head)
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.events("escalate"), [])
+        self.assertNotIn("conflict-9-", git(self.root, "worktree", "list", "--porcelain"))
+        gate.assert_not_called()
+        review.assert_not_called()
+
+        git(self.origin, "checkout", "-q", "agent/9")
+        git(self.origin, "reset", "--hard", "main")
+        (self.origin / "replacement.txt").write_text("owning host replacement\n")
+        git(self.origin, "add", "replacement.txt")
+        git(self.origin, "commit", "-qm", "force-pushed replacement")
+        replacement = self.github.head()
+        git(self.origin, "checkout", "-q", "main")
+        self.assertNotEqual(replacement, head)
+        self.cfg.host_name = "ultron"
+        self.assertEqual(dispatch.ensure_worktree(9), wt)
+        self.assertEqual(git(wt, "rev-parse", "HEAD"), replacement)
+        self.assertEqual(git(wt, "branch", "--show-current"), "agent/9")
+        self.assertEqual(self.events("escalate"), [])
+
+    def test_foreign_merge_conflict_requeues_when_rebase_skips_shared_patch(self):
+        import subprocess
+
+        git = fixture.git
+        git(self.origin, "reset", "--hard",
+            git(self.origin, "rev-list", "--max-parents=0", "main"))
+        (self.origin / "shared.txt").write_text("A\n")
+        git(self.origin, "add", "shared.txt")
+        git(self.origin, "commit", "-qm", "shared base A")
+        git(self.origin, "checkout", "-B", "agent/9")
+        (self.origin / "shared.txt").write_text("B\n")
+        git(self.origin, "commit", "-qam", "PR changes A to B")
+        (self.origin / "shared.txt").write_text("C\n")
+        git(self.origin, "commit", "-qam", "PR changes B to C")
+        self.approved_head = self.github.head()
+        git(self.origin, "checkout", "-q", "main")
+        (self.origin / "shared.txt").write_text("B\n")
+        git(self.origin, "commit", "-qam", "main independently changes A to B")
+        git(self.root, "fetch", "origin")
+
+        proof = self.tmp / "history-proof"
+        git(self.root, "worktree", "add", "--detach", str(proof), self.approved_head)
+        try:
+            merged = subprocess.run(
+                ["git", "merge", "origin/main", "--no-commit", "--no-ff"],
+                cwd=proof, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(merged.returncode, 0)
+            self.assertEqual(git(proof, "diff", "--name-only", "--diff-filter=U"), "shared.txt")
+            git(proof, "merge", "--abort")
+            git(proof, "rebase", "origin/main")
+            self.assertEqual((proof / "shared.txt").read_text(), "C\n")
+        finally:
+            git(self.root, "worktree", "remove", "--force", str(proof))
+
+        with mock.patch.object(self.github, "run", wraps=self.github.run) as commands, \
+                mock.patch.object(dispatch, "run_gate") as gate, \
+                mock.patch.object(dispatch, "review") as review:
+            published = self.foreign_land()
+
+        [event] = self.events("conflict-requeue")
+        self.assertEqual((event["head"], event["verb"], event["files"], event["round"]),
+                         (self.approved_head, "rebase", ["shared.txt"], 1))
+        self.assertTrue(any("Factory requeue: nonce=live-ultron" in body
+                            and "git rebase origin/main" in body
+                            and "shared.txt" in body for body in published))
+        self.assertFalse(any(call.args[0][:2] == ["git", "push"]
+                             for call in commands.call_args_list))
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("escalate"), [])
+        self.assertFalse(self.github.merged)
+        self.assertFalse((dispatch.FACTORY / "wt-9").exists())
+        self.assertNotIn("conflict-9-", git(self.root, "worktree", "list", "--porcelain"))
+        gate.assert_not_called()
+        review.assert_not_called()
