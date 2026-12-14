@@ -53,6 +53,19 @@ class RequeueReceiptAdmissionTest(unittest.TestCase):
                             "shared requeue decision unavailable" in row.get("reason", "")
                             for row in lifecycle.read_events(self.module.EVENTS)))
 
+    def test_malformed_receipt_refuses_admission_before_stale_claim_cleanup(self):
+        self.requeue()["body"] = generation.SHARED_PREFIX + "not JSON"
+        self.github.issue["assignees"] = []
+        self.github.open_prs = []
+        with self.post_escalations(self.module):
+            self.module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+        self.assertEqual(self.launched, [])
+        self.assertIn(self.old, self.github.comments)
+        self.assertIn({"name": "ready-for-human"}, self.github.issue["labels"])
+        self.assertTrue(any(row.get("event") == "escalate" and
+                            "shared requeue decision unavailable" in row.get("reason", "")
+                            for row in lifecycle.read_events(self.module.EVENTS)))
+
     def test_live_heartbeat_does_not_depend_on_requeue_timeline(self):
         self.old["body"] = self.old["body"].split(" at=")[0] + f" at={datetime.now(UTC).isoformat()}"
         self.requeue()["body"] = generation.SHARED_PREFIX + "not JSON"

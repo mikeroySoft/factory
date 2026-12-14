@@ -739,17 +739,22 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
         if claim["nonce"] in requeues:
             claim["requeue"] = requeues[claim["nonce"]]
     claims.sort(key=lambda row: (row["created"], row["id"]))
-    if owner_requeues:
-        pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/timeline"])
-        shared = generation.shared_requeue(
-            [comment for comment, _ in owner_requeues],
-            [row for page in pages for row in page], REPO, n,
-        )
-        if shared:
-            for comment, owner in owner_requeues:
-                decision = json.loads(comment["body"][len(generation.SHARED_PREFIX):])
-                if decision["decision"] == shared["decision"]:
-                    owner.setdefault("requeue", "")
+    if owner_requeues and not live_host_claims(claims):
+        try:
+            pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/timeline"])
+            shared = generation.shared_requeue(
+                [comment for comment, _ in owner_requeues],
+                [row for page in pages for row in page], REPO, n,
+            )
+        except (ValueError, TypeError, KeyError):
+            # Discovery keeps the claim hold; admission reports the invalid intent.
+            if require_shared_login:
+                raise
+        else:
+            if shared:
+                owners = {comment["id"]: owner for comment, owner in owner_requeues}
+                # Owner intent releases completion holds, not interrupted-attempt recovery.
+                owners[shared["comment_id"]]["owner_requeue"] = True
     elected = elected_host_claim(claims)
     return claims, elected.get("requeue", "") if elected else context
 
@@ -818,8 +823,9 @@ def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
     if claims:
         if any(row["login"].casefold() != host_claim_login() for row in issue.get("assignees", [])):
             return "assigned"
-        # Only a later election can supersede the expired owner's transition.
-        if "requeue" not in elected_host_claim(claims) and gh_json(
+        # Owner receipts release completion holds; nonce receipts also resolve interruption.
+        elected = elected_host_claim(claims)
+        if "requeue" not in elected and not elected.get("owner_requeue") and gh_json(
             ["pr", "list", "--repo", REPO, "--state", "open",
              "--head", f"agent/{n}", "--json", "number"]
         ) and interrupted_host_claim(n, claims) is None:
@@ -4553,7 +4559,7 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
     if LABEL_AGENT not in labels or LABEL_HUMAN in labels or n in _ESCALATED:
         return True
     opened = generation.owner_requeue(lifecycle.read_events(EVENTS), n)
-    if any(label.startswith("host:") for label in labels):
+    if any(label.startswith("host:") for label in labels) or (cfg.host_name and issue.get("assignees")):
         try:
             def shared_rows(endpoint: str) -> list[dict]:
                 pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/{endpoint}"])
