@@ -6,7 +6,7 @@ import unittest
 from datetime import UTC, datetime
 from unittest import mock
 
-from factory import config, dispatch, generation, lifecycle
+from factory import config, dispatch, generation, lifecycle, manage
 from tests import test_refresh_conflict as refresh
 
 LOGIN = "factory"
@@ -333,3 +333,84 @@ class CrossHostConflictHistoryTest(unittest.TestCase):
 
     def test_repeated_agent_labels_preserve_exhausted_local_conflict_budget(self):
         self.assert_local_limit_survives_agent_labels(2)
+
+    def assert_manager_release_preserves_conflict_budget(self, decision, data=None):
+        self.publish_rounds_on_foreign_host(self.cfg.review_rounds)
+        self.land_on("tank")
+        before = len(self.comments)
+        with mock.patch.object(dispatch, "EVENTS", self.tmp / "tank-events.jsonl"):
+            dispatch.record("manage", ticket=9, decision=decision, round=1)
+            manage.apply(9, self.github.issue(), decision, "Keep the accepted change.",
+                         data, self.tmp / "manager-packet.md")
+        self.assertTrue(any(row["body"].startswith("Factory manager:")
+                            for row in self.comments[before:]))
+        self.assertFalse(any(row["body"].startswith("Factory requeue: nonce=")
+                             for row in self.comments[before:]))
+        self.assertIn(config.LABEL_AGENT, self.github.issue_labels)
+        self.assertNotIn(config.LABEL_HUMAN, self.github.issue_labels)
+        rows = self.land_on("third-host")
+        self.assertEqual([row for row in rows if row.get("event") == "conflict-requeue"], [])
+        [escalation] = [row for row in rows if row.get("event") == "escalate"]
+        self.assertIn("after 3 conflict-resolution round(s)", escalation["reason"])
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertFalse(self.github.merged)
+
+    def test_manager_retry_preserves_exhausted_conflict_budget(self):
+        self.assert_manager_release_preserves_conflict_budget("RETRY")
+
+    def test_manager_rewrite_preserves_exhausted_conflict_budget(self):
+        self.assert_manager_release_preserves_conflict_budget("REWRITE")
+
+    def test_manager_authorize_preserves_exhausted_conflict_budget(self):
+        self.assert_manager_release_preserves_conflict_budget(
+            "AUTHORIZE", {"justification": "Resolve the accepted conflict.", "guidance": "Keep scope."})
+
+    def test_manager_route_preserves_exhausted_conflict_budget(self):
+        self.assert_manager_release_preserves_conflict_budget(
+            "ROUTE", {"add": ["chore"], "remove": [], "guidance": "Keep scope."})
+
+    def assert_unpublished_local_rounds_survive_historical_release(self, *, guarded_release):
+        self.provider_history()
+        old = self.publish(conflict(1, 3)["body"])
+        self.timeline.append(labeled(config.LABEL_HUMAN))
+        if guarded_release:
+            decision = guarded()
+            payload = json.loads(decision["body"][len(generation.SHARED_PREFIX):])
+            payload["repository"] = self.cfg.repo
+            decision["body"] = generation.SHARED_PREFIX + json.dumps(payload)
+            self.comments.append(decision)
+            self.timeline.append(commented(decision))
+        release = {**labeled(config.LABEL_AGENT, "alice"),
+                   "created_at": "2026-01-01T00:00:00Z"}
+        self.timeline.append(release)
+        with mock.patch.object(dispatch, "EVENTS", self.tmp / "tank-events.jsonl"):
+            lifecycle.append(dispatch.EVENTS, {
+                "event": "conflict-requeue", "ticket": 9, "pr": 102, "round": 3,
+                "at": "2025-12-31T23:59:59Z", "files": ["shared.txt"],
+            })
+            lifecycle.append(dispatch.EVENTS, {
+                "event": "conflict-requeue", "ticket": 9, "pr": 102, "round": 1,
+                "at": "2026-01-01T00:00:01+00:00", "files": ["shared.txt"],
+            })
+        # With no elected claim, unclaim publishes no shared receipt. The journal is
+        # the only witness of subsequent rounds, so replay must retain its new floor.
+        with mock.patch.object(dispatch, "host_claims", return_value=[]):
+            for expected in ([3, 1, 2], [3, 1, 2, 3]):
+                rows = self.land_on("tank")
+                self.assertEqual([row["round"] for row in rows
+                                  if row.get("event") == "conflict-requeue"], expected)
+                self.assertEqual([row for row in rows if row.get("event") == "escalate"], [])
+            rows = self.land_on("tank")
+        self.assertEqual([row["round"] for row in rows
+                          if row.get("event") == "conflict-requeue"], [3, 1, 2, 3])
+        [escalation] = [row for row in rows if row.get("event") == "escalate"]
+        self.assertIn("after 3 conflict-resolution round(s)", escalation["reason"])
+        self.assertEqual([row for row in self.comments
+                          if row["body"].startswith("Factory requeue: nonce=")], [old])
+        self.assertEqual(self.github.head(), self.approved_head)
+
+    def test_plain_owner_release_keeps_later_unpublished_local_rounds(self):
+        self.assert_unpublished_local_rounds_survive_historical_release(guarded_release=False)
+
+    def test_guarded_owner_release_keeps_later_unpublished_local_rounds(self):
+        self.assert_unpublished_local_rounds_survive_historical_release(guarded_release=True)
