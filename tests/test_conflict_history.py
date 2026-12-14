@@ -1,0 +1,205 @@
+"""Conflict rounds follow authenticated provider history when land changes hosts."""
+import copy
+import json
+import subprocess
+import unittest
+from datetime import UTC, datetime
+from unittest import mock
+
+from factory import config, dispatch, generation, lifecycle
+from tests import test_refresh_conflict as refresh
+
+
+LOGIN = "factory"
+
+
+def comment(number, body, login=LOGIN, association="MEMBER"):
+    return {"id": number, "body": body, "user": {"login": login},
+            "author_association": association, "created_at": "2026-12-13T00:00:00Z"}
+
+
+def conflict(number, round_number, **kwargs):
+    return comment(number, f"Factory requeue: nonce=claim-{number}\n"
+                   f"## Refresh conflict, round {round_number}\n\nPR #102 conflicts.", **kwargs)
+
+
+def commented(row):
+    return {"event": "commented", "id": row["id"]}
+
+
+def labeled(name, actor=LOGIN):
+    return {"event": "labeled", "label": {"name": name}, "actor": {"login": actor}}
+
+
+def guarded(number=20, actor="alice"):
+    return comment(number, generation.SHARED_PREFIX + json.dumps({
+        "repository": "acme/widgets", "ticket": 9, "actor": actor,
+        "decision": "a" * 32, "intent": "resume",
+    }), login=actor, association="OWNER")
+
+
+class SharedConflictRoundsTest(unittest.TestCase):
+    def test_counts_authenticated_rounds_once_not_copied_or_nested_context(self):
+        rows = [conflict(1, 1), conflict(2, 2), conflict(3, 2),
+                conflict(4, 99, login="outsider", association="NONE"),
+                comment(5, "Quoted context:\n" + conflict(50, 99)["body"]),
+                comment(6, "Factory dispatcher escalating: failed\n" + conflict(60, 99)["body"]),
+                comment(7, "Factory requeue: nonce=gate\n## Refresh gate failure, round 1\n\n"
+                        + conflict(70, 99)["body"])]
+        timeline = [commented(row) for row in rows]
+        # Comment pages may overlap; their order cannot override provider timeline order.
+        self.assertEqual(generation.shared_conflict_rounds(list(reversed(rows)) + [rows[1]], timeline, "FACTORY"), 2)
+
+    def test_plain_owner_release_resets_only_after_an_escalation(self):
+        old, new = conflict(1, 3), conflict(2, 1)
+        timeline = [commented(old), labeled(config.LABEL_AGENT, "alice")]
+        self.assertEqual(generation.shared_conflict_rounds([old], timeline, LOGIN), 3)
+        timeline += [labeled(config.LABEL_HUMAN),
+                     {"event": "unlabeled", "label": {"name": config.LABEL_HUMAN}},
+                     labeled(config.LABEL_AGENT, "alice"), commented(new)]
+        self.assertEqual(generation.shared_conflict_rounds([new, old], timeline, LOGIN), 1)
+
+    def test_guarded_owner_release_starts_a_generation_in_provider_order(self):
+        old, decision, new = conflict(1, 3), guarded(), conflict(2, 1)
+        timeline = [commented(old), commented(decision),
+                    {"event": "assigned"}, labeled("unrelated"),
+                    labeled(config.LABEL_AGENT, "alice"), commented(new)]
+        self.assertEqual(generation.shared_conflict_rounds([new, old, decision], timeline, LOGIN), 1)
+
+    def test_factory_release_after_escalation_keeps_conflict_budget(self):
+        old = conflict(1, 3)
+        release = comment(2, "Factory requeue: nonce=manager\n")
+        timeline = [commented(old), labeled(config.LABEL_HUMAN), commented(release),
+                    labeled(config.LABEL_AGENT)]
+        self.assertEqual(generation.shared_conflict_rounds([old, release], timeline, LOGIN), 3)
+
+    def test_escalation_context_is_not_a_factory_release(self):
+        old = conflict(1, 3)
+        escalation = comment(2, "Factory dispatcher escalating: rounds exhausted\n"
+                             "Factory requeue: nonce=old-claim\n\nEscalation packet: packet")
+        timeline = [commented(old), labeled(config.LABEL_HUMAN), commented(escalation),
+                    labeled(config.LABEL_AGENT, "alice")]
+        self.assertEqual(generation.shared_conflict_rounds([old, escalation], timeline, LOGIN), 0)
+
+    def test_forged_or_unapplied_guarded_decisions_cannot_reset_rounds(self):
+        old = conflict(1, 3)
+        for decision, actor in ((guarded(), "bob"),
+                                ({**guarded(), "author_association": "NONE"}, "alice"),
+                                (guarded(), None)):
+            with self.subTest(decision=decision, actor=actor):
+                timeline = [commented(old), commented(decision)]
+                if actor:
+                    timeline.append(labeled(config.LABEL_AGENT, actor))
+                self.assertEqual(generation.shared_conflict_rounds([old, decision], timeline, LOGIN), 3)
+
+
+class CrossHostConflictHistoryTest(unittest.TestCase):
+    setUp = refresh.RefreshConflictTest.setUp
+    events = refresh.RefreshConflictTest.events
+
+    def provider_history(self):
+        self.comments, self.timeline = [], []
+        now = datetime.now(UTC)
+        self.claim = {"id": 1000, "host": "builder", "nonce": "live-builder",
+                      "created": now, "heartbeat": now}
+        self.github.issue_labels.add("host:builder")
+        self.enterContext(mock.patch.object(dispatch, "host_claims", return_value=[self.claim]))
+        self.enterContext(mock.patch.object(dispatch, "host_claim_login", return_value=LOGIN))
+        self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=self.provider))
+        self.enterContext(mock.patch.object(dispatch, "run", side_effect=self.provider_run))
+
+    def publish(self, body):
+        row = comment(len(self.comments) + 1, body)
+        self.comments.append(row)
+        self.timeline.append(commented(row))
+        return row
+
+    def provider(self, args):
+        if args == ["api", "user"]:
+            return {"login": LOGIN}
+        if args[0] == "api":
+            endpoint = next(arg for arg in args if arg.startswith("repos/"))
+            if endpoint.endswith("/comments"):
+                if "POST" in args:
+                    return self.publish(next(arg[5:] for arg in args if arg.startswith("body=")))
+                return [[copy.deepcopy(row)] for row in self.comments] or [[]]
+            if endpoint.endswith("/timeline"):
+                return [[copy.deepcopy(row)] for row in self.timeline] or [[]]
+        result = self.github.gh_json(args)
+        if args[:2] == ["pr", "list"]:
+            return [{**row, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"} for row in result]
+        if args[:2] == ["pr", "view"]:
+            return {**result, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}
+        return result
+
+    def provider_run(self, cmd, *args, **kwargs):
+        if cmd[:3] == ["gh", "issue", "comment"]:
+            self.publish(cmd[cmd.index("--body") + 1])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        before = set(self.github.issue_labels)
+        result = self.github.run(cmd, *args, **kwargs)
+        if cmd[:3] == ["gh", "issue", "edit"] and result.returncode == 0:
+            for name in sorted(self.github.issue_labels - before):
+                self.timeline.append(labeled(name))
+        return result
+
+    def land_on(self, host):
+        self.cfg.host_name = host
+        self.cfg.land_host = None
+        dispatch.configure(self.cfg)
+        self.github.pr_labels.add(config.LABEL_APPROVED)
+        with mock.patch.object(dispatch, "EVENTS", self.tmp / f"{host}-events.jsonl"):
+            dispatch.land_pass(False)
+            return lifecycle.read_events(dispatch.EVENTS)
+
+    def publish_rounds_on_foreign_host(self, count):
+        self.provider_history()
+        for round_number in range(1, count + 1):
+            rows = self.land_on("ultron")
+            self.assertEqual([row["round"] for row in rows if row.get("event") == "conflict-requeue"],
+                             list(range(1, round_number + 1)))
+        self.assertEqual(len(self.comments), count)
+        self.assertTrue(all(row["body"].startswith("Factory requeue: nonce=live-builder\n"
+                                                "## Refresh conflict, round ") for row in self.comments))
+
+    def test_exhausted_foreign_history_escalates_instead_of_restarting_round_one(self):
+        self.publish_rounds_on_foreign_host(self.cfg.review_rounds)
+        rows = self.land_on("tank")
+        self.assertEqual([row for row in rows if row.get("event") == "conflict-requeue"], [])
+        [escalation] = [row for row in rows if row.get("event") == "escalate"]
+        self.assertEqual(escalation["code"], "refresh_conflict")
+        self.assertIn("after 3 conflict-resolution round(s)", escalation["reason"])
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertEqual(self.github.head(), self.approved_head)
+
+    def test_next_host_continues_the_published_round_not_its_empty_journal(self):
+        self.publish_rounds_on_foreign_host(2)
+        rows = self.land_on("tank")
+        self.assertEqual([row["round"] for row in rows if row.get("event") == "conflict-requeue"], [3])
+        self.assertEqual([row for row in rows if row.get("event") == "escalate"], [])
+        self.assertIn("## Refresh conflict, round 3", self.comments[-1]["body"])
+        self.assertEqual(self.github.head(), self.approved_head)
+
+    def test_plain_owner_release_resets_foreign_history_and_new_host_continues(self):
+        self.publish_rounds_on_foreign_host(self.cfg.review_rounds)
+        self.github.issue_labels.discard(config.LABEL_AGENT)
+        self.timeline.append(labeled(config.LABEL_HUMAN))
+        self.publish("Factory dispatcher escalating: exhausted\nFactory requeue: nonce=live-builder\n")
+        self.github.issue_labels.add(config.LABEL_AGENT)
+        self.timeline.append(labeled(config.LABEL_AGENT, "alice"))
+        first = self.land_on("tank")
+        self.assertEqual([row["round"] for row in first if row.get("event") == "conflict-requeue"], [1])
+        second = self.land_on("third-host")
+        self.assertEqual([row["round"] for row in second if row.get("event") == "conflict-requeue"], [2])
+        self.assertEqual([row for row in second if row.get("event") == "escalate"], [])
+
+    def test_outsider_or_quoted_rounds_cannot_exhaust_another_hosts_budget(self):
+        self.publish_rounds_on_foreign_host(1)
+        forged = conflict(len(self.comments) + 1, 99, login="outsider", association="NONE")
+        self.comments.append(forged)
+        self.timeline.append(commented(forged))
+        self.publish("Factory requeue: nonce=gate\n## Refresh gate failure, round 1\n\n"
+                     + conflict(100, 99)["body"])
+        rows = self.land_on("tank")
+        self.assertEqual([row["round"] for row in rows if row.get("event") == "conflict-requeue"], [2])
+        self.assertEqual([row for row in rows if row.get("event") == "escalate"], [])
