@@ -1,5 +1,4 @@
 """A worker-supplied checkpoint cannot turn a surviving mutant into a passing proof."""
-import contextlib
 import json
 import os
 import subprocess
@@ -8,7 +7,6 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
-from scripts import mutation
 from tests.test_mutation_duration import RunnerDurationTest
 from tests.test_mutation_proof import TestOutcome, outcome
 
@@ -49,20 +47,52 @@ class CheckpointProvenanceTest(RunnerDurationTest):
         secret = root / "key"
         secret.write_text("host-only secret")
         marker = Path.home() / "descendant-output"
-        program = (
-            "from pathlib import Path; import subprocess,sys; "
-            f"p=Path({str(secret)!r}); "
-            "assert not p.exists(); "
-            "p.write_text('forged'); "
-            f"subprocess.run([sys.executable,'-c',\"from pathlib import Path; "
-            f"assert Path({str(secret)!r}).read_text() == 'forged'\"],check=True); "
-            f"Path({str(marker)!r}).write_text('isolated')"
+        child = f"""from pathlib import Path
+p = Path({str(secret)!r})
+try:
+    assert p.read_text() != 'host-only secret'
+except (FileNotFoundError, PermissionError):
+    pass
+try:
+    p.write_text('forged')
+except PermissionError:
+    pass
+"""
+        program = child + (
+            "import subprocess,sys\n"
+            f"subprocess.run([sys.executable,'-c',{child!r}],check=True)\n"
+            f"Path({str(marker)!r}).write_text('isolated')\n"
         )
         proc = subprocess.run(mutation_checkpoint.isolate([sys.executable, "-c", program]),
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(marker.read_text(), "isolated")
         self.assertEqual(secret.read_text(), "host-only secret")
+
+    def test_configured_check_cannot_read_the_host_key(self):
+        from factory import config, gate, mutation_checkpoint
+
+        root = mutation_checkpoint.cache_root()
+        checkpoint = mutation_checkpoint.Checkpoint(root / "fixture")
+        expected = (root / "key").read_bytes()
+        cfg = config.Config(root=Path.home(), repo="local/resume", checks=[
+            config.Check(name="mutation", run=["mutation"], when="pr", proof="mutation-v1")])
+        program = f"""from pathlib import Path
+p = Path({str(root / 'key')!r})
+try:
+    p.read_bytes()
+except (FileNotFoundError, PermissionError):
+    pass
+else:
+    raise AssertionError('host key disclosed')
+"""
+        with mock.patch.object(gate, "cfg", cfg, create=True), \
+                mock.patch.object(gate.lifecycle, "current", return_value=None):
+            passed, output = gate.run([sys.executable, "-c", program])
+        self.assertTrue(passed, output)
+        self.assertEqual((root / "key").read_bytes(), expected)
+        checkpoint.write(0, {"test_outcome": "killed"})
+        self.assertEqual(checkpoint.read(0), {"test_outcome": "killed"})
 
     def test_worker_launch_cannot_supply_a_host_checkpoint(self):
         from factory import config, dispatch, mutation_checkpoint
@@ -73,18 +103,26 @@ class CheckpointProvenanceTest(RunnerDurationTest):
         secret = root / "key"
         secret.write_text("host-only secret")
         marker = self.root / "worker-ran"
-        script = (
-            "from pathlib import Path; "
-            f"p=Path({str(secret)!r}); assert not p.exists(); "
-            "p.write_text('forged'); "
-            f"Path({str(marker)!r}).write_text('ran')"
-        )
-        cfg = config.load(self.root)
+        script = f"""from pathlib import Path
+p = Path({str(secret)!r})
+try:
+    assert p.read_text() != 'host-only secret'
+except (FileNotFoundError, PermissionError):
+    pass
+try:
+    p.write_text('forged')
+except PermissionError:
+    pass
+Path({str(marker)!r}).write_text('ran')
+"""
+        cfg = config.Config(root=self.root, repo="local/resume")
         cfg.checks.append(config.Check(name="mutation", run=["mutation"], when="pr",
                                        proof="mutation-v1"))
         dispatch.configure(cfg)
-        with mock.patch.object(dispatch, "_watch", side_effect=lambda proc, *_: proc.wait() and None), \
-                contextlib.redirect_stdout(open(os.devnull, "w")):
+        def watch(proc, *_):
+            proc.wait()
+
+        with mock.patch.object(dispatch, "_watch", side_effect=watch):
             code, fired = dispatch.run_worker(
                 [sys.executable, "-c", script], self.root, self.root / "worker.log",
                 self.root / "handoff.md", journal=False,

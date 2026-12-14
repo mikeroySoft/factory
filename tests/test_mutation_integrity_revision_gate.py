@@ -49,6 +49,7 @@ class MutationRunnerTrustRevisionTest(unittest.TestCase):
             for name in (
                 "pyproject.toml", "uv.lock", "README.md", "docs/ticket-flow.md",
                 "factory/__init__.py", "factory/mutation_scope.py", "scripts/mutation.py",
+                "factory/mutation_checkpoint.py",
             )
         }
         files.update({

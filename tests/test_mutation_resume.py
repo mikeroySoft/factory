@@ -6,6 +6,14 @@ from tests.test_mutation_scope import git
 
 
 class MutationResumeTest(RunnerDurationTest):
+    def setUp(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": home}))
+
     def run_runner(self, *args, **kwargs):
         code, out, err, seen, record = super().run_runner(*args, **kwargs)
         # Preserve the original reproducer's flat-count fixture interface.

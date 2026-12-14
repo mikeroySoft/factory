@@ -18,14 +18,22 @@ directory; the dispatcher itself is stateless and safe to re-run.
                 needs-info                          ready-for-human      factory-approved
 ```
 
-PR-tier mutation proofs automatically resume completed mutant results on the same
-checkout and exact head, scope, producer and Python version. Checkpoints live in
-`~/.cache/factory/mutation-resume/`, outside the reviewed checkout; deleting them
-forces a fresh run. Every attempt still validates tracked inputs and runs the
-baseline. Unstarted, deadline-cut and broken mutants are retried, while survivors
-and identified timeouts remain in the combined verdict. The full selected set,
-existing deadlines and exact-head PASS requirements are unchanged. Direct proof
-runner invocations can opt in with `--resume`; non-proof runs never reuse results.
+PR-tier mutation proofs automatically resume authenticated results on the same
+checkout and exact head, scope, producer and Python version. Checkpoints and the
+host signing key live in `~/.cache/factory/mutation-resume/`; deleting the key
+invalidates old results. Unsigned or modified results are retried. Agents,
+configured checks and baseline/mutant tests cannot access that host store:
+Linux requires Bubblewrap (`bwrap`) with user namespaces; macOS uses
+`sandbox-exec`. Missing isolation fails closed. Trusted producer files are
+read-only inside test descendants. The gate validates scope with the producer's
+base-pinned helper and refuses a helper that omits installed-policy lines.
+
+Every attempt still validates tracked inputs and runs the baseline. Unstarted,
+deadline-cut and broken mutants are retried. Survivors and identified timeouts
+remain evidence; timeout-derived kills are retried whenever the effective
+allowance changes. The full selected set, existing deadlines and exact-head PASS
+requirements are unchanged. Direct proof runner invocations can opt in with
+`--resume`; non-proof runs never reuse results.
 
 ## Install
 

@@ -11,6 +11,7 @@ import ast
 import contextvars
 import fcntl
 import fnmatch
+import importlib.util
 import json
 import math
 import os
@@ -24,7 +25,7 @@ import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
-from factory import config, lifecycle, mutation_scope, runner
+from factory import config, lifecycle, mutation_checkpoint, mutation_scope, runner
 from factory.config import CONFIG_NAME, Config
 
 cfg: Config
@@ -134,6 +135,8 @@ def timed(
 
 def run(cmd: list[str], unittest_path: Path | None = None) -> tuple[bool, str]:
     """Run a command, return (passed, combined output)."""
+    if any(check.proof == config.MUTATION_PROOF for check in getattr(globals().get("cfg"), "checks", ())):
+        cmd = mutation_checkpoint.isolate(cmd)
     proc = timed(cmd, unittest_path=unittest_path)
     execution = lifecycle.current()
     if execution and proc.returncode != 0 and execution.outcome == "completed":
@@ -391,6 +394,9 @@ def _trusted_mutation_command(
         target = directory / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(mutation_scope._git(None, "show", f"{base}:{name}"))
+    if "from factory import mutation_checkpoint" in (directory / "scripts/mutation.py").read_text():
+        name = "factory/mutation_checkpoint.py"
+        (directory / name).write_text(mutation_scope._git(None, "show", f"{base}:{name}"))
     index = cmd.index("scripts/mutation.py")
     uv = len(cmd) > 2 and Path(cmd[0]).name == "uv" and cmd[1] == "run"
     if uv:
@@ -425,6 +431,45 @@ def _trusted_mutation_command(
     return [sys.executable, "-I", "-S", str(launcher), *cmd[index + 1:]]
 
 
+def _trusted_scope(base: str):
+    """Use the producer's base-pinned helper, never the reviewed checkout's code.
+
+    Helper-less fixture bases can still exercise record reading. A real producer
+    cannot run from such a base: _trusted_mutation_command rejects its missing helper.
+    """
+    if not mutation_scope._git(None, "ls-tree", base, "--", "factory/mutation_scope.py"):
+        return mutation_scope
+    source = mutation_scope._git(None, "show", f"{base}:factory/mutation_scope.py")
+    with tempfile.TemporaryDirectory(prefix="factory-mutation-scope-") as directory:
+        path = Path(directory) / "scope.py"
+        path.write_text(source)
+        name = f"_factory_trusted_mutation_scope_{Path(directory).name}"
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            raise mutation_scope.ScopeError(f"base-pinned scope helper cannot load: {exc}") from exc
+        finally:
+            sys.modules.pop(name, None)
+    return module if hasattr(module, "compute") else mutation_scope
+
+
+def _proof_scope(helper, base: str):
+    try:
+        expected = helper.compute(base)
+    except Exception as exc:
+        raise mutation_scope.ScopeError(f"base-pinned scope helper cannot compute: {exc}") from exc
+    installed = mutation_scope.compute(base)
+    if any(not lines <= expected.lines.get(path, frozenset())
+           for path, lines in installed.lines.items()):
+        raise mutation_scope.ScopeError(
+            "base-pinned scope helper does not cover the installed gate's mutation policy"
+        )
+    return expected
+
+
 def _proof_run(
     cmd: list[str], base: str, duration: float | None = None,
 ) -> tuple[str, str, str, mutation_scope.Scope | None]:
@@ -432,7 +477,9 @@ def _proof_run(
     the run, and the scope recomputed from that commit after it (a moved HEAD fails).
     `duration` (explicit `--mutation-duration`) is this check's enclosing timeout."""
     try:
-        expected = mutation_scope.compute(base)
+        resolved_base = mutation_scope.resolve(base)
+        scope_helper = _trusted_scope(resolved_base)
+        expected = _proof_scope(scope_helper, resolved_base)
         dirty = mutation_scope.tracked_mismatches(expected.head, Path.cwd())
     except mutation_scope.ScopeError as exc:
         return "", "FAIL", f"caller base {base!r} has no resolvable scope: {exc}", None
@@ -455,7 +502,7 @@ def _proof_run(
     why += "".join(evidence)
     _, separator, details = why.partition("\n")
     try:
-        after = mutation_scope.compute(expected.base)
+        after = _proof_scope(scope_helper, expected.base)
         changed = mutation_scope.tracked_mismatches(expected.head, Path.cwd())
     except mutation_scope.ScopeError as exc:
         after, changed = exc, []

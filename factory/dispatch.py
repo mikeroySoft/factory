@@ -40,7 +40,17 @@ from functools import cache
 from pathlib import Path
 from urllib.parse import quote
 
-from factory import __version__, brief, config, generation, lifecycle, risk, runner, ticket_snapshot
+from factory import (
+    __version__,
+    brief,
+    config,
+    generation,
+    lifecycle,
+    mutation_checkpoint,
+    risk,
+    runner,
+    ticket_snapshot,
+)
 from factory.claims import HostSetupError, host_setup_problem, repository_host_problem
 from factory.config import (
     LABEL_ADD_ONLY_OVERRIDE,
@@ -498,6 +508,8 @@ def _run_reviewer(
                     if not path.is_symlink():
                         path.chmod(path.stat().st_mode & ~0o222)
                 (review_dir / "review.diff").write_text(diff)
+            if _mutation_proof_opted():
+                command = mutation_checkpoint.isolate(command)
             return run(command, cwd=review_dir, check=False, env=env, timeout=timeout)
         finally:
             _make_tree_writable(review_dir)
@@ -2098,6 +2110,8 @@ def run_worker(
             launch.pop(ticket_snapshot.ENV, None)
         with without_github(launch) as isolated:
             raise_if_interrupted()
+            if _mutation_proof_opted():
+                cmd = mutation_checkpoint.isolate(cmd)
             proc = subprocess.Popen(cmd, cwd=wt, stdout=out, stderr=subprocess.STDOUT,
                                     env=isolated, start_new_session=True)
             try:
@@ -2189,6 +2203,8 @@ def _probe(argv: list[str], env: dict[str, str]) -> str | None:
     and a probe that outlives its timeout is stopped with its whole process group."""
     with tempfile.TemporaryFile() as output, without_github(env) as isolated:
         try:
+            if _mutation_proof_opted():
+                argv = mutation_checkpoint.isolate(argv)
             proc = subprocess.Popen(argv, cwd=ROOT, env=isolated, stdin=subprocess.DEVNULL, stdout=output,
                                     stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as exc:

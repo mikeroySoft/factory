@@ -329,11 +329,14 @@ def test_command(copy: Path, module: str | None = None) -> str:
         "sys.argv=sys.argv[i+1:];"
         "runpy.run_path(script,run_name='__main__')"
     )
+    from factory import mutation_checkpoint
+
     command = [
-        "env", "-C", str(copy), sys.executable, "-I", "-S", "-B", "-c", launcher,
+        sys.executable, "-I", "-S", "-B", "-c", launcher,
         str(copy), *paths, "--", str(Path(__file__).resolve()), "--test-module", module or "",
     ]
-    return shlex.join(command)
+    isolated = mutation_checkpoint.isolate(command, readonly=(trusted_root, *(Path(p) for p in paths)))
+    return shlex.join(["env", "-C", str(copy), *isolated])
 
 
 def run_tests(module: str) -> int:
@@ -563,20 +566,22 @@ def resume_directory(scope, mutations, blocking: bool) -> Path:
         "python": sys.version, "checkout": str(Path.cwd().resolve()),
     }
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    directory = Path.home() / ".cache" / "factory" / "mutation-resume" / key
+    from factory import mutation_checkpoint
+
+    directory = mutation_checkpoint.cache_root() / key
     directory.mkdir(parents=True, exist_ok=True)
     return directory
 
 
-def restore_results(directory: Path, mutations, test_outcome):
-    """Only terminal results are checkpointed; incomplete work is always retried."""
+def restore_results(checkpoint, mutations, test_outcome, timeout: float):
+    """Reuse terminal results; timeout kills require the same effective allowance."""
     from types import SimpleNamespace
 
     results = []
     pending = []
     for index, mutation in enumerate(mutations):
         try:
-            record = json.loads((directory / f"{index}.json").read_text())
+            record = checkpoint.read(index)
             result = SimpleNamespace(
                 test_outcome=test_outcome(record["test_outcome"]),
                 output=record["output"], diff=record["diff"],
@@ -585,6 +590,10 @@ def restore_results(directory: Path, mutations, test_outcome):
                 raise ValueError("nonterminal checkpoint")
             if not isinstance(result.output, str) or not isinstance(result.diff, (str, type(None))):
                 raise TypeError("invalid checkpoint")
+            if result.output == "timeout" and (
+                type(record.get("timeout")) not in (int, float) or record["timeout"] != timeout
+            ):
+                raise ValueError("timeout allowance changed")
         except (OSError, ValueError, KeyError, TypeError):
             pending.append(mutation)
         else:
@@ -704,6 +713,11 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         if args.blocking:
             mutations = mutations[:hot]
 
+        from factory import mutation_checkpoint
+
+        checkpoint = (mutation_checkpoint.Checkpoint(resume_directory(scope, mutations, args.blocking))
+                      if args.resume and scope else None)
+
         def baseline_timed_out() -> int:
             print(f"baseline suite did not finish before the {deadline - started:.0f}s deadline")
             print(f"incomplete: {len(mutations)} mutants not started and 0 cut short by the "
@@ -780,8 +794,7 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         if baseline_limited and mutations:
             print("incomplete: remaining budget cannot afford one baseline-sized mutant allowance")
 
-        checkpoint = resume_directory(scope, mutations, args.blocking) if args.resume and scope else None
-        results, pending = restore_results(checkpoint, mutations, TestOutcome) if checkpoint else ([], mutations)
+        results, pending = restore_results(checkpoint, mutations, TestOutcome, timeout) if checkpoint else ([], mutations)
         indices = {id(m): index for index, m in enumerate(mutations)}
         if results:
             print(f"resumed {len(results)} of {len(mutations)} exact-head mutant results")
@@ -813,12 +826,10 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                 else:
                     results.append((mutation, result))
                     if checkpoint and result.test_outcome in (TestOutcome.KILLED, TestOutcome.SURVIVED):
-                        with tempfile.NamedTemporaryFile(mode="w", dir=checkpoint, delete=False) as stream:
-                            json.dump({
-                                "test_outcome": result.test_outcome.value,
-                                "output": result.output, "diff": result.diff,
-                            }, stream)
-                        os.replace(stream.name, checkpoint / f"{indices[id(mutation)]}.json")
+                        checkpoint.write(indices[id(mutation)], {
+                            "test_outcome": result.test_outcome.value,
+                            "output": result.output, "diff": result.diff, "timeout": timeout,
+                        })
 
         # Cosmic Ray 8.7 otherwise discards signal return codes as ordinary kills.
         # Install once around the worker pool, never per worker (shared module state).
