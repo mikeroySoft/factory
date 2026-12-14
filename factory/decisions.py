@@ -830,20 +830,28 @@ def prepare(
         planned = _plan_request(cfg, request, actor, target, raw)
         if action and action.get("name") == "requeue_agent" and (
             cfg.host_name
-            or any(login.casefold() != actor.casefold() for login in target["assignees"])
+            or target["assignees"]
             or any(label.startswith("host:") for label in request.get("add", []) + target["labels"])
         ):
             shared = {
                 "repository": cfg.repo, "ticket": number, "actor": actor,
                 "decision": proposal_id, "intent": action["args"].get("intent", "resume"),
             }
-            steps.append({**_command_step(
+            planned.insert(0, _command_step(
                 "requeue_intent",
                 ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body",
                  generation.SHARED_PREFIX + json.dumps(shared)],
-            ), "request": index})
+            ))
         steps.extend({**step, "request": index} for step in planned)
-        effects.append({"request": index, **_effect(request, actor, target)})
+        effect = {"request": index, **_effect(request, actor, target)}
+        comments = [
+            step["argv"][step["argv"].index("--body") + 1]
+            for step in planned
+            if step["kind"] == "command" and "--body" in step["argv"]
+        ]
+        if comments:
+            effect["comments"] = comments
+        effects.append(effect)
 
     if merge_lock:
         locks.add(("merge", None))

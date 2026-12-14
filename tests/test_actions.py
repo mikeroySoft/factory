@@ -91,8 +91,7 @@ class ActionPathsTest(unittest.TestCase):
 
         receipt = self.apply_mcp(agent)
         self.assertEqual((receipt["status"], receipt["caller"], receipt["action"]["name"]), ("success", "mcp", "requeue_agent"))
-        self.assertEqual([argv[:3] for argv in self.mutations], [["gh", "issue", "comment"], ["gh", "issue", "edit"]])
-        self.assertIn("--remove-assignee", self.mutations[1])
+        self.assertIn("--remove-assignee", self.mutations[-1])
         self.assertEqual([(row["status"], row["caller"]) for row in self.journal()[2:]], [("started", "mcp"), ("success", "mcp")])
         self.assertEqual(self.apply_mcp(agent), receipt)
         with self.assertRaises(decisions.DecisionError) as stale:

@@ -878,8 +878,10 @@ Unpinned tickets stay unpinned; unavailable history refuses preparation.
 Host-pinned requeues, requeues retaining another assignee, and all host-configured
 requeues publish a `Factory requeue decision:` comment before changing labels,
 including repeated requeues after the actor was unassigned.
-Ordinary unpinned single-host requeues that remove only
-their actor keep the existing local-journal path.
+Unpinned requeues also publish shared intent when the actor is the sole assignee,
+so removing that assignment cannot strand an expired claim behind its open PR.
+Every automatically posted receipt's exact comment is included in the confirmed preview.
+Ordinary unassigned single-host requeues keep the existing local-journal path.
 Host-configured dispatchers read shared intent even after the assignee is removed;
 landing, manager and ticket admission use the same decision identity.
 The dispatcher reads all shared comments and the issue timeline

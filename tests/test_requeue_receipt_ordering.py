@@ -28,6 +28,8 @@ class RequeueReceiptOrderingTest(unittest.TestCase):
         def read(args):
             if args[:2] == ["pr", "list"]:
                 return [copy.deepcopy(pr)]
+            if any(arg.endswith("/timeline") for arg in args):
+                return [copy.deepcopy(self.timeline)]
             return provider(args)
 
         observation = {"schema_version": 1, "owner": {"relation": "factory_issue"},
@@ -103,6 +105,14 @@ class RequeueReceiptOrderingTest(unittest.TestCase):
 
     def test_manager_before_ticket_preserves_foreign_claim_with_malformed_receipt(self):
         foreign = self.dispatcher("tank")
+        provider = foreign.gh_json
+
+        def read(args):
+            if any(arg.endswith("/timeline") for arg in args):
+                return [copy.deepcopy(self.timeline)]
+            return provider(args)
+
+        self.enterContext(mock.patch.object(foreign, "gh_json", side_effect=read))
         self.requeue()["body"] = generation.SHARED_PREFIX + "not JSON"
         before = copy.deepcopy((self.github.issue, self.github.comments, self.github.open_prs))
         self.manager_pass(foreign)
