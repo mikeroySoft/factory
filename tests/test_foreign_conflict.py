@@ -11,6 +11,105 @@ class ForeignConflictTest(TestCase):
     patched = fixture.RefreshConflictTest.patched
     events = fixture.RefreshConflictTest.events
 
+    def test_lower_numbered_local_refresh_cannot_starve_foreign_conflict(self):
+        from datetime import UTC, datetime
+
+        fixture.git(self.origin, "branch", "agent/8", self.approved_head)
+        self.cfg.host_name = "tank"
+        self.cfg.land_host = None
+        now = datetime.now(UTC)
+        claim = {"host": "ultron", "nonce": "live-ultron",
+                 "created": now, "heartbeat": now}
+        local = {**self.github.pr(), "number": 101, "headRefName": "agent/8",
+                 "mergeable": "MERGEABLE"}
+        original = owner_state_json(side_effect=self.github.gh_json)
+        refresh = dispatch.refresh_pr_branch
+        local_refreshes = []
+
+        def github(args):
+            if args[:3] == ["api", "--paginate", "--slurp"]:
+                return [[]]
+            if args[0] == "api" and "POST" in args and args[1].endswith("/comments"):
+                return {"id": 1}
+            if args[:2] == ["pr", "list"]:
+                return [local, {**self.github.pr(), "mergeable": "CONFLICTING"}]
+            if args[:3] == ["pr", "view", "101"]:
+                return local
+            result = original(args)
+            if args[:2] == ["pr", "view"]:
+                return {**result, "mergeable": "CONFLICTING"}
+            return result
+
+        def refresh_candidate(n, *args, **kwargs):
+            if n == 8:
+                local_refreshes.append(self.events("conflict-requeue"))
+                return True
+            return refresh(n, *args, **kwargs)
+
+        with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=github), \
+                mock.patch.object(dispatch, "host_claims", side_effect=lambda n: [claim] if n == 9 else []), \
+                mock.patch.object(dispatch, "refresh_pr_branch", side_effect=refresh_candidate):
+            dispatch.land_pass(False)
+
+        [event] = self.events("conflict-requeue")
+        self.assertEqual((event["ticket"], event["pr"], event["round"]), (9, 102, 1))
+        self.assertEqual(local_refreshes, [[event]])
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertFalse(self.github.merged)
+
+    def test_local_conflict_budget_ignores_other_journal_events(self):
+        for event in ("attempt", "approved", "gate-requeue", "review"):
+            dispatch.record(event, ticket=9, round=99)
+        with self.patched():
+            dispatch.refresh_pr_branch(9, 102, True, conflict_only=True)
+        [event] = self.events("conflict-requeue")
+        self.assertEqual(event["round"], 1)
+        self.assertEqual(self.events("escalate"), [])
+
+    def test_comments_without_timeline_defer_foreign_conflict(self):
+        from tests.test_conflict_history import conflict
+
+        self.cfg.host_name = "tank"
+        original = owner_state_json(side_effect=self.github.gh_json)
+
+        def github(args):
+            if args[:3] == ["api", "--paginate", "--slurp"]:
+                return [[conflict(1, 3)]] if args[-1].endswith("/comments") else [[]]
+            if args == ["api", "user"]:
+                return {"login": "factory"}
+            return original(args)
+
+        with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=github):
+            dispatch.refresh_pr_branch(9, 102, True, conflict_only=True)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.events("escalate"), [])
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.github.head(), self.approved_head)
+
+    def test_failed_probe_abort_still_requeues_and_preserves_retained_work(self):
+        import subprocess
+
+        wt = dispatch.ensure_worktree(9)
+        (wt / "shared.txt").write_text("retained dirty edit\n")
+        real_run = self.github.run
+
+        def run(cmd, *args, **kwargs):
+            if cmd == ["git", "merge", "--abort"]:
+                failed = subprocess.CompletedProcess(cmd, 1, "", "abort failed")
+                if kwargs.get("check", True):
+                    failed.check_returncode()
+                return failed
+            return real_run(cmd, *args, **kwargs)
+
+        with self.patched(), mock.patch.object(dispatch, "run", side_effect=run):
+            dispatch.refresh_pr_branch(9, 102, True, conflict_only=True)
+        [event] = self.events("conflict-requeue")
+        self.assertEqual((event["round"], event["files"]), (1, ["shared.txt"]))
+        self.assertEqual(self.events("escalate"), [])
+        self.assertEqual((wt / "shared.txt").read_text(), "retained dirty edit\n")
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertNotIn("conflict-9-", fixture.git(self.root, "worktree", "list", "--porcelain"))
+
     def test_foreign_approved_conflict_requeues_in_one_land_pass(self):
         self.cfg.host_name = "tank"
         self.cfg.land_host = None
