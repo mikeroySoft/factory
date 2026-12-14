@@ -959,10 +959,18 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
     if cfg.host_name and any(
         flag == "--add-label" and label == LABEL_AGENT
         for flag, label in zip(label_args[::2], label_args[1::2])
-    ) and (elected := elected_host_claim(claims)):
+    ):
+        elected = elected_host_claim(claims)
         context = refresh_requeue_context(n)
-        gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
-                 "-f", f"body=Factory requeue: nonce={elected['nonce']}\n{context}"])
+        if elected is not None:
+            body = f"Factory requeue: nonce={elected['nonce']}\n{context}"
+        elif context.startswith("## Refresh conflict, round "):
+            body = f"Factory conflict round:\n{context}"
+        else:
+            body = ""
+        if body:
+            gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
+                     "-f", f"body={body}"])
     if owned is not None:
         fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels,assignees"])
         release_stale_claims(n, fresh, claims, replacement=owned["id"])
@@ -5231,18 +5239,28 @@ def merge_pass_locked(dry_run: bool) -> None:
             log(f"PR #{pr['number']}: human requested changes; not merging")
             continue
         candidates.append((pr["number"], int(m.group(1)), pr.get("headRefOid"), pr.get("mergeable")))
-    for pr_num, n, listed_head, mergeable in sorted(candidates):
+    candidates.sort()
+    # Conflict rounds must not wait behind the normal path's one-refresh/merge return.
+    if cfg.host_name is not None:
+        for pr_num, n, listed_head, mergeable in candidates:
+            if mergeable != "CONFLICTING":
+                continue
+            elected = elected_host_claim(host_claims(n))
+            if elected is None or elected["host"] == cfg.host_name or initiative_kind(n):
+                continue
+            if dry_run:
+                log(f"PR #{pr_num}: would refresh foreign-host conflict")
+            else:
+                with lifecycle.scope(
+                    EVENTS, "merge-eligibility", ticket=n, lock=FACTORY / "locks" / "merge.lock",
+                ):
+                    refresh_pr_branch(
+                        n, pr_num, None, conflict_only=True, expected_head=listed_head,
+                    )
+    for pr_num, n, listed_head, mergeable in candidates:
         if cfg.host_name is not None:
             elected = elected_host_claim(host_claims(n))
             if elected is not None and elected["host"] != cfg.host_name:
-                if mergeable == "CONFLICTING" and not initiative_kind(n):
-                    if dry_run:
-                        log(f"PR #{pr_num}: would refresh foreign-host conflict")
-                    else:
-                        refresh_pr_branch(
-                            n, pr_num, None, conflict_only=True, expected_head=listed_head,
-                        )
-                    continue
                 log(f"PR #{pr_num}: skipped, elected claim belongs to host {elected['host']}")
                 continue
         with nullcontext() if dry_run else lifecycle.scope(

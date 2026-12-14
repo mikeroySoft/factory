@@ -1843,13 +1843,19 @@ leave it alone.
 
 Independently, normal ticket landing remains pinned to the elected claim's host,
 even after that claim expires. An approved conflicting PR is the exception:
-another landing host can probe its freshly validated remote head in a disposable
+foreign conflicts are processed before ordinary landing, so a local refresh or merge
+cannot end the pass before their conflict rounds. Another landing host can probe
+a freshly validated remote head in a disposable
 detached worktree and publish a conflict round, without using retained local work
 or pushing or merging the branch. It rechecks the head, approval, holds, draft and
 review veto before withdrawing approval. Conflict rounds follow authenticated
 GitHub requeue history across hosts and reset on an owner-requeued generation;
 protected paths, closed tickets and exhausted rounds still escalate. Manager releases
 preserve the budget; replaying an owner release discards only older local rounds.
+A human relabel after escalation resets the budget even when the human and dispatcher
+use the same GitHub login; authenticated factory-release evidence distinguishes them.
+Without an elected claim, a named host publishes a `Factory conflict round:` receipt
+before relabeling, so later hosts still inherit the spent rounds without invented claims.
 The probe checks three-way merge conflicts even when rebase would skip shared patches;
 worker instructions retain the normal merge/rebase policy. Clean probes leave approval
 intact and create no retained ticket checkout or branch. PRs without a claim retain

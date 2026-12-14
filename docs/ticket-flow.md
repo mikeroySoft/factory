@@ -159,8 +159,12 @@ Named hosts also count conflict rounds from authenticated GitHub requeue comment
 in provider timeline order (`generation.shared_conflict_rounds`). An applied guarded
 owner decision, or an owner release after escalation without a factory requeue,
 resets the shared budget and any older host-local floor, retaining later local rounds.
-Manager releases preserve the budget, even without a requeue comment. Switching landing
-hosts does not restart rounds. Disposable foreign probes check three-way merge conflicts
+Manager releases preserve the budget, even without a requeue comment; human relabels
+reset it even under the dispatcher's login when no factory-release evidence intervenes.
+Claimless named-host rounds publish authenticated `Factory conflict round:` comments
+before relabeling, so switching landing hosts does not restart rounds. Eligible foreign
+conflicts are probed before the ordinary single-refresh/merge path can end the pass.
+Disposable foreign probes check three-way merge conflicts
 even when rebase would skip shared patches; worker instructions retain the normal
 merge/rebase policy. Probes revalidate the approved remote head and vetoes immediately
 before withdrawing approval, never create retained ticket checkouts, and cannot be

@@ -195,9 +195,10 @@ def shared_conflict_rounds(
                 first, _, context = body.partition("\n")
                 if event["id"] in factory_receipts:
                     escalated, owner = False, None
-                    if not first.startswith("Factory manager: "):
-                        if match := re.match(r"## Refresh conflict, round ([1-9][0-9]*)\n", context):
-                            rounds = max(rounds, int(match[1]))
+                    if not first.startswith("Factory manager: ") and (
+                        match := re.match(r"## Refresh conflict, round ([1-9][0-9]*)\n", context)
+                    ):
+                        rounds = max(rounds, int(match[1]))
                 if event.get("id") in decisions:
                     owner = decisions[event["id"]]["actor"]
             case "labeled", "ready-for-human":
