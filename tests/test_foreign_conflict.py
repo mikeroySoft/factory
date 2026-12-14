@@ -262,3 +262,127 @@ class ForeignConflictTest(TestCase):
         self.assertEqual(self.events("conflict-requeue"), [])
         self.assertEqual(list(dispatch.FACTORY.glob("conflict-9-*")), [])
         self.assertNotIn("conflict-9-", fixture.git(self.root, "worktree", "list", "--porcelain"))
+
+    def foreign_land(self, *, during_refresh=None):
+        from datetime import UTC, datetime
+
+        self.cfg.host_name = "tank"
+        self.cfg.land_host = None
+        self.github.issue_labels.add("host:ultron")
+        now = datetime.now(UTC)
+        claim = {"host": "ultron", "nonce": "live-ultron",
+                 "created": now, "heartbeat": now}
+        original = owner_state_json(side_effect=self.github.gh_json)
+        published = []
+        changed = {}
+
+        def github(args):
+            if args[:3] == ["api", "--paginate", "--slurp"]:
+                return [[]]
+            if args[:2] == ["api", "repos/acme/widgets/issues/9/comments"]:
+                published.append(args[-1])
+                return {"id": 1}
+            result = original(args)
+            if args[:2] == ["pr", "list"]:
+                return [{**pr, "mergeable": "CONFLICTING"} for pr in result]
+            if args[:2] == ["pr", "view"]:
+                return {**result, "mergeable": "CONFLICTING", **changed}
+            return result
+
+        def run(cmd, *args, **kwargs):
+            result = self.github.run(cmd, *args, **kwargs)
+            if cmd[:3] in (["git", "merge", "origin/main"],
+                           ["git", "rebase", "origin/main"]) and during_refresh:
+                during_refresh(changed)
+            return result
+
+        with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=github), \
+                mock.patch.object(dispatch, "host_claims", return_value=[claim]), \
+                mock.patch.object(dispatch, "run", side_effect=run), \
+                mock.patch.object(dispatch, "sync_pass"):
+            dispatch.land_pass(False)
+        return published
+
+    def test_foreign_conflict_without_upstream_requeues_rebase_not_merge(self):
+        published = self.foreign_land()
+        [event] = self.events("conflict-requeue")
+        self.assertEqual(event["verb"], "rebase")
+        self.assertTrue(any("git rebase origin/main" in body for body in published))
+        self.assertFalse(any("git merge origin/main" in body for body in published))
+
+    def test_foreign_conflict_with_carried_upstream_requeues_merge(self):
+        git = fixture.git
+        upstream = self.tmp / "upstream"
+        git(self.tmp, "clone", "-q", str(self.origin), str(upstream))
+        git(upstream, "config", "user.email", "upstream@example.com")
+        git(upstream, "config", "user.name", "Upstream")
+        git(upstream, "reset", "--hard", git(upstream, "rev-list", "--max-parents=0", "HEAD"))
+        (upstream / "upstream.txt").write_text("upstream feature\n")
+        git(upstream, "add", "upstream.txt")
+        git(upstream, "commit", "-qm", "upstream feature")
+        git(self.root, "remote", "add", "upstream", str(upstream))
+        git(self.origin, "checkout", "-q", "agent/9")
+        git(self.origin, "fetch", str(upstream), "main")
+        git(self.origin, "merge", "--no-edit", "FETCH_HEAD")
+        self.approved_head = self.github.head()
+        git(self.origin, "checkout", "-q", "main")
+        with mock.patch.object(dispatch, "UPSTREAM", "upstream"):
+            published = self.foreign_land()
+        [event] = self.events("conflict-requeue")
+        self.assertEqual(event["verb"], "merge")
+        self.assertTrue(any("git merge origin/main" in body for body in published))
+        self.assertEqual(self.github.head(), self.approved_head)
+
+    def test_foreign_conflict_with_upstream_already_in_main_requeues_rebase(self):
+        fixture.git(self.root, "remote", "add", "upstream", str(self.origin))
+        with mock.patch.object(dispatch, "UPSTREAM", "upstream"):
+            self.foreign_land()
+        [event] = self.events("conflict-requeue")
+        self.assertEqual(event["verb"], "rebase")
+
+    def test_replacement_head_approved_during_probe_keeps_approval(self):
+        git = fixture.git
+        replacement = []
+
+        def push(changed):
+            git(self.origin, "checkout", "-q", "agent/9")
+            (self.origin / "replacement.txt").write_text("owning host replacement\n")
+            git(self.origin, "add", "replacement.txt")
+            git(self.origin, "commit", "-qm", "replacement approved head")
+            replacement.append(self.github.head())
+            git(self.origin, "checkout", "-q", "main")
+
+        published = self.foreign_land(during_refresh=push)
+        self.assertNotEqual(replacement[0], self.approved_head)
+        self.assertEqual(self.github.head(), replacement[0])
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.events("escalate"), [])
+        self.assertEqual(published, [])
+
+    def test_hold_applied_during_probe_keeps_approval_and_does_not_requeue(self):
+        published = self.foreign_land(during_refresh=lambda changed: self.github.pr_labels.add("factory-held"))
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertIn("factory-held", self.github.pr_labels)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.events("escalate"), [])
+        self.assertEqual(published, [])
+
+    def test_draft_conversion_during_probe_keeps_approval_and_does_not_requeue(self):
+        published = self.foreign_land(during_refresh=lambda changed: changed.update(isDraft=True))
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.events("escalate"), [])
+        self.assertEqual(published, [])
+
+    def test_local_ref_namespace_cannot_block_remote_conflict_round(self):
+        git = fixture.git
+        git(self.root, "branch", "agent/9/wip")
+        retained = git(self.root, "rev-parse", "agent/9/wip")
+        self.foreign_land()
+        [event] = self.events("conflict-requeue")
+        self.assertEqual((event["head"], event["files"]), (self.approved_head, ["shared.txt"]))
+        self.assertEqual(git(self.root, "rev-parse", "agent/9/wip"), retained)
+        self.assertEqual(self.github.head(), self.approved_head)
+        self.assertEqual(self.events("escalate"), [])
+        self.assertNotIn("conflict-9-", git(self.root, "worktree", "list", "--porcelain"))
