@@ -170,7 +170,7 @@ def shared_conflict_rounds(
     login = login.casefold()
     seen = set()
     rounds = local_rounds
-    escalated = factory_release = False
+    escalated = False
     owner = None
     for event in timeline:
         match event.get("event"), (event.get("label") or {}).get("name"):
@@ -185,17 +185,17 @@ def shared_conflict_rounds(
                     (comment.get("user") or {}).get("login", "").casefold() == login
                     and re.fullmatch(r"Factory requeue: nonce=\S+", first)
                 ):
-                    factory_release, owner = True, None
+                    escalated, owner = False, None
                     if match := re.match(r"## Refresh conflict, round ([1-9][0-9]*)\n", context):
                         rounds = max(rounds, int(match[1]))
                 if event.get("id") in decisions:
                     owner = decisions[event["id"]]["actor"]
             case "labeled", "ready-for-human":
-                escalated, factory_release, owner = True, False, None
+                escalated, owner = True, None
             case "labeled", "ready-for-agent":
                 if (
                     owner is not None and (event.get("actor") or {}).get("login") == owner
-                    or escalated and not factory_release
+                    or escalated
                 ):
                     rounds = 0
                 escalated, owner = False, None
