@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Bold inline `**Decision owner**: X` declarations use the same owner validation and host role mapping as sections. A two-line section always wins, including an empty or invalid section; other section parsing and unbolded fallback routing are unchanged (#1036).
+
 - Mutation allowances never fall below the measured baseline. Runs with insufficient remaining budget leave mutants unstarted, explain the refusal and exit nonzero with incomplete proof even in report-only mode, including when verification or earlier mutants consume the affordable window. Configured budgets and deadlines are unchanged (#1217).
 - PR-tier mutation proofs include changed `scripts/*.py` lines alongside `factory/*.py`, using the same trusted scope for producer and gate verification without increasing sampling or duration limits (#982).
 
