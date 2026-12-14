@@ -875,8 +875,10 @@ events one projected, bounded page at a time, so either host can requeue, large 
 payloads do not block preparation, and later manager failures do not hide the pin.
 Unpinned tickets stay unpinned; unavailable history refuses preparation.
 
-Host-pinned requeues and requeues of assigned tickets (including those unassigning
-the actor) publish a `Factory requeue decision:` comment before changing labels.
+Host-pinned requeues, requeues retaining another assignee, and host-configured
+requeues unassigning their actor publish a `Factory requeue decision:` comment
+before changing labels. Ordinary unpinned single-host requeues that remove only
+their actor keep the existing local-journal path.
 Host-configured dispatchers read shared intent even after the assignee is removed;
 landing, manager and ticket admission use the same decision identity.
 The dispatcher reads all shared comments and the issue timeline

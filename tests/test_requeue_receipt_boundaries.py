@@ -99,6 +99,19 @@ class RequeueReceiptBoundariesTest(unittest.TestCase):
         self.assertEqual(len(shared), 1)
         return json.loads(shared[0]["body"][len(generation.SHARED_PREFIX):])
 
+    def test_unconfigured_requeue_retaining_later_assignee_publishes_receipt(self):
+        self.module.cfg.host_name = None
+        self.github.issue["labels"] = [{"name": "ready-for-human"}]
+        self.github.issue["assignees"] = [{"login": "zoe"}]
+        with mock.patch.object(decisions, "_run", side_effect=self.transport):
+            preview = actions.prepare(self.module.cfg, "requeue_agent",
+                                      {"number": 7, "intent": "resume"}, caller="mcp")
+            receipt = decisions.apply(self.module.cfg, preview["proposal_id"], preview["confirmation"])
+        self.assertEqual(receipt["status"], "success", receipt)
+        self.assertEqual(self.github.issue["assignees"], [{"login": "zoe"}])
+        shared = generation.shared_requeue(self.github.comments, self.timeline, self.module.REPO, 7)
+        self.assertEqual((shared["decision"], shared["intent"]), (preview["proposal_id"], "resume"))
+
     def test_same_login_unpinned_requeue_resumes_completed_held_draft(self):
         shared = self.same_login_requeue()
         [issue] = self.module.frontier()

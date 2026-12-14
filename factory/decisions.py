@@ -829,9 +829,9 @@ def prepare(
             _sync_routing(request, raw)
         planned = _plan_request(cfg, request, actor, target, raw)
         if action and action.get("name") == "requeue_agent" and (
-            target["assignees"] or any(
-                label.startswith("host:") for label in request.get("add", []) + target["labels"]
-            )
+            (cfg.host_name and target["assignees"])
+            or any(login.casefold() != actor.casefold() for login in target["assignees"])
+            or any(label.startswith("host:") for label in request.get("add", []) + target["labels"])
         ):
             shared = {
                 "repository": cfg.repo, "ticket": number, "actor": actor,
