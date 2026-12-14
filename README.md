@@ -18,6 +18,32 @@ directory; the dispatcher itself is stateless and safe to re-run.
                 needs-info                          ready-for-human      factory-approved
 ```
 
+PR-tier mutation proofs automatically resume authenticated results on the same
+checkout and exact head, scope, producer and Python version. Checkpoints and the
+host signing key live in `~/.cache/factory/mutation-resume/`; deleting the key
+invalidates old results. Unsigned or modified results are retried. Agents,
+configured checks and baseline/mutant tests cannot access that host store:
+Linux requires Bubblewrap (`bwrap`) with user namespaces and Landlock ABI 9
+on x86-64 or ARM64; macOS uses `sandbox-exec`. Cache ancestors cannot be
+replaced and host UNIX execution brokers are blocked. Each command gets a
+private temporary socket hierarchy; local UNIX IPC and multiprocessing remain
+available there, alongside outbound IP and host devices. Existing host socket
+services (including SSH agents, Docker and local database sockets) are not
+accessible from these commands. macOS permits DNS, credential and trust-service
+lookups but blocks unrelated Mach lookups and job creation.
+Missing isolation fails closed. Trusted producer files are read-only
+inside test descendants. A trusted base producer without the isolation protocol
+is rejected: deploying the gate alone does not authorize reviewed-head producer
+code. The gate validates scope with the producer's base-pinned helper and
+refuses a helper that omits installed-policy lines.
+
+Every attempt still validates tracked inputs and runs the baseline. Unstarted,
+deadline-cut and broken mutants are retried. Survivors and identified timeouts
+remain evidence; timeout-derived kills are retried whenever the effective
+allowance changes. The full selected set, existing deadlines and exact-head PASS
+requirements are unchanged. Direct proof runner invocations can opt in with
+`--resume`; non-proof runs never reuse results.
+
 ## Install
 
 Two ways in; both end with the same `factory` CLI on your machine.

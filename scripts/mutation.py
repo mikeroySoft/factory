@@ -69,6 +69,7 @@ PROOF_ENV = "FACTORY_MUTATION_PROOF"
 PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the gate's resolved caller base commit
 PROOF_PROTOCOL = "factory-mutation-proof"
 PROOF_VERSION = 1
+CHECKPOINT_ISOLATION_VERSION = 1
 PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_survivors",
                 "not_started", "cut_short", "broken")
 
@@ -329,11 +330,14 @@ def test_command(copy: Path, module: str | None = None) -> str:
         "sys.argv=sys.argv[i+1:];"
         "runpy.run_path(script,run_name='__main__')"
     )
+    from factory import mutation_checkpoint
+
     command = [
-        "env", "-C", str(copy), sys.executable, "-I", "-S", "-B", "-c", launcher,
+        sys.executable, "-I", "-S", "-B", "-c", launcher,
         str(copy), *paths, "--", str(Path(__file__).resolve()), "--test-module", module or "",
     ]
-    return shlex.join(command)
+    isolated = mutation_checkpoint.isolate(command, readonly=(trusted_root, *(Path(p) for p in paths)))
+    return shlex.join(["env", "-C", str(copy), *isolated])
 
 
 def run_tests(module: str) -> int:
@@ -550,6 +554,54 @@ def mutant_tests(command: str, timeout: float):
         return TestOutcome.INCOMPETENT, traceback.format_exc()
 
 
+def resume_directory(scope, mutations, blocking: bool) -> Path:
+    """Separate every exact-head scope, producer, runtime and enumerated mutant set."""
+    import hashlib
+    identities = [
+        (str(m.module_path), m.operator_name, m.occurrence, m.start_pos, m.end_pos)
+        for m in mutations
+    ]
+    identity = {
+        "scope": scope.receipt(), "blocking": blocking, "mutations": identities,
+        "producer": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "python": sys.version, "checkout": str(Path.cwd().resolve()),
+    }
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    from factory import mutation_checkpoint
+
+    directory = mutation_checkpoint.cache_root() / key
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def restore_results(checkpoint, mutations, test_outcome, timeout: float):
+    """Reuse terminal results; timeout kills require the same effective allowance."""
+    from types import SimpleNamespace
+
+    results = []
+    pending = []
+    for index, mutation in enumerate(mutations):
+        try:
+            record = checkpoint.read(index)
+            result = SimpleNamespace(
+                test_outcome=test_outcome(record["test_outcome"]),
+                output=record["output"], diff=record["diff"],
+            )
+            if result.test_outcome not in (test_outcome.KILLED, test_outcome.SURVIVED):
+                raise ValueError("nonterminal checkpoint")
+            if not isinstance(result.output, str) or not isinstance(result.diff, (str, type(None))):
+                raise TypeError("invalid checkpoint")
+            if result.output == "timeout" and (
+                type(record.get("timeout")) not in (int, float) or record["timeout"] != timeout
+            ):
+                raise ValueError("timeout allowance changed")
+        except (OSError, ValueError, KeyError, TypeError):
+            pending.append(mutation)
+        else:
+            results.append((mutation, result))
+    return results, pending
+
+
 def main(argv: list[str] | None = None) -> int:
     # Popped before any work: baseline, mutant and --test-module children inherit
     # os.environ, and must never learn where the completion record goes or its base.
@@ -570,6 +622,9 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     base commit, and None (not named) is an error record."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--blocking", action="store_true")
+    parser.add_argument("--resume", action="store_true",
+                        default=os.environ.pop("FACTORY_MUTATION_RESUME", None) == "1",
+                        help="reuse completed exact-head proof results from the host cache")
     parser.add_argument("--equivalents", metavar="FILE", help="reviewed equivalent-mutants JSON file")
     parser.add_argument("--check-equivalents", action="store_true",
                         help="validate reviewed source/context without selecting or running mutants")
@@ -659,6 +714,11 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         if args.blocking:
             mutations = mutations[:hot]
 
+        from factory import mutation_checkpoint
+
+        checkpoint = (mutation_checkpoint.Checkpoint(resume_directory(scope, mutations, args.blocking))
+                      if args.resume and scope else None)
+
         def baseline_timed_out() -> int:
             print(f"baseline suite did not finish before the {deadline - started:.0f}s deadline")
             print(f"incomplete: {len(mutations)} mutants not started and 0 cut short by the "
@@ -735,8 +795,11 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         if baseline_limited and mutations:
             print("incomplete: remaining budget cannot afford one baseline-sized mutant allowance")
 
-        queue = collections.deque(mutations)  # popleft is atomic under the GIL
-        results = []
+        results, pending = restore_results(checkpoint, mutations, TestOutcome, timeout) if checkpoint else ([], mutations)
+        indices = {id(m): index for index, m in enumerate(mutations)}
+        if results:
+            print(f"resumed {len(results)} of {len(mutations)} exact-head mutant results")
+        queue = collections.deque(pending)  # popleft is atomic under the GIL
         cut = []  # budget-limited runs: neither killed nor survived
 
         def worker(copy: Path) -> None:
@@ -763,6 +826,11 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                     return
                 else:
                     results.append((mutation, result))
+                    if checkpoint and result.test_outcome in (TestOutcome.KILLED, TestOutcome.SURVIVED):
+                        checkpoint.write(indices[id(mutation)], {
+                            "test_outcome": result.test_outcome.value,
+                            "output": result.output, "diff": result.diff, "timeout": timeout,
+                        })
 
         # Cosmic Ray 8.7 otherwise discards signal return codes as ordinary kills.
         # Install once around the worker pool, never per worker (shared module state).
