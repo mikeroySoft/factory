@@ -31,6 +31,8 @@ class ForeignConflictBoundaryTest(TestCase):
             if args[0] == "api" and args[1].endswith("/comments") and "POST" in args:
                 commands.append(["gh", *args])
                 return {"id": 1}
+            if args[:2] == ["issue", "view"] and args[-1] == "labels":
+                return self.github.gh_json(args)
             result = original_json(args)
             if candidates and args[:2] == ["issue", "view"] and args[2] == "10":
                 return {**result, "number": 10}
@@ -203,3 +205,27 @@ class ForeignConflictBoundaryTest(TestCase):
                 self.assertEqual((event["ticket"], event["pr"]), (9, 102))
                 self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
                 self.assertEqual(self.events("escalate"), [])
+
+    def test_clean_or_unknown_foreign_listing_never_runs_a_conflict_probe(self):
+        for mergeable in ("MERGEABLE", "UNKNOWN", ""):
+            with self.subTest(mergeable=mergeable):
+                probed, commands = self.foreign_pass(listed_change={"mergeable": text(mergeable)})
+                self.assertFalse(probed)
+                self.assertEqual(commands, [])
+                self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+                self.assertEqual(self.events("conflict-requeue"), [])
+
+    def test_missing_fresh_mergeability_defers_without_a_probe(self):
+        probed, commands = self.foreign_pass(change={"mergeable": None})
+        self.assertFalse(probed)
+        self.assertFalse(any(cmd[:3] == ["gh", "pr", "edit"] for cmd in commands))
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("conflict-requeue"), [])
+
+    def test_initiative_cannot_start_a_foreign_conflict_round(self):
+        self.github.issue_labels.add(config.LABEL_INITIATIVE)
+        probed, commands = self.foreign_pass()
+        self.assertFalse(probed)
+        self.assertEqual(commands, [])
+        self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertEqual(self.events("conflict-requeue"), [])

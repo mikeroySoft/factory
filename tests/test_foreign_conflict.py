@@ -476,3 +476,68 @@ class ForeignConflictTest(TestCase):
         self.assertEqual(self.events("conflict-requeue"), [])
         self.assertEqual(self.events("escalate"), [])
         gate.assert_not_called()
+
+    def test_direct_foreign_probe_returns_false_for_diagnostics_and_racing_veto(self):
+        import subprocess
+
+        for diagnostic, veto in ((True, False), (True, True), (False, True)):
+            with self.subTest(diagnostic=diagnostic, veto=veto):
+                fixture.RefreshConflictTest.setUp(self)
+                original_run = self.github.run
+                probed = False
+
+                def run(cmd, *args, diagnostic=diagnostic, **kwargs):
+                    nonlocal probed
+                    if diagnostic and cmd[:3] == ["git", "diff", "--name-only"]:
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    result = original_run(cmd, *args, **kwargs)
+                    if cmd[:3] == ["git", "merge", "origin/main"]:
+                        probed = True
+                    return result
+
+                def github(args, veto=veto):
+                    result = self.github.gh_json(args)
+                    if args[:2] == ["pr", "view"] and probed and veto:
+                        return {**result, "isDraft": True}
+                    return result
+
+                with self.patched(), mock.patch.object(dispatch, "run", side_effect=run), \
+                        mock.patch.object(dispatch, "gh_json", side_effect=github):
+                    self.assertIs(dispatch.refresh_pr_branch(
+                        n=9, pr=102, carries_upstream=True, conflict_only=True,
+                    ), False)
+                self.assertEqual(self.events("conflict-requeue"), [])
+                self.assertEqual(self.github.head(), self.approved_head)
+                if veto:
+                    self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+                    self.assertEqual(self.events("escalate"), [])
+                else:
+                    self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+                    [event] = self.events("escalate")
+                    self.assertEqual(event["code"], "refresh_conflict")
+                    self.assertIn("no unmerged paths reported", event["reason"])
+
+    def test_nonconflict_journal_rows_do_not_spend_conflict_rounds(self):
+        for event in ("attempt", "approved", "gate-requeue", "review"):
+            dispatch.record(event, ticket=9, round=99)
+        self.foreign_land()
+        [event] = self.events("conflict-requeue")
+        self.assertEqual(event["round"], 1)
+        self.assertEqual(self.events("escalate"), [])
+
+    def test_foreign_conflict_diagnostics_distinguish_present_and_absent_checkout(self):
+        for retained in (False, True):
+            with self.subTest(retained=retained):
+                fixture.RefreshConflictTest.setUp(self)
+                if retained:
+                    wt = dispatch.ensure_worktree(9)
+                    (wt / "shared.txt").write_text("retained dirty work\n")
+                self.cfg.protected_paths = ["shared.txt"]
+                with self.patched():
+                    self.assertIs(dispatch.refresh_pr_branch(9, 102, True, conflict_only=True), False)
+                [event] = self.events("escalate")
+                self.assertEqual(event["code"], "refresh_conflict")
+                self.assertEqual(" (absent)" in event["reason"], not retained)
+                self.assertEqual(self.github.head(), self.approved_head)
+                if retained:
+                    self.assertEqual((wt / "shared.txt").read_text(), "retained dirty work\n")

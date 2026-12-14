@@ -111,6 +111,80 @@ class SharedConflictHistoryValidationTest(unittest.TestCase):
             generation.shared_conflict_rounds([conflict(1, 3)], [], LOGIN)
 
 
+class ConflictHistoryBoundaryTest(unittest.TestCase):
+    def test_valid_scoped_guarded_release_uses_value_identity(self):
+        decision = guarded()
+        payload = json.loads(decision["body"][len(generation.SHARED_PREFIX):])
+        payload["ticket"] = 1240
+        decision["body"] = generation.SHARED_PREFIX + json.dumps(payload)
+        old, new = conflict(1, 3), conflict(2, 1)
+        self.assertEqual(generation.shared_conflict_rounds(
+            comments=[old, decision, new],
+            timeline=[commented(old), commented(decision),
+                      labeled(config.LABEL_AGENT, "alice"), commented(new)],
+            login=LOGIN, repo=bytearray("acme/widgets", "ascii").decode(), n=int("1240"),
+        ), 1)
+
+    def test_empty_history_starts_without_rounds(self):
+        self.assertEqual(generation.shared_conflict_rounds([], [], LOGIN), 0)
+
+    def test_absent_outsider_receipts_cannot_block_history_reads(self):
+        for login in ("attacker", "outsider"):
+            with self.subTest(login=login):
+                self.assertEqual(generation.shared_conflict_rounds(
+                    [conflict(1, 99, login=login, association="NONE")], [], LOGIN,
+                ), 0)
+
+    def test_outsider_receipts_on_both_sides_of_login_do_not_spend_rounds(self):
+        rows = [conflict(1, 99, login="attacker", association="NONE"),
+                conflict(2, 99, login="outsider", association="NONE"), conflict(3, 1)]
+        self.assertEqual(generation.shared_conflict_rounds(
+            rows, [commented(row) for row in rows], LOGIN,
+        ), 1)
+
+    def test_deleted_unrelated_timeline_comment_does_not_hide_later_rounds(self):
+        row = conflict(1, 2)
+        self.assertEqual(generation.shared_conflict_rounds(
+            [row], [{"event": "commented", "id": 999}, commented(row)], LOGIN,
+        ), 2)
+
+    def test_wrong_guarded_actor_on_either_side_cannot_reset_rounds(self):
+        old, decision = conflict(1, 3), guarded()
+        for actor in ("aaron", "bob"):
+            with self.subTest(actor=actor):
+                self.assertEqual(generation.shared_conflict_rounds(
+                    [old, decision], [commented(old), commented(decision),
+                                      labeled(config.LABEL_AGENT, actor)], LOGIN,
+                ), 3)
+
+    def test_wrong_scope_on_either_side_cannot_reset_rounds(self):
+        old, decision = conflict(1, 3), guarded()
+        for repo, number in (("aaa/widgets", 9), ("zzz/widgets", 9),
+                             ("acme/widgets", 8), ("acme/widgets", 10)):
+            with self.subTest(repo=repo, number=number):
+                with self.assertRaises(ValueError):
+                    generation.shared_conflict_rounds(
+                        [old, decision], [commented(old), commented(decision),
+                                          labeled(config.LABEL_AGENT, "alice")],
+                        LOGIN, repo=repo, n=number,
+                    )
+
+    def test_repeated_agent_label_without_escalation_does_not_reset_rounds(self):
+        old, new = conflict(1, 1), conflict(2, 2)
+        timeline = [commented(old), labeled(config.LABEL_AGENT),
+                    {"event": "unlabeled", "label": {"name": config.LABEL_AGENT}},
+                    commented(new), labeled(config.LABEL_AGENT, "alice")]
+        self.assertEqual(generation.shared_conflict_rounds([old, new], timeline, LOGIN), 2)
+
+    def test_unapplied_owner_decision_cannot_cancel_a_factory_release(self):
+        old, decision = conflict(1, 3), guarded()
+        release = comment(2, "Factory requeue: nonce=manager\n")
+        timeline = [commented(old), labeled(config.LABEL_HUMAN),
+                    commented(release), commented(decision),
+                    labeled(config.LABEL_AGENT, "bob")]
+        self.assertEqual(generation.shared_conflict_rounds([old, release, decision], timeline, LOGIN), 3)
+
+
 class CrossHostConflictHistoryTest(unittest.TestCase):
     setUp = refresh.RefreshConflictTest.setUp
     events = refresh.RefreshConflictTest.events
