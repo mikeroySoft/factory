@@ -272,6 +272,7 @@ model and run a new worker attempt.
 | `dispatch.refresh_pr_branch` | ``PR #{}: could not remove stale `{}` approval`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``PR #{}: {}; `{}` label removed`` | refresh → escalate (wraps the reasons below) |
 | `dispatch.refresh_pr_branch` | ``kept worktree head {} differs from remote head {}`` | refresh → escalate |
+| `dispatch.refresh_pr_branch` | ``conflict history unavailable: {}`` | Normal refresh already withdrew approval: unreadable shared conflict budget → escalate (`refresh_conflict`) with a handoff rather than orphan the unapproved PR; foreign probes defer with approval intact |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main failed: could not list unmerged paths (git diff exit {}); worktree {}`` | Failed conflict-path query → escalate (`refresh_conflict`), pre-abort command diagnostics and Git status in the packet |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main failed: no unmerged paths reported (git diff exit 0); worktree {}`` | Empty conflict-path query, including rerere auto-staging → escalate (`refresh_conflict`) rather than issue an unnamed-conflict brief |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (protected paths without `{}`); worktree {}`` | refresh → escalate immediately, conflict file list in the packet |

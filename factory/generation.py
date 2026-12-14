@@ -190,7 +190,6 @@ def shared_conflict_rounds(
                         rounds = max(rounds, int(match[1]))
                 if event.get("id") in decisions:
                     owner = decisions[event["id"]]["actor"]
-                    factory_release = False
             case "labeled", "ready-for-human":
                 escalated, factory_release, owner = True, False, None
             case "labeled", "ready-for-agent":
@@ -199,7 +198,7 @@ def shared_conflict_rounds(
                     or escalated and not factory_release
                 ):
                     rounds = 0
-                escalated, factory_release, owner = False, False, None
+                escalated, owner = False, None
     for comment_id, comment in by_id.items():
         if comment_id not in seen and (
             comment_id in decisions

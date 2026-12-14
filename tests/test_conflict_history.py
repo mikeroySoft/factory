@@ -161,13 +161,12 @@ class ConflictHistoryBoundaryTest(unittest.TestCase):
         old, decision = conflict(1, 3), guarded()
         for repo, number in (("aaa/widgets", 9), ("zzz/widgets", 9),
                              ("acme/widgets", 8), ("acme/widgets", 10)):
-            with self.subTest(repo=repo, number=number):
-                with self.assertRaises(ValueError):
-                    generation.shared_conflict_rounds(
-                        [old, decision], [commented(old), commented(decision),
-                                          labeled(config.LABEL_AGENT, "alice")],
-                        LOGIN, repo=repo, n=number,
-                    )
+            with self.subTest(repo=repo, number=number), self.assertRaises(ValueError):
+                generation.shared_conflict_rounds(
+                    [old, decision], [commented(old), commented(decision),
+                                      labeled(config.LABEL_AGENT, "alice")],
+                    LOGIN, repo=repo, n=number,
+                )
 
     def test_repeated_agent_label_without_escalation_does_not_reset_rounds(self):
         old, new = conflict(1, 1), conflict(2, 2)

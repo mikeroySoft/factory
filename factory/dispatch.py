@@ -4536,7 +4536,7 @@ def _shared_issue_rows(n: int, endpoint: str) -> list[dict]:
 
 def _conflict_rounds_used(n: int) -> int:
     rows = [row for row in _generation_rows(n) if row.get("event") == "conflict-requeue"]
-    rounds = max([len(rows), *(row.get("round", 0) for row in rows)])
+    rounds = max((row["round"] for row in rows), default=0)
     if cfg.host_name:
         comments = _shared_issue_rows(n, "comments")
         rounds = generation.shared_conflict_rounds(
@@ -4682,14 +4682,14 @@ def _branch_carries_upstream(n: int) -> bool:
     mb = run(
         ["git", "merge-base", f"origin/agent/{n}", f"{UPSTREAM}/{cfg.main}"], cwd=ROOT,
     ).stdout.strip()
-    return run(
+    return bool(run(
         ["git", "merge-base", "--is-ancestor", mb, f"origin/{cfg.main}"],
         cwd=ROOT, check=False,
-    ).returncode != 0
+    ).returncode)
 
 
 def refresh_pr_branch(
-    n: int, pr: int, carries_upstream: bool | None, conflict_only: bool = False,
+    n: int, pr: int, carries_upstream: bool | None, *, conflict_only: bool = False,
     _probe: Path | None = None, expected_head: str | None = None,
 ) -> bool:
     """Refresh, gate, push, and independently review the resulting immutable head."""
@@ -4725,7 +4725,7 @@ def refresh_pr_branch(
             return False
         if carries_upstream is None:
             carries_upstream = _branch_carries_upstream(n)
-        FACTORY.mkdir(parents=True, exist_ok=True)
+        FACTORY.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f"conflict-{n}-", dir=FACTORY) as directory:
             wt = Path(directory) / "probe"
             run(["git", "worktree", "add", "--detach", str(wt), head], cwd=ROOT)
@@ -4866,7 +4866,10 @@ def refresh_pr_branch(
         try:
             rounds = _conflict_rounds_used(n)
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
-            log(f"PR #{pr}: conflict history unavailable ({exc}); retrying next pass")
+            if conflict_only:
+                log(f"PR #{pr}: conflict history unavailable ({exc}); retrying next pass")
+            else:
+                withdraw(f"conflict history unavailable: {exc}", "refresh_conflict")
             return False
         if conflict_only and not remove_approval():
             return False
@@ -4894,9 +4897,7 @@ def refresh_pr_branch(
         return False
     if conflict_only:
         # Preserve fresh clean checkouts, but never make conflict detection depend on one.
-        if not (FACTORY / f"wt-{n}").exists() and run(
-            ["git", "rev-parse", "--verify", f"refs/heads/agent/{n}"], cwd=ROOT, check=False,
-        ).returncode:
+        if not (FACTORY / f"wt-{n}").exists():
             run(["git", "worktree", "add", str(FACTORY / f"wt-{n}"),
                  "-b", f"agent/{n}", remote_head], cwd=ROOT, check=False)
         return False

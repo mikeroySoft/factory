@@ -484,20 +484,20 @@ class ForeignConflictTest(TestCase):
             with self.subTest(diagnostic=diagnostic, veto=veto):
                 fixture.RefreshConflictTest.setUp(self)
                 original_run = self.github.run
-                probed = False
+                state = {"probed": False}
 
-                def run(cmd, *args, diagnostic=diagnostic, **kwargs):
-                    nonlocal probed
+                def run(cmd, *args, diagnostic=diagnostic, original_run=original_run,
+                        state=state, **kwargs):
                     if diagnostic and cmd[:3] == ["git", "diff", "--name-only"]:
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     result = original_run(cmd, *args, **kwargs)
                     if cmd[:3] == ["git", "merge", "origin/main"]:
-                        probed = True
+                        state["probed"] = True
                     return result
 
-                def github(args, veto=veto):
+                def github(args, veto=veto, state=state):
                     result = self.github.gh_json(args)
-                    if args[:2] == ["pr", "view"] and probed and veto:
+                    if args[:2] == ["pr", "view"] and state["probed"] and veto:
                         return {**result, "isDraft": True}
                     return result
 
@@ -541,3 +541,23 @@ class ForeignConflictTest(TestCase):
                 self.assertEqual(self.github.head(), self.approved_head)
                 if retained:
                     self.assertEqual((wt / "shared.txt").read_text(), "retained dirty work\n")
+
+    def test_normal_conflict_history_failure_has_a_handoff_after_withdrawal(self):
+        self.cfg.host_name = "tank"
+        original = owner_state_json(side_effect=self.github.gh_json)
+
+        def github(args):
+            if args[:3] == ["api", "--paginate", "--slurp"]:
+                return {"bad": "pages"}
+            return original(args)
+
+        with self.patched(), mock.patch.object(dispatch, "gh_json", side_effect=github), \
+                mock.patch.object(dispatch, "host_claims", return_value=[]):
+            self.assertIs(dispatch.refresh_pr_branch(9, 102, False), False)
+        [event] = self.events("escalate")
+        self.assertEqual(event["code"], "refresh_conflict")
+        self.assertIn("conflict history unavailable", event["reason"])
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertEqual(self.events("conflict-requeue"), [])
+        self.assertEqual(self.github.head(), self.approved_head)
