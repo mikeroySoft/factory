@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime
 
 INTENTS = ("resume", "fresh")
 SHARED_PREFIX = "Factory requeue decision: "
@@ -156,21 +157,22 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
 
 def shared_conflict_rounds(
     comments: list[dict], timeline: list[dict], login: str,
-    *, repo: str | None = None, n: int | None = None, local_rounds: int = 0,
+    *, repo: str | None = None, n: int | None = None, local_events: list[dict] | None = None,
 ) -> int:
     """Highest authenticated conflict round in the provider-visible owner generation.
 
-    Factory releases preserve budgets; an applied guarded owner decision or an unexplained
-    release after ready-for-human restarts them, discarding the host-local floor too.
-    Timeline order, not comment timestamps or page order, places those boundaries.
+    Factory releases preserve budgets; an applied guarded owner decision or a non-factory
+    release after ready-for-human restarts them. Provider timeline order places boundaries;
+    local receipts dated before the latest boundary are discarded, not later local work.
     Repeated receipts never spend a round twice.
     """
     decisions = _shared_decisions(comments, repo, n)
     by_id = {comment["id"]: comment for comment in comments}
     login = login.casefold()
     seen = set()
-    rounds = local_rounds
-    escalated = False
+    rounds = 0
+    escalated = released = False
+    released_at = None
     owner = None
     for event in timeline:
         match event.get("event"), (event.get("label") or {}).get("name"):
@@ -193,11 +195,17 @@ def shared_conflict_rounds(
             case "labeled", "ready-for-human":
                 escalated, owner = True, None
             case "labeled", "ready-for-agent":
+                actor = (event.get("actor") or {}).get("login")
                 if (
-                    owner is not None and (event.get("actor") or {}).get("login") == owner
-                    or escalated
+                    owner is not None and actor == owner
+                    or escalated and actor and actor.casefold() != login
                 ):
                     rounds = 0
+                    released = True
+                    released_at = (
+                        datetime.fromisoformat(event["created_at"])
+                        if event.get("created_at") else None
+                    )
                 escalated, owner = False, None
     for comment_id, comment in by_id.items():
         if comment_id not in seen and (
@@ -208,4 +216,15 @@ def shared_conflict_rounds(
             )
         ):
             raise ValueError("shared requeue receipt missing from provider timeline")
-    return rounds
+    # A host may only observe a guarded release after it has already recorded newer
+    # rounds. The late local generation marker must not hide those receipts.
+    local = local_events or []
+    if not released:
+        local = current(local, n).rows
+    return max(rounds, max((
+        row["round"] for row in local
+        if row.get("ticket") == n and row.get("event") == "conflict-requeue"
+        and (not released or (
+            released_at is not None and datetime.fromisoformat(row["at"]) >= released_at
+        ))
+    ), default=0))

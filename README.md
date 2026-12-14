@@ -1848,8 +1848,12 @@ detached worktree and publish a conflict round, without using retained local wor
 or pushing or merging the branch. It rechecks the head, approval, holds, draft and
 review veto before withdrawing approval. Conflict rounds follow authenticated
 GitHub requeue history across hosts and reset on an owner-requeued generation;
-protected paths, closed tickets and exhausted rounds still escalate. Clean probes
-leave approval intact. PRs without a claim retain ordinary eligibility checks.
+protected paths, closed tickets and exhausted rounds still escalate. Manager releases
+preserve the budget; replaying an owner release discards only older local rounds.
+The probe checks three-way merge conflicts even when rebase would skip shared patches;
+worker instructions retain the normal merge/rebase policy. Clean probes leave approval
+intact and create no retained ticket checkout or branch. PRs without a claim retain
+ordinary eligibility checks.
 
 Before any GitHub mutation, dispatch reads `gh api rate_limit` and requires at
 least **100 remaining** in both GraphQL and REST (`core`). Below either floor,

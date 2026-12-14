@@ -4535,15 +4535,16 @@ def _shared_issue_rows(n: int, endpoint: str) -> list[dict]:
 
 
 def _conflict_rounds_used(n: int) -> int:
-    rows = [row for row in _generation_rows(n) if row.get("event") == "conflict-requeue"]
-    rounds = max((row["round"] for row in rows), default=0)
+    events = lifecycle.read_events(EVENTS)
     if cfg.host_name:
         comments = _shared_issue_rows(n, "comments")
-        rounds = generation.shared_conflict_rounds(
-            comments, _shared_issue_rows(n, "timeline"),
-            host_claim_login() if comments else "", repo=REPO, n=n, local_rounds=rounds,
+        timeline = _shared_issue_rows(n, "timeline")
+        return generation.shared_conflict_rounds(
+            comments, timeline, host_claim_login() if comments or timeline else "",
+            repo=REPO, n=n, local_events=events,
         )
-    return rounds
+    return max((row["round"] for row in generation.current(events, n).rows
+                if row.get("event") == "conflict-requeue"), default=0)
 
 
 def observe_owner_requeue(n: int, issue: dict) -> bool:
@@ -4820,6 +4821,10 @@ def refresh_pr_branch(
         if carries_upstream
         else ("rebase", ["git", "rebase", f"origin/{cfg.main}"])
     )
+    if conflict_only:
+        # Rebase can skip shared patches despite a three-way merge conflict. Probe the
+        # merge without committing, but keep the worker's history-preserving refresh verb.
+        cmd = ["git", "merge", f"origin/{cfg.main}", "--no-commit", "--no-ff"]
     refreshed = run(cmd, cwd=wt, check=False)
     if refreshed.returncode != 0:
         diff_cmd = ["git", "diff", "--name-only", "-z", "--diff-filter=U"]
@@ -4836,7 +4841,7 @@ def refresh_pr_branch(
                 + stderr_tail(result.stdout + "\n" + result.stderr).replace("\0", "\\0")
                 for argv, result in ((cmd, refreshed), (diff_cmd, unmerged), (status_cmd, status))
             )
-        run(["git", verb, "--abort"], cwd=wt, check=False)
+        run(["git", "merge" if conflict_only else verb, "--abort"], cwd=wt, check=False)
         ticket_path = FACTORY / f"wt-{n}"
         ticket_worktree = str(ticket_path) + ("" if ticket_path.exists() else " (absent)")
         worktree_context = (
@@ -4896,10 +4901,6 @@ def refresh_pr_branch(
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
     if conflict_only:
-        # Preserve fresh clean checkouts, but never make conflict detection depend on one.
-        if not (FACTORY / f"wt-{n}").exists():
-            run(["git", "worktree", "add", str(FACTORY / f"wt-{n}"),
-                 "-b", f"agent/{n}", remote_head], cwd=ROOT, check=False)
         return False
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     empty = run(
