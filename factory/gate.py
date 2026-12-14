@@ -101,6 +101,9 @@ def timed(
             env[MUTATION_PROOF_BASE_ENV] = proof_base
     if pythonpath is not None:
         env["PYTHONPATH"] = str(pythonpath)
+    if (len(cmd) > 7 and cmd[4] == "--sandbox"
+            and Path(cmd[3]).resolve() == Path(mutation_checkpoint.__file__).resolve()):
+        mutation_checkpoint.require_executable(cmd[7:], cwd, env)
     proc = subprocess.Popen(
         cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         encoding="utf-8", errors="replace", start_new_session=True, env=env,

@@ -20,20 +20,43 @@ from contextlib import ExitStack
 from pathlib import Path
 
 ISOLATION_VERSION = 1
+ISOLATED_ENV = "FACTORY_MUTATION_ISOLATED"
 
 
 def cache_root() -> Path:
     return (Path.home() / ".cache/factory/mutation-resume").resolve()
 
 
-def isolate(command: list[str], *, readonly: tuple[Path, ...] = ()) -> list[str]:
+def already_isolated() -> bool:
+    """Nested tools inherit the primary boundary; Landlock forbids further mounts."""
+    if sys.platform != "linux":
+        return False
+    namespace, _, store = os.environ.get(ISOLATED_ENV, "").partition(":")
+    return (namespace == str(os.stat("/proc/self/ns/pid").st_ino)
+            and bool(store) and Path(store).is_mount())
+
+
+def require_executable(command: list[str], cwd: Path | None = None,
+                       env: dict[str, str] | None = None) -> None:
+    executable = command[0]
+    if os.sep in executable and not os.path.isabs(executable):
+        executable = str((cwd or Path.cwd()) / executable)
+    if shutil.which(executable, path=(env or os.environ).get("PATH")) is None:
+        raise FileNotFoundError(2, os.strerror(2), command[0])
+
+
+def isolate(command: list[str], *, readonly: tuple[Path, ...] = (),
+            validate: bool = False, cwd: Path | None = None,
+            env: dict[str, str] | None = None) -> list[str]:
     """Hide the store and host execution brokers, preserving private local IPC."""
     if sys.platform not in ("linux", "darwin"):
         raise OSError(f"mutation checkpoint isolation unsupported on {sys.platform}")
     if sys.platform == "linux" and platform.machine() not in ("x86_64", "aarch64"):
         raise OSError(f"mutation checkpoint isolation unsupported on {platform.machine()}")
+    if validate:
+        require_executable(command, cwd, env)
     return [sys.executable, "-I", "-S", str(Path(__file__).resolve()), "--sandbox",
-            json.dumps([str(path) for path in readonly]), *command]
+            json.dumps([str(path) for path in readonly]), str(cache_root()), *command]
 
 
 def _landlock(scratch: Path) -> None:
@@ -74,8 +97,11 @@ def _landlock(scratch: Path) -> None:
         os.close(ruleset)
 
 
-def _sandbox(command: list[str], readonly: tuple[Path, ...]) -> int:
-    root = cache_root()
+def _sandbox(command: list[str], readonly: tuple[Path, ...], root: Path) -> int:
+    # This only reuses an inherited boundary, not evidence supplied by the command.
+    # Its mount namespace and original host-store mask must still be present.
+    if already_isolated():
+        return subprocess.run(command, check=False).returncode
     root.mkdir(parents=True, exist_ok=True)
     # A fresh private socket hierarchy permits normal test IPC but contains no
     # host broker. The supervisor removes the empty host mountpoint after exit.
@@ -97,7 +123,7 @@ def _sandbox(command: list[str], readonly: tuple[Path, ...]) -> int:
                     "--setenv", "TMPDIR", str(scratch), "--setenv", "TMP", str(scratch),
                     "--setenv", "TEMP", str(scratch),
                     "--", sys.executable, "-I", "-S", str(Path(__file__).resolve()),
-                    "--landlock", str(scratch), *command]
+                    "--landlock", str(scratch), str(root), *command]
         else:
             profile = ('(version 1)(allow default)(deny file-read* file-write* (subpath '
                        + json.dumps(str(root)) + '))')
@@ -160,11 +186,12 @@ class Checkpoint:
 if __name__ == "__main__":
     if sys.argv[1] == "--landlock":
         _landlock(Path(sys.argv[2]))
-        code = subprocess.run(sys.argv[3:], check=False).returncode
+        os.environ[ISOLATED_ENV] = f"{os.stat('/proc/self/ns/pid').st_ino}:{sys.argv[3]}"
+        code = subprocess.run(sys.argv[4:], check=False).returncode
         # bwrap otherwise folds SIGSEGV into ordinary exit 139 (a false kill).
         # 137 is already an incomplete process result in the mutation protocol.
         raise SystemExit(137 if code < 0 else code)
-    code = _sandbox(sys.argv[3:], tuple(Path(p) for p in json.loads(sys.argv[2])))
+    code = _sandbox(sys.argv[4:], tuple(Path(p) for p in json.loads(sys.argv[2])), Path(sys.argv[3]))
     if code < 0 or code in (137, 143):
         sig = -code if code < 0 else code - 128
         if sig not in (signal.SIGKILL, signal.SIGSTOP):

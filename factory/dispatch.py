@@ -509,7 +509,7 @@ def _run_reviewer(
                         path.chmod(path.stat().st_mode & ~0o222)
                 (review_dir / "review.diff").write_text(diff)
             if _mutation_proof_opted():
-                command = mutation_checkpoint.isolate(command)
+                command = mutation_checkpoint.isolate(command, validate=True, cwd=review_dir, env=env)
             return run(command, cwd=review_dir, check=False, env=env, timeout=timeout)
         finally:
             _make_tree_writable(review_dir)
@@ -2111,7 +2111,7 @@ def run_worker(
         with without_github(launch) as isolated:
             raise_if_interrupted()
             if _mutation_proof_opted():
-                cmd = mutation_checkpoint.isolate(cmd)
+                cmd = mutation_checkpoint.isolate(cmd, validate=True, cwd=wt, env=isolated)
             proc = subprocess.Popen(cmd, cwd=wt, stdout=out, stderr=subprocess.STDOUT,
                                     env=isolated, start_new_session=True)
             try:
@@ -2204,7 +2204,7 @@ def _probe(argv: list[str], env: dict[str, str]) -> str | None:
     with tempfile.TemporaryFile() as output, without_github(env) as isolated:
         try:
             if _mutation_proof_opted():
-                argv = mutation_checkpoint.isolate(argv)
+                argv = mutation_checkpoint.isolate(argv, validate=True, cwd=ROOT, env=isolated)
             proc = subprocess.Popen(argv, cwd=ROOT, env=isolated, stdin=subprocess.DEVNULL, stdout=output,
                                     stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as exc:

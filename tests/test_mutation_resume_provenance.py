@@ -6,9 +6,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unittest
 from pathlib import Path
 from unittest import mock
 
+from factory import mutation_checkpoint
 from tests.test_mutation_duration import RunnerDurationTest
 from tests.test_mutation_proof import TestOutcome, outcome
 
@@ -41,6 +43,7 @@ class CheckpointProvenanceTest(RunnerDurationTest):
         self.assertEqual(code, 1)
         self.assertEqual(len(seen["mutant"]), 1)
 
+    @unittest.skipIf(mutation_checkpoint.already_isolated(), "requires a primary namespace; covered outside the gate sandbox")
     def test_test_descendant_cannot_read_or_replace_signing_key(self):
         from factory import mutation_checkpoint
 
@@ -71,6 +74,7 @@ except PermissionError:
         self.assertEqual(marker.read_text(), "isolated")
         self.assertEqual(secret.read_text(), "host-only secret")
 
+    @unittest.skipIf(mutation_checkpoint.already_isolated(), "requires a primary namespace; covered outside the gate sandbox")
     def test_host_broker_cannot_launch_a_descendant_outside_isolation(self):
         from factory import mutation_checkpoint
 
@@ -203,6 +207,7 @@ if __name__ == '__main__':
                 self.assertRaisesRegex(OSError, "unsupported on other"):
             mutation_checkpoint.isolate(["true"])
 
+    @unittest.skipIf(mutation_checkpoint.already_isolated(), "requires a primary namespace; covered outside the gate sandbox")
     def test_configured_check_cannot_read_the_host_key(self):
         from factory import config, gate, mutation_checkpoint
 
@@ -228,6 +233,7 @@ else:
         checkpoint.write(0, {"test_outcome": "killed"})
         self.assertEqual(checkpoint.read(0), {"test_outcome": "killed"})
 
+    @unittest.skipIf(mutation_checkpoint.already_isolated(), "requires a primary namespace; covered outside the gate sandbox")
     def test_worker_launch_cannot_supply_a_host_checkpoint(self):
         from factory import config, dispatch, mutation_checkpoint
 
