@@ -26,6 +26,7 @@ class JournalStallTest(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(mock.patch.object(journal_alarm, "_watchdog", self.monitor))
+        self.stack.enter_context(mock.patch.object(journal_alarm, "monotonic", lambda: self.now))
         self.stack.enter_context(mock.patch.object(journal_alarm.time, "monotonic", lambda: self.now))
         self.stack.enter_context(mock.patch.object(journal_alarm.threading.Thread, "start"))
         self.stack.enter_context(contextlib.redirect_stderr(self.output))

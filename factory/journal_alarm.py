@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from time import monotonic
 
 DEFAULT_THRESHOLD = 5 * 60
 
@@ -16,7 +17,7 @@ class _Watch:
         self.path = path
         self.threshold = threshold
         self.phase = "waiting"
-        self.since = time.monotonic()
+        self.since = monotonic()
         self.reported = False
 
     def acquired(self):
@@ -25,7 +26,7 @@ class _Watch:
             return  # A forked child must not touch its parent's inherited condition.
         with self.monitor._condition:
             self.phase = "held"
-            self.since = time.monotonic()
+            self.since = monotonic()
             self.reported = False
             self.monitor._condition.notify()
 
@@ -59,7 +60,7 @@ class _Watchdog:
             with self._condition:
                 alarms = []
                 delay = None
-                now = time.monotonic()
+                now = monotonic()
                 for watch in self._active:
                     if watch.reported:
                         continue
@@ -67,6 +68,7 @@ class _Watchdog:
                     if remaining <= 0:
                         watch.reported = True
                         alarms.append(
+                            f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
                             f"factory: journal lock stalled: pid={os.getpid()} "
                             f"path={str(watch.path)!r} phase={watch.phase} "
                             f"elapsed={now - watch.since:.0f}s threshold={watch.threshold:g}s"
