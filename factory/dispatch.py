@@ -4589,9 +4589,13 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
         try:
             if cfg.host_name:
                 claims = host_claims(n)
-                if live_host_claims(claims) or interrupted_host_claim(n, claims) is not None:
-                    # A manager observation precedes ticket admission. Only admission
-                    # may recover an interrupted own-host attempt with its nonce and history.
+                if live_host_claims(claims):
+                    return True
+                if (interrupted_host_claim(n, claims) is not None
+                        and gh_json(["pr", "list", "--repo", REPO, "--state", "open",
+                                     "--head", f"agent/{n}", "--json", "number"])):
+                    # Only open-PR interruptions are recovered by admission with
+                    # their nonce and history. Otherwise owner intent must be consumed.
                     return True
             comments = _shared_requeue_rows(n, "comments")
             shared = None
