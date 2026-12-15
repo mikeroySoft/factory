@@ -85,6 +85,44 @@ class RequeueReceiptOrderingTest(unittest.TestCase):
         self.assertFalse(any(row.get("event") == "generation"
                              for row in lifecycle.read_events(self.module.EVENTS)))
 
+    def actionable_manager_pass(self, module, *, feedback=False):
+        pr = {**self.pr, "baseRefName": "main", "isCrossRepository": False,
+              "isDraft": False, "labels": [], "reviewDecision": "",
+              "headRefOid": "a" * 40, "updatedAt": datetime.now(UTC).isoformat()}
+        provider = module.gh_json
+
+        def read(args):
+            if args[:2] == ["pr", "list"]:
+                return [copy.deepcopy(pr)]
+            if any(arg.endswith("/timeline") for arg in args):
+                return [copy.deepcopy(self.timeline)]
+            return provider(args)
+
+        observation = {"schema_version": 1, "owner": {"relation": "factory_issue"},
+                       "items": [], "coverage": {}, "observation_id": "current-head"}
+        late = [{"kind": "review_comment", "evidence_id": "review-1",
+                 "source_revision": "revision-1"}] if feedback else []
+        with mock.patch.object(manage, "dispatch", module), \
+                mock.patch.object(module, "gh_json", side_effect=read), \
+                mock.patch.object(manage, "observe_pr", return_value=observation), \
+                mock.patch.object(manage, "undelivered", return_value=late), \
+                mock.patch.object(manage, "feedback_packet", return_value="Unresolved review"), \
+                mock.patch.object(manage, "released_at", return_value=""), \
+                mock.patch.object(module, "pr_checks", return_value=(
+                    [] if feedback else [{"bucket": "fail", "name": "test"}])):
+            manage.frontier_pass()
+
+    def test_failing_ci_does_not_preempt_interruption_recovery(self):
+        with mock.patch.object(self, "manager_pass", side_effect=self.actionable_manager_pass):
+            self.interrupted_after_manager()
+
+    def test_unresolved_feedback_does_not_preempt_interruption_recovery(self):
+        with mock.patch.object(
+            self, "manager_pass",
+            side_effect=lambda module: self.actionable_manager_pass(module, feedback=True),
+        ):
+            self.interrupted_after_manager(unavailable=True)
+
     def test_manager_before_ticket_preserves_interruption_with_malformed_receipt(self):
         self.interrupted_after_manager()
 
