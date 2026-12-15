@@ -4594,9 +4594,9 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
                 if (interrupted_host_claim(n, claims) is not None
                         and gh_json(["pr", "list", "--repo", REPO, "--state", "open",
                                      "--head", f"agent/{n}", "--json", "number"])):
-                    # Only open-PR interruptions are recovered by admission with
-                    # their nonce and history. Otherwise owner intent must be consumed.
-                    return True
+                    # Admission owns this recovery, including its nonce and history.
+                    # Stop manager processing too so CI or feedback cannot preempt it.
+                    return False
             comments = _shared_requeue_rows(n, "comments")
             shared = None
             if any((row.get("body") or "").startswith(generation.SHARED_PREFIX) for row in comments):
