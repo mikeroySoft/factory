@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from factory import darwin_observer, platform_identity
+from factory import darwin_observer, journal_alarm, platform_identity
 
 CONTEXT_ENV = "FACTORY_LIFECYCLE_CONTEXT"
 _CURRENT = contextvars.ContextVar("factory_execution", default=None)
@@ -72,8 +72,7 @@ def record_stage_success(journal: Path, stage: str) -> None:
     journal.parent.mkdir(parents=True, exist_ok=True)
     target = journal.with_name(STAGE_SUCCESS_NAME)
     temporary = target.with_name(target.name + ".tmp")
-    with journal.open("a+b") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with journal.open("a+b") as handle, _journal_lock(handle, fcntl.LOCK_EX):
         try:
             stages = last_successful_passes(journal)
         except (OSError, ValueError):
@@ -122,7 +121,21 @@ def _write(handle, row: dict) -> None:
     handle.flush()
     os.fsync(handle.fileno())
     if handle.tell() > MAX_BYTES:
-        _rotate(Path(handle.name), handle)
+        path = Path(handle.name)
+        checkpoint = path.with_name(path.name + ".rotation")
+        stat = os.fstat(handle.fileno())
+        try:
+            device, inode, retained = json.loads(checkpoint.read_text())
+            if not all(type(value) is int and value >= 0 for value in (device, inode, retained)):
+                raise ValueError("invalid rotation checkpoint")
+        except (OSError, ValueError, TypeError):
+            device, inode, retained = None, None, 0
+        if (device, inode) != (stat.st_dev, stat.st_ino) or stat.st_size < retained:
+            retained = 0
+        if stat.st_size > retained + MAX_BYTES or (
+            row.get("event") == "lifecycle" and row.get("kind") == "exit"
+        ):
+            _rotate(path, handle)
 
 
 def _dump(rows: list[dict]) -> bytes:
@@ -169,6 +182,9 @@ def _rotate(path: Path, handle) -> None:
               if row.get("event") == "lifecycle" and row.get("kind") == "exit"}
     live = [row for row in rows if row.get("event") == "lifecycle" and row.get("execution_id") not in closed]
     archived = [row for row in rows if not (row.get("event") == "lifecycle" and row.get("execution_id") not in closed)]
+    if not archived:
+        _rotation_checkpoint(path, handle)
+        return
     for n in _segments(path):
         os.replace(_segment(path, n), _segment(path, n + 1))
     _replace(_segment(path, 1), archived)
@@ -191,14 +207,34 @@ def _rotate(path: Path, handle) -> None:
     handle.write(_dump(live))
     handle.flush()
     os.fsync(handle.fileno())
+    _rotation_checkpoint(path, handle)
+
+
+def _rotation_checkpoint(path: Path, handle) -> None:
+    """Retry only after another budget of bytes, even across writer processes."""
+    stat = os.fstat(handle.fileno())
+    checkpoint = path.with_name(path.name + ".rotation")
+    temporary = checkpoint.with_name(checkpoint.name + ".tmp")
+    temporary.write_text(json.dumps([stat.st_dev, stat.st_ino, stat.st_size]))
+    os.replace(temporary, checkpoint)
+
+
+@contextmanager
+def _journal_lock(handle, operation):
+    with journal_alarm.watch_lock(handle.name) as watch:
+        fcntl.flock(handle, operation)
+        watch.acquired()
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def append(path: Path, row: dict) -> None:
     """Append a legacy or versioned row without interleaving concurrent writers."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with path.open("a+b") as handle, _journal_lock(handle, fcntl.LOCK_EX):
         _write(handle, row)
 
 
@@ -219,8 +255,7 @@ class _JournalReader:
             except FileNotFoundError:
                 return []
         handle = self.handle
-        fcntl.flock(handle, fcntl.LOCK_SH)
-        try:
+        with _journal_lock(handle, fcntl.LOCK_SH):
             segments = []
             for n in _segments(self.path):
                 path = _segment(self.path, n)
@@ -248,8 +283,6 @@ class _JournalReader:
             self.rows.extend(_rows(handle, start=self.offset))
             self.offset = handle.tell()
             return self.rows.copy()  # Preserve read_events' independent snapshot for each caller.
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 @contextmanager
@@ -280,8 +313,7 @@ def read_events(path: Path) -> list[dict]:
     if reader is not None and reader.path == Path(path):
         return reader.read()
     try:
-        with Path(path).open("rb") as handle:
-            fcntl.flock(handle, fcntl.LOCK_SH)
+        with Path(path).open("rb") as handle, _journal_lock(handle, fcntl.LOCK_SH):
             return _segment_rows(Path(path)) + _rows(handle)
     except FileNotFoundError:
         return []
@@ -306,8 +338,7 @@ def journal_snapshot(
             raise
         yield [], None
         return
-    with owned:
-        fcntl.flock(owned, fcntl.LOCK_EX)
+    with owned, _journal_lock(owned, fcntl.LOCK_EX):
         yield _segment_rows(path) + _rows(owned), owned
 
 
@@ -588,8 +619,7 @@ class Execution:
 
     def _append(self, rows: list[dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a+b") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+        with self.path.open("a+b") as handle, _journal_lock(handle, fcntl.LOCK_EX):
             for row in rows:
                 _write(handle, row)
 
