@@ -200,6 +200,28 @@ class RequeueReceiptOrderingTest(unittest.TestCase):
     def test_malformed_comment_pages_hold_only_affected_frontier_ticket(self):
         self.discovery_with_bad_rows("comments")
 
+    def test_deeply_nested_receipt_holds_only_affected_frontier_ticket(self):
+        receipt = self.requeue()
+        receipt["body"] = generation.SHARED_PREFIX + "[" * 10000 + "0" + "]" * 10000
+        other = {**copy.deepcopy(self.github.issue), "number": 8, "assignees": [],
+                 "labels": [{"name": "ready-for-agent"}]}
+        provider = self.module.gh_json
+
+        def read(args):
+            if any(arg.endswith("/issues/8/comments") for arg in args):
+                return [[]]
+            return provider(args)
+
+        with mock.patch.object(self.module, "gh_json", side_effect=read), \
+                mock.patch.object(self.module, "list_issues", return_value=[
+                    copy.deepcopy(self.github.issue), other,
+                ]):
+            bad, good = self.module.frontier()
+        self.assertIn("held", bad)
+        self.assertNotIn("held", good)
+        self.assertEqual(good["number"], 8)
+        self.assertEqual(self.launched, [])
+
 
 if __name__ == "__main__":
     unittest.main()
