@@ -2387,8 +2387,21 @@ segment into the oldest kept segment and removes the excess segments. Thus
 (segments oldest first, then the live file) and dedupe, attempt counts and
 spend survive rotation. All commands that load repository configuration,
 including worker commands in worktrees, use its journal settings. Tail-only
-readers (runtime status, briefing, evidence) read the live file alone. An
-execution is one entered scope, not a ticket's entire history. A dispatcher
+readers (runtime status, briefing, evidence) read the live file alone.
+
+Open-only overflow never creates an empty segment or shifts existing archives.
+After a rotation, `events.jsonl.rotation` records the retained live byte count
+and inode under the same flock; another size-triggered scan waits for an
+additional `max_mb` of growth. An execution exit can trigger rotation sooner.
+This checkpoint is a scan budget, not execution or recovery evidence.
+Open execution evidence can exceed the configured byte limit; it is never
+discarded to satisfy that limit. Zero exits in the live file alone does not
+mean exits were never emitted: closed histories are in the gzip segments.
+Journal operations warn on stderr after five minutes waiting for the journal
+flock or holding it without completing the operation, independently of the
+journal. The alarm includes PID and path; it never releases locks or kills work.
+
+An execution is one entered scope, not a ticket's entire history. A dispatcher
 pass, an independent triage run with no tickets, every worker attempt, and
 each later PR revisit have their own identities. Parent/child scopes may
 overlap; never collapse them into the newest ticket event.

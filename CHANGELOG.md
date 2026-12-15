@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Open-only journal overflow no longer repeatedly scans and shifts empty archives on every append. Open execution evidence is retained, exits remain readable across archives, and journal lock waits or held operations exceeding five minutes raise a stderr alarm (#1254).
+
 - Mutation allowances never fall below the measured baseline. Runs with insufficient remaining budget leave mutants unstarted, explain the refusal and exit nonzero with incomplete proof even in report-only mode, including when verification or earlier mutants consume the affordable window. Configured budgets and deadlines are unchanged (#1217).
 - PR-tier mutation proofs include changed `scripts/*.py` lines alongside `factory/*.py`, using the same trusted scope for producer and gate verification without increasing sampling or duration limits (#982).
 
