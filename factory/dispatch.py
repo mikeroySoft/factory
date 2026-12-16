@@ -694,45 +694,84 @@ def host_claim_login() -> str:
     return gh_json(["api", "user"])["login"].casefold()
 
 
+def _shared_requeue_rows(n: int, endpoint: str) -> list[dict]:
+    pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/{endpoint}"])
+    if not isinstance(pages, list) or any(
+        not isinstance(page, list) or any(not isinstance(row, dict) for row in page)
+        for page in pages
+    ):
+        raise ValueError(f"invalid shared requeue {endpoint}")
+    return [row for page in pages for row in page]
+
+
 def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[list[dict], str]:
     """Read authenticated claims and transition context, including released claims."""
-    pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/comments"])
+    comments = _shared_requeue_rows(n, "comments")
     if require_shared_login and (problem := host_setup_problem(
-        cfg.host_name, host_claim_login(), [], [comment for page in pages for comment in page],
+        cfg.host_name, host_claim_login(), [], comments,
     )):
         raise HostSetupError(problem)
     claims = []
     requeues = {}
+    owner_requeues = []
     context = ""
-    for page in pages:
-        for comment in page:
-            if (comment.get("user") or {}).get("login", "").casefold() != host_claim_login():
+    for comment in comments:
+        if (claims and (comment.get("body") or "").startswith(generation.SHARED_PREFIX)
+                and comment.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}):
+            # Provider comment order binds the decision to its preceding election,
+            # not a later claim whose PR must retain its own completion hold.
+            owner_requeues.append((comment, elected_host_claim(claims)))
+        first = (comment.get("body") or "").split("\n", 1)[0]
+        if not first.startswith(("Factory claim:", "Factory requeue:",
+                                 "Factory dispatcher escalating:")):
+            continue
+        if (comment.get("user") or {}).get("login", "").casefold() != host_claim_login():
+            continue
+        escalated = first.startswith("Factory dispatcher escalating:")
+        if escalated:
+            first = comment["body"].split("\n", 2)[1] if "\n" in comment["body"] else ""
+        if match := re.fullmatch(r"Factory requeue: nonce=(\S+)", first):
+            context = comment["body"] if escalated else comment["body"].partition("\n")[2]
+            requeues[match[1]] = context
+            continue
+        match = re.fullmatch(r"Factory claim: host=(\S+) nonce=(\S+) at=(\S+)", first)
+        if match is None:
+            continue
+        host, nonce, at = match.groups()
+        try:
+            heartbeat = datetime.fromisoformat(at)
+            created = datetime.fromisoformat(comment["created_at"])
+            if heartbeat.utcoffset() is None or created.utcoffset() is None:
                 continue
-            first = (comment.get("body") or "").split("\n", 1)[0]
-            escalated = first.startswith("Factory dispatcher escalating:")
-            if escalated:
-                first = comment["body"].split("\n", 2)[1] if "\n" in comment["body"] else ""
-            if match := re.fullmatch(r"Factory requeue: nonce=(\S+)", first):
-                context = comment["body"] if escalated else comment["body"].partition("\n")[2]
-                requeues[match[1]] = context
-                continue
-            match = re.fullmatch(r"Factory claim: host=(\S+) nonce=(\S+) at=(\S+)", first)
-            if match is None:
-                continue
-            host, nonce, at = match.groups()
-            try:
-                heartbeat = datetime.fromisoformat(at)
-                created = datetime.fromisoformat(comment["created_at"])
-                if heartbeat.utcoffset() is None or created.utcoffset() is None:
-                    continue
-            except (ValueError, KeyError):
-                continue
-            claims.append({**comment, "host": host, "nonce": nonce, "at": at,
-                           "heartbeat": heartbeat, "created": created})
+        except (ValueError, KeyError):
+            continue
+        claims.append({**comment, "host": host, "nonce": nonce, "at": at,
+                       "heartbeat": heartbeat, "created": created})
     for claim in claims:
         if claim["nonce"] in requeues:
             claim["requeue"] = requeues[claim["nonce"]]
     claims.sort(key=lambda row: (row["created"], row["id"]))
+    # Interrupted own-host elections recover independently of owner-decision evidence.
+    if (owner_requeues and not live_host_claims(claims)
+            and interrupted_host_claim(n, claims) is None):
+        try:
+            shared = generation.shared_requeue(
+                [comment for comment, _ in owner_requeues],
+                _shared_requeue_rows(n, "timeline"), REPO, n,
+            )
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+            # Discovery keeps the claim hold. Admission reports unavailable intent
+            # only if it could resume: another host's completed PR remains held.
+            if require_shared_login and (
+                elected_host_claim(claims)["host"] == cfg.host_name
+                or host_claim_hold(n, {}, claims) is None
+            ):
+                raise
+        else:
+            if shared:
+                owners = {comment["id"]: owner for comment, owner in owner_requeues}
+                # Owner intent releases completion holds, not interrupted-attempt recovery.
+                owners[shared["comment_id"]]["owner_requeue"] = True
     elected = elected_host_claim(claims)
     return claims, elected.get("requeue", "") if elected else context
 
@@ -801,8 +840,11 @@ def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
     if claims:
         if any(row["login"].casefold() != host_claim_login() for row in issue.get("assignees", [])):
             return "assigned"
-        # Only a later election can supersede the expired owner's transition.
-        if "requeue" not in elected_host_claim(claims) and gh_json(
+        # Owner receipts release completion holds; nonce receipts also resolve interruption.
+        elected = elected_host_claim(claims)
+        if "requeue" not in elected and not (
+            elected.get("owner_requeue") and elected["host"] == cfg.host_name
+        ) and gh_json(
             ["pr", "list", "--repo", REPO, "--state", "open",
              "--head", f"agent/{n}", "--json", "number"]
         ) and interrupted_host_claim(n, claims) is None:
@@ -987,7 +1029,14 @@ def frontier() -> list[dict]:
             if _ISSUE_LIST_SESSION.get() is not None:
                 # Discovery is pass-wide; both assignment holds must use live assignees.
                 issue.update(gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"]))
-            if cfg.host_name and (held := host_claim_hold(n, issue, claims := host_claims(n))):
+            if cfg.host_name:
+                try:
+                    claims = host_claims(n)
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+                    issue["held"] = f"shared requeue decision unavailable: {exc}"
+                    log(f"#{n}: skipped ({issue['held']})")
+                    continue
+            if cfg.host_name and (held := host_claim_hold(n, issue, claims)):
                 issue["held"] = held
             elif issue["assignees"] and not (cfg.host_name and claims):
                 issue["held"] = "assigned"
@@ -4536,21 +4585,22 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
     if LABEL_AGENT not in labels or LABEL_HUMAN in labels or n in _ESCALATED:
         return True
     opened = generation.owner_requeue(lifecycle.read_events(EVENTS), n)
-    if any(label.startswith("host:") for label in labels):
+    if cfg.host_name or any(label.startswith("host:") for label in labels):
         try:
-            def shared_rows(endpoint: str) -> list[dict]:
-                pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/{endpoint}"])
-                if not isinstance(pages, list) or any(
-                    not isinstance(page, list) or any(not isinstance(row, dict) for row in page)
-                    for page in pages
-                ):
-                    raise ValueError(f"invalid shared requeue {endpoint}")
-                return [row for page in pages for row in page]
-
-            comments = shared_rows("comments")
+            if cfg.host_name:
+                claims = host_claims(n)
+                if live_host_claims(claims):
+                    return True
+                if (interrupted_host_claim(n, claims) is not None
+                        and gh_json(["pr", "list", "--repo", REPO, "--state", "open",
+                                     "--head", f"agent/{n}", "--json", "number"])):
+                    # Admission owns this recovery, including its nonce and history.
+                    # Stop manager processing too so CI or feedback cannot preempt it.
+                    return False
+            comments = _shared_requeue_rows(n, "comments")
             shared = None
             if any((row.get("body") or "").startswith(generation.SHARED_PREFIX) for row in comments):
-                shared = generation.shared_requeue(comments, shared_rows("timeline"), REPO, n)
+                shared = generation.shared_requeue(comments, _shared_requeue_rows(n, "timeline"), REPO, n)
             if shared:
                 events = lifecycle.read_events(EVENTS)
                 if any(row.get("event") == "generation" and row.get("ticket") == n
@@ -5861,11 +5911,9 @@ def process_ticket(
                 try:
                     claims, shared_context = host_claim_state(n, require_shared_login=True)
                 except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
-                    if any(label["name"].startswith("host:") for label in fresh["labels"]):
-                        escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume",
-                                 None, code="dispatcher_error", release_claim=False)
-                        return
-                    raise
+                    escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume",
+                             None, code="dispatcher_error", release_claim=False)
+                    return
                 fresh = release_stale_claims(n, fresh, claims)
             if not forced and (
                 fresh["state"].upper() != "OPEN"
@@ -5877,6 +5925,10 @@ def process_ticket(
                 log(f"#{n}: skipped (state changed since frontier query)")
                 execution.outcome = "not_admitted"
                 execution.reason = "state_changed"
+                return
+            if cfg.host_name and (held := host_claim_hold(n, fresh, claims)):
+                log(f"#{n}: skipped ({held})")
+                execution.outcome, execution.reason = "not_admitted", "host_claim_held"
                 return
             if cfg.host_name and (interrupted := interrupted_host_claim(n, claims)):
                 # Admission reads can race a heartbeat or another host's replacement.

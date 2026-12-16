@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Confirmed owner requeues resume tickets with expired claims and open held draft PRs on the owning dispatcher instead of skipping them as `open PR`, even without a surviving host label or on repeated requeues after the actor was unassigned. Unavailable or malformed receipts cannot abort other tickets' discovery or block interrupted-claim escalation, and reposted receipts cannot release newer elections. Landing, manager and admission share one generation per decision. Foreign and live claims, gates and held-PR approval/merge vetoes are unchanged (#1154).
+
 - Mutation allowances never fall below the measured baseline. Runs with insufficient remaining budget leave mutants unstarted, explain the refusal and exit nonzero with incomplete proof even in report-only mode, including when verification or earlier mutants consume the affordable window. Configured budgets and deadlines are unchanged (#1217).
 - PR-tier mutation proofs include changed `scripts/*.py` lines alongside `factory/*.py`, using the same trusted scope for producer and gate verification without increasing sampling or duration limits (#982).
 

@@ -123,7 +123,10 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
             continue
         if comment.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}:
             continue
-        decision = json.loads(body[len(SHARED_PREFIX):])
+        try:
+            decision = json.loads(body[len(SHARED_PREFIX):])
+        except RecursionError as exc:
+            raise ValueError("invalid shared requeue decision") from exc
         actor = comment["user"]["login"]
         if (
             decision["repository"] != repo or decision["ticket"] != n
@@ -131,7 +134,7 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
             or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
         ):
             raise ValueError("invalid shared requeue decision")
-        decisions[comment["id"]] = decision
+        decisions[comment["id"]] = {**decision, "comment_id": comment["id"]}
     pending = released = None
     for event in timeline:
         match event.get("event"), (event.get("label") or {}).get("name"):
