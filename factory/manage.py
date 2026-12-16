@@ -961,11 +961,6 @@ def frontier_pass(dry_run: bool = False) -> None:
         lock_path = cfg.factory / "locks" / f"{n}.lock"
         if dispatch.lock_held(lock_path):
             continue
-        if cfg.host_name is not None:
-            elected = dispatch.elected_host_claim(dispatch.host_claims(n))
-            if elected is not None and elected["host"] != cfg.host_name:
-                dispatch.log(f"PR #{number}: skipped, elected claim belongs to host {elected['host']}")
-                continue
         with (
             (nullcontext() if dry_run else lifecycle.scope(
                 dispatch.EVENTS, "manage", ticket=n, lazy=True
@@ -981,6 +976,11 @@ def frontier_pass(dry_run: bool = False) -> None:
                     continue
                 execution.resource("acquired", lock_path, scope="repository")
             try:
+                if cfg.host_name is not None:
+                    elected = dispatch.elected_host_claim(dispatch.host_claims(n))
+                    if elected is not None and elected["host"] != cfg.host_name:
+                        dispatch.log(f"PR #{number}: skipped, elected claim belongs to host {elected['host']}")
+                        continue
                 issue = dispatch.gh_json(["issue", "view", str(n), "--repo", cfg.repo, "--json", "number,title,body,labels,state"])
                 labels = {label["name"] for label in issue.get("labels", [])}
                 if issue.get("state") != "OPEN" or LABEL_HUMAN in labels:
