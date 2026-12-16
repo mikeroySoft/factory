@@ -23,10 +23,18 @@ class RequeueReceiptPreviewTest(unittest.TestCase):
         self.github.issue["labels"] = [{"name": "ready-for-human"}]
         self.github.issue["assignees"] = [{"login": "alice"}]
         cfg = config.Config(root=self.module.cfg.root, repo=self.module.cfg.repo)
-        with mock.patch.object(decisions, "_run", side_effect=self.transport):
+        with mock.patch.object(decisions, "_run", side_effect=self.transport) as run:
             preview = self.prepare_requeue(cfg, "resume")
             result = decisions.apply(cfg, preview["proposal_id"], preview["confirmation"])
         self.assertEqual(result["status"], "success", result)
+        commands = [call.args[0] for call in run.call_args_list]
+        [receipt_index] = [index for index, argv in enumerate(commands)
+                           if argv[:3] == ["gh", "issue", "comment"]
+                           and argv[argv.index("--body") + 1].startswith(generation.SHARED_PREFIX)]
+        [(edit_index, edit)] = [(index, argv) for index, argv in enumerate(commands)
+                               if argv[:3] == ["gh", "issue", "edit"]]
+        self.assertIn("--remove-assignee", edit)
+        self.assertLess(receipt_index, edit_index)
         self.assertEqual(self.github.issue["assignees"], [])
         receipts = [row for row in self.github.comments
                     if row["body"].startswith(generation.SHARED_PREFIX)]
