@@ -757,10 +757,13 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                     [local], test_command(copy, str(mutation.module_path)), min(timeout, left),
                 )
                 if result.output == "timeout" and (
-                    left < timeout or time.monotonic() >= deadline
+                    timeout <= baseline or left < timeout or time.monotonic() >= deadline
                 ):
                     cut.append(mutation)
-                    return
+                    # A baseline-clamped timeout is not evidence of non-termination.
+                    # Keep draining while another baseline-sized run still fits.
+                    if timeout > baseline:
+                        return
                 else:
                     results.append((mutation, result))
 
