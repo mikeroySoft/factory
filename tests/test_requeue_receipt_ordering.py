@@ -112,6 +112,23 @@ class RequeueReceiptOrderingTest(unittest.TestCase):
                     [] if feedback else [{"bucket": "fail", "name": "test"}])):
             manage.frontier_pass()
 
+    def test_manager_bad_comment_pages_do_not_preempt_unrelated_admission(self):
+        provider = self.module.gh_json
+
+        def read(args):
+            if any(arg.endswith("/issues/7/comments") for arg in args):
+                return [[None]]
+            return provider(args)
+
+        with mock.patch.object(self.module, "gh_json", side_effect=read):
+            self.manager_pass(self.module)
+            self.github.issue = {**self.github.issue, "number": 8, "assignees": [],
+                                 "labels": [{"name": "ready-for-agent"}], "comments": []}
+            self.github.comments = []
+            self.github.open_prs = []
+            self.module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+        self.assertEqual(self.launched, ["ultron"])
+
     def test_failing_ci_does_not_preempt_interruption_recovery(self):
         with mock.patch.object(self, "manager_pass", side_effect=self.actionable_manager_pass):
             self.interrupted_after_manager()
