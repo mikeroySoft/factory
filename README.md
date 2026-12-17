@@ -1234,7 +1234,11 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Rust `#[ignore]`, fails as `protected-tests`; other languages retain the
    configured path-based add-only policy. `factory-add-only-override` bypasses
    that function check as well, so manager authorization also works on bug
-   tickets. The `factory-protected-override` label bypasses both path and
+   tickets. It still requires every pre-existing assertion in modified add-only
+   Python test files to remain present (including duplicate occurrences).
+   Changing assertion arguments or removing assertions fails `protected-paths`;
+   new assertions, formatting changes and reordering are allowed.
+   The `factory-protected-override` label bypasses both path and
    function protection; a ticket line `factory-protected-override: <reason>`
    bypasses only function protection on bug tickets. An `upstream sync:`
    ticket's worker otherwise gets no override; only upstream-authored content

@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -824,6 +825,10 @@ def check_protected_paths(
                 same &= upstream_changed
             authored -= same
         hits, not_additive, additive = ([p for p in group if p in authored] for group in (hits, not_additive, additive))
+    if add_only_override and additive and not hits:
+        refusal = _check_preserved_assertions(base, additive)
+        if refusal:
+            return False, "add_only_paths", refusal
     if additive:
         numstat = timed(["git", "diff", "--no-renames", "--numstat", "-z", f"{base}...HEAD", "--", *additive])
         if numstat.returncode:
@@ -838,6 +843,49 @@ def check_protected_paths(
     reason = "protected_paths" if hits else "add_only_paths"
     diff = timed(["git", "diff", "--no-renames", "--binary", f"{base}...HEAD", "--", *hits, *not_additive])
     return False, reason, diff.stdout + diff.stderr
+
+
+def _assertions(source: str, path: str) -> Counter[str]:
+    """Normalize assertion syntax, retaining multiplicity but not formatting or order."""
+    tree = ast.parse(source, filename=path)
+    assertions = Counter()
+    for node in ast.walk(tree):
+        assertion = isinstance(node, ast.Assert)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            receiver = node.func.value
+            assertion = (
+                isinstance(receiver, ast.Name)
+                and (
+                    receiver.id == "self"
+                    and (node.func.attr.startswith("assert") or node.func.attr == "fail")
+                    or receiver.id == "pytest" and node.func.attr == "raises"
+                )
+            )
+        if assertion:
+            assertions[ast.dump(node, include_attributes=False)] += 1
+    return assertions
+
+
+def _check_preserved_assertions(base: str, paths: list[str]) -> str:
+    paths = [path for path in paths if path.endswith(".py") and _python_test_path(path)]
+    if not paths:
+        return ""
+    common = timed(["git", "merge-base", base, "HEAD"])
+    if common.returncode:
+        return common.stdout + common.stderr
+    for path in paths:
+        counts = []
+        for ref in (common.stdout.strip(), "HEAD"):
+            blob = timed(["git", "show", f"{ref}:{path}"])
+            if blob.returncode:
+                return blob.stdout + blob.stderr
+            try:
+                counts.append(_assertions(blob.stdout, path))
+            except SyntaxError as exc:
+                return f"{path}: cannot verify preserved assertions: {exc}"
+        if missing := counts[0] - counts[1]:
+            return f"{path}: pre-existing assertion removed or changed ({missing.total()}):\n" + "\n".join(missing)
+    return ""
 
 
 def _python_test_path(path: str) -> bool:
