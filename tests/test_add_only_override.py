@@ -64,7 +64,9 @@ class AddOnlyOverrideTest(unittest.TestCase):
     def test_override_allows_existing_test_edit_but_not_protected_config(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = repository(Path(directory))
-            (repo / "tests" / "test_old.py").write_text("def test_old():\n    assert False\n")
+            (repo / "tests" / "test_old.py").write_text(
+                "def test_old():\n    prepare(); assert True\n"
+            )
             git(repo, "add", "-A")
             git(repo, "commit", "-q", "-m", "edit test")
             with working_directory(repo):
@@ -74,8 +76,15 @@ class AddOnlyOverrideTest(unittest.TestCase):
                 passed, reason, _ = gate.check_protected_paths(
                     "origin/main", add_only_override=True
                 )
-                self.assertFalse(passed)
-                self.assertEqual(reason, "add_only_paths")
+                self.assertTrue(passed, reason)
+
+            for bug in (False, True):
+                flags = ["--add-only-override"]
+                if bug:
+                    flags += ["--bug", "--no-repro-test", "existing test edit fixture"]
+                with self.subTest(bug=bug):
+                    code, report = run_gate(repo, *flags)
+                    self.assertEqual(code, 0, report)
 
             (repo / config.CONFIG_NAME).write_text("[gate]\n")
             git(repo, "add", "-A")
@@ -86,6 +95,14 @@ class AddOnlyOverrideTest(unittest.TestCase):
                 )
             self.assertFalse(passed)
             self.assertEqual(reason, "protected_paths")
+            for bug in (False, True):
+                flags = ["--add-only-override"]
+                if bug:
+                    flags += ["--bug", "--no-repro-test", "protected config fixture"]
+                with self.subTest(bug=bug):
+                    code, report = run_gate(repo, *flags)
+                    self.assertNotEqual(code, 0, report)
+                    self.assertIn("- protected-paths: FAIL", report)
 
     def test_bug_ticket_override_allows_deleting_existing_test(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
