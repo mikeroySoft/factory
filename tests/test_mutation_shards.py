@@ -1,0 +1,364 @@
+"""Hermetic mutation shard coverage and fail-closed completion evidence."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from scripts import mutation
+from tests import test_mutation_proof
+
+ROOT = Path(__file__).resolve().parent.parent
+REAL_RUN = subprocess.run
+SHARDS_ENV = "FACTORY_MUTATION_TEST_SHARDS"
+SLOW_MODULES = {
+    "test_dispatch_lifecycle": 347,
+    "test_factory": 205,
+    "test_tempdir_hygiene": 202,
+    "test_gate_resources": 190,
+}
+
+
+class MutationShardAssignmentTest(unittest.TestCase):
+    def test_assignment_covers_every_module_once_at_all_worker_counts(self):
+        modules = {**dict.fromkeys(SLOW_MODULES, 1), "test_risk_scope": 3,
+                   "test_related": 5, "nested.test_other": 2}
+        for workers in (1, 4, 32, len(modules) + 1):
+            with self.subTest(workers=workers):
+                shards = mutation.assign_test_shards(modules, workers, {"test_related"})
+                assigned = [module for shard in shards for module in shard]
+                self.assertEqual(Counter(assigned), Counter(modules.keys()))
+                self.assertLessEqual(len(shards), workers)
+
+    def test_slow_modules_are_spread_across_four_or_more_workers(self):
+        modules = {**dict.fromkeys(SLOW_MODULES, 1),
+                   **{f"test_small_{i}": 1 for i in range(40)}}
+        for workers in (4, 8, 32):
+            with self.subTest(workers=workers):
+                shards = mutation.assign_test_shards(modules, workers, set())
+                owners = [index for index, shard in enumerate(shards)
+                          for name in shard if name in SLOW_MODULES]
+                self.assertEqual(len(set(owners)), len(SLOW_MODULES))
+
+    def test_each_shard_runs_risk_then_related_then_other_modules(self):
+        modules = {
+            "test_other_heavy": 1000, "test_related_heavy": 100,
+            "test_risk_light": 1, "nested.test_risk_nested": 2,
+            "test_related_light": 1, "test_other_light": 1,
+        }
+        related = {"test_related_heavy", "test_related_light"}
+
+        def priority(name):
+            return (0 if name.rsplit(".", 1)[-1].startswith("test_risk_")
+                    else 1 if name in related else 2)
+
+        for workers in (1, 4):
+            with self.subTest(workers=workers):
+                shards = mutation.assign_test_shards(modules, workers, related)
+                for shard in shards:
+                    priorities = list(map(priority, shard))
+                    self.assertEqual(priorities, sorted(priorities))
+                if workers == 1:
+                    self.assertEqual(list(map(priority, shards[0])), [0, 0, 1, 1, 2, 2])
+
+    def test_fallback_case_counts_balance_unmeasured_modules(self):
+        modules = {"test_large": 20, "test_medium": 12, "test_small": 8}
+        shards = mutation.assign_test_shards(modules, 2, set())
+        loads = sorted(sum(modules[name] for name in shard) for shard in shards)
+        self.assertEqual(loads, [20, 20])
+
+
+class MutationShardRunnerTest(unittest.TestCase):
+    def setUp(self):
+        parent = Path(os.environ.get("TMPDIR") or ROOT / ".tmp")
+        parent.mkdir(parents=True, exist_ok=True)
+        directory = tempfile.TemporaryDirectory(prefix="mutation-shards-", dir=parent)
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        (self.root / "tests").mkdir()
+        (self.root / "tests/__init__.py").write_text("")
+        (self.root / "AGENTS.md").write_text(
+            "| Example | `factory/example.py` | `tests/test_related.py` | test |\n"
+        )
+        environment = mock.patch.dict(os.environ, {SHARDS_ENV: "4"})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def module(self, name, bodies):
+        path = self.root / "tests" / (name.replace(".", "/") + ".py")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for parent in path.parents:
+            if parent == self.root / "tests":
+                break
+            (parent / "__init__.py").write_text("")
+        methods = []
+        for index, body in enumerate(bodies):
+            methods.append(f"    def test_{index:02d}(self):\n" +
+                           "".join(f"        {line}\n" for line in body.splitlines()))
+        path.write_text("import os, signal, unittest\nfrom pathlib import Path\n"
+                        "class Cases(unittest.TestCase):\n" + "".join(methods))
+
+    def environment(self, workers):
+        return mock.patch.dict(os.environ, {SHARDS_ENV: str(workers),
+                                            "PYTHONDONTWRITEBYTECODE": "1"})
+
+    def classify(self, command):
+        outcome_type = test_mutation_proof.TestOutcome
+        with mock.patch.dict(sys.modules, {
+            "cosmic_ray.work_item": SimpleNamespace(TestOutcome=outcome_type),
+        }):
+            return mutation.mutant_tests(command, 15)[0]
+
+    def classify_code(self, code):
+        return self.classify(shlex.join([sys.executable, "-c", f"raise SystemExit({code})"]))
+
+    def command(self):
+        return mutation.test_command(self.root, "factory/example.py")
+
+    def test_discovery_is_static_and_includes_nested_package_modules(self):
+        self.module("test_alpha", ["self.assertTrue(True)", "self.assertTrue(True)"])
+        self.module("nested.test_beta", ["self.assertTrue(True)"])
+        (self.root / "tests/test_alpha.py").write_text(
+            "raise RuntimeError('discovery must not import test modules')\n" +
+            (self.root / "tests/test_alpha.py").read_text()
+        )
+        (self.root / "tests/helper.py").write_text("raise RuntimeError('not a test module')\n")
+        with contextlib.chdir(self.root):
+            modules = mutation.discover_test_modules()
+        self.assertEqual(modules, {"test_alpha": 2, "nested.test_beta": 1})
+
+    def test_passing_and_failing_verdicts_are_invariant_at_1_4_32_shards(self):
+        for name in ("test_risk_tiny", "test_related", "nested.test_other"):
+            self.module(name, [(f"with Path({name!r} + '.ran').open('a') as marker:\n"
+                                "    marker.write('ran\\n')")])
+        for failing in (False, True):
+            self.module("test_verdict", ["self.assertEqual(1, " + ("2)" if failing else "1)")])
+            for workers in (1, 4, 32):
+                with self.subTest(failing=failing, workers=workers), self.environment(workers):
+                    for marker in self.root.glob("*.ran"):
+                        marker.unlink()
+                    process = REAL_RUN(shlex.split(self.command()), capture_output=True,
+                                       text=True, timeout=15)
+                    self.assertEqual(process.returncode, int(failing), process.stdout + process.stderr)
+                    if not failing:
+                        self.assertEqual({path.name: path.read_text() for path in self.root.glob("*.ran")},
+                                         {name + ".ran": "ran\n" for name in (
+                                             "test_risk_tiny", "test_related", "nested.test_other")})
+                    self.assertEqual(self.classify(self.command()),
+                                     test_mutation_proof.TestOutcome.KILLED if failing
+                                     else test_mutation_proof.TestOutcome.SURVIVED)
+
+    def shard_command(self, module, result):
+        command = shlex.split(self.command())
+        index = command.index("--test-module")
+        command[index:] = ["--test-shard", module, "--shard-result", str(result)]
+        return command
+
+    def test_shard_summary_accounts_for_skips_expected_failures_and_failfast(self):
+        self.module("test_summary", ["self.skipTest('intentional')", "self.assertTrue(True)"])
+        self.module("test_failure", ["self.fail('caught mutant')", "self.assertTrue(True)"])
+        self.module("test_expected", ["self.fail('expected')"])
+        path = self.root / "tests/test_expected.py"
+        path.write_text(path.read_text().replace("    def test_00", "    @unittest.expectedFailure\n    def test_00"))
+        for name, expected in (
+            ("test_summary", {"expected": 2, "run": 2, "failures": 0, "skipped": 1,
+                              "expected_failures": 0, "stopped": False}),
+            ("test_failure", {"expected": 2, "run": 1, "failures": 1, "skipped": 0,
+                              "expected_failures": 0, "stopped": True}),
+            ("test_expected", {"expected": 1, "run": 1, "failures": 0, "skipped": 0,
+                               "expected_failures": 1, "stopped": False}),
+        ):
+            with self.subTest(module=name):
+                result = self.root / (name + ".json")
+                process = REAL_RUN(self.shard_command(name, result), capture_output=True,
+                                   text=True, timeout=15)
+                self.assertEqual(process.returncode, int(bool(expected["failures"])), process.stderr)
+                summary = json.loads(result.read_text())
+                self.assertEqual(summary, {"module": name, "errors": 0,
+                                           "unexpected_successes": 0, **expected})
+
+    def run_fault(self, fault, *, failing_neighbor=False):
+        self.module("test_fault", ["self.assertTrue(True)", "self.assertTrue(True)"])
+        self.module("test_neighbor", ["self.assertTrue(True)"])
+        launched = []
+
+        def process(command, **kwargs):
+            self.assertFalse(kwargs.get("start_new_session", False))
+            name = command[command.index("--test-shard") + 1]
+            result = Path(command[command.index("--shard-result") + 1])
+            launched.append(name)
+            count = 2 if name == "test_fault" else 1
+            summary = {"module": name, "expected": count, "run": count, "failures": 0,
+                       "errors": 0, "skipped": 0, "expected_failures": 0,
+                       "unexpected_successes": 0, "stopped": False}
+            code = 0
+            if name == "test_fault":
+                if fault == "timeout":
+                    raise subprocess.TimeoutExpired(command, 0.1)
+                if fault == "missing":
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                if fault == "unparsable":
+                    result.write_text("{not json")
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                if fault == "signal":
+                    code = -9
+                elif fault == "nonstandard_exit":
+                    code = 2
+                elif fault == "not_started":
+                    summary["run"] = 0
+                elif fault == "partial_clean_stop":
+                    summary.update(run=1, stopped=True)
+                elif fault == "skipped_not_run":
+                    summary.update(run=0, skipped=2)
+                elif fault == "wrong_module":
+                    summary["module"] = "test_neighbor"
+                elif fault == "missing_field":
+                    del summary["expected"]
+                elif fault == "bad_type":
+                    summary["run"] = True
+                elif fault == "exit_disagrees":
+                    code = 1
+                else:
+                    raise AssertionError(fault)
+            elif failing_neighbor:
+                summary.update(failures=1, stopped=True)
+                code = 1
+            result.write_text(json.dumps(summary))
+            return subprocess.CompletedProcess(command, code, "", "")
+
+        with contextlib.chdir(self.root), mock.patch.object(
+                mutation.subprocess, "run", side_effect=process), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = mutation.run_tests("factory/example.py")
+        self.assertCountEqual(launched, ["test_fault", "test_neighbor"])
+        return code
+
+    def test_incomplete_shard_evidence_is_never_a_kill_or_survival(self):
+        for fault in ("missing", "unparsable", "signal", "nonstandard_exit", "not_started",
+                      "partial_clean_stop", "skipped_not_run", "wrong_module", "missing_field",
+                      "bad_type", "exit_disagrees", "timeout"):
+            with self.subTest(fault=fault):
+                code = self.run_fault(fault)
+                self.assertEqual(code, 3)
+                self.assertEqual(self.classify_code(code), test_mutation_proof.TestOutcome.INCOMPETENT)
+
+    def test_incomplete_evidence_overrides_a_genuine_failure(self):
+        for fault in ("missing", "signal", "partial_clean_stop", "timeout"):
+            with self.subTest(fault=fault):
+                code = self.run_fault(fault, failing_neighbor=True)
+                self.assertEqual(code, 3)
+                self.assertEqual(self.classify_code(code), test_mutation_proof.TestOutcome.INCOMPETENT)
+
+    def test_invalid_assignment_is_incomplete_before_any_module_launches(self):
+        self.module("test_alpha", ["self.assertTrue(True)"])
+        self.module("test_beta", ["self.assertTrue(True)"])
+        for shards in ([["test_alpha"]], [["test_alpha", "test_beta", "test_alpha"]],
+                       [["test_alpha", "test_beta", "test_unknown"]]):
+            with self.subTest(shards=shards), contextlib.chdir(self.root), \
+                    mock.patch.object(mutation, "assign_test_shards", return_value=shards), \
+                    mock.patch.object(mutation.subprocess, "run") as process, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mutation.run_tests("factory/example.py"), 3)
+                process.assert_not_called()
+
+    def test_failed_failfast_module_is_a_definitive_kill(self):
+        self.module("test_failfast", ["self.fail('caught mutant')",
+                                      "self.fail('failfast should not run this case')"])
+        process = REAL_RUN(shlex.split(self.command()), capture_output=True,
+                           text=True, timeout=15)
+        self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
+        self.assertEqual(self.classify(self.command()), test_mutation_proof.TestOutcome.KILLED)
+
+    def test_class_setup_error_is_a_definitive_failure_not_incomplete(self):
+        self.module("test_setup", ["self.assertTrue(True)"])
+        path = self.root / "tests/test_setup.py"
+        path.write_text(path.read_text().replace(
+            "class Cases(unittest.TestCase):\n",
+            "class Cases(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        raise RuntimeError('broken setup')\n",
+        ))
+        process = REAL_RUN(shlex.split(self.command()), capture_output=True,
+                           text=True, timeout=15)
+        self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
+        self.assertEqual(self.classify(self.command()), test_mutation_proof.TestOutcome.KILLED)
+
+    def test_parent_sizes_baseline_and_each_mutant_within_cpu_share(self):
+        specs = [SimpleNamespace(**{**vars(test_mutation_proof.SPEC), "occurrence": index})
+                 for index in range(8)]
+        for override, baseline_shards, mutant_shards in (
+            (None, 32, 8), ("3", 3, 3), ("999", 32, 8), ("invalid", 32, 8),
+        ):
+            with self.subTest(override=override):
+                baseline_seen = []
+                mutant_seen = []
+
+                def process(command, baseline_seen=baseline_seen, **kwargs):
+                    if command[0] == "env":
+                        baseline_seen.append(int(kwargs["env"][SHARDS_ENV]))
+                    return subprocess.CompletedProcess(command, 0, "baseline passed\n", "")
+
+                def tests(_command, _timeout, *, shards, mutant_seen=mutant_seen):
+                    mutant_seen.append(shards)
+                    return test_mutation_proof.TestOutcome.KILLED, ""
+
+                def mutate_and_test(_specs, command, timeout):
+                    kind, output = sys.modules["cosmic_ray.mutating"].run_tests(command, timeout)
+                    return test_mutation_proof.outcome(kind, output)
+
+                modules = {
+                    "attrs": SimpleNamespace(evolve=lambda value, **changes:
+                                             SimpleNamespace(**{**vars(value), **changes})),
+                    "cosmic_ray": SimpleNamespace(),
+                    "cosmic_ray.mutating": SimpleNamespace(mutate_and_test=mutate_and_test),
+                    "cosmic_ray.work_item": SimpleNamespace(
+                        TestOutcome=test_mutation_proof.TestOutcome),
+                }
+                env = {key: value for key, value in os.environ.items()
+                       if key not in (SHARDS_ENV, mutation.PROOF_ENV, mutation.PROOF_BASE_ENV)}
+                env["FACTORY_MUTATION_MAX_WORKERS"] = "4"
+                if override is not None:
+                    env[SHARDS_ENV] = override
+                record = {}
+                with contextlib.chdir(self.root), mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.dict(sys.modules, modules), \
+                        mock.patch.object(mutation, "WORKERS", 32), \
+                        mock.patch.object(mutation, "gate_timeout", return_value=1200), \
+                        mock.patch.object(mutation.time, "monotonic", return_value=0), \
+                        mock.patch.object(mutation, "changed_lines",
+                                          return_value={"factory/example.py": {1}}), \
+                        mock.patch.object(mutation, "sample", return_value=(specs, len(specs))), \
+                        mock.patch.object(mutation.subprocess, "run", side_effect=process), \
+                        mock.patch.object(mutation.shutil, "copytree"), \
+                        mock.patch.object(mutation, "mutant_tests", side_effect=tests), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    code = mutation._main(["--blocking"], record, mutation.BASE)
+                self.assertEqual(code, 0)
+                self.assertEqual(baseline_seen, [baseline_shards])
+                self.assertEqual(mutant_seen, [mutant_shards] * len(specs))
+                self.assertEqual(record["killed"], len(specs))
+
+    def test_real_signal_and_partial_clean_stop_are_incomplete(self):
+        for body in ("os.kill(os.getpid(), signal.SIGKILL)", "os._exit(0)",
+                     "self._outcome.result.stop()"):
+            self.module("test_interrupted", [body, "self.assertTrue(True)"])
+            with self.subTest(body=body), self.environment(1):
+                command = self.command()
+                process = REAL_RUN(shlex.split(command), capture_output=True, text=True, timeout=15)
+                self.assertEqual(process.returncode, 3, process.stdout + process.stderr)
+                self.assertEqual(self.classify(command), test_mutation_proof.TestOutcome.INCOMPETENT)
+
+
+if __name__ == "__main__":
+    unittest.main()

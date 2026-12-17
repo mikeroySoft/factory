@@ -5,9 +5,8 @@ import types
 import unittest
 from unittest import mock
 
-import test_risk_merge as risk_tests
-
 from factory import config, dispatch, generation, lifecycle, manage
+from tests import test_risk_merge as risk_tests
 
 _SYNC_STAGED = dispatch.sync_staged
 _WAIT = ("WAIT", "base moved during mutation proof", False)
