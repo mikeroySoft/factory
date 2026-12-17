@@ -840,12 +840,17 @@ def check_protected_paths(
                     assertion_paths.append(path)
                 elif add_only_override:
                     pure_addition_paths.append(path)
-    if add_only_override and assertion_paths and not hits:
-        if refusal := _check_preserved_assertions(base, assertion_paths):
-            return False, "add_only_paths", refusal
-    if add_only_override and pure_addition_paths and not hits:
-        if refusal := _check_preserved_assertions(base, pure_addition_paths, allow_parse_failure=True):
-            return False, "add_only_paths", refusal
+    if (
+        add_only_override and assertion_paths and not hits
+        and (refusal := _check_preserved_assertions(base, assertion_paths))
+    ):
+        return False, "add_only_paths", refusal
+    if (
+        add_only_override and pure_addition_paths and not hits
+        and (refusal := _check_preserved_assertions(
+            base, pure_addition_paths, allow_parse_failure=True))
+    ):
+        return False, "add_only_paths", refusal
     if not hits and not not_additive:
         return True, "", ""
     reason = "protected_paths" if hits else "add_only_paths"
