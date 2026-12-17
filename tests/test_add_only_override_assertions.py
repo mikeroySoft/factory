@@ -12,7 +12,7 @@ from tests.test_add_only_override import ROOT, git, repository, run_gate, workin
 
 class AddOnlyAssertionTest(unittest.TestCase):
     def check_edit(self, before: str, after: str, *, bug: bool, accepted: bool) -> str:
-        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             repo = repository(Path(directory))
             path = repo / "tests" / "test_old.py"
             path.write_text(before)
@@ -34,7 +34,7 @@ class AddOnlyAssertionTest(unittest.TestCase):
             return report
 
     def check_protected(self, before: str, after: str, *, accepted: bool) -> None:
-        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             repo = repository(Path(directory))
             path = repo / "tests" / "test_old.py"
             path.write_text(before)
