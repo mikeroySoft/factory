@@ -49,12 +49,14 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -399,18 +401,61 @@ def assign_test_shards(modules: dict[str, int], workers: int,
 
 
 def run_test_module(module: str, result_path: str) -> int:
-    """Publish positive completion evidence only after unittest returns normally."""
+    """Publish definitive loader failures or evidence after unittest returns normally."""
     sys.path.insert(0, str(Path("tests").resolve()))
     name = f"tests.{module}" if Path("tests/__init__.py").is_file() else module
-    suite = unittest.TestLoader().loadTestsFromName(name)
-    expected = suite.countTestCases()
-    result = unittest.TextTestRunner(failfast=True, verbosity=0).run(suite)
+    try:
+        suite = unittest.TestLoader().loadTestsFromName(name)
+    except Exception:  # noqa: BLE001 - importing mutated code can raise any exception.
+        # Only loader exceptions are test failures; crashes while running tests must
+        # still leave no completion record.
+        expected = 1
+        result = unittest.TestResult()
+        result.testsRun = 1
+        result.errors.append((module, traceback.format_exc()))
+        print(result.errors[0][1], file=sys.stderr)
+        fixture_skipped = 0
+    else:
+        fixtures = collections.Counter()
+
+        def count_fixtures(tests):
+            for test in tests:
+                if isinstance(test, unittest.TestSuite):
+                    count_fixtures(test)
+                else:
+                    cls = type(test)
+                    fixtures[f"setUpModule ({cls.__module__})"] += 1
+                    fixtures[f"setUpClass ({cls.__module__}.{cls.__qualname__})"] += 1
+
+        count_fixtures(suite)
+
+        class ModuleResult(unittest.TextTestResult):
+            fixture_skipped = 0
+
+            def startTest(self, test):
+                cls = type(test)
+                fixtures[f"setUpModule ({cls.__module__})"] -= 1
+                fixtures[f"setUpClass ({cls.__module__}.{cls.__qualname__})"] -= 1
+                super().startTest(test)
+
+            def addSkip(self, test, reason):
+                super().addSkip(test, reason)
+                if not isinstance(test, unittest.TestCase):
+                    self.fixture_skipped += fixtures.pop(test.id(), 0)
+
+        expected = suite.countTestCases()
+        result = unittest.TextTestRunner(
+            failfast=True, verbosity=0, resultclass=ModuleResult,
+        ).run(suite)
+        fixture_skipped = result.fixture_skipped
     summary = {
         "module": module, "expected": expected, "run": result.testsRun,
         "failures": len(result.failures), "errors": len(result.errors),
         "skipped": len(result.skipped), "expected_failures": len(result.expectedFailures),
         "unexpected_successes": len(result.unexpectedSuccesses), "stopped": result.shouldStop,
     }
+    if fixture_skipped:
+        summary["fixture_skipped"] = fixture_skipped
     Path(result_path).write_text(json.dumps(summary))
     return 0 if result.wasSuccessful() else 1
 
@@ -427,13 +472,19 @@ def shard_result(module: str, path: Path, returncode: int) -> int:
                   "expected_failures", "unexpected_successes")
         if any(type(summary.get(key)) is not int or summary[key] < 0 for key in counts):
             return INCOMPLETE
+        fixture_skipped = summary.get("fixture_skipped", 0)
+        if type(fixture_skipped) is not int or fixture_skipped < 0:
+            return INCOMPLETE
+        if fixture_skipped and not summary["skipped"]:
+            return INCOMPLETE
         if type(summary.get("stopped")) is not bool:
             return INCOMPLETE
         failed = bool(summary["failures"] or summary["errors"] or summary["unexpected_successes"])
-        if returncode != int(failed) or summary["run"] > summary["expected"]:
+        completed = summary["run"] + fixture_skipped
+        if returncode != int(failed) or completed > summary["expected"]:
             return INCOMPLETE
         # Failfast failures are definitive; a clean early stop is not a passing module.
-        if not failed and (summary["stopped"] or summary["run"] != summary["expected"]):
+        if not failed and (summary["stopped"] or completed != summary["expected"]):
             return INCOMPLETE
         return int(failed)
     except (OSError, ValueError, TypeError):
@@ -647,9 +698,6 @@ def stale_equivalents(reviewed: dict[tuple, dict], disproven: set[tuple]) -> boo
 
 def mutant_tests(command: str, timeout: float, *, shards: int | None = None):
     """Cosmic Ray's test boundary, retaining signal deaths as incomplete evidence."""
-    import signal
-    import traceback
-
     from cosmic_ray.work_item import TestOutcome
 
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -657,7 +705,7 @@ def mutant_tests(command: str, timeout: float, *, shards: int | None = None):
         env[SHARDS_ENV] = str(shards)
     try:
         with subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, start_new_session=True) as proc:
+                              stderr=subprocess.STDOUT, start_new_session=True) as proc:
             try:
                 stdout, _ = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -810,8 +858,10 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                 workers = min(workers, max(1, int(cap)))
             except ValueError:
                 worker_source += " invalid/empty, using cpu_count"
-        workers = max(1, min(workers, len(mutations)))
-        print(f"workers: {workers} (source: {worker_source}; mutants: {len(mutations)})")
+        shards = test_shard_workers(WORKERS)
+        workers = max(1, min(workers, WORKERS // shards, len(mutations)))
+        print(f"workers: {workers} (source: {worker_source}; mutants: {len(mutations)}) "
+              f"test shards: {shards}")
         copies = [scratch / f"copy{i}" for i in range(workers)]
         for copy in copies:
             # Isolate Git metadata, but overlay current files rather than checking out HEAD:
@@ -841,19 +891,27 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         remaining = deadline - baseline_started
         if remaining <= 0:
             return baseline_timed_out()
-        try:
-            proc = subprocess.run(shlex.split(test_command(copies[0])), stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, check=False,
-                                  timeout=remaining,
-                                  env=dict(os.environ, **{SHARDS_ENV: str(test_shard_workers(WORKERS))}))
-        except subprocess.TimeoutExpired:
-            return baseline_timed_out()
+        with subprocess.Popen(
+            shlex.split(test_command(copies[0])), stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, start_new_session=True,
+            env=dict(os.environ, **{SHARDS_ENV: str(shards)}),
+        ) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (AttributeError, OSError):
+                    proc.kill()
+                proc.communicate()
+                return baseline_timed_out()
+        baseline_output = stdout.decode("utf-8")
         baseline_finished = time.monotonic()
         if baseline_finished >= deadline:
             return baseline_timed_out()
         baseline = baseline_finished - baseline_started
         if proc.returncode:
-            print(f"baseline suite failed:\n{proc.stdout[-3000:]}")
+            print(f"baseline suite failed:\n{baseline_output[-3000:]}")
             outcome.update(status="error", reason="baseline-failed", planned=len(mutations))
             return 1
         # Again after the baseline and before any mutation: every copy back to the pinned
@@ -906,7 +964,7 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         # Install once around the worker pool, never per worker (shared module state).
         from unittest.mock import patch
         if not baseline_limited:
-            test_runner = partial(mutant_tests, shards=test_shard_workers(max(1, WORKERS // workers)))
+            test_runner = partial(mutant_tests, shards=shards)
             with patch("cosmic_ray.mutating.run_tests", test_runner, create=True), \
                     ThreadPoolExecutor(workers) as pool:
                 list(pool.map(worker, copies))

@@ -24,6 +24,7 @@ from factory import config, dispatch, gate, manage, onboard
 from scripts import mutation
 from tests import test_refresh_conflict as refresh_suite
 from tests.gh_helpers import owner_state_default
+from tests.test_mutation_proof import baseline_popen
 
 HEAD = "a" * 40
 NEW_HEAD = "b" * 40
@@ -393,7 +394,7 @@ class ReviewPolicyTest(unittest.TestCase):
                     mock.patch.object(
                         mutation.subprocess, "run",
                         return_value=subprocess.CompletedProcess([], 0, "OK\n", ""),
-                    ):
+                    ) as baseline, baseline_popen(baseline):
                 report_only = io.StringIO()
                 with contextlib.redirect_stdout(report_only):
                     self.assertEqual(mutation.main([]), 0)

@@ -17,6 +17,7 @@ from unittest import mock
 
 from scripts import mutation
 from tests import test_mutation_proof
+from tests.test_mutation_proof import baseline_popen
 
 ROOT = Path(__file__).resolve().parent.parent
 REAL_RUN = subprocess.run
@@ -297,21 +298,32 @@ class MutationShardRunnerTest(unittest.TestCase):
     def test_parent_sizes_baseline_and_each_mutant_within_cpu_share(self):
         specs = [SimpleNamespace(**{**vars(test_mutation_proof.SPEC), "occurrence": index})
                  for index in range(8)]
-        for override, baseline_shards, mutant_shards in (
-            (None, 32, 8), ("3", 3, 3), ("999", 32, 8), ("invalid", 32, 8),
+        for override, shards, expected_workers in (
+            (None, 20, 1), ("4", 4, 4), ("8", 8, 2),
+            ("999", 20, 1), ("invalid", 20, 1),
         ):
             with self.subTest(override=override):
                 baseline_seen = []
                 mutant_seen = []
+                allowances = []
+                now = [0.0]
+                durations = {20: 551.0, 8: 600.0, 4: 700.0, 1: 2285.0}
 
-                def process(command, baseline_seen=baseline_seen, **kwargs):
+                def process(command, baseline_seen=baseline_seen, now=now,
+                            durations=durations, **kwargs):
                     if command[0] == "env":
-                        baseline_seen.append(int(kwargs["env"][SHARDS_ENV]))
+                        count = int(kwargs["env"][SHARDS_ENV])
+                        baseline_seen.append(count)
+                        now[0] += durations[count]
                     return subprocess.CompletedProcess(command, 0, "baseline passed\n", "")
 
-                def tests(_command, _timeout, *, shards, mutant_seen=mutant_seen):
+                def tests(_command, timeout, *, shards, mutant_seen=mutant_seen,
+                          allowances=allowances, durations=durations):
                     mutant_seen.append(shards)
-                    return test_mutation_proof.TestOutcome.KILLED, ""
+                    allowances.append(timeout)
+                    if durations[shards] >= timeout:
+                        return test_mutation_proof.TestOutcome.KILLED, "timeout"
+                    return test_mutation_proof.TestOutcome.SURVIVED, ""
 
                 def mutate_and_test(_specs, command, timeout):
                     kind, output = sys.modules["cosmic_ray.mutating"].run_tests(command, timeout)
@@ -333,21 +345,30 @@ class MutationShardRunnerTest(unittest.TestCase):
                 record = {}
                 with contextlib.chdir(self.root), mock.patch.dict(os.environ, env, clear=True), \
                         mock.patch.dict(sys.modules, modules), \
-                        mock.patch.object(mutation, "WORKERS", 32), \
-                        mock.patch.object(mutation, "gate_timeout", return_value=1200), \
-                        mock.patch.object(mutation.time, "monotonic", return_value=0), \
+                        mock.patch.object(mutation, "WORKERS", 20), \
+                        mock.patch.object(mutation, "gate_timeout", return_value=3600), \
+                        mock.patch.object(mutation.time, "monotonic", side_effect=lambda now=now: now[0]), \
                         mock.patch.object(mutation, "changed_lines",
                                           return_value={"factory/example.py": {1}}), \
                         mock.patch.object(mutation, "sample", return_value=(specs, len(specs))), \
                         mock.patch.object(mutation.subprocess, "run", side_effect=process), \
-                        mock.patch.object(mutation.shutil, "copytree"), \
+                        baseline_popen(process), \
+                        mock.patch.object(mutation.shutil, "copytree") as copytree, \
                         mock.patch.object(mutation, "mutant_tests", side_effect=tests), \
                         contextlib.redirect_stdout(io.StringIO()):
-                    code = mutation._main(["--blocking"], record, mutation.BASE)
+                    code = mutation._main([], record, mutation.BASE)
                 self.assertEqual(code, 0)
-                self.assertEqual(baseline_seen, [baseline_shards])
-                self.assertEqual(mutant_seen, [mutant_shards] * len(specs))
-                self.assertEqual(record["killed"], len(specs))
+                self.assertEqual(baseline_seen, [shards])
+                self.assertEqual(mutant_seen, [shards] * len(specs))
+                self.assertEqual(copytree.call_count, expected_workers)
+                baseline = durations[shards]
+                remaining = 3600 - mutation.RESERVE - baseline
+                timeout = min(max(60.0, 3 * baseline), max(baseline, remaining / 4))
+                self.assertEqual(allowances, [timeout] * len(specs))
+                self.assertLess(baseline, timeout)
+                self.assertGreater(durations[1], timeout)
+                self.assertEqual(record["survived"], len(specs))
+                self.assertEqual((record["killed"], record["timeouts"]), (0, 0))
 
     def test_real_signal_and_partial_clean_stop_are_incomplete(self):
         for body in ("os.kill(os.getpid(), signal.SIGKILL)", "os._exit(0)",

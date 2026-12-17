@@ -1441,16 +1441,18 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    passes within the deadline and tool failures still fail.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
-   Mutation workers default to `os.cpu_count() or 1`, bounded by the sampled mutant
-   count (at least one worker). Set the runtime environment variable
+   Baseline and every mutant use the same test-shard count, defaulting to
+   `os.cpu_count() or 1`. Outer mutation workers are bounded by CPU count divided
+   by that shard count and the sampled mutant count (at least one worker).
+   Set the runtime environment variable
    `FACTORY_MUTATION_MAX_WORKERS=8` to lower concurrency without changing repository
    configuration. Caps above CPU count do not raise it; empty or invalid values
-   fall back to CPU count, and integer values below 1 clamp to 1. The report prints
+   fall back to the CPU-share bound, and integer values below 1 clamp to 1. The report prints
    the effective worker count, CPU default, any supplied cap, and mutant-count bound.
    Test-module shards use measured Ultron durations for known slow modules and
-   test-case counts otherwise. The baseline uses CPU-count shards; each mutant uses
-   `max(1, cpu_count // mutation_workers)`. `FACTORY_MUTATION_TEST_SHARDS` can cap
-   either count (invalid values use the default, values below 1 clamp to 1).
+   test-case counts otherwise. `FACTORY_MUTATION_TEST_SHARDS` can lower the shared
+   shard count, allowing more outer workers within the same CPU budget (invalid
+   values use the default, values below 1 clamp to 1).
    The reported baseline duration is the sharded wall time; deadlines are unchanged.
    Baseline and mutant subprocesses disable bytecode writes, preventing cached
    baseline code from masking same-size mutations in reused scratch copies.

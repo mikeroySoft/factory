@@ -59,6 +59,58 @@ def hidden() -> bool:
 
 
 @contextlib.contextmanager
+def baseline_popen(callback):
+    """Adapt a baseline run callback to Popen; leave every other child untouched."""
+    real_popen = mutation.subprocess.Popen
+
+    class BaselineProcess:
+        # No real process exists; the runner's killpg fallback must use kill().
+        @property
+        def pid(self):
+            raise ProcessLookupError
+
+        def __init__(self, command, kwargs):
+            self.command = command
+            self.kwargs = kwargs
+            self.returncode = None
+            self.output = b""
+            self.finished = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def communicate(self, *, timeout=None):
+            if not self.finished:
+                self.finished = True
+                try:
+                    result = callback(self.command, **self.kwargs, timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    self.output = exc.output or b""
+                    if isinstance(self.output, str):
+                        self.output = self.output.encode()
+                    raise
+                self.returncode = result.returncode
+                self.output = result.stdout or b""
+                if isinstance(self.output, str):
+                    self.output = self.output.encode()
+            return self.output, None
+
+        def kill(self):
+            self.returncode = -9
+
+    def popen(command, *args, **kwargs):
+        if command[:1] == ["env"]:
+            return BaselineProcess(command, kwargs)
+        return real_popen(command, *args, **kwargs)
+
+    with mock.patch.object(mutation.subprocess, "Popen", popen):
+        yield
+
+
+@contextlib.contextmanager
 def fake_runner(result, *, clock=None, baseline_returncode: int = 0, sampled=([SPEC], 1),
                 observed: list | None = None):
     """Patch only the runner's external boundaries; scripts.mutation.main and the shared
@@ -92,7 +144,7 @@ def fake_runner(result, *, clock=None, baseline_returncode: int = 0, sampled=([S
             mock.patch.object(mutation, "WORKERS", 1), \
             mock.patch.object(mutation, "gate_timeout", return_value=61 if clock else 1200), \
             mock.patch.object(mutation, "sample", return_value=sampled), \
-            mock.patch.object(mutation.subprocess, "run", process):
+            mock.patch.object(mutation.subprocess, "run", process), baseline_popen(process):
         yield observed
 
 
