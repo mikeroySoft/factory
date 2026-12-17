@@ -71,9 +71,11 @@ class AddOnlyOverrideTest(unittest.TestCase):
                 passed, reason, _ = gate.check_protected_paths("origin/main")
                 self.assertFalse(passed)
                 self.assertEqual(reason, "add_only_paths")
-                self.assertTrue(gate.check_protected_paths(
+                passed, reason, _ = gate.check_protected_paths(
                     "origin/main", add_only_override=True
-                )[0])
+                )
+                self.assertFalse(passed)
+                self.assertEqual(reason, "add_only_paths")
 
             (repo / config.CONFIG_NAME).write_text("[gate]\n")
             git(repo, "add", "-A")
@@ -103,8 +105,8 @@ class AddOnlyOverrideTest(unittest.TestCase):
             )
 
             self.assertTrue(flags["add_only_override"])
-            self.assertEqual(code, 0, report)
-            self.assertNotIn("- protected-paths: FAIL", report)
+            self.assertNotEqual(code, 0, report)
+            self.assertIn("- protected-paths: FAIL", report)
             self.assertNotIn("- protected-tests: FAIL", report)
 
     def test_escalation_names_failed_check_and_clearing_label(self) -> None:
