@@ -145,6 +145,48 @@ class JournalStallTest(unittest.TestCase):
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+@unittest.skipUnless(hasattr(signal, "pthread_sigmask"), "requires POSIX signal masks")
+class WatchdogStartupTest(unittest.TestCase):
+    def test_start_propagates_keyboard_interrupt_and_discards_watch(self):
+        monitor = journal_alarm._Watchdog()
+        with mock.patch.object(threading.Thread, "start", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            monitor.start(Path("events.jsonl"), 300)
+        self.assertEqual(monitor._active, set())
+        self.assertIsNone(monitor._thread)
+
+    def test_mask_restore_failure_propagates_and_preserves_started_thread(self):
+        monitor = journal_alarm._Watchdog()
+        path = Path("events.jsonl")
+        sigmask = signal.pthread_sigmask
+        old_mask = sigmask(signal.SIG_BLOCK, set())
+
+        def fail_restore(how, mask):
+            if how == signal.SIG_SETMASK:
+                raise OSError("mask restore failed")
+            return sigmask(how, mask)
+
+        # A stand-in for the started daemon avoids leaving an immortal thread.
+        with mock.patch.object(threading, "Thread") as thread:
+            try:
+                with mock.patch.object(signal, "pthread_sigmask", side_effect=fail_restore), \
+                        self.assertRaisesRegex(OSError, "mask restore failed"):
+                    monitor.start(path, 300)
+            finally:
+                sigmask(signal.SIG_SETMASK, old_mask)
+            self.assertEqual(monitor._active, set())
+            self.assertIs(monitor._thread, thread.return_value)
+
+            watch = monitor.start(path, 300)
+            try:
+                self.assertIn(watch, monitor._active)
+                self.assertIs(monitor._thread, thread.return_value)
+                thread.assert_called_once()
+                thread.return_value.start.assert_called_once()
+            finally:
+                monitor.stop(watch)
+
+
 class _AlarmOutput(io.StringIO):
     def __init__(self):
         super().__init__()

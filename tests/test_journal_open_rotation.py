@@ -11,6 +11,13 @@ from unittest import mock
 from factory import lifecycle
 
 
+def _jsonl(*rows):
+    return b"".join(
+        (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        for row in rows
+    )
+
+
 class OpenJournalRotationTest(unittest.TestCase):
     def test_open_only_journal_does_not_repeat_rotation_or_shift_archives(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
@@ -140,16 +147,16 @@ class OpenJournalRotationTest(unittest.TestCase):
                     self.assertEqual([json.loads(line) for line in archive], [record])
 
     def test_malformed_checkpoints_do_not_delay_rotation(self):
-        for retained in ("x", True, None):
+        for retained in ("x", True, None, "5", "null", "[1, 2, -1]", "[1, 2, true]"):
             with self.subTest(retained=retained), tempfile.TemporaryDirectory() as tmp, \
                     mock.patch.object(lifecycle, "MAX_BYTES", 4096):
                 path = Path(tmp) / "events.jsonl"
                 path.touch()
                 stat = path.stat()
-                path.with_suffix(".jsonl.rotation").write_text(
-                    json.dumps([stat.st_dev, stat.st_ino, retained])
-                )
-                # Exactly one byte over budget, so True must not count as one byte.
+                contents = (json.dumps([stat.st_dev, stat.st_ino, retained])
+                            if retained in ("x", True, None) else retained)
+                path.with_suffix(".jsonl.rotation").write_text(contents)
+                # One byte over the default budget must rotate despite the bad checkpoint.
                 record = {"padding": "x" * (4096 - len(b'{"padding":""}\n') + 1)}
                 lifecycle.append(path, record)
                 self.assertEqual(path.read_bytes(), b"")
@@ -374,8 +381,89 @@ with (
             self.assertTrue(history[-1]["reconciled"])
             self.assertEqual(history[-1]["outcome"], "interrupted")
 
+    def measure_reconciliation(self):
+        self.seed_dead_executions()
+        # Measure the actual exit format, with the same observer identity on replay.
+        identity = lifecycle._identity(os.getpid())
+        self.enterContext(mock.patch.object(lifecycle, "_identity", return_value=identity))
+        state, = lifecycle.observe(self.path)
+        entry, exit_row = state["events"]
+        self.assertTrue(exit_row["reconciled"])
+        return entry, len(_jsonl(exit_row))
+
+    def observe_at_size(self, entry, background, exit_size, *, retained=None):
+        self.path.write_bytes(_jsonl(*background, entry))
+        if retained is not None:
+            stat = self.path.stat()
+            self.assertLessEqual(retained, stat.st_size)
+            self.path.with_suffix(".jsonl.rotation").write_text(
+                json.dumps([stat.st_dev, stat.st_ino, retained])
+            )
+        expected_size = self.path.stat().st_size + exit_size
+
+        lifecycle.observe(self.path)
+
+        rows = lifecycle.read_events(self.path)
+        exit_row, = [row for row in rows if row.get("reconciled")]
+        self.assertEqual(exit_row["execution_id"], entry["execution_id"])
+        self.assertEqual(exit_row["kind"], "exit")
+        self.assertEqual(exit_row["outcome"], "interrupted")
+        self.assertEqual(len(_jsonl(*rows)), expected_size)
+        return self.path.with_suffix(".jsonl.1.gz")
+
+    def test_observe_rotates_at_reconciled_byte_boundary(self):
+        max_bytes = 65_536
+        entry, exit_size = self.measure_reconciliation()
+        base = len(_jsonl(entry)) + exit_size
+        retained = max_bytes
+        # Leave two bytes of headroom so the +1 case still tests only reconciled bytes.
+        background = {"padding": "x" * (retained - 2 - len(_jsonl({"padding": ""})))}
+        with mock.patch.object(lifecycle, "MAX_BYTES", max_bytes):
+            for delta in (-1, 0, 1):
+                with self.subTest(delta=delta):
+                    target = max_bytes // 2 + delta
+                    entry["padding"] = "x" * (target - base)
+                    self.assertEqual(len(_jsonl(entry)) + exit_size, target)
+                    archive = self.observe_at_size(
+                        entry, [background], exit_size, retained=retained,
+                    )
+                    self.assertEqual(archive.exists(), delta >= 0)
+                    archive.unlink(missing_ok=True)
+
+    def test_observe_rotates_only_above_live_size_threshold(self):
+        max_bytes = 65_536
+        entry, exit_size = self.measure_reconciliation()
+        retained = max_bytes
+        threshold = retained + max_bytes // 2
+        background = {"padding": ""}
+        base = len(_jsonl(background, entry)) + exit_size
+        self.assertLess(len(_jsonl(entry)) + exit_size, max_bytes // 2)
+        with mock.patch.object(lifecycle, "MAX_BYTES", max_bytes):
+            for delta in (0, 1):
+                with self.subTest(delta=delta):
+                    background["padding"] = "x" * (threshold + delta - base)
+                    archive = self.observe_at_size(
+                        entry, [background], exit_size, retained=retained,
+                    )
+                    self.assertEqual(archive.exists(), delta == 1)
+
+    def test_observe_keeps_default_budget_without_checkpoint(self):
+        max_bytes = 65_536
+        entry, exit_size = self.measure_reconciliation()
+        self.path.write_bytes(b"")
+        finished = lifecycle.Execution(self.path, "finished")
+        enter = finished.emit("enter")
+        exit_row = finished.emit("exit", padding="x" * 40_000)
+        size = len(_jsonl(enter, exit_row, entry)) + exit_size
+        self.assertLess(max_bytes // 2, size)
+        self.assertLessEqual(size, max_bytes)
+        self.assertFalse(self.path.with_suffix(".jsonl.rotation").exists())
+        with mock.patch.object(lifecycle, "MAX_BYTES", max_bytes):
+            archive = self.observe_at_size(entry, [enter, exit_row], exit_size)
+        self.assertFalse(archive.exists())
+
     def test_small_reconciliations_share_growth_budget_across_dispatch_passes(self):
-        max_bytes = 32_768
+        max_bytes = 65_536
         seeded = []
         for n in range(1, 9):
             finished = lifecycle.Execution(self.path, "finished")
