@@ -57,14 +57,16 @@ class _Watchdog:
                         old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _PROCESS_SIGNALS)
                         try:
                             thread.start()
+                            self._thread = thread
                         finally:
                             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
                     else:
                         thread.start()
-                except (OSError, RuntimeError):
-                    self._active.remove(watch)
-                else:
-                    self._thread = thread
+                        self._thread = thread
+                except BaseException as exc:
+                    self._active.discard(watch)
+                    if self._thread is not None or not isinstance(exc, (OSError, RuntimeError)):
+                        raise
             self._condition.notify()
         return watch
 

@@ -94,8 +94,11 @@ def _now() -> str:
 
 
 def _rows(handle, start: int = 0) -> list[dict]:
+    return [row for row, _ in _sized_rows(handle, start)]
+
+
+def _sized_rows(handle, start: int = 0):
     handle.seek(start)
-    rows = []
     for line in handle:
         if not line.endswith(b"\n"):
             handle.seek(-len(line), os.SEEK_CUR)
@@ -105,8 +108,21 @@ def _rows(handle, start: int = 0) -> list[dict]:
         except (ValueError, UnicodeError):
             continue
         if isinstance(row, dict):
-            rows.append(row)
-    return rows
+            yield row, len(line)
+
+
+def _rotation_threshold(path: Path, handle) -> int:
+    checkpoint = path.with_name(path.name + ".rotation")
+    stat = os.fstat(handle.fileno())
+    try:
+        device, inode, retained = json.loads(checkpoint.read_text())
+        if not all(type(value) is int and value >= 0 for value in (device, inode, retained)):
+            raise ValueError("invalid rotation checkpoint")
+    except (OSError, ValueError, TypeError, RecursionError):
+        device, inode, retained = None, None, 0
+    if (device, inode) != (stat.st_dev, stat.st_ino) or stat.st_size < retained:
+        retained = 0
+    return max(MAX_BYTES, retained + MAX_BYTES // 2)
 
 
 def _write(handle, row: dict, *, rotate: bool = True) -> None:
@@ -122,17 +138,7 @@ def _write(handle, row: dict, *, rotate: bool = True) -> None:
     os.fsync(handle.fileno())
     if rotate and handle.tell() > MAX_BYTES:
         path = Path(handle.name)
-        checkpoint = path.with_name(path.name + ".rotation")
-        stat = os.fstat(handle.fileno())
-        try:
-            device, inode, retained = json.loads(checkpoint.read_text())
-            if not all(type(value) is int and value >= 0 for value in (device, inode, retained)):
-                raise ValueError("invalid rotation checkpoint")
-        except (OSError, ValueError, TypeError):
-            device, inode, retained = None, None, 0
-        if (device, inode) != (stat.st_dev, stat.st_ino) or stat.st_size < retained:
-            retained = 0
-        if stat.st_size > retained + MAX_BYTES:
+        if handle.tell() > _rotation_threshold(path, handle):
             _rotate(path, handle)
 
 
@@ -970,7 +976,7 @@ def observe(path: Path, *, rows: list[dict] | None = None, handle=None) -> list[
                 # proves visible survivors, not the absence of every possible descendant.
                 descendants[execution_id]["launched"] = True
         result = []
-        reconciled = False
+        reconciled = set()
         for execution_id, events in groups.items():
             entry = next(event for event in events if event["kind"] == "enter")
             terminal = next((event for event in events if event["kind"] == "exit"), None)
@@ -988,7 +994,7 @@ def observe(path: Path, *, rows: list[dict] | None = None, handle=None) -> list[
                         "reconciled": True, "observer_process": _identity(os.getpid()), "evidence": evidence,
                     }
                     _write(handle, terminal, rotate=False)
-                    reconciled = True
+                    reconciled.add(execution_id)
                     rows.append(terminal)
                     events.append(terminal)
             if terminal is not None:
@@ -1013,8 +1019,15 @@ def observe(path: Path, *, rows: list[dict] | None = None, handle=None) -> list[
                 "events": events, "evidence": evidence,
             })
         # Archive newly closed histories together, consuming at most one segment.
-        if reconciled and handle.tell() >= MAX_BYTES:
-            _rotate(Path(handle.name), handle)
+        if reconciled:
+            path = Path(handle.name)
+            if handle.tell() > _rotation_threshold(path, handle) or sum(
+                size for row, size in _sized_rows(handle)
+                if row.get("event") == "lifecycle"
+                and isinstance(execution_id := row.get("execution_id"), str)
+                and execution_id in reconciled
+            ) >= MAX_BYTES // 2:
+                _rotate(path, handle)
         return result
 
 

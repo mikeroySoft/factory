@@ -91,12 +91,12 @@ class OpenJournalRotationTest(unittest.TestCase):
     def test_small_completions_do_not_expire_history_behind_oversized_unknown(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}), \
-                mock.patch.object(lifecycle, "MAX_BYTES", 4096), \
+                mock.patch.object(lifecycle, "MAX_BYTES", 8192), \
                 mock.patch.object(lifecycle, "RETENTION", 3):
             path = Path(tmp) / "events.jsonl"
             unknown = lifecycle.Execution(path, "unknown")
             unknown.process = None
-            unknown.emit("enter", padding="x" * 5000)
+            unknown.emit("enter", padding="x" * 9000)
             self.assertGreater(path.stat().st_size, lifecycle.MAX_BYTES)
 
             completed = []
@@ -162,20 +162,26 @@ class OpenJournalRotationTest(unittest.TestCase):
             path = Path(tmp) / "events.jsonl"
             open_execution = lifecycle.Execution(path, "worker")
             open_execution.emit("enter", padding="x" * 5000)
-            open_execution.emit("result", padding="x" * 2000)
+            open_execution.emit("result", padding="x" * 1000)
             record = {"event": "record", "padding": "x" * 3000}
             lifecycle.append(path, record)
             archive = path.with_suffix(".jsonl.1.gz")
             self.assertTrue(archive.exists())
 
-            # The extra open result now belongs to the retained baseline, so
-            # another 3000 bytes do not consume the new 4096-byte budget.
-            later = {**record, "event": "later"}
+            # The extra open result belongs to the new baseline. Exactly half
+            # the limit in additional bytes reaches, but does not exceed, the budget.
+            overhead = len(b'{"event":"later","padding":""}\n')
+            later = {"event": "later", "padding": "x" * (4096 // 2 - overhead)}
             lifecycle.append(path, later)
             self.assertFalse(path.with_suffix(".jsonl.2.gz").exists())
             self.assertEqual(json.loads(path.read_bytes().splitlines()[-1]), later)
             with gzip.open(archive, "rt") as handle:
                 self.assertEqual([json.loads(line) for line in handle], [record])
+
+            extra = {"event": "record", "after": "budget"}
+            lifecycle.append(path, extra)
+            with gzip.open(archive, "rt") as handle:
+                self.assertEqual([json.loads(line) for line in handle], [later, extra])
 
     def test_checkpoint_write_failure_does_not_fail_append(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -254,7 +260,7 @@ for _ in range(int(sys.argv[2])):
 print(json.dumps(executions))
 """, count, padding))
 
-    def dispatch_pass(self, *args, max_bytes=64 * 1024 * 1024):
+    def dispatch_pass(self, *args, max_bytes=64 * 1024 * 1024, retention=2):
         self.run_python("""
 import sys
 from pathlib import Path
@@ -263,7 +269,7 @@ from factory import config, dispatch, learn, lifecycle, manage, results
 
 cfg = config.Config(root=Path(sys.argv[1]), repo="local/journal")
 lifecycle.MAX_BYTES = int(sys.argv[2])
-lifecycle.RETENTION = 2
+lifecycle.RETENTION = int(sys.argv[3])
 with (
     mock.patch.object(config, "load", return_value=cfg),
     mock.patch.object(config, "engine_commit", return_value=None),
@@ -279,8 +285,8 @@ with (
     mock.patch.object(learn, "learn_pass"),
     mock.patch.object(results, "prune", return_value={"status": "complete"}),
 ):
-    assert dispatch.main(sys.argv[3:]) == 0
-""", max_bytes, *args)
+    assert dispatch.main(sys.argv[4:]) == 0
+""", max_bytes, retention, *args)
 
     def test_dispatch_reconciles_dead_pid_and_prior_boot_without_deadlock(self):
         dead_id, = self.seed_dead_executions()
@@ -367,6 +373,50 @@ with (
             self.assertEqual([row["kind"] for row in history], ["enter", "exit"])
             self.assertTrue(history[-1]["reconciled"])
             self.assertEqual(history[-1]["outcome"], "interrupted")
+
+    def test_small_reconciliations_share_growth_budget_across_dispatch_passes(self):
+        max_bytes = 32_768
+        seeded = []
+        for n in range(1, 9):
+            finished = lifecycle.Execution(self.path, "finished")
+            seeded.extend([finished.emit("enter"), finished.emit("exit")])
+            with gzip.open(self.path.with_suffix(f".jsonl.{n}.gz"), "wb") as archive:
+                archive.write(self.path.read_bytes())
+            self.path.write_bytes(b"")
+
+        unknown = lifecycle.Execution(self.path, "unknown")
+        unknown.process = None
+        open_row = unknown.emit("enter", padding="x" * max_bytes)
+        stat = self.path.stat()
+        self.assertGreater(stat.st_size, max_bytes)
+        checkpoint = self.path.with_suffix(".jsonl.rotation")
+        checkpoint.write_text(json.dumps([stat.st_dev, stat.st_ino, stat.st_size]))
+
+        first = self.path.with_suffix(".jsonl.1.gz")
+        previous = first.read_bytes()
+        rotations = 0
+        reconciled = set()
+        for _ in range(10):
+            dead_id, = self.seed_dead_executions()
+            reconciled.add(dead_id)
+            self.dispatch_pass("--land-only", max_bytes=max_bytes, retention=8)
+            current = first.read_bytes()
+            rotations += current != previous
+            previous = current
+
+        self.assertEqual(rotations, 0)
+        rows = lifecycle.read_events(self.path)
+        seeded_ids = {row["execution_id"] for row in seeded}
+        self.assertEqual(
+            {row["event_id"]: row for row in rows if row["execution_id"] in seeded_ids},
+            {row["event_id"]: row for row in seeded},
+        )
+        self.assertEqual([row for row in rows if row["execution_id"] == unknown.execution_id],
+                         [open_row])
+        self.assertEqual(
+            {row["execution_id"] for row in rows if row.get("reconciled")},
+            reconciled,
+        )
 
     def test_land_only_reconciles_without_manufacturing_dispatcher_activity(self):
         dead_id, = self.seed_dead_executions()
