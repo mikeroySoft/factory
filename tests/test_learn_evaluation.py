@@ -13,6 +13,10 @@ from factory import config, dispatch, learn, lifecycle
 
 
 class LearnEvaluationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # Candidate selection is isolated from Git; AutoLearnTest covers the real base comparison.
+        self.enterContext(mock.patch.object(learn, "_lessons_match_base", return_value=False))
+
     def test_config_is_off_by_default_and_loads_strict_budgets(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
