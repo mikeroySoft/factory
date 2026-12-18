@@ -174,8 +174,10 @@ def _rotate(path: Path, handle) -> None:
 
     The live inode is rewritten in place (never renamed), so writers blocked on the
     flock append to the same file afterwards. Lifecycle rows of open executions stay
-    live for observe(); everything else is archived. Segments past RETENTION drop only
-    closed-execution lifecycle rows: their record() rows move into the next-oldest segment.
+    live for observe(); everything else is archived. An empty archive batch only updates
+    the rotation checkpoint, never renumbers or expires existing segments. Segments past
+    RETENTION drop only closed-execution lifecycle rows: their record() rows move into
+    the next-oldest segment.
     """
     rows = _rows(handle)
     closed = {row.get("execution_id") for row in rows

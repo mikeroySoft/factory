@@ -6547,6 +6547,10 @@ def main(argv: list[str]) -> int:
     stale = bool(installed and target and installed != target)
     yield_for_update = stale and cfg.engine_yield_for_update
 
+    if not args.dry_run:
+        # Reconcile before entering any dispatcher scope or holding a journal flock.
+        lifecycle.observe(EVENTS)
+
     # Lazy: an idle pass (nothing claimed, merged, waited on or failed) journals no lifecycle rows.
     with nullcontext() if args.dry_run else lifecycle.scope(
         EVENTS, "dispatcher", dispatcher=True, lazy=True,

@@ -2416,6 +2416,11 @@ This checkpoint is a scan budget, not execution or recovery evidence.
 Open execution evidence can exceed the configured byte limit; it is never
 discarded to satisfy that limit. Zero exits in the live file alone does not
 mean exits were never emitted: closed histories are in the gzip segments.
+Non-dry-run dispatcher startup (including `--land-only`) reconciles executions
+proven interrupted by process and lock evidence before entering its lazy scope.
+Those exit rows let rotation archive stale open histories, including prior boots;
+reconciliation does not release locks, kill processes or claim tickets. An idle
+pass adds no dispatcher lifecycle rows, and dry runs do not reconcile the journal.
 Journal operations warn on stderr after five minutes waiting for the journal
 flock or holding it without completing the operation, independently of the
 journal. The alarm includes PID and path; it never releases locks or kills work.
