@@ -15,7 +15,7 @@ from unittest import mock
 from factory import gate
 from scripts import mutation
 from tests import test_mutation_proof
-from tests.test_mutation_proof import SPEC, TestOutcome, outcome
+from tests.test_mutation_proof import SPEC, TestOutcome, baseline_popen, outcome
 
 CAP_ENV = "FACTORY_MUTATION_MAX_WORKERS"
 # Keep the existing timeout-kill matrix at the normal allowance; squeeze only the regression.
@@ -24,7 +24,7 @@ SCOPE = test_mutation_proof.SCOPE
 
 
 class MutationWorkersTest(unittest.TestCase):
-    def run_workers(self, cap=None, *, cpus=32, count=36, mixed=False, blocking=True):
+    def run_workers(self, cap=None, *, cpus=32, count=36, mixed=False, blocking=True, shards=1):
         # Import afresh under the CPU probe, without reloading the shared module used by
         # other tests. Pool sizing, queue draining and classifications remain real.
         spec = importlib.util.spec_from_file_location("mutation_workers_subject", mutation.__file__)
@@ -59,7 +59,9 @@ class MutationWorkersTest(unittest.TestCase):
             "cosmic_ray.work_item": SimpleNamespace(TestOutcome=TestOutcome),
         }
         env = {key: value for key, value in os.environ.items()
-               if key not in (CAP_ENV, runner.PROOF_ENV, runner.PROOF_BASE_ENV)}
+               if key not in (CAP_ENV, runner.SHARDS_ENV, runner.PROOF_ENV, runner.PROOF_BASE_ENV)}
+        if shards is not None:
+            env[runner.SHARDS_ENV] = str(shards)
         if cap is not None:
             env[CAP_ENV] = cap
         record = {}
@@ -73,6 +75,7 @@ class MutationWorkersTest(unittest.TestCase):
                 mock.patch.object(runner, "gate_timeout", return_value=61), \
                 mock.patch.object(runner.time, "monotonic", side_effect=lambda: now[0]), \
                 mock.patch.object(runner.subprocess, "run", side_effect=process), \
+                baseline_popen(process), \
                 mock.patch.object(runner.shutil, "copytree"), \
                 mock.patch.object(runner, "ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pool, \
                 mock.patch.object(runner, "gate_timeout", return_value=WORKER_GATE_TIMEOUT), \
@@ -80,13 +83,14 @@ class MutationWorkersTest(unittest.TestCase):
             code = runner._main(["--blocking"] if blocking else [], record, runner.BASE)
         return pool.call_args.args[0], code, output.getvalue(), record, seen
 
-    def test_cpu_count_32_without_cap_uses_32_workers(self):
-        workers, code, report, record, seen = self.run_workers()
-        self.assertEqual(workers, 32)
+    def test_cpu_count_32_default_shards_use_one_outer_worker(self):
+        workers, code, report, record, seen = self.run_workers(shards=None)
+        self.assertEqual(workers, 1)
         self.assertEqual(code, 0)
         self.assertEqual(record["killed"], 36)
         self.assertEqual(set(seen), set(range(36)))
-        self.assertIn("workers: 32 (source: os.cpu_count() or 1 = 32", report)
+        self.assertIn("workers: 1 (source: os.cpu_count() or 1 = 32", report)
+        self.assertIn("test shards: 32", report)
 
     def test_runtime_caps_and_fallbacks(self):
         for cap, expected in (("8", 8), ("64", 32), ("invalid", 32), ("", 32),
