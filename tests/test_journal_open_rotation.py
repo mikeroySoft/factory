@@ -2,6 +2,7 @@ import gzip
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -125,7 +126,7 @@ class DispatchJournalReconciliationTest(unittest.TestCase):
     def run_python(self, code, *args):
         # Bound lock/recursion regressions without leaving a stuck writer in the suite.
         result = subprocess.run(
-            ["uv", "run", "--frozen", "python", "-c", code, str(self.root), *map(str, args)],
+            [sys.executable, "-c", code, str(self.root), *map(str, args)],
             cwd=Path(__file__).resolve().parents[1],
             capture_output=True, text=True, timeout=20, check=False,
         )
