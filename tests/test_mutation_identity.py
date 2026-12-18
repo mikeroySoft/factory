@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import unittest
 
-import test_mutation_relocation as relocation
+from tests import test_mutation_relocation as relocation
 
 SOURCE = (
     "def example():\n"
