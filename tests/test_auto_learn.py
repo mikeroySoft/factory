@@ -234,6 +234,20 @@ class AutoLearnTest(unittest.TestCase):
         self.propose.assert_called_once()
         self.assertEqual(self.git("branch", "--list", "agent/lessons-*"), "")
 
+    def test_evaluated_changed_lessons_are_not_skipped(self) -> None:
+        self.seed_lessons_base()
+        rejected = {"candidate": "lessons", "status": "rejected", "reason": "regression"}
+        # The committed lesson starts with "Run"; neither sort order implies equality.
+        for lesson in ("Check the logs.", "Verify the gate report."):
+            with self.subTest(lesson=lesson):
+                self.propose.return_value = ([lesson], None)
+                # Even if the local copy matches, replay changes relative to origin.
+                path = self.cfg.root / learn.LESSONS_NAME
+                path.write_text(learn.lessons_content(self.cfg.root, list(range(1, 11)), f"- {lesson}\n"))
+                with mock.patch.object(learn, "evaluate_candidates", return_value={"lessons": rejected}):
+                    event = learn.run(self.cfg, evaluate=True)
+                self.assertEqual(event["evaluation"], {"lessons": "rejected"})
+
     def test_evaluated_local_learn_skips_replaying_identical_lessons(self) -> None:
         self.cfg.manager = None
         self.finish(range(1, 11))
