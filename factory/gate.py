@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -824,6 +825,8 @@ def check_protected_paths(
                 same &= upstream_changed
             authored -= same
         hits, not_additive, additive = ([p for p in group if p in authored] for group in (hits, not_additive, additive))
+    assertion_paths = []
+    pure_addition_paths = []
     if additive:
         numstat = timed(["git", "diff", "--no-renames", "--numstat", "-z", f"{base}...HEAD", "--", *additive])
         if numstat.returncode:
@@ -833,11 +836,169 @@ def check_protected_paths(
                 added, deleted, path = line.split("\t")
                 if added == "-" or deleted == "-" or (not add_only_override and deleted != "0"):
                     not_additive.append(path)
+                elif deleted != "0":
+                    assertion_paths.append(path)
+                elif add_only_override:
+                    pure_addition_paths.append(path)
+    if (
+        add_only_override and assertion_paths and not hits
+        and (refusal := _check_preserved_assertions(base, assertion_paths))
+    ):
+        return False, "add_only_paths", refusal
+    if (
+        add_only_override and pure_addition_paths and not hits
+        and (refusal := _check_preserved_assertions(
+            base, pure_addition_paths, allow_parse_failure=True))
+    ):
+        return False, "add_only_paths", refusal
     if not hits and not not_additive:
         return True, "", ""
     reason = "protected_paths" if hits else "add_only_paths"
     diff = timed(["git", "diff", "--no-renames", "--binary", f"{base}...HEAD", "--", *hits, *not_additive])
     return False, reason, diff.stdout + diff.stderr
+
+
+def _assertions(source: str, path: str) -> tuple[Counter, dict, dict]:
+    """Index assertions by test identity and the control flow that reaches them."""
+    tree = ast.parse(source, filename=path)
+    tests = {test["qualified"] for test in _python_tests(path, source).values()}
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    def name(node):
+        if isinstance(node, ast.Name):
+            return aliases.get(node.id, node.id)
+        if isinstance(node, ast.Attribute):
+            return f"{name(node.value)}.{node.attr}"
+        return ""
+
+    def canonical(node):
+        return ast.dump(node, include_attributes=False)
+
+    skip_names = {
+        "unittest.skip", "unittest.skipIf", "unittest.skipUnless",
+        "unittest.expectedFailure", "pytest.mark.skip", "pytest.mark.skipif",
+        "pytest.mark.xfail",
+    }
+
+    def markers(nodes):
+        return tuple(sorted(
+            canonical(node) for root in nodes for node in ast.walk(root)
+            if name(node.func if isinstance(node, ast.Call) else node) in skip_names
+        ))
+
+    def exits(node):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        return any(
+            isinstance(child, ast.Return)
+            or isinstance(child, ast.Call) and name(child.func) in {"self.skipTest", "pytest.skip"}
+            for child in ast.walk(node)
+        )
+
+    assertions, displays, test_markers = Counter(), {}, {}
+
+    def visit(node, scope="", parents=(), context=(), inherited=()):
+        if isinstance(node, (ast.Module, ast.ClassDef)):
+            marks = [
+                statement for statement in node.body
+                if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+                and any(isinstance(target, ast.Name) and target.id == "pytestmark"
+                        for target in (statement.targets if isinstance(statement, ast.Assign)
+                                       else [statement.target]))
+            ]
+            inherited += markers(marks)
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            qualified = ".".join((*parents, node.name))
+            inherited += markers(node.decorator_list)
+            if qualified in tests:
+                scope = qualified
+                test_markers[scope] = inherited
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                scope = qualified
+            parents = (*parents, node.name)
+
+        assertion = isinstance(node, ast.Assert)
+        if isinstance(node, ast.Call):
+            assertion = (
+                isinstance(node.func, ast.Attribute) and node.func.attr.startswith("assert")
+                or name(node.func) == "self.fail"
+                or name(node.func) in {
+                    "pytest.raises", "pytest.warns", "pytest.fail", "pytest.deprecated_call",
+                }
+            )
+        if assertion:
+            key = (scope, canonical(node), context)
+            assertions[key] += 1
+            displays[key] = ast.unparse(node)
+
+        guarded = isinstance(node, (ast.If, ast.Match, ast.match_case, ast.For, ast.AsyncFor, ast.While))
+        guarded |= isinstance(node, (ast.Try, ast.TryStar)) and bool(node.handlers)
+        header = tuple(
+            (field, tuple(canonical(item) for item in value) if isinstance(value, list)
+             else canonical(value) if isinstance(value, ast.AST) else repr(value))
+            for field, value in ast.iter_fields(node)
+            if field not in {"body", "orelse", "finalbody", "cases"}
+        ) if guarded else ()
+        for field, value in ast.iter_fields(node):
+            branch = context + ((type(node).__name__, header, field),) if guarded else context
+            if isinstance(value, list):
+                preceding = ()
+                for child in value:
+                    if isinstance(child, ast.AST):
+                        visit(child, scope, parents, branch + preceding, inherited)
+                        if isinstance(child, ast.stmt) and exits(child):
+                            preceding += (("exit", canonical(child)),)
+            elif isinstance(value, ast.AST):
+                visit(value, scope, parents, branch, inherited)
+
+    visit(tree)
+    return assertions, displays, test_markers
+
+
+def _check_preserved_assertions(
+    base: str, paths: list[str], *, allow_parse_failure: bool = False,
+) -> str:
+    paths = [path for path in paths if path.endswith(".py") and _python_test_path(path)]
+    if not paths:
+        return ""
+    common = timed(["git", "merge-base", base, "HEAD"])
+    if common.returncode:
+        return common.stdout + common.stderr
+    for path in paths:
+        counts = []
+        for ref in (common.stdout.strip(), "HEAD"):
+            blob = timed(["git", "show", f"{ref}:{path}"])
+            if blob.returncode:
+                return blob.stdout + blob.stderr
+            try:
+                counts.append(_assertions(blob.stdout, path))
+            except SyntaxError as exc:
+                if allow_parse_failure:
+                    break
+                return f"{path}: cannot verify preserved assertions: {exc}"
+        if len(counts) != 2:
+            continue
+        before, displays, old_tests = counts[0]
+        after, _, new_tests = counts[1]
+        for test, markers in old_tests.items():
+            if test not in new_tests:
+                return f"{path}: pre-existing test removed or renamed: {test}"
+            if Counter(new_tests[test]) - Counter(markers):
+                return f"{path}: pre-existing test newly skipped or xfailed: {test}"
+        if missing := before - after:
+            return (
+                f"{path}: pre-existing assertion removed, changed, or made unreachable "
+                f"({missing.total()}):\n"
+                + "\n".join(displays[key] for key in missing)
+            )
+    return ""
 
 
 def _python_test_path(path: str) -> bool:

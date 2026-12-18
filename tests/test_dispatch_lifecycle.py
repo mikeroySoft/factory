@@ -890,7 +890,7 @@ class LocalCLI(unittest.TestCase):
              "escalation guidance fixture", "--add-only-override"],
             cwd=wt, env=self.env, capture_output=True, text=True, timeout=60, check=False,
         )
-        self.assertEqual(result.returncode, int(delete), result.stdout + result.stderr)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         report = (wt / ".factory" / "gate-report.md").read_text()
         if delete:
             self.assertIn("- protected-paths: FAIL (add-only", report)
@@ -902,7 +902,7 @@ class LocalCLI(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
-            self.assertNotIn(": FAIL", report)
+            self.assertIn("- protected-paths: FAIL (add-only", report)
 
     def test_add_only_text_edit_escalation_names_manager_authority(self):
         self.protected_path_escalation()
