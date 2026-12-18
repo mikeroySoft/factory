@@ -2283,7 +2283,34 @@ def ensure_worktree(n: int, *, preserved: str | None = None) -> Path:
         run(["git", "merge", "--ff-only", remote], cwd=wt)
         record("worktree-fast-forward", ticket=n, from_head=head, to_head=remote)
     elif run(["git", "merge-base", "--is-ancestor", remote, head], cwd=wt, check=False).returncode:
-        raise WorktreeRefused(f"diverged history; {context}")
+        local_only, remote_only = run(
+            ["git", "rev-list", "--left-right", "--count", f"{head}...{remote}"], cwd=wt,
+        ).stdout.split()
+        events = lifecycle.read_events(EVENTS)
+        current = generation.current(events, n)
+        # A pass may have fetched before admission, so inspect the retained ref update,
+        # not just changes made by this call's fetch. Reflogs do not identify a remote writer.
+        reflog = run([
+            "git", "reflog", "show", "-2", "--date=iso-strict",
+            "--format=%H%x09%gD", f"refs/remotes/origin/{branch}",
+        ], cwd=ROOT, check=False).stdout.splitlines()
+        movement = "previous remote-tracking head unavailable"
+        match [line.split("\t") for line in reflog]:
+            case [[latest, observation], [previous, _]] if latest == remote:
+                ancestry = run(["git", "merge-base", "--is-ancestor", previous, remote],
+                               cwd=wt, check=False).returncode
+                kind = {0: "fast-forward remote-tracking update",
+                        1: "non-fast-forward remote-tracking update"}.get(ancestry, "remote ancestry unavailable")
+                movement = (f"origin/{branch} changed from {previous} to {remote} "
+                            f"({kind}; remote-tracking reflog {observation})")
+        raise WorktreeRefused(
+            "retained local branch diverged from remote agent branch "
+            f"({local_only} local-only, {remote_only} remote-only commits); resume cannot fast-forward; "
+            f"generation {current.number} ({current.intent}); {movement}; "
+            f"retained checked-out {branch} remains at {head}; remote writer is not recorded; {context}. "
+            "Compare both histories and preserve both heads before an owner-authorized fresh restart; "
+            "resume never resets the kept worktree or overwrites the remote."
+        )
     return wt
 
 
@@ -5977,7 +6004,7 @@ def process_ticket(
                 worker=worker_key, worker_version=cfg.worker_version.get(worker_key),
                 worker_model=cfg.worker_model(worker_key),
                 priority=tier, priority_source=why, experiment=schedule.is_experiment(fresh),
-                base=replay_base, generation=ticket_generation.number, admission_id=admission_id,
+                base=replay_base, generation=ticket_generation.number, host=cfg.host_name, admission_id=admission_id,
                 claim_nonce=host_claim.comment["nonce"] if host_claim is not None else None,
                 issue={key: fresh.get(key) for key in ("title", "body", "comments")},
             )

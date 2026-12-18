@@ -25,7 +25,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from statistics import mean, pstdev
 
-from factory import config, dispatch, lifecycle, runtime_events, stats
+from factory import config, dispatch, generation, lifecycle, runtime_events, stats
 
 LABELS = "bug,needs-triage"
 MAX_ISSUES = 5
@@ -575,8 +575,241 @@ def _diagnose(cfg: config.Config, signal: dict) -> None:
 
 
 
+def _lease_failure(row: dict) -> bool:
+    match row:
+        case {"event": "escalate", "code": "lease_refused"}:
+            return True
+        case {"reason": "lease_refused"}:
+            return _failing(row)
+    return False
+
+
+def _historical_manager_release(
+    comments: list[dict], timeline: list[dict], receipts: set[int],
+) -> datetime | None:
+    """An applied release, not merely a receipted manager comment."""
+    authors = {
+        comment["id"]: (comment["user"]["login"], datetime.fromisoformat(comment["created_at"]))
+        for comment in comments
+        if comment.get("id") in receipts and (comment.get("user") or {}).get("login")
+    }
+    pending = None
+    transitions: dict[str, datetime] = {}
+    released = None
+    for event in timeline:
+        match event.get("event"), (event.get("label") or {}).get("name"):
+            case "commented", _ if event.get("id") in authors:
+                pending = authors[event["id"]]
+                transitions.clear()
+            case ("labeled", "ready-for-human") | ("unlabeled", "ready-for-agent"):
+                pending = None
+            case ("labeled", "ready-for-agent") | ("unlabeled", "ready-for-human"):
+                if pending is None:
+                    continue
+                at = datetime.fromisoformat(event["created_at"])
+                if (event.get("actor") or {}).get("login") != pending[0] or at < pending[1]:
+                    pending = None
+                    continue
+                transitions[event["event"]] = at
+                if "labeled" in transitions and "unlabeled" in transitions:
+                    boundary = max(transitions.values())
+                    released = max(released, boundary) if released else boundary
+                    pending = None
+    return released
+
+
+def _historical_owner_release(
+    timeline: list[dict], attempts: list[tuple[str, datetime]],
+) -> datetime | None:
+    """Verify a timed-out local owner edit without assuming uncertain means applied."""
+    released = None
+    for actor, started in attempts:
+        transitions: dict[str, datetime] = {}
+        for event in timeline:
+            # GitHub timestamps have second precision; local decision rows may not.
+            at = datetime.fromisoformat(event["created_at"])
+            if at < started.replace(microsecond=0):
+                continue
+            match event.get("event"), (event.get("label") or {}).get("name"):
+                case ("labeled", "ready-for-human") | ("unlabeled", "ready-for-agent"):
+                    break
+                case ("labeled", "ready-for-agent") | ("unlabeled", "ready-for-human"):
+                    if (event.get("actor") or {}).get("login") != actor:
+                        break
+                    transitions[event["event"]] = at
+                    if "labeled" in transitions and "unlabeled" in transitions:
+                        boundary = max(transitions.values())
+                        released = max(released, boundary) if released else boundary
+                        break
+    return released
+
+
+def _unresolved_leases(
+    cfg: config.Config, events: list[dict], dry_run: bool,
+) -> tuple[set[int], set[str]]:
+    """Lease rows to omit from signals without rewriting historical metrics.
+
+    Real passes journal validated recovery boundaries for later local replay.
+    Dry runs only read existing local evidence; they never query GitHub or journal recovery.
+    """
+    tickets: dict[int, list[dict]] = {}
+    positions: dict[int, int] = {}
+    cutoff = datetime.now(UTC) - timedelta(days=REPEAT_DAYS)
+    for position, row in enumerate(events):
+        if not _lease_failure(row):
+            continue
+        ticket = row.get("ticket")
+        if not isinstance(ticket, int):
+            continue
+        # Observe recovery before cohort admission, including a lone escalation.
+        if _failing(row) or datetime.fromisoformat(row["at"]) >= cutoff:
+            tickets.setdefault(ticket, []).append(row)
+            positions[id(row)] = position
+    deferred: set[str] = set()
+    if not tickets:
+        return set(), deferred
+    resolved_by_ticket = dict.fromkeys(tickets, datetime.min.replace(tzinfo=UTC))
+    manager_releases = resolved_by_ticket.copy()
+    manager_receipts: dict[int, set[int]] = {ticket: set() for ticket in tickets}
+    choices: dict[tuple[int, str], datetime] = {}
+    owner_starts: dict[tuple[int, str, str], datetime] = {}
+    owner_attempts: dict[int, list[tuple[str, datetime]]] = {ticket: [] for ticket in tickets}
+    local_releases: dict[int, tuple[datetime, int]] = {}
+    for position, row in enumerate(events):
+        ticket = row.get("ticket")
+        match row:
+            case {"event": "human-decision", "status": "success", "action": {
+                "name": "requeue_agent", "args": {"number": target},
+            }} if target in tickets and row.get("repository", cfg.repo) == cfg.repo:
+                boundary = datetime.fromisoformat(row["at"]).replace(microsecond=0), position
+                local_releases[target] = max(local_releases.get(target, boundary), boundary)
+            case {"event": "human-decision", "status": status, "proposal_id": decision,
+                  "actor": actor, "action": {"name": "requeue_agent", "args": {"number": target}}} if (
+                target in tickets and row.get("repository") == cfg.repo and actor and decision
+            ):
+                key = target, decision, actor
+                at = datetime.fromisoformat(row["at"])
+                if status == "started":
+                    owner_starts[key] = at
+                elif status == "uncertain" and key in owner_starts and owner_starts[key] <= at:
+                    owner_attempts[target].append((actor, owner_starts[key]))
+            case {"event": "generation"} if ticket in tickets:
+                boundary = datetime.fromisoformat(row["at"]).replace(microsecond=0), position
+                local_releases[ticket] = max(local_releases.get(ticket, boundary), boundary)
+            case {"event": "watch-lease-recovery", "source": source, "resolved_at": at} if (
+                source in {"manager", "owner", "closure"} and ticket in tickets and row.get("repository") == cfg.repo
+            ):
+                resolved_by_ticket[ticket] = max(resolved_by_ticket[ticket], datetime.fromisoformat(at))
+            case {"event": "manage", "decision": decision} if (
+                ticket in tickets and not row.get("pr") and decision in generation.RELEASING_DECISIONS
+            ):
+                choices[ticket, decision] = datetime.fromisoformat(row["at"])
+            case {"event": "comment", "kind": "manager", "decision": decision, "comment": comment} if (
+                ticket in tickets and comment and (ticket, decision) in choices
+                and choices[ticket, decision] <= datetime.fromisoformat(row["at"])
+            ):
+                manager_releases[ticket] = max(manager_releases[ticket], datetime.fromisoformat(row["at"]))
+                manager_receipts[ticket].add(comment)
+    ignored: set[int] = set()
+    for ticket, failures in tickets.items():
+        resolved = resolved_by_ticket[ticket]
+        pending = []
+        for row in failures:
+            at = datetime.fromisoformat(row["at"])
+            # Owner receipts may have microseconds while dispatch rows do not.
+            # Within a second, journal order distinguishes old failures from new
+            # refusals after a successful release and its consumed generation.
+            if at <= resolved or (
+                ticket in local_releases
+                and (at.replace(microsecond=0), positions[id(row)]) <= local_releases[ticket]
+            ):
+                ignored.add(id(row))
+            else:
+                pending.append(row)
+        if not pending or dry_run:
+            continue
+        try:
+            state = dispatch.gh_json([
+                "issue", "view", str(ticket), "--repo", cfg.repo, "--json", "state,closedAt,labels",
+            ])
+            if state["state"].upper() in {"CLOSED"}:
+                boundary = datetime.fromisoformat(state["closedAt"])
+                if boundary > resolved:
+                    resolved = boundary
+                    dispatch.record(
+                        "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                        source="closure", resolved_at=resolved.isoformat(),
+                    )
+            else:
+                labels = {label["name"] for label in state["labels"]}
+                # A choice is journaled before apply; a posted receipt plus the live
+                # release, not prose resembling a manager comment, proves it applied.
+                if (
+                    config.LABEL_AGENT in labels and config.LABEL_HUMAN not in labels
+                    and manager_releases[ticket] > resolved
+                ):
+                    resolved = manager_releases[ticket]
+                    # Keep the verified boundary when a later unrelated failure relabels
+                    # the ticket. Receipt time, not observation time, preserves new leases.
+                    dispatch.record(
+                        "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                        source="manager", resolved_at=resolved.isoformat(),
+                    )
+                if any(datetime.fromisoformat(row["at"]) > resolved for row in pending):
+                    def read_pages(kind: str, ticket: int = ticket) -> list[dict]:
+                        pages = dispatch.gh_json([
+                            "api", f"repos/{cfg.repo}/issues/{ticket}/{kind}", "--paginate", "--slurp",
+                        ])
+                        return [item for page in pages for item in page]
+                    timeline, comments = read_pages("timeline"), read_pages("comments")
+                    closure_boundary = max(
+                        (datetime.fromisoformat(event["created_at"]) for event in timeline
+                         if event.get("event") == "closed"),
+                        default=resolved,
+                    )
+                    if closure_boundary > resolved:
+                        resolved = closure_boundary
+                        dispatch.record(
+                            "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                            source="closure", resolved_at=resolved.isoformat(),
+                        )
+                    owner_boundary = _historical_owner_release(timeline, owner_attempts[ticket])
+                    if owner_boundary and owner_boundary > resolved:
+                        resolved = owner_boundary
+                        dispatch.record(
+                            "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                            source="owner", resolved_at=resolved.isoformat(),
+                        )
+                    manager_boundary = _historical_manager_release(
+                        comments, timeline, manager_receipts[ticket],
+                    )
+                    if manager_boundary and manager_boundary > resolved:
+                        resolved = manager_boundary
+                        dispatch.record(
+                            "watch-lease-recovery", ticket=ticket, repository=cfg.repo,
+                            source="manager", resolved_at=resolved.isoformat(),
+                        )
+                    release = generation.shared_requeue(comments, timeline, cfg.repo, ticket, historical=True)
+                    if release:
+                        resolved = max(resolved, datetime.fromisoformat(release["released_at"]))
+            ignored.update(id(row) for row in pending if datetime.fromisoformat(row["at"]) <= resolved)
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
+            dispatch.log(f"watch: lease resolution unavailable for {cfg.repo}#{ticket}: {exc}; deferring")
+            ignored.update(id(row) for row in pending)
+            deferred.update({
+                fingerprint("lease_refused", f"{cfg.repo}#{ticket}"),
+                fingerprint("lifecycle", "lease_refused"), "escalation:lease_refused",
+            })
+            for row in events:
+                match row:
+                    case {"event": "watch", "lease_tickets": lease_tickets} if ticket in lease_tickets:
+                        deferred.add(row["fingerprint"])
+    return ignored, deferred
+
+
 def signals(
     cfg: config.Config, events: list[dict], now: datetime | None = None,
+    ignored_leases: set[int] | None = None,
 ) -> list[dict]:
     """Every observed failure, newest journal evidence first within each fingerprint."""
     found: dict[str, dict] = {}
@@ -606,17 +839,25 @@ def signals(
         if row.get("event") == "triage_stalled"
     }
     for row in events:
+        lease = _lease_failure(row)
+        if lease and ignored_leases and id(row) in ignored_leases:
+            continue
         if not _failing(row):
             continue
-        stage, reason = str(row.get("stage")), str(row.get("reason"))
+        stage = str(row.get("stage"))
+        reason = "lease_refused" if lease else str(row.get("reason"))
         if reason in STREAKED_REASONS and (row.get("ticket"), reason) not in stalled:
             continue
-        key = fingerprint("lifecycle", reason)
+        key = (
+            fingerprint("lease_refused", f"{cfg.repo}#{row['ticket']}")
+            if lease and isinstance(row.get("ticket"), int)
+            else fingerprint("lifecycle", reason)
+        )
         signal = found.setdefault(key, {
             "fingerprint": key, "kind": "lifecycle", "stage": {}, "key": reason, "rows": [],
             "excerpt": None, "log": None, "latest": "",
             "command": "zcat -f .factory/events.jsonl* | grep -F "
-            f"{shlex.quote(json.dumps({'reason': reason}, separators=(',', ':'))[1:-1])}",
+            + shlex.quote(json.dumps(reason) if lease else f'"reason":{json.dumps(reason)}'),
         })
         signal["stage"][stage] = None  # ordered set of every stage the reason hit
         signal["rows"].append(row)
@@ -648,14 +889,39 @@ def signals(
                       "key": ", ".join(sorted({str(e.get("code")) for e in errors})),
                       "excerpt": excerpt, "log": None, "latest": None,
                       "command": "factory dashboard --runtime-json | jq '.errors, .failures'"}
-    for code, rows in repeated_escalations(events).items():
+    reported_leases: dict[int, str] = {}
+    legacy_lease_latest = ""
+    for row in events:
+        match row:
+            case {"event": "watch", "lease_tickets": lease_tickets}:
+                for ticket in lease_tickets:
+                    reported_leases[ticket] = max(reported_leases.get(ticket, ""), row["latest"])
+            case {"event": "watch", "fingerprint": "escalation:lease_refused", "latest": str(latest)} if not row.get("closed"):
+                # Legacy filings covered every lease escalation through their evidence cutoff.
+                legacy_lease_latest = max(legacy_lease_latest, latest)
+    escalation_events = [
+        row for row in events
+        if not (ignored_leases and id(row) in ignored_leases)
+        and not (_lease_failure(row) and str(row.get("at") or "") <= max(
+            legacy_lease_latest, reported_leases.get(row.get("ticket"), ""),
+        ))
+    ] if ignored_leases or reported_leases or legacy_lease_latest else events
+    for code, rows in repeated_escalations(escalation_events).items():
         key = f"escalation:{code}"
-        found[key] = {"fingerprint": key, "kind": "escalation", "stage": "repeated", "key": code,
-                      "rows": rows, "log": None,
-                      "latest": max(str(r.get("at") or "") for r in rows),
-                      "excerpt": "\n".join(f"- #{r.get('ticket')}: {r.get('reason')} ({r.get('packet')})" for r in rows),
-                      "command": "zcat -f .factory/events.jsonl* | grep -F "
-                      f"{shlex.quote(json.dumps({'code': code}, separators=(',', ':'))[1:-1])}"}
+        signal = {"kind": "escalation", "stage": "repeated", "key": code,
+                  "rows": rows, "log": None,
+                  "latest": max(str(r.get("at") or "") for r in rows),
+                  "excerpt": "\n".join(f"- #{r.get('ticket')}: {r.get('reason')} ({r.get('packet')})" for r in rows),
+                  "command": "zcat -f .factory/events.jsonl* | grep -F "
+                  + shlex.quote('"code":' + json.dumps(code))}
+        match code:
+            case "lease_refused":
+                # A repeated defect is one signal, not a second escalation issue per ticket.
+                tickets = sorted({r["ticket"] for r in rows})
+                key = fingerprint("lease_refused", f"{cfg.repo}#" + ",".join(map(str, tickets)))
+                signal["lease_tickets"] = tickets
+        signal["fingerprint"] = key
+        found[key] = signal
     for alarm in band_signals(cfg, events, now):
         found[alarm["fingerprint"]] = alarm
     for signal in found.values():
@@ -772,7 +1038,8 @@ def run_pass(
     opened = {(r["fingerprint"], r["issue"], r.get("repo", dispatch.REPO))
               for r in rows if not r.get("commented") and not r.get("closed")}
     engine, install = cfg.watch_engine_repo, cfg.repo
-    current = signals(cfg, events, now)
+    ignored_leases, deferred_leases = _unresolved_leases(cfg, events, dry_run)
+    current = signals(cfg, events, now, ignored_leases=ignored_leases)
     observations = {
         row["fingerprint"]: row for row in events
         if row.get("event") == "watch-band" and isinstance(row.get("fingerprint"), str)
@@ -840,6 +1107,7 @@ def run_pass(
         if issue is None:
             listing = open_filings(engine) if listing is None else listing
             issue = listing.get(fp)
+        receipt = {"lease_tickets": signal["lease_tickets"]} if "lease_tickets" in signal else {}
         if issue is None:
             url = dispatch.run([
                 "gh", "issue", "create", "--repo", engine, "--title", title(signal),
@@ -848,7 +1116,7 @@ def run_pass(
             ]).stdout.strip().splitlines()[-1]
             number = int(url.rstrip("/").rsplit("/", 1)[-1])
             dispatch.record("watch", fingerprint=fp, issue=number, repo=engine,
-                            latest=signal["latest"], at=lifecycle._now())
+                            latest=signal["latest"], at=lifecycle._now(), **receipt)
             dispatch.log(f"watch: filed {engine}#{number} for {fp} ({title(signal)})")
         else:
             if (previous is not None and (previous["issue"], previous.get("repo", dispatch.REPO)) == (issue["number"], engine)
@@ -861,7 +1129,7 @@ def run_pass(
             if listed is not None:
                 dispatch.run(["gh", "issue", "edit", str(number), "--repo", engine, "--body", listed])
             dispatch.record("watch", fingerprint=fp, issue=number, repo=engine, latest=signal["latest"],
-                            commented=True, at=lifecycle._now())
+                            commented=True, at=lifecycle._now(), **receipt)
             dispatch.log(f"watch: commented on {engine}#{number} for {fp}")
         filed.append(signal)
     filed = observed_signals + filed
@@ -871,7 +1139,11 @@ def run_pass(
         if closed >= MAX_ISSUES:
             break
         repo = previous.get("repo", dispatch.REPO)
-        if previous.get("closed") or (fp, previous["issue"], repo) not in opened:
+        if previous.get("closed"):
+            continue
+        if (fp, previous["issue"], repo) not in opened:
+            continue
+        if fp in deferred_leases:
             continue
         # A signal stays in the journal window long after it stops happening, so judge by the
         # newest evidence, not presence; `latest is None` means it is failing right now.

@@ -114,8 +114,14 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
     }
 
 
-def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
-    """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
+def shared_requeue(
+    comments: list[dict], timeline: list[dict], repo: str, n: int, historical: bool = False,
+) -> dict | None:
+    """Latest trusted release; historical mode retains its timestamp across later escalations.
+
+    Admission needs the currently active decision. Observation instead needs the last
+    verified recovery boundary, even when the ticket has since failed for another reason.
+    """
     decisions = {}
     for comment in comments:
         body = comment.get("body") or ""
@@ -123,15 +129,21 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
             continue
         if comment.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}:
             continue
-        decision = json.loads(body[len(SHARED_PREFIX):])
-        actor = comment["user"]["login"]
-        if (
-            decision["repository"] != repo or decision["ticket"] != n
-            or decision["actor"] != actor or decision["intent"] not in INTENTS
-            or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
-        ):
-            raise ValueError("invalid shared requeue decision")
-        decisions[comment["id"]] = decision
+        try:
+            decision = json.loads(body[len(SHARED_PREFIX):])
+            actor = comment["user"]["login"]
+            if (
+                decision["repository"] != repo or decision["ticket"] != n
+                or decision["actor"] != actor or decision["intent"] not in INTENTS
+                or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
+            ):
+                raise ValueError("invalid shared requeue decision")
+            decisions[comment["id"]] = decision
+        except (KeyError, TypeError, ValueError):
+            if not historical:
+                raise
+            # Invalid individual receipts prove no recovery; provider failures still defer.
+            continue
     pending = released = None
     for event in timeline:
         match event.get("event"), (event.get("label") or {}).get("name"):
@@ -139,10 +151,13 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
                 if event.get("id") in decisions:
                     pending = decisions[event["id"]]
             case "labeled", "ready-for-human":
-                pending = released = None
+                pending = None
+                if not historical:
+                    released = None
             case "labeled", "ready-for-agent":
-                released = pending if pending and (
-                    event.get("actor") or {}
-                ).get("login") == pending["actor"] else None
+                if pending and (event.get("actor") or {}).get("login") == pending["actor"]:
+                    released = {**pending, "released_at": event["created_at"]} if historical else pending
+                elif not historical:
+                    released = None
                 pending = None
     return released
