@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Oversized open journal histories no longer cause rotation on every append or exit. Open execution evidence is retained, exits remain readable across archives, and journal lock waits or held operations exceeding five minutes raise a stderr alarm. Non-dry-run dispatch passes, including `--land-only`, reconcile stale open executions at startup when the evidence proves they were interrupted (#1254).
 - Mutation timeouts at deadline-clamped baseline allowances are cut short, not kills, so their proof remains incomplete and fails the gate. Normal-allowance timeout scoring and all budgets are unchanged (#1246).
 
 - Mutation allowances never fall below the measured baseline. Runs with insufficient remaining budget leave mutants unstarted, explain the refusal and exit nonzero with incomplete proof even in report-only mode, including when verification or earlier mutants consume the affordable window. Configured budgets and deadlines are unchanged (#1217).
