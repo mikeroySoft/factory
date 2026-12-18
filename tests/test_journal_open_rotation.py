@@ -72,15 +72,120 @@ class OpenJournalRotationTest(unittest.TestCase):
         ), mock.patch.object(lifecycle, "MAX_BYTES", 4096):
             path = Path(tmp) / "events.jsonl"
             execution = lifecycle.Execution(path, "worker")
-            execution.emit("enter", padding="x" * 5000)
-            execution.emit("result", padding="y" * 5000)
-            self.assertFalse(path.with_name(path.name + ".1.gz").exists())
-            execution.emit("exit", padding="z" * 5000)
+            archive = path.with_name(path.name + ".1.gz")
+            with mock.patch.object(lifecycle, "_rotate", wraps=lifecycle._rotate) as rotate:
+                execution.emit("enter", padding="x" * 5000)
+                self.assertEqual(rotate.call_count, 1)
+                execution.emit("result", padding="y" * 5000)
+                self.assertEqual(rotate.call_count, 2)
+                self.assertFalse(archive.exists())
+                execution.emit("exit", padding="z" * 5000)
+                self.assertEqual(rotate.call_count, 3)
+            self.assertEqual(list(path.parent.glob("events.jsonl.*.gz")), [archive])
             self.assertEqual(path.stat().st_size, 0)
             self.assertEqual(
                 [row["kind"] for row in lifecycle.read_events(path)],
                 ["enter", "result", "exit"],
             )
+
+    def test_small_completions_do_not_expire_history_behind_oversized_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}), \
+                mock.patch.object(lifecycle, "MAX_BYTES", 4096), \
+                mock.patch.object(lifecycle, "RETENTION", 3):
+            path = Path(tmp) / "events.jsonl"
+            unknown = lifecycle.Execution(path, "unknown")
+            unknown.process = None
+            unknown.emit("enter", padding="x" * 5000)
+            self.assertGreater(path.stat().st_size, lifecycle.MAX_BYTES)
+
+            completed = []
+            with mock.patch.object(lifecycle, "_rotate", wraps=lifecycle._rotate) as rotate:
+                for _ in range(10):
+                    with lifecycle.scope(path, "small") as execution:
+                        completed.append(execution.execution_id)
+                self.assertGreater(rotate.call_count, 0)
+                self.assertLess(rotate.call_count, len(completed))
+            rows = lifecycle.read_events(path)
+            for execution_id in completed:
+                self.assertEqual(
+                    [row["kind"] for row in rows if row["execution_id"] == execution_id],
+                    ["enter", "exit"],
+                )
+            self.assertEqual(
+                [row["kind"] for row in rows if row["execution_id"] == unknown.execution_id],
+                ["enter"],
+            )
+
+    def test_checkpoint_does_not_apply_after_live_file_replacement_or_truncation(self):
+        for change in ("replace", "truncate"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}), \
+                    mock.patch.object(lifecycle, "MAX_BYTES", 4096):
+                path = Path(tmp) / "events.jsonl"
+                execution = lifecycle.Execution(path, "worker")
+                execution.emit("enter", padding="x" * 5000)
+                if change == "replace":
+                    # Keep the contents and size, but not the inode of the live file.
+                    replacement = path.with_suffix(".new")
+                    replacement.write_bytes(path.read_bytes())
+                    replacement.replace(path)
+                    record = {"event": "record"}
+                else:
+                    path.write_bytes(b"")
+                    # Above the normal threshold, but below the old retained size.
+                    record = {"event": "record", "padding": "x" * 4096}
+                lifecycle.append(path, record)
+                with gzip.open(path.with_suffix(".jsonl.1.gz"), "rt") as archive:
+                    self.assertEqual([json.loads(line) for line in archive], [record])
+
+    def test_malformed_checkpoints_do_not_delay_rotation(self):
+        for retained in ("x", True, None):
+            with self.subTest(retained=retained), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(lifecycle, "MAX_BYTES", 4096):
+                path = Path(tmp) / "events.jsonl"
+                path.touch()
+                stat = path.stat()
+                path.with_suffix(".jsonl.rotation").write_text(
+                    json.dumps([stat.st_dev, stat.st_ino, retained])
+                )
+                # Exactly one byte over budget, so True must not count as one byte.
+                record = {"padding": "x" * (4096 - len(b'{"padding":""}\n') + 1)}
+                lifecycle.append(path, record)
+                self.assertEqual(path.read_bytes(), b"")
+                self.assertEqual(lifecycle.read_events(path), [record])
+
+    def test_nonempty_rotation_refreshes_budget_for_retained_open_rows(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}), \
+                mock.patch.object(lifecycle, "MAX_BYTES", 4096):
+            path = Path(tmp) / "events.jsonl"
+            open_execution = lifecycle.Execution(path, "worker")
+            open_execution.emit("enter", padding="x" * 5000)
+            open_execution.emit("result", padding="x" * 2000)
+            record = {"event": "record", "padding": "x" * 3000}
+            lifecycle.append(path, record)
+            archive = path.with_suffix(".jsonl.1.gz")
+            self.assertTrue(archive.exists())
+
+            # The extra open result now belongs to the retained baseline, so
+            # another 3000 bytes do not consume the new 4096-byte budget.
+            later = {**record, "event": "later"}
+            lifecycle.append(path, later)
+            self.assertFalse(path.with_suffix(".jsonl.2.gz").exists())
+            self.assertEqual(json.loads(path.read_bytes().splitlines()[-1]), later)
+            with gzip.open(archive, "rt") as handle:
+                self.assertEqual([json.loads(line) for line in handle], [record])
+
+    def test_checkpoint_write_failure_does_not_fail_append(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(lifecycle, "MAX_BYTES", 4096):
+            path = Path(tmp) / "events.jsonl"
+            record = {"event": "record", "padding": "x" * 4096}
+            with mock.patch.object(Path, "write_text", side_effect=OSError("checkpoint failed")):
+                lifecycle.append(path, record)
+            self.assertEqual(path.read_bytes(), b"")
+            self.assertEqual(lifecycle.read_events(path), [record])
 
     def test_committed_lazy_scope_and_child_both_record_exit(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
@@ -233,6 +338,35 @@ with (
         self.dispatch_pass(max_bytes=4096)
         self.assertEqual(lifecycle.read_events(self.path), before)
         self.assertEqual(self.path.read_bytes(), b"")
+
+    def test_reconciliation_rotates_once_and_preserves_seeded_archive(self):
+        finished = lifecycle.Execution(self.path, "finished")
+        seeded = [finished.emit("enter"), finished.emit("exit")]
+        first = self.path.with_suffix(".jsonl.1.gz")
+        with gzip.open(first, "wb") as archive:
+            archive.write(self.path.read_bytes())
+        original = first.read_bytes()
+        self.path.write_bytes(b"")
+        expected = self.seed_dead_executions(count=6, padding=5000)
+        stat = self.path.stat()
+        checkpoint = self.path.with_suffix(".jsonl.rotation")
+        checkpoint.write_text(json.dumps([stat.st_dev, stat.st_ino, stat.st_size]))
+
+        with mock.patch.object(lifecycle, "MAX_BYTES", 4096), \
+                mock.patch.object(lifecycle, "RETENTION", 2), \
+                mock.patch.object(lifecycle, "_rotate", wraps=lifecycle._rotate) as rotate:
+            lifecycle.observe(self.path)
+            rotate.assert_called_once()
+        self.assertEqual(self.path.read_bytes(), b"")
+        self.assertEqual(json.loads(checkpoint.read_text()), [stat.st_dev, stat.st_ino, 0])
+        self.assertEqual(self.path.with_suffix(".jsonl.2.gz").read_bytes(), original)
+        rows = lifecycle.read_events(self.path)
+        self.assertEqual(rows[:2], seeded)
+        for execution_id in expected:
+            history = [row for row in rows if row["execution_id"] == execution_id]
+            self.assertEqual([row["kind"] for row in history], ["enter", "exit"])
+            self.assertTrue(history[-1]["reconciled"])
+            self.assertEqual(history[-1]["outcome"], "interrupted")
 
     def test_land_only_reconciles_without_manufacturing_dispatcher_activity(self):
         dead_id, = self.seed_dead_executions()

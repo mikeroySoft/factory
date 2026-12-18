@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import functools
 import io
+import signal
 import subprocess
 import sys
 import tempfile
@@ -99,6 +100,51 @@ class JournalStallTest(unittest.TestCase):
         self.assertEqual(self.output.getvalue(), "")
 
 
+    def test_inherited_watch_does_not_touch_parent_condition(self):
+        with journal_alarm.watch_lock(self.path) as watch:
+            for pid in (self.monitor._pid + 1, self.monitor._pid - 1):
+                with self.subTest(pid=pid), \
+                        mock.patch.object(journal_alarm.os, "getpid", return_value=pid), \
+                        mock.patch.object(self.monitor, "_condition", spec=[]) as condition:
+                    watch.acquired()
+                    self.monitor.stop(watch)
+                    self.assertEqual(condition.mock_calls, [])
+            self.assertIn(watch, self.monitor._active)
+            self.assertEqual(watch.phase, "waiting")
+
+    def test_start_failure_does_not_fail_append_and_can_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            for error in (RuntimeError("thread unavailable"), OSError("thread unavailable")):
+                with self.subTest(error=error), \
+                        mock.patch.object(threading.Thread, "start", side_effect=error):
+                    lifecycle.append(path, {"event": "probe"})
+                    self.assertIsNone(self.monitor._thread)
+                    self.assertFalse(self.monitor._active)
+            with journal_alarm.watch_lock(path):
+                self.now = 301
+                self.poll()
+                self.assertIn("journal lock stalled", self.output.getvalue())
+            self.assertEqual(lifecycle.read_events(path), [{"event": "probe"}] * 2)
+
+    def test_stderr_failure_does_not_stop_watchdog(self):
+        with journal_alarm.watch_lock(self.path, threshold=0) as watch:
+            with mock.patch.object(self.output, "write", side_effect=BrokenPipeError):
+                self.poll()
+            watch.acquired()
+            self.poll()
+            self.assertIn("phase=held", self.output.getvalue())
+
+    def test_lock_is_released_if_watch_acquired_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            with path.open("a+b") as owner, path.open("rb") as probe, \
+                    mock.patch.object(journal_alarm._Watch, "acquired", side_effect=RuntimeError):
+                with self.assertRaises(RuntimeError), lifecycle._journal_lock(owner, fcntl.LOCK_EX):
+                    self.fail("lock body ran after acquired() raised")
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 class _AlarmOutput(io.StringIO):
     def __init__(self):
         super().__init__()
@@ -112,6 +158,30 @@ class _AlarmOutput(io.StringIO):
 
 
 class JournalStallIntegrationTest(unittest.TestCase):
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask"), "requires POSIX signal masks")
+    def test_watchdog_inherits_blocked_signals_without_changing_caller_mask(self):
+        monitor = journal_alarm._Watchdog()
+        observed = []
+
+        def capture_mask():
+            observed.append(signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+
+        blocked = {signal.SIGINT, signal.SIGTERM}
+        original = signal.pthread_sigmask(signal.SIG_UNBLOCK, blocked)
+        try:
+            with mock.patch.object(monitor, "_run", capture_mask), \
+                    mock.patch.object(journal_alarm, "_watchdog", monitor), \
+                    journal_alarm.watch_lock("signal-mask-probe"):
+                self.assertEqual(
+                    signal.pthread_sigmask(signal.SIG_BLOCK, set()), original - blocked
+                )
+                monitor._thread.join(2)
+                self.assertFalse(monitor._thread.is_alive())
+                (child_mask,) = observed
+                self.assertTrue(blocked <= child_mask, child_mask)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, original)
+
     def test_blocked_append_warns_without_acquiring_or_releasing_the_lock(self):
         output = _AlarmOutput()
         errors = []

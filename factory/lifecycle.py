@@ -109,7 +109,7 @@ def _rows(handle, start: int = 0) -> list[dict]:
     return rows
 
 
-def _write(handle, row: dict) -> None:
+def _write(handle, row: dict, *, rotate: bool = True) -> None:
     payload = _dump([row])
     handle.seek(0, os.SEEK_END)
     if handle.tell():
@@ -120,7 +120,7 @@ def _write(handle, row: dict) -> None:
     handle.write(payload)
     handle.flush()
     os.fsync(handle.fileno())
-    if handle.tell() > MAX_BYTES:
+    if rotate and handle.tell() > MAX_BYTES:
         path = Path(handle.name)
         checkpoint = path.with_name(path.name + ".rotation")
         stat = os.fstat(handle.fileno())
@@ -132,9 +132,7 @@ def _write(handle, row: dict) -> None:
             device, inode, retained = None, None, 0
         if (device, inode) != (stat.st_dev, stat.st_ino) or stat.st_size < retained:
             retained = 0
-        if stat.st_size > retained + MAX_BYTES or (
-            row.get("event") == "lifecycle" and row.get("kind") == "exit"
-        ):
+        if stat.st_size > retained + MAX_BYTES:
             _rotate(path, handle)
 
 
@@ -217,16 +215,20 @@ def _rotation_checkpoint(path: Path, handle) -> None:
     stat = os.fstat(handle.fileno())
     checkpoint = path.with_name(path.name + ".rotation")
     temporary = checkpoint.with_name(checkpoint.name + ".tmp")
-    temporary.write_text(json.dumps([stat.st_dev, stat.st_ino, stat.st_size]))
-    os.replace(temporary, checkpoint)
+    try:
+        temporary.write_text(json.dumps([stat.st_dev, stat.st_ino, stat.st_size]))
+        os.replace(temporary, checkpoint)
+    except OSError:
+        # The journal is already durable; its rotation hint is best effort.
+        pass
 
 
 @contextmanager
 def _journal_lock(handle, operation):
     with journal_alarm.watch_lock(handle.name) as watch:
         fcntl.flock(handle, operation)
-        watch.acquired()
         try:
+            watch.acquired()
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
@@ -968,6 +970,7 @@ def observe(path: Path, *, rows: list[dict] | None = None, handle=None) -> list[
                 # proves visible survivors, not the absence of every possible descendant.
                 descendants[execution_id]["launched"] = True
         result = []
+        reconciled = False
         for execution_id, events in groups.items():
             entry = next(event for event in events if event["kind"] == "enter")
             terminal = next((event for event in events if event["kind"] == "exit"), None)
@@ -984,7 +987,8 @@ def observe(path: Path, *, rows: list[dict] | None = None, handle=None) -> list[
                         "process": entry.get("process"), "locks": events[-1].get("locks", []),
                         "reconciled": True, "observer_process": _identity(os.getpid()), "evidence": evidence,
                     }
-                    _write(handle, terminal)
+                    _write(handle, terminal, rotate=False)
+                    reconciled = True
                     rows.append(terminal)
                     events.append(terminal)
             if terminal is not None:
@@ -1008,6 +1012,9 @@ def observe(path: Path, *, rows: list[dict] | None = None, handle=None) -> list[
                 "wait": pending_wait,
                 "events": events, "evidence": evidence,
             })
+        # Archive newly closed histories together, consuming at most one segment.
+        if reconciled and handle.tell() >= MAX_BYTES:
+            _rotate(Path(handle.name), handle)
         return result
 
 

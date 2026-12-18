@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from time import monotonic
 
 DEFAULT_THRESHOLD = 5 * 60
+_PROCESS_SIGNALS = {
+    getattr(signal, name)
+    for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGALRM")
+    if hasattr(signal, name)
+}
 
 
 class _Watch:
@@ -43,8 +49,22 @@ class _Watchdog:
         with self._condition:
             self._active.add(watch)
             if self._thread is None:
-                self._thread = threading.Thread(target=self._run, name="journal-alarm", daemon=True)
-                self._thread.start()
+                thread = threading.Thread(target=self._run, name="journal-alarm", daemon=True)
+                try:
+                    if hasattr(signal, "pthread_sigmask"):
+                        # Inherit the mask at birth so a process-directed signal can
+                        # interrupt the caller's flock instead of reaching this daemon.
+                        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _PROCESS_SIGNALS)
+                        try:
+                            thread.start()
+                        finally:
+                            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+                    else:
+                        thread.start()
+                except (OSError, RuntimeError):
+                    self._active.remove(watch)
+                else:
+                    self._thread = thread
             self._condition.notify()
         return watch
 
@@ -52,7 +72,7 @@ class _Watchdog:
         if self._pid != os.getpid():
             return
         with self._condition:
-            self._active.remove(watch)
+            self._active.discard(watch)
             self._condition.notify()
 
     def _run(self):
@@ -80,7 +100,8 @@ class _Watchdog:
                     continue
             # Never contend on the journal or block its caller behind stderr I/O.
             for alarm in alarms:
-                print(alarm, file=sys.stderr, flush=True)
+                with suppress(OSError, ValueError):
+                    print(alarm, file=sys.stderr, flush=True)
 
 
 _watchdog = _Watchdog()
