@@ -8,7 +8,9 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 
@@ -231,6 +233,42 @@ class AutoLearnTest(unittest.TestCase):
         self.assertEqual(event["evaluation"], {})
         self.propose.assert_called_once()
         self.assertEqual(self.git("branch", "--list", "agent/lessons-*"), "")
+
+    def test_evaluated_local_learn_skips_replaying_identical_lessons(self) -> None:
+        self.cfg.manager = None
+        self.finish(range(1, 11))
+        path = self.cfg.root / learn.LESSONS_NAME
+        content = learn.lessons_content(
+            self.cfg.root, list(range(1, 11)), "- Run `make test` before the gate.\n",
+        )
+        path.write_text(content)
+        with mock.patch.object(learn.config, "load", return_value=self.cfg), \
+                mock.patch.object(learn, "evaluate_candidates", return_value={
+                    "lessons": {
+                        "candidate": "lessons", "status": "rejected", "reason": "regression",
+                        "tickets": [], "cost": {"tokens": 0, "seconds": 0},
+                    },
+                }):
+            self.assertEqual(learn.main(["--evaluate"]), 0)
+        [event] = self.learns()
+        self.assertEqual(event["evaluation"], {})
+        self.assertEqual(path.read_text(), content)
+
+    def test_manual_unchanged_learn_reports_no_pr_and_explains_why(self) -> None:
+        self.seed_lessons_base()
+        out = StringIO()
+        with mock.patch.object(learn.config, "load", return_value=self.cfg), \
+                mock.patch.object(learn, "chore_pr", REAL_CHORE_PR), \
+                mock.patch.object(dispatch, "push_and_pr") as publish, redirect_stdout(out):
+            self.assertEqual(learn.main([]), 0)
+            publish.assert_not_called()
+        self.assertIn(f"{learn.LESSONS_NAME} unchanged; no lessons PR", out.getvalue())
+        [decision] = [
+            row for row in lifecycle.read_events(self.events)
+            if row.get("event") == "decision" and row.get("stage") == "learn"
+        ]
+        self.assertEqual(decision["chosen"], "skip")
+        self.assertEqual(decision["rationale"], "lessons match the base")
 
     def test_lessons_commit_hook_failure_preserves_stderr_and_the_batch(self) -> None:
         self.seed_lessons_base()

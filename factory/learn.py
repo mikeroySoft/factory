@@ -1256,12 +1256,12 @@ def curate(
 def _lessons_match_base(cfg: config.Config, content: str) -> bool:
     """Avoid replaying an unchanged candidate, even from a stale local checkout."""
     dispatch.run(["git", "fetch", "origin", cfg.main], cwd=cfg.root)
-    entry = dispatch.run(
-        ["git", "ls-tree", f"origin/{cfg.main}", "--", LESSONS_NAME], cwd=cfg.root,
-    ).stdout
-    if not entry:
+    blob = dispatch.run(
+        ["git", "ls-tree", "--object-only", f"origin/{cfg.main}", "--", LESSONS_NAME],
+        cwd=cfg.root,
+    ).stdout.strip()
+    if not blob:
         return False
-    blob = entry.split(maxsplit=3)[2]
     with tempfile.TemporaryFile() as committed:
         dispatch.run(["git", "cat-file", "blob", blob], cwd=cfg.root, stdout=committed)
         committed.seek(0)
