@@ -13,6 +13,10 @@ from factory import config, dispatch, learn, lifecycle
 
 
 class LearnEvaluationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # Candidate selection is isolated from Git; AutoLearnTest covers the real base comparison.
+        self.enterContext(mock.patch.object(learn, "_lessons_match_base", return_value=False))
+
     def test_config_is_off_by_default_and_loads_strict_budgets(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -156,12 +160,6 @@ class LearnEvaluationTest(unittest.TestCase):
     def test_learn_proposes_only_helpful_curate_with_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
-            subprocess.run(
-                ["git", "-c", "user.email=test@example.com", "-c", "user.name=Test",
-                 "commit", "-qm", "base", "--allow-empty"], cwd=root, check=True,
-            )
-            subprocess.run(["git", "remote", "add", "origin", "."], cwd=root, check=True)
             cfg = config.Config(
                 root=root,
                 repo="acme/widgets",
