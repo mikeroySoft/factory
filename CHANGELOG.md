@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Unchanged distilled lessons now finish the learn batch without a commit, branch, PR, or retry on the next pass. Real commit failures still leave the batch eligible for retry and include Git's error in the journal (#1260).
+
 - Oversized open journal histories no longer cause rotation on every append or exit. Open execution evidence is retained, exits remain readable across archives, and journal lock waits or held operations exceeding five minutes raise a stderr alarm. Non-dry-run dispatch passes, including `--land-only`, reconcile stale open executions at startup when the evidence proves they were interrupted (#1254).
 - Mutation timeouts at deadline-clamped baseline allowances are cut short, not kills, so their proof remains incomplete and fails the gate. Normal-allowance timeout scoring and all budgets are unchanged (#1246).
 

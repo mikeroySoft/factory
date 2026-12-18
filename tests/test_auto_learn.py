@@ -216,6 +216,22 @@ class AutoLearnTest(unittest.TestCase):
         self.assertEqual(self.git("branch", "--list", "agent/lessons-*"), "")
         self.assertFalse(list(self.cfg.factory.glob("wt-lessons-*")))
 
+    def test_evaluated_unchanged_lessons_match_origin_not_the_local_checkout(self) -> None:
+        self.seed_lessons_base()
+        (self.cfg.root / learn.LESSONS_NAME).write_text("- stale local copy\n")
+        with mock.patch.object(learn.config, "load", return_value=self.cfg), \
+                mock.patch.object(learn, "chore_pr", REAL_CHORE_PR), \
+                mock.patch.object(dispatch, "push_and_pr") as publish:
+            self.assertEqual(learn.main(["--evaluate"]), 0)
+            learn.learn_pass()
+            publish.assert_not_called()
+        [event] = self.learns()
+        self.assertEqual(event["status"], "unchanged")
+        self.assertIsNone(event["branch"])
+        self.assertEqual(event["evaluation"], {})
+        self.propose.assert_called_once()
+        self.assertEqual(self.git("branch", "--list", "agent/lessons-*"), "")
+
     def test_lessons_commit_hook_failure_preserves_stderr_and_the_batch(self) -> None:
         self.seed_lessons_base()
         self.propose.return_value = (["A new lesson."], None)
