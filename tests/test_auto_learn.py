@@ -181,6 +181,59 @@ class AutoLearnTest(unittest.TestCase):
         learn.learn_pass()  # the count restarts after the recorded run
         self.propose.assert_called_once()
 
+    def git(self, *args: str) -> str:
+        return REAL_RUN(["git", *args], cwd=self.cfg.root).stdout.strip()
+
+    def seed_lessons_base(self) -> None:
+        origin = self.cfg.factory / "origin.git"
+        self.git("init", "-q", "--bare", "-b", "main", str(origin))
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.com")
+        lessons = learn.lessons_content(self.cfg.root, list(range(1, 11)),
+                                        "- Run `make test` before the gate.\n")
+        (self.cfg.root / learn.LESSONS_NAME).write_text(lessons)
+        self.git("add", learn.LESSONS_NAME)
+        self.git("commit", "-qm", "seed lessons")
+        self.git("remote", "add", "origin", str(origin))
+        self.git("push", "-q", "origin", "main")
+        self.finish(range(1, 11))
+
+    def test_unchanged_lessons_complete_the_batch_without_a_branch(self) -> None:
+        self.seed_lessons_base()
+        # The checkout used to build the model prompt is not the publication base.
+        (self.cfg.root / learn.LESSONS_NAME).write_text("- stale local copy\n")
+        with mock.patch.object(learn, "chore_pr", REAL_CHORE_PR), \
+                mock.patch.object(dispatch, "push_and_pr") as publish:
+            learn.learn_pass()
+            [event] = self.learns()
+            self.assertEqual(event.get("status"), "unchanged", event)
+            self.assertIsNone(event["branch"])
+            self.assertEqual(learn.finished_since_learn(), 0)
+            learn.learn_pass()
+            publish.assert_not_called()
+        self.propose.assert_called_once()
+        self.assertEqual(self.git("branch", "--list", "agent/lessons-*"), "")
+        self.assertFalse(list(self.cfg.factory.glob("wt-lessons-*")))
+
+    def test_lessons_commit_hook_failure_preserves_stderr_and_the_batch(self) -> None:
+        self.seed_lessons_base()
+        self.propose.return_value = (["A new lesson."], None)
+        hooks = self.cfg.factory / "hooks"
+        hooks.mkdir()
+        hook = hooks / "pre-commit"
+        hook.write_text("#!/bin/sh\necho 'lessons rejected by pre-commit hook' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.git("config", "core.hooksPath", str(hooks))
+        with mock.patch.object(learn, "chore_pr", REAL_CHORE_PR), \
+                mock.patch.object(dispatch, "push_and_pr") as publish:
+            learn.learn_pass()
+            publish.assert_not_called()
+        [event] = self.learns()
+        self.assertEqual(event["status"], "failed")
+        self.assertIn("lessons rejected by pre-commit hook", event["reason"])
+        self.assertEqual(learn.finished_since_learn(), 10)
+
     def test_open_lessons_pr_skips_and_keeps_the_count(self) -> None:
         self.finish(range(1, 11))
         self.open_prs = [{"number": 7, "headRefName": "agent/31"},
