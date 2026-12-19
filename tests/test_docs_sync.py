@@ -221,6 +221,19 @@ class MarketingPageTest(unittest.TestCase):
                 self.assertEqual(marketing_commands('<p>The factory handles tickets.</p>' + example),
                                  {"nonexistent"})
 
+    def test_inline_and_chained_commands_are_checked_without_matching_prose(self) -> None:
+        prose = (
+            "<p>Run factory checks before release; factory workers handle tickets.</p>"
+            "<p>Use factory defaults for new repositories.</p>"
+        )
+        for example in (
+            "<p>Run factory nonexistent --help</p>",
+            "<pre>cd repo && factory nonexistent</pre>",
+            "<pre>cd repo &amp;&amp; <span>factory</span> nonexistent</pre>",
+        ):
+            with self.subTest(example=example):
+                self.assertEqual(marketing_commands(prose + example), {"nonexistent"})
+
     def test_shipped_commands_survive_removal_until_next_release(self) -> None:
         current = '<p>Run <code>factory dispatch</code>.</p>'
         history = (
