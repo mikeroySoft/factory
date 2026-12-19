@@ -134,15 +134,16 @@ class MarketingPageTest(unittest.TestCase):
 
     def test_history_includes_releases_since_0_4_11(self) -> None:
         changelog = (ROOT / "CHANGELOG.md").read_text()
-        versions = re.findall(r"^## (\d+\.\d+\.\d+) — \d{4}-\d{2}-\d{2}$", changelog, re.M)
-        history = re.findall(r'<ol class="history">(.*?)</ol>', self.page, re.S)
+        versions = re.findall(r"(?m)^## (\d+\.\d+\.\d+) — \d{4}-\d{2}-\d{2}$", changelog)
+        history = re.findall(r'(?s)<ol class="history">(.*?)</ol>', self.page)
         self.assertEqual(len(history), 1)
         linked = re.findall(r'/releases/tag/v([\d.]+)">v\1</a>', history[0])
-        self.assertEqual(linked[:versions.index("0.4.11") + 1], versions[:versions.index("0.4.11") + 1])
+        shipped = versions[:versions.index("0.4.11") + 1]
+        self.assertEqual(linked[:len(shipped)], shipped)
 
     def test_names_only_real_commands(self) -> None:
         # The page presents commands in code spans/blocks and backticked release notes.
-        code = re.findall(r"<code>(.*?)</code>|`([^`\n]+)`", self.page, re.S)
+        code = re.findall(r"(?s)<code>(.*?)</code>|`([^`\n]+)`", self.page)
         named = {
             command
             for block, inline in code
@@ -150,6 +151,42 @@ class MarketingPageTest(unittest.TestCase):
         }
         self.assertTrue(named)
         self.assertEqual(sorted(named - set(cli.COMMANDS)), [])
+
+
+class MarketingPageReleaseTest(unittest.TestCase):
+    def test_updater_adds_next_release_without_overwriting_editorial_copy(self) -> None:
+        import shutil
+        import tempfile
+
+        from factory import __version__, release
+
+        series, patch = __version__.rsplit(".", 1)
+        next_version = f"{series}.{int(patch) + 1}"
+        with tempfile.TemporaryDirectory() as directory:
+            worktree = Path(directory)
+            relative_version = "factory/__init__.py"
+            for relative in (relative_version, "README.md", "docs/index.html"):
+                target = worktree / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / relative, target)
+            (worktree / "CHANGELOG.md").write_text("## Unreleased\n\n- A <new> & safer check.\n")
+            cfg = config.Config(root=worktree, repo="example/factory")
+            release._update_release_files(cfg, worktree, __version__, next_version)
+            updated = (worktree / "docs/index.html").read_text()
+
+        self.assertIn(f"factory@v{next_version}</code>", updated)
+        self.assertIn(f"Latest release: v{next_version} ·", updated)
+        self.assertEqual(updated.count('<span class="chip chip-success">Latest release</span>'), 1)
+        self.assertIn("<li>A &lt;new&gt; &amp; safer check.</li>", updated)
+        self.assertLess(updated.index(f">v{next_version}</a>"), updated.index(f">v{__version__}</a>"))
+
+        def editorial_copy(page: str) -> str:
+            before, _, history = page.partition('<ol class="history">')
+            after = history.partition("</ol>")[2]
+            before = re.sub(r"factory@v[\d.]+</code>", "factory</code>", before)
+            return re.sub(r"Latest release: v[\d.]+ · [^<]+", "Latest release", before) + after
+
+        self.assertEqual(editorial_copy(updated), editorial_copy(MarketingPageTest.page))
 
 
 if __name__ == "__main__":

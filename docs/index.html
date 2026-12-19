@@ -136,10 +136,10 @@
             </div>
             <div class="install-line">
               <span class="install-label">CLI</span>
-              <pre><code>uv tool install git+https://github.com/mikeroySoft/factory@v0.4.11</code></pre>
+              <pre><code>uv tool install git+https://github.com/mikeroySoft/factory@v0.4.15</code></pre>
             </div>
           </div>
-          <p class="release-note"><a href="#changelog">Latest release: v0.4.11 · November 12, 2026</a><br>CLI command pins this release. Use <code>@stable</code> for the released channel or <code>@main</code> for development; the bare URL follows the default <code>main</code> branch.</p>
+          <p class="release-note"><a href="#changelog">Latest release: v0.4.15 · December 4, 2026</a><br>CLI command pins this release. Use <code>@stable</code> for the released channel or <code>@main</code> for development; the bare URL follows the default <code>main</code> branch.</p>
 
           <div class="hero-actions">
             <a class="button" href="https://github.com/mikeroySoft/factory">
@@ -192,14 +192,14 @@
             <p class="eyebrow">pipeline</p>
             <h2 id="pipeline-title">State lives where the work does.</h2>
           </div>
-          <p>GitHub labels, comments, and PRs plus a gitignored <code>.factory/</code> directory. The dispatcher is stateless and safe to re-run.</p>
+          <p>GitHub labels, comments, and PRs coordinate the pipeline; local worktrees and the event journal live in a gitignored <code>.factory/</code> directory. Named hosts coordinate ticket ownership through GitHub claims. The dispatcher can refill open slots while other tickets are still running.</p>
         </div>
 
         <div class="pipeline-board" aria-label="factory label pipeline">
           <div class="pipeline">
             <div class="stage"><span class="chip">needs-triage</span></div>
             <div class="connector">
-              <span class="connector-name">factory triage</span>
+              <span class="connector-name"><code>factory triage</code></span>
               <span class="connector-line" aria-hidden="true"></span>
               <div class="branch">
                 <span class="branch-line" aria-hidden="true"></span>
@@ -208,7 +208,7 @@
             </div>
             <div class="stage"><span class="chip chip-cyan">ready-for-agent</span></div>
             <div class="connector">
-              <span class="connector-name">factory dispatch</span>
+              <span class="connector-name"><code>factory dispatch</code></span>
               <span class="connector-line" aria-hidden="true"></span>
               <div class="branch">
                 <span class="branch-line" aria-hidden="true"></span>
@@ -241,7 +241,7 @@
             <p class="eyebrow">control surfaces</p>
             <h2 id="features-title">Deterministic where it matters.</h2>
           </div>
-          <p>Runs on your Linux machine with the agent CLIs you choose and no hosted control plane. v0.3.8 installs TOMLKit for comment-preserving Settings; there are no other required Python dependencies. Model calls use your configured providers.</p>
+          <p>Run on your own hosts with the agent CLIs you choose and no hosted control plane. Factory uses GitHub for coordination and sends model calls to your configured providers. On Linux, systemd user timers can run ticket work and landing independently.</p>
         </div>
 
         <div class="features">
@@ -253,7 +253,7 @@
           <article class="feature">
             <div class="feature-top"><span class="status-dot"></span>Gate</div>
             <h3>Your gate, not ours</h3>
-            <p>Any <code>[[gate.check]]</code> commands, exclusive lock for GPU or serial checks, and per-check timeouts.</p>
+            <p>Run your <code>[[gate.check]]</code> commands with per-check timeouts and optional host-wide exclusivity. When configured, PR-tier mutation proof must cover every eligible changed line, even when the sampling target is exceeded.</p>
           </article>
           <article class="feature">
             <div class="feature-top"><span class="status-dot"></span>Review</div>
@@ -262,8 +262,8 @@
           </article>
           <article class="feature">
             <div class="feature-top"><span class="status-dot"></span>Merge</div>
-            <h3>Four-way condition</h3>
-            <p>Gate, reviewer, GitHub CI, and freshness. Fail-closed.</p>
+            <h3>Land only reviewed work</h3>
+            <p>Factory requires gate proof, approval and CI for the current head, and an up-to-date branch. Draft and <code>factory-held</code> PRs do not land.</p>
           </article>
           <article class="feature">
             <div class="feature-top"><span class="status-dot"></span>Handoff</div>
@@ -288,20 +288,20 @@
           <article class="feature">
             <div class="feature-top"><span class="status-dot"></span>Learning</div>
             <h3>Make the next run better</h3>
-            <p>Track attempts, review bounces, and time to merge. Distill finished-ticket evidence into repo-specific lessons you review and commit for future workers.</p>
+            <p>Track attempts, review bounces, and time to merge. Weekly stats show recovery outcomes by worker model and can compare Factory’s own share of work across repositories. Distill finished-ticket evidence into repo-specific lessons.</p>
           </article>
           <article class="feature">
-            <div class="feature-top"><span class="status-dot"></span>Dashboard · v0.3.8</div>
+            <div class="feature-top"><span class="status-dot"></span>Dashboard</div>
             <h3>Make the dashboard your own</h3>
             <p>Nine bundled themes, title-first navigation, and Ops as the quiet default. Existing Inbox and deep links remain explicit destinations.</p>
           </article>
           <article class="feature">
-            <div class="feature-top"><span class="status-dot"></span>Settings · v0.3.8</div>
+            <div class="feature-top"><span class="status-dot"></span>Settings</div>
             <h3>Five controls, locally saved</h3>
             <p>Set concurrency, ticket time limit, worker/gate attempts, reviewer rounds, and the Factory Manager model with source-aware, comment-preserving edits.</p>
           </article>
           <article class="feature">
-            <div class="feature-top"><span class="status-dot"></span>Read-only · v0.3.8</div>
+            <div class="feature-top"><span class="status-dot"></span>Read-only tools</div>
             <h3>Chat and code history</h3>
             <p>Use dashboard Chat with browser-local history, or add optional <code>factory[atlas]</code> Codebase history for commit-pinned maps and comparisons.</p>
           </article>
@@ -328,7 +328,7 @@
           <li class="step">
             <span class="step-number">02</span>
             <h3>Claim</h3>
-            <p>The dispatcher re-reads the issue, assigns itself, takes a per-ticket flock, and creates <code>.factory/wt-&lt;n&gt;</code> on <code>agent/&lt;n&gt;</code>.</p>
+            <p>Before claiming, the dispatcher re-reads the issue and checks eligibility and ownership. It takes a per-ticket lock and uses <code>.factory/wt-&lt;n&gt;</code> on <code>agent/&lt;n&gt;</code>; named hosts respect the elected GitHub claim.</p>
           </li>
           <li class="step">
             <span class="step-number">03</span>
@@ -338,7 +338,7 @@
           <li class="step">
             <span class="step-number">04</span>
             <h3>Gate</h3>
-            <p>Conflict markers, your <code>[[gate.check]]</code> list in order, then a leak-scan of added lines. Exclusive checks serialise on a host-wide lock.</p>
+            <p>The dispatcher runs the gate after each worker attempt. Built-in checks cover conflict markers, protected paths and leaks; your configured commands provide project-specific proof. The gate records results before review.</p>
           </li>
           <li class="step">
             <span class="step-number">05</span>
@@ -348,7 +348,7 @@
           <li class="step">
             <span class="step-number">06</span>
             <h3>Merge stage</h3>
-            <p>One PR per pass, requiring gate PASS, <code>factory-approved</code>, green GitHub checks, and a head containing the configured integration branch tip (<code>main</code> by default).</p>
+            <p>The landing stage checks ownership, approval, CI and freshness before merging. Its independent two-minute timer can sync, refresh and land PRs without waiting for long worker runs or gates.</p>
           </li>
           <li class="step">
             <span class="step-number">07</span>
@@ -371,7 +371,7 @@
             <p class="eyebrow">quick start</p>
             <h2 id="quick-start-title">Bring your own checks. Keep your own machine.</h2>
           </div>
-          <p>Linux, Python &gt;= 3.11, git, authenticated gh with push access, and worker/reviewer CLIs. v0.3.8 installs TOMLKit; optional Codebase history adds <code>graphifyy</code> through <code>factory[atlas]</code>, while terminal <code>factory chat</code> additionally needs Node and its pinned Pi runtime. Dashboard Chat and Ask FM require authenticated OMP and send evidence to the selected model provider.</p>
+          <p>For the systemd quick start below, use Linux, Python &gt;= 3.11, git, authenticated gh with push access, and worker/reviewer CLIs. On macOS, use a separately managed scheduler such as launchd. Optional Codebase history uses <code>factory[atlas]</code>; terminal <code>factory chat</code> needs Node and its pinned Pi runtime. Dashboard Chat and Ask FM require authenticated OMP and send evidence to the selected model provider.</p>
         </div>
 
         <div class="code-panel">
@@ -381,18 +381,18 @@ factory init            # .factory.toml, .gitignore, issue template, labels
 $EDITOR .factory.toml   # put your real test/lint commands in [[gate.check]]
 git add .factory.toml .gitignore .github/ISSUE_TEMPLATE/agent_task.md &amp;&amp; git commit
 factory doctor          # tools, auth, remotes, model endpoint
-factory install --dashboard   # systemd user timer every 10 min + dashboard on :8765</code></pre>
+factory install --dashboard   # ticket timer every 10 min, landing every 2 min + dashboard</code></pre>
         </div>
 
         <div class="commands" aria-label="factory commands">
           <div class="command"><code>factory triage</code><p>Label <code>needs-triage</code> issues via the local model.</p></div>
-          <div class="command"><code>factory dispatch</code><p>One stateless pass through upstream sync, merge, the optional manager stage, and eligible ticket execution.</p></div>
+          <div class="command"><code>factory dispatch</code><p>Land first, then run eligible tickets and optional recovery stages. Use <code>factory dispatch --land-only</code> for landing without ticket execution.</p></div>
           <div class="command"><code>factory gate</code><p>Run the deterministic gate in the current worktree and write a Markdown report.</p></div>
           <div class="command"><code>factory manage</code><p>Bounded recovery for untouched escalations. Inert until <code>[manager].command</code> is configured.</p></div>
-          <div class="command"><code>factory stats</code><p>Ticket table: attempts, review rounds, hours to merge; <code>--json</code>.</p></div>
+          <div class="command"><code>factory stats</code><p>Inspect attempts, review rounds and time to merge. Use <code>factory stats --week --self-work</code> for observed worker and spending shares by repository.</p></div>
           <div class="command"><code>factory learn</code><p>Distill lessons from finished tickets into <code>.factory-lessons.md</code>.</p></div>
           <div class="command"><code>factory dashboard</code><p>Inbox decision briefings, cited Ask FM answers, and Ops telemetry. Binds to localhost by default; exposing it to a network also exposes its mutating API.</p></div>
-          <div class="command"><code>factory doctor / init / install</code><p>Onboarding.</p></div>
+          <div class="command"><code>factory doctor</code><p>Check tooling, credentials, host configuration and dashboard port availability before scheduling work.</p></div>
           <div class="command"><code>factory plan</code><p>Read initiatives, resolve decision owners, and inspect accepted baselines and drift. Reading a plan does not authorize execution.</p></div>
           <div class="command"><code>factory chat</code><p>A read-only terminal FM console with bounded evidence tools and explicit provider disclosure. Requires the optional Node/Pi setup.</p></div>
           <div class="command"><code>factory codebase</code><p>With the optional atlas extra: inspect commit-pinned code maps, history, and baseline comparisons.</p></div>
@@ -413,8 +413,8 @@ factory install --dashboard   # systemd user timer every 10 min + dashboard on :
         <div class="code-panel">
           <div class="code-title"><span>.factory.toml</span><span>config sample</span></div>
           <pre><code>[workers]                        # ticket label -&gt; argv
-default = ["omp", "-p", "--cwd", "{cwd}", "@{prompt}"]
-chore   = ["droid", "exec", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
+default = ["omp", "-p", "--model", "openai-codex/gpt-6.1-sol", "--cwd", "{cwd}", "@{prompt}"]
+chore   = ["droid", "exec", "--model", "gpt-6-sol", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
 
 [review]
 command = ["codex", "exec", "{prompt}"]
@@ -445,6 +445,37 @@ model = "qwen3:30b"</code></pre>
           <li class="release">
             <div class="release-meta">
               <span class="chip chip-success">Latest release</span>
+              <a href="https://github.com/mikeroySoft/factory/releases/tag/v0.4.15">v0.4.15</a>
+              <time datetime="2026-12-04">December 4, 2026</time>
+            </div>
+            <div>
+              <h3>Land independently. Keep exact-head evidence.</h3>
+              <ul>
+                <li><code>factory install</code> adds a two-minute landing timer, independent of the ticket workers and their gates (#926). Dispatch refills open slots while siblings keep running (#927), and hosts can cap ticket concurrency independently (#796).</li>
+                <li>PR-tier proof runs every changed-line mutant; incomplete coverage and signal-terminated test runs cannot count as passing proof (#1074, #1039).</li>
+                <li>Automatic merges refuse drafts and <code>factory-held</code> PRs (#783). Reviewers receive large OMP prompts via files rather than oversized command-line arguments (#1085).</li>
+                <li>Worker commands pin model identity, and weekly stats report recovery outcomes by model (#535). High-risk reviews and merge checks require worker provenance (#445).</li>
+                <li><code>factory stats --week --self-work</code> reports worker attempt and known-spend shares by repository, plus Factory’s watch filing share where available (#758).</li>
+              </ul>
+            </div>
+          </li>
+          <li class="release">
+            <div class="release-meta">
+              <span class="chip">Release</span>
+              <a href="https://github.com/mikeroySoft/factory/releases/tag/v0.4.13">v0.4.13</a>
+              <time datetime="2026-11-12">November 12, 2026</time>
+            </div>
+            <div>
+              <h3>Respect host ownership before acting.</h3>
+              <ul>
+                <li>Dispatch and doctor catch missing host setup and conflicting trusted claim identities. Dispatch skips before making changes when GitHub’s REST or GraphQL budget is low or unreadable (#732).</li>
+                <li>The manager and merge stage leave a ticket PR to its elected host, even if another host previously claimed it (#777).</li>
+              </ul>
+            </div>
+          </li>
+          <li class="release">
+            <div class="release-meta">
+              <span class="chip">Release</span>
               <a href="https://github.com/mikeroySoft/factory/releases/tag/v0.4.11">v0.4.11</a>
               <time datetime="2026-11-12">November 12, 2026</time>
             </div>
@@ -593,7 +624,7 @@ model = "qwen3:30b"</code></pre>
             </div>
           </li>
         </ol>
-        <p class="section-note"><a href="https://github.com/mikeroySoft/factory/blob/main/CHANGELOG.md">Full changelog</a> · <a href="https://github.com/mikeroySoft/factory/releases">Tagged releases</a> · <a href="https://github.com/mikeroySoft/factory/compare/v0.3.8...main">Changes since v0.3.8</a></p>
+        <p class="section-note"><a href="https://github.com/mikeroySoft/factory/blob/main/CHANGELOG.md">Full changelog</a> · <a href="https://github.com/mikeroySoft/factory/releases">Tagged releases</a></p>
       </div>
     </section>
 
@@ -604,7 +635,7 @@ model = "qwen3:30b"</code></pre>
             <p class="eyebrow">roadmap</p>
             <h2 id="roadmap-title">Less supervision.<br>Clearer ownership.</h2>
           </div>
-          <p>Direction, not delivery dates. This snapshot reflects September 18, 2026; linked issues carry current status, dependencies, and acceptance criteria. Capabilities marked “in v0.3.5” ship in the current release.</p>
+          <p>Direction, not delivery dates. Follow the linked issues for current status, dependencies, and acceptance evidence.</p>
         </div>
 
         <div class="roadmap">

@@ -215,6 +215,7 @@ def _open_pull(cfg: config.Config, branch: str, title: str, body: str) -> dict[s
     return _gh(
         cfg, f"repos/{cfg.repo}/pulls", "-X", "POST",
         "-f", f"title={title}", "-f", f"head={branch}", "-f", f"base={cfg.main}", "-f", f"body={body}",
+        "-F", "draft=true",
     )
 
 
@@ -586,7 +587,7 @@ def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
                 metrics, bar, latest_tag)
         if dry_run:
             return _finish(cfg, True, _reason(
-                f"would open release PR for v{next_version} (release gate is not run by --dry-run)",
+                f"would open release PR for v{next_version} as a draft (release gate is not run by --dry-run)",
                 metrics, bar), metrics, bar, latest_tag)
 
         cfg.factory.mkdir(parents=True, exist_ok=True)
@@ -618,7 +619,13 @@ def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
                                metrics, bar, latest_tag)
             body = (f"Automated patch release from {latest_tag}.\n\n"
                     f"Metrics: `{json.dumps(metrics, sort_keys=True)}`\n\n"
-                    f"Bar: `{json.dumps(bar, sort_keys=True)}`")
+                    f"Bar: `{json.dumps(bar, sort_keys=True)}`\n\n"
+                    "### Before marking ready for review\n\n"
+                    "- [ ] Audit `docs/index.html` against the code and changelog on this branch. "
+                    "Update its feature, architecture, CLI, and workflow copy for this release, "
+                    "not just the generated pin, banner, and history entry.\n"
+                    "- [ ] Preview the page and verify the install pin, latest-release banner, "
+                    "and changelog history. Commit any corrections to this release branch.")
             pull = _open_pull(cfg, branch, f"Release {next_version}", body)
             return _finish(cfg, False, f"opened release PR #{pull['number']} for v{next_version}",
                            metrics, bar, latest_tag)
