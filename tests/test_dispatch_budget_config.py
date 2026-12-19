@@ -18,7 +18,7 @@ class DispatchBudgetConfigTest(unittest.TestCase):
 
     def test_repository_dispatch_budget(self):
         root = Path(__file__).resolve().parents[1]
-        # Mutation scratch clones have a local origin; only budget settings are under test.
+        # Keep this isolation: mutation scratch clones have a local origin, unrelated to budgets.
         self.enterContext(mock.patch.object(config, "remote_slug", return_value="acme/widgets"))
         with mock.patch.object(config, "host_config", return_value={}):
             cfg = config.load(root, worktree=True)
