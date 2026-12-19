@@ -664,10 +664,11 @@ the release PR, not in intermediate ticket PRs. Review the feature, architecture
 CLI, and workflow copy against the release branch and revise anything stale.
 Preview the page, verify the install pin and banner against the version file and
 the history against `CHANGELOG.md`, and commit corrections on the release branch.
-Complete this checklist before merging a manual release PR. Automated release PRs
-include the checklist and follow the normal release policy. If corrections need
-more time, apply `factory-held` before editing and resolve any conflicts with
-`main` before removing the hold. The doc-sync tests check the version pins,
+Complete this checklist before either kind of release PR merges. Automated release
+PRs include the checklist, but green CI does not verify the editorial audit.
+Apply `factory-held` to keep an automated release PR open while the audit is
+pending. Remove the hold only after completing the checklist and resolving any
+conflicts with `main`. The doc-sync tests check the version pins,
 banner, history, and CLI references for both paths. Current examples are checked
 against the shipped tag, or against the candidate's CLI before the release is tagged;
 historical examples are checked against their own tags.

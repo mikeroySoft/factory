@@ -624,9 +624,10 @@ def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
                      "architecture, CLI, and workflow copy wherever it no longer matches the release.\n"
                      "- [ ] Preview the page and verify the install pin, latest-release banner, "
                      "and changelog history.\n\n"
-                     "This PR follows the normal automatic release policy. If corrections need more "
-                     "time, apply `factory-held` before editing. Resolve any conflicts with main "
-                     "before removing the hold; an unheld conflicting branch is rebuilt.")
+                     "Complete this checklist before merge. CI does not verify the editorial audit. "
+                     "Apply `factory-held` to keep this PR open while the audit is pending. "
+                     "Complete the checklist and resolve any conflicts with main before removing "
+                     "the hold; an unheld conflicting branch is rebuilt.")
             pull = _open_pull(cfg, branch, f"Release {next_version}", body)
             return _finish(cfg, False, f"opened release PR #{pull['number']} for v{next_version}",
                            metrics, bar, latest_tag)

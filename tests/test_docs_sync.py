@@ -146,6 +146,12 @@ def marketing_commands(page: str) -> set[str]:
     # Shell flags identify inline invocations; shell separators are only cues
     # inside preformatted examples, not after punctuation in ordinary prose.
     named.update(re.findall(command + r"(?=[ \t]+--?[A-Za-z])", blocks))
+    # An instruction ending in a bare command is also an invocation. Use code
+    # markup for examples that would otherwise read like ordinary prose.
+    named.update(re.findall(
+        r"(?m)\b(?i:run|invoke|execute|type)[ \t]+" + command + r"(?=[.!?](?:\s|$)|[ \t]*$)",
+        blocks,
+    ))
     for shell in re.findall(r"(?is)<pre\b[^>]*>(.*?)</pre>", page):
         named.update(re.findall(r"(?:&&|\|\||[;|])[ \t]*" + command, visible_text(shell)))
     return named
