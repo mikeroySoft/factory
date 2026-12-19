@@ -141,8 +141,13 @@ def marketing_commands(page: str) -> set[str]:
     }
     # Keep block boundaries: an unprompted command can begin a paragraph,
     # terminal line, or list item, but ordinary prose can also say "the factory ...".
-    blocks = re.sub(r"(?i)</?(?:p|div|li|pre|h[1-6]|br)\b[^>]*>", "\n", page)
-    named.update(re.findall(r"(?m)(?:^[ \t]*|\$\s+)" + command, visible_text(blocks)))
+    blocks = visible_text(re.sub(r"(?i)</?(?:p|div|li|pre|h[1-6]|br)\b[^>]*>", "\n", page))
+    named.update(re.findall(r"(?m)(?:^[ \t]*|\$\s+)" + command, blocks))
+    # Shell flags identify inline invocations; shell separators are only cues
+    # inside preformatted examples, not after punctuation in ordinary prose.
+    named.update(re.findall(command + r"(?=[ \t]+--?[A-Za-z])", blocks))
+    for shell in re.findall(r"(?is)<pre\b[^>]*>(.*?)</pre>", page):
+        named.update(re.findall(r"(?:&&|\|\||[;|])[ \t]*" + command, visible_text(shell)))
     return named
 
 
