@@ -239,6 +239,13 @@ class MarketingPageTest(unittest.TestCase):
             with self.subTest(example=example):
                 self.assertEqual(marketing_commands(prose + example), {"nonexistent"})
 
+    def test_bare_inline_command_is_checked_without_matching_prose(self) -> None:
+        page = (
+            "<p>Run factory checks before release; factory workers handle tickets.</p>"
+            "<p>To inspect the setup, run factory nonexistent.</p>"
+        )
+        self.assertEqual(marketing_commands(page), {"nonexistent"})
+
     def test_shipped_commands_survive_removal_until_next_release(self) -> None:
         current = '<p>Run <code>factory dispatch</code>.</p>'
         history = (
