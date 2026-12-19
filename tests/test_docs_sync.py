@@ -149,8 +149,35 @@ class MarketingPageTest(unittest.TestCase):
             for block, inline in code
             for command in re.findall(r"\bfactory ([a-z][a-z0-9-]*)\b", block or inline)
         }
+        # Pipeline labels and terminal examples can show commands without code tags.
+        from html import unescape
+
+        plain_examples = re.findall(
+            r'(?s)<span class="connector-name">(.*?)</span>|<pre\b[^>]*>(.*?)</pre>',
+            self.page,
+        )
+        for connector, terminal in plain_examples:
+            text = unescape(re.sub(r"<[^>]+>", "", connector or terminal))
+            named.update(re.findall(r"(?m)^\s*(?:\$\s+)?factory\s+([a-z][a-z0-9-]*)\b", text))
         self.assertTrue(named)
         self.assertEqual(sorted(named - set(cli.COMMANDS)), [])
+
+    def test_plain_text_command_examples_are_checked_without_scanning_prose(self) -> None:
+        check = MarketingPageTest("test_names_only_real_commands")
+        examples = (
+            '<p>The factory handles tickets.</p>'
+            '<span class="connector-name">factory dispatch</span>'
+            '<pre>$ factory gate</pre>'
+        )
+        check.page = examples
+        check.test_names_only_real_commands()
+        for example in (
+            '<span class="connector-name">factory nonexistent</span>',
+            '<pre>$ factory nonexistent --help</pre>',
+        ):
+            with self.subTest(example=example), self.assertRaisesRegex(AssertionError, "nonexistent"):
+                check.page = examples + example
+                check.test_names_only_real_commands()
 
 
 class MarketingPageReleaseTest(unittest.TestCase):

@@ -653,7 +653,7 @@ worse, all completed CI statuses and check runs on `origin/<main>` to pass
 (`success`, `skipped`, and `neutral` check conclusions pass), and `factory gate
 --tier release` to pass in a temporary worktree. It then bumps the patch
 version, moves the current Unreleased changelog entries under the dated release
-heading, pushes the factory-owned `release/vX.Y.Z` branch, and opens a draft PR. The
+heading, pushes the factory-owned `release/vX.Y.Z` branch, and opens a PR. The
 release PR also updates `README.md`'s fixed-version install pin and
 `docs/index.html`'s install pin, latest-release note, and top changelog history
 entry built from the new `CHANGELOG.md` section. Each of those four spots must
@@ -663,12 +663,12 @@ For **every dot release**, manual or automated, update `docs/index.html` in
 the release PR, not in intermediate ticket PRs. Review the feature, architecture,
 CLI, and workflow copy against the release branch and revise anything stale.
 Preview the page, verify the install pin and banner against the version file and
-the history against `CHANGELOG.md`, and commit corrections before marking the PR
-ready for review. Automated PRs start as drafts with this checklist so CI alone
-cannot land an unaudited page; manual releases must also update the version pins,
-banner, and history. The doc-sync tests check those version and command references.
+the history against `CHANGELOG.md`, and commit corrections on the release branch.
+Automated release PRs include this checklist and advance under the existing
+release policy. Manual releases must also update the version pins, banner, and
+history. The doc-sync tests check those version and command references.
 
-After the PR is marked ready, a later pass updates a behind release branch from
+A later pass updates a behind release branch from
 `main`, closes and deletes a conflicting one for rebuilding, or squash-merges
 a clean PR after its CI succeeds, respecting the required `gate` check on
 protected `main`. Once the version bump is present on `main`, a final pass creates the annotated tag on
@@ -678,8 +678,8 @@ then publishes the GitHub Release for the tag (`gh release create <tag>
 `CHANGELOG.md` section). A Release that already exists is left alone; a `gh`
 failure is journaled as a `release` row with outcome `publish_failed` and retried
 at the start of the next pass, never rolling back the tag. A release therefore
-takes up to three dispatcher passes, excluding the editorial review and any
-branch refresh. The dispatcher advances an open release PR at the start of a pass,
+takes up to three dispatcher passes, excluding any branch refresh. The dispatcher
+advances an open release PR at the start of a pass,
 before it lands a ticket (every ticket edits `CHANGELOG.md`, which GitHub cannot
 union-merge), and opens a new one only at the end of a pass. Each pass derives
 its state from remote branches, remote tags, and PRs (only a pending GitHub Release is read from the journal), so crashes need no local recovery file. Temporary worktrees are removed,
