@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Failed `test`/`tests`/`pytest`/`unittest` gate checks now put every failing test ID before the raw output tail. The first entry includes the full-output `path:line`, assertion or exception, and expected/actual excerpt; the lifecycle result journals the same detail. Embedded subprocess exception chains cannot replace the outer test's assertion evidence. Unparseable test output says so explicitly, while passing and non-test checks remain unchanged (#473).
 
 - Oversized open journal histories no longer cause rotation on every append or exit. Open execution evidence is retained, exits remain readable across archives, and journal lock waits or held operations exceeding five minutes raise a stderr alarm. Non-dry-run dispatch passes, including `--land-only`, reconcile stale open executions at startup when the evidence proves they were interrupted (#1254).
 - Mutation timeouts at deadline-clamped baseline allowances are cut short, not kills, so their proof remains incomplete and fails the gate. Normal-allowance timeout scoring and all budgets are unchanged (#1246).
