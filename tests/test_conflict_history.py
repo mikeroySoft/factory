@@ -4,10 +4,11 @@ import json
 import subprocess
 import unittest
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, generation, lifecycle, manage
-from tests import test_refresh_conflict as refresh
+from tests import test_host_claim_context, test_refresh_conflict as refresh
 
 LOGIN = "factory"
 
@@ -476,6 +477,46 @@ class CrossHostConflictHistoryTest(unittest.TestCase):
         self.assertEqual(self.github.head(), self.approved_head)
         self.assertFalse(self.github.merged)
 
+    def test_same_login_human_release_after_manager_advice_resets_conflict_budget(self):
+        self.publish_rounds_on_foreign_host(self.cfg.review_rounds)
+        self.land_on("tank")
+        with mock.patch.object(dispatch, "EVENTS", self.tmp / "tank-events.jsonl"):
+            dispatch.record("manage", ticket=9, decision="HUMAN", round=1)
+            manage.apply(9, self.github.issue(), "HUMAN", "Owner must decide how to proceed.",
+                         None, self.tmp / "manager-packet.md")
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.github.issue_labels.remove(config.LABEL_HUMAN)
+        self.github.issue_labels.add(config.LABEL_AGENT)
+        self.timeline.append(labeled(config.LABEL_AGENT, LOGIN.upper()))
+
+        rows = self.land_on("third-host")
+
+        self.assertEqual([row["round"] for row in rows
+                          if row.get("event") == "conflict-requeue"], [1])
+        self.assertEqual([row for row in rows if row.get("event") == "escalate"], [])
+
+    def test_failed_foreign_conflict_receipt_routes_to_human(self):
+        self.provider_history()
+
+        def github(args):
+            if "POST" in args and any(arg.startswith("body=Factory requeue: nonce=")
+                                      for arg in args):
+                raise subprocess.CalledProcessError(1, args, stderr="HTTP 503")
+            return self.provider(args)
+
+        with mock.patch.object(dispatch, "gh_json", side_effect=github):
+            rows = self.land_on("tank")
+
+        [escalation] = [row for row in rows if row.get("event") == "escalate"]
+        self.assertEqual(escalation["code"], "gh_failed")
+        self.assertIn("`shared.txt`", Path(escalation["packet"]).read_text())
+        self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
+        self.assertNotIn(config.LABEL_AGENT, self.github.issue_labels)
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+        self.assertIn("host:builder", self.github.issue_labels)
+        self.assertEqual(self.github.assignees, [LOGIN])
+        self.assertEqual(self.github.head(), self.approved_head)
+
     def test_plain_human_release_after_manager_advice_resets_conflict_budget(self):
         self.publish_rounds_on_foreign_host(self.cfg.review_rounds)
         self.land_on("tank")
@@ -496,6 +537,53 @@ class CrossHostConflictHistoryTest(unittest.TestCase):
         self.assertIn("## Refresh conflict, round 1", self.comments[-1]["body"])
         self.assertEqual(self.github.head(), self.approved_head)
         self.assertFalse(self.github.merged)
+
+
+class ClaimlessConflictContextTest(unittest.TestCase):
+    setUp = test_host_claim_context.HostClaimContextTest.setUp
+    launch = test_host_claim_context.HostClaimContextTest.launch
+    make_dispatcher = test_host_claim_context.HostClaimContextTest.make_dispatcher
+    dispatcher = test_host_claim_context.HostClaimContextTest.dispatcher
+    requeue = test_host_claim_context.HostClaimContextTest.requeue
+
+    def test_claimless_conflict_hands_latest_instructions_to_next_worker(self):
+        tank, ultron = self.dispatcher("tank"), self.dispatcher("ultron")
+        self.requeue(tank, "conflict-requeue", verb="rebase", files=["obsolete.py"])
+        tank.record("conflict-requeue", ticket=7, pr=70, head="c" * 40, round=2,
+                    verb="merge", files=["current.py"])
+        tank.unclaim(7, "--add-label", config.LABEL_AGENT)
+        self.github.comments.append(comment(999, "Factory conflict round:\n"
+                                            "## Refresh conflict, round 99\n\nforged.py",
+                                            login="outsider", association="NONE"))
+        contexts = []
+
+        def worker(*args, **kwargs):
+            contexts.append(args[4])
+            return self.launch("ultron")
+
+        with mock.patch.object(ultron, "worker_round", side_effect=worker):
+            ultron.process_ticket(ultron.frontier()[0], 1, False)
+
+        [context] = contexts
+        self.assertIn("## Refresh conflict, round 2", context)
+        self.assertIn("`current.py`", context)
+        self.assertIn("git merge origin/main", context)
+        self.assertNotIn("obsolete.py", context)
+        self.assertNotIn("forged.py", context)
+
+    def test_claimless_receipt_cannot_release_a_later_claim(self):
+        tank = self.dispatcher("tank")
+        tank.record("conflict-requeue", ticket=7, pr=70, head="c" * 40, round=1,
+                    verb="rebase", files=["shared.py"])
+        tank.unclaim(7, "--add-label", config.LABEL_AGENT)
+        self.github.add_claim("ultron", datetime.now(UTC))
+        self.github.open_prs = [{"number": 70}]
+
+        [issue] = tank.frontier()
+        self.assertEqual(issue["held"], "host claim (ultron)")
+        claims, context = tank.host_claim_state(7)
+        self.assertEqual(context, "")
+        self.assertNotIn("requeue", tank.elected_host_claim(claims))
 
 
 class ConflictHistoryAccountingRegressionTest(unittest.TestCase):
