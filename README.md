@@ -1850,12 +1850,14 @@ detached worktree and publish a conflict round, without using retained local wor
 or pushing or merging the branch. It rechecks the head, approval, holds, draft and
 review veto before withdrawing approval. Conflict rounds follow authenticated
 GitHub requeue history across hosts and reset on an owner-requeued generation;
-protected paths, closed tickets and exhausted rounds still escalate. Manager releases
-preserve the budget; replaying an owner release discards only older local rounds.
-A human relabel after escalation resets the budget even when the human and dispatcher
-use the same GitHub login; authenticated factory-release evidence distinguishes them.
+protected paths, closed tickets and exhausted rounds still escalate. An authenticated
+manager release preserves the budget; manager advice alone does not. A human relabel
+after escalation without a factory release resets the budget even under the same GitHub
+login. Replaying that release discards only older local rounds.
 Without an elected claim, a named host publishes a `Factory conflict round:` receipt
-before relabeling, so later hosts still inherit the spent rounds without invented claims.
+before relabeling. The next worker gets its instructions and later hosts inherit its
+spent round, but the receipt cannot release a new claim. If the conflict requeue cannot
+be published, the dispatcher escalates with the conflict instructions in the packet.
 The probe checks three-way merge conflicts even when rebase would skip shared patches;
 worker instructions retain the normal merge/rebase policy. Clean probes leave approval
 intact and create no retained ticket checkout or branch. PRs without a claim retain

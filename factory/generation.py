@@ -20,6 +20,12 @@ from datetime import datetime
 
 INTENTS = ("resume", "fresh")
 SHARED_PREFIX = "Factory requeue decision: "
+CONFLICT_ROUND_PREFIX = "Factory conflict round:"
+CONFLICT_CONTEXT = re.compile(r"## Refresh conflict, round ([1-9][0-9]*)\n")
+MANAGER_RELEASE_PREFIX = "Factory manager:\nRelease decision: "
+_REQUEUE_RECEIPT = re.compile(
+    rf"(?:Factory requeue: nonce=\S+(?:\n|$)|{CONFLICT_ROUND_PREFIX}\n{CONFLICT_CONTEXT.pattern})"
+)
 # `manage.apply` relabels the ticket ready-for-agent after these decisions; their `manage`
 # row is journaled before the edit.
 RELEASING_DECISIONS = frozenset({"RETRY", "REWRITE", "AUTHORIZE", "ROUTE"})
@@ -172,11 +178,12 @@ def shared_conflict_rounds(
     factory_receipts = {
         comment_id for comment_id, comment in by_id.items()
         if (comment.get("user") or {}).get("login", "").casefold() == login
-        and re.match(
-            r"(?:Factory requeue: nonce=\S+(?:\n|$)"
-            r"|Factory conflict round:\n## Refresh conflict, round [1-9][0-9]*\n"
-            r"|Factory manager: )",
-            comment.get("body") or "",
+        and (
+            _REQUEUE_RECEIPT.match(body := comment.get("body") or "")
+            or (
+                body.startswith(MANAGER_RELEASE_PREFIX)
+                and body[len(MANAGER_RELEASE_PREFIX):].partition("\n")[0] in RELEASING_DECISIONS
+            )
         )
     }
     seen = set()
@@ -192,17 +199,15 @@ def shared_conflict_rounds(
                     continue
                 seen.add(event["id"])
                 body = comment.get("body") or ""
-                first, _, context = body.partition("\n")
                 if event["id"] in factory_receipts:
                     owner = None
-                    if first.startswith("Factory manager: "):
-                        # Advice alone is not a release. Only the manager's own
-                        # relabel preserves this escalation's spent budget.
+                    if body.startswith(MANAGER_RELEASE_PREFIX):
+                        # The release receipt must be followed by the manager's own relabel.
                         if escalated:
                             escalated = login
                     else:
                         escalated = False
-                        if match := re.match(r"## Refresh conflict, round ([1-9][0-9]*)\n", context):
+                        if match := CONFLICT_CONTEXT.match(body.partition("\n")[2]):
                             rounds = max(rounds, int(match[1]))
                 if event.get("id") in decisions:
                     owner = decisions[event["id"]]["actor"]

@@ -159,11 +159,13 @@ Named hosts also count conflict rounds from authenticated GitHub requeue comment
 in provider timeline order (`generation.shared_conflict_rounds`). An applied guarded
 owner decision, or an owner release after escalation without a factory requeue,
 resets the shared budget and any older host-local floor, retaining later local rounds.
-Manager releases preserve the budget, even without a requeue comment; human relabels
-reset it even under the dispatcher's login when no factory-release evidence intervenes.
+Manager release receipts preserve the budget; advice does not. Human relabels reset it
+even under the dispatcher's login when no factory-release evidence intervenes.
 Claimless named-host rounds publish authenticated `Factory conflict round:` comments
-before relabeling, so switching landing hosts does not restart rounds. Eligible foreign
-conflicts are probed before the ordinary single-refresh/merge path can end the pass.
+before relabeling. They carry the latest conflict instructions and preserve spent rounds
+across hosts, without releasing a later claim. A publication failure escalates with the
+conflict instructions in the packet. Eligible foreign conflicts are probed before the
+ordinary single-refresh/merge path can end the pass.
 Disposable foreign probes check three-way merge conflicts
 even when rebase would skip shared patches; worker instructions retain the normal
 merge/rebase policy. Probes revalidate the approved remote head and vetoes immediately
@@ -280,6 +282,7 @@ model and run a new worker attempt.
 | `dispatch.refresh_pr_branch` | ``PR #{}: {}; `{}` label removed`` | refresh → escalate (wraps the reasons below) |
 | `dispatch.refresh_pr_branch` | ``kept worktree head {} differs from remote head {}`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``conflict history unavailable: {}`` | Normal refresh already withdrew approval: unreadable shared conflict budget → escalate (`refresh_conflict`) with a handoff rather than orphan the unapproved PR; foreign probes defer with approval intact |
+| `dispatch.refresh_pr_branch` | ``could not publish the conflict requeue`` | After approval withdrawal, a failed conflict requeue publication escalates (`gh_failed`) with the conflict instructions in the packet |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main failed: could not list unmerged paths (git diff exit {}); worktree {}`` | Failed conflict-path query → escalate (`refresh_conflict`), pre-abort command diagnostics and Git status in the packet |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main failed: no unmerged paths reported (git diff exit 0); worktree {}`` | Empty conflict-path query, including rerere auto-staging → escalate (`refresh_conflict`) rather than issue an unnamed-conflict brief |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (protected paths without `{}`); worktree {}`` | refresh → escalate immediately, conflict file list in the packet |

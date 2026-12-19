@@ -708,12 +708,16 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
         for comment in page:
             if (comment.get("user") or {}).get("login", "").casefold() != host_claim_login():
                 continue
-            first = (comment.get("body") or "").split("\n", 1)[0]
+            first, _, remainder = (comment.get("body") or "").partition("\n")
+            if first == generation.CONFLICT_ROUND_PREFIX:
+                if generation.CONFLICT_CONTEXT.match(remainder):
+                    context = remainder
+                continue
             escalated = first.startswith("Factory dispatcher escalating:")
             if escalated:
                 first = comment["body"].split("\n", 2)[1] if "\n" in comment["body"] else ""
             if match := re.fullmatch(r"Factory requeue: nonce=(\S+)", first):
-                context = comment["body"] if escalated else comment["body"].partition("\n")[2]
+                context = comment["body"] if escalated else remainder
                 requeues[match[1]] = context
                 continue
             match = re.fullmatch(r"Factory claim: host=(\S+) nonce=(\S+) at=(\S+)", first)
@@ -964,8 +968,8 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
         context = refresh_requeue_context(n)
         if elected is not None:
             body = f"Factory requeue: nonce={elected['nonce']}\n{context}"
-        elif context.startswith("## Refresh conflict, round "):
-            body = f"Factory conflict round:\n{context}"
+        elif generation.CONFLICT_CONTEXT.match(context):
+            body = f"{generation.CONFLICT_ROUND_PREFIX}\n{context}"
         else:
             body = ""
         if body:
@@ -4899,13 +4903,19 @@ def refresh_pr_branch(
             files = "## Conflicting files\n\n" + ("\n".join(f"- `{path}`" for path in conflicts) or "(none listed)")
             withdraw(f"{verb} onto moved main conflicts ({why}); {worktree_context}", "refresh_conflict", extra=files)
             return False
+        record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb, files=conflicts, round=rounds + 1)
+        try:
+            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+                    check=True, assignee_last=True)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            withdraw("could not publish the conflict requeue", "gh_failed",
+                     extra=refresh_requeue_context(n))
+            return False
         record_merge_decision(
             n, pr, "conflict-requeue",
             f"{verb} onto moved {cfg.main} conflicted; requeued to a worker",
             remote_head, remote_head, [],
         )
-        record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb, files=conflicts, round=rounds + 1)
-        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT, assignee_last=True)
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
     if conflict_only:

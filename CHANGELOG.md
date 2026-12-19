@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Approved conflicting PRs receive foreign-host conflict rounds before normal landing can end the pass, without allowing that host to push or merge clean foreign-owned work. Disposable probes detect merge conflicts even when rebase skips shared patches, preserve retained local work, and recheck approval eligibility after probing. Conflict-round limits survive claimless host changes and manager releases; human relabels restore budgets even under the dispatcher's login (#1240).
+- Approved conflicting PRs receive foreign-host conflict rounds before normal landing can end the pass, without allowing that host to push or merge clean foreign-owned work. Disposable probes detect merge conflicts even when rebase skips shared patches, preserve retained local work, and recheck approval eligibility after probing. Claimless handoffs carry the latest instructions without transferring claim authority; failed requeues escalate with the conflict details. Manager releases preserve round limits, but advice alone does not prevent a human relabel from resetting them, even under the dispatcher's login (#1240).
 - Mutation allowances never fall below the measured baseline. Runs with insufficient remaining budget leave mutants unstarted, explain the refusal and exit nonzero with incomplete proof even in report-only mode, including when verification or earlier mutants consume the affordable window. Configured budgets and deadlines are unchanged (#1217).
 - PR-tier mutation proofs include changed `scripts/*.py` lines alongside `factory/*.py`, using the same trusted scope for producer and gate verification without increasing sampling or duration limits (#982).
 

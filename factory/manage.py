@@ -380,6 +380,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         dispatch.run(["gh", "issue", action, str(n), "--repo", dispatch.REPO, *args])
 
     def post_comment(subject: str, number: int, text: str, **fields: object) -> None:
+        if decision in generation.RELEASING_DECISIONS:
+            text = f"{generation.MANAGER_RELEASE_PREFIX}{decision}\n\n{text}"
         out = dispatch.run(
             ["gh", subject, "comment", str(number), "--repo", dispatch.REPO, "--body", text]
         ).stdout.strip()

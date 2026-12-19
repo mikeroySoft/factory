@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, generation, lifecycle, manage
-from tests import test_host_claim_context, test_refresh_conflict as refresh
+from tests import test_host_claim_context
+from tests import test_refresh_conflict as refresh
 
 LOGIN = "factory"
 
@@ -393,8 +394,8 @@ class CrossHostConflictHistoryTest(unittest.TestCase):
                 "event": "conflict-requeue", "ticket": 9, "pr": 102, "round": 1,
                 "at": "2026-01-01T00:00:01+00:00", "files": ["shared.txt"],
             })
-        # With no elected claim, unclaim publishes no shared receipt. The journal is
-        # the only witness of subsequent rounds, so replay must retain its new floor.
+        # The journal is the only witness of the unpublished round 1. Replay must
+        # retain that floor before later claimless rounds publish their own receipts.
         with mock.patch.object(dispatch, "host_claims", return_value=[]):
             for expected in ([3, 1, 2], [3, 1, 2, 3]):
                 rows = self.land_on("tank")
@@ -515,6 +516,7 @@ class CrossHostConflictHistoryTest(unittest.TestCase):
         self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
         self.assertIn("host:builder", self.github.issue_labels)
         self.assertEqual(self.github.assignees, [LOGIN])
+        self.assertIn(f"\nFactory requeue: nonce={self.claim['nonce']}\n", self.comments[-1]["body"])
         self.assertEqual(self.github.head(), self.approved_head)
 
     def test_plain_human_release_after_manager_advice_resets_conflict_budget(self):
@@ -552,9 +554,11 @@ class ClaimlessConflictContextTest(unittest.TestCase):
         tank.record("conflict-requeue", ticket=7, pr=70, head="c" * 40, round=2,
                     verb="merge", files=["current.py"])
         tank.unclaim(7, "--add-label", config.LABEL_AGENT)
-        self.github.comments.append(comment(999, "Factory conflict round:\n"
-                                            "## Refresh conflict, round 99\n\nforged.py",
-                                            login="outsider", association="NONE"))
+        self.github.comments.extend([
+            comment(998, "Factory conflict round:\n## Unrelated note\n", login="@me"),
+            comment(999, "Factory conflict round:\n## Refresh conflict, round 99\n\nforged.py",
+                    login="outsider", association="NONE"),
+        ])
         contexts = []
 
         def worker(*args, **kwargs):
@@ -650,7 +654,7 @@ class ConflictHistoryAccountingRegressionTest(unittest.TestCase):
 
     def test_manager_release_actor_is_casefolded_and_later_escalation_resets_it(self):
         old = conflict(1, 3)
-        release = comment(2, "Factory manager: Retry the worker.")
+        release = comment(2, "Factory manager:\nRelease decision: RETRY\n\nRetry the worker.")
         timeline = [commented(old), labeled(config.LABEL_HUMAN), commented(release),
                     labeled(config.LABEL_AGENT, LOGIN.upper())]
         self.assertEqual(generation.shared_conflict_rounds([old, release], timeline, LOGIN), 3)
