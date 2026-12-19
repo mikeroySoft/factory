@@ -215,7 +215,6 @@ def _open_pull(cfg: config.Config, branch: str, title: str, body: str) -> dict[s
     return _gh(
         cfg, f"repos/{cfg.repo}/pulls", "-X", "POST",
         "-f", f"title={title}", "-f", f"head={branch}", "-f", f"base={cfg.main}", "-f", f"body={body}",
-        "-F", "draft=true",
     )
 
 
@@ -624,8 +623,10 @@ def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
                      "- [ ] Audit `docs/index.html` against this release branch. Update its feature, "
                      "architecture, CLI, and workflow copy wherever it no longer matches the release.\n"
                      "- [ ] Preview the page and verify the install pin, latest-release banner, "
-                     "and changelog history. Commit any corrections to the release branch.\n"
-                     "- [ ] Mark this PR ready for review only after the project page audit is complete.")
+                     "and changelog history.\n\n"
+                     "This PR follows the normal automatic release policy. If corrections need more "
+                     "time, apply `factory-held` before editing. Resolve any conflicts with main "
+                     "before removing the hold; an unheld conflicting branch is rebuilt.")
             pull = _open_pull(cfg, branch, f"Release {next_version}", body)
             return _finish(cfg, False, f"opened release PR #{pull['number']} for v{next_version}",
                            metrics, bar, latest_tag)

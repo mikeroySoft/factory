@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Automated release PRs start as drafts so a maintainer can audit the project page before landing. Doc-sync tests check the page's install pin, banner, changelog history and CLI references for manual and automated releases (#1266).
+- Automated release PRs include a project-page editorial checklist. Doc-sync tests check the page's install pin, banner, changelog history and version-specific CLI references for manual and automated releases (#1266).
 - Oversized open journal histories no longer cause rotation on every append or exit. Open execution evidence is retained, exits remain readable across archives, and journal lock waits or held operations exceeding five minutes raise a stderr alarm. Non-dry-run dispatch passes, including `--land-only`, reconcile stale open executions at startup when the evidence proves they were interrupted (#1254).
 - Mutation timeouts at deadline-clamped baseline allowances are cut short, not kills, so their proof remains incomplete and fails the gate. Normal-allowance timeout scoring and all budgets are unchanged (#1246).
 
