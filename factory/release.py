@@ -619,6 +619,15 @@ def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
             body = (f"Automated patch release from {latest_tag}.\n\n"
                     f"Metrics: `{json.dumps(metrics, sort_keys=True)}`\n\n"
                     f"Bar: `{json.dumps(bar, sort_keys=True)}`")
+            body += ("\n\n### Project page release checklist\n\n"
+                     "- [ ] Audit `docs/index.html` against this release branch. Update its feature, "
+                     "architecture, CLI, and workflow copy wherever it no longer matches the release.\n"
+                     "- [ ] Preview the page and verify the install pin, latest-release banner, "
+                     "and changelog history.\n\n"
+                     "Complete this checklist before merge. CI does not verify the editorial audit. "
+                     "Apply `factory-held` to keep this PR open while the audit is pending. "
+                     "Complete the checklist and resolve any conflicts with main before removing "
+                     "the hold; an unheld conflicting branch is rebuilt.")
             pull = _open_pull(cfg, branch, f"Release {next_version}", body)
             return _finish(cfg, False, f"opened release PR #{pull['number']} for v{next_version}",
                            metrics, bar, latest_tag)

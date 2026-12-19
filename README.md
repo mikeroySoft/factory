@@ -42,7 +42,7 @@ npx skills add mikeroysoft/factory
 ```sh
 uv tool install git+https://github.com/mikeroySoft/factory@stable   # stable: released channel
 uv tool install git+https://github.com/mikeroySoft/factory@main     # latest: tip of main
-uv tool install git+https://github.com/mikeroySoft/factory@v0.4.11   # a specific release
+uv tool install git+https://github.com/mikeroySoft/factory@v0.4.15   # a specific release
 ```
 
 `pipx install` and `pip install --user` take the same URLs. The repository's
@@ -657,19 +657,34 @@ heading, pushes the factory-owned `release/vX.Y.Z` branch, and opens a PR. The
 release PR also updates `README.md`'s fixed-version install pin and
 `docs/index.html`'s install pin, latest-release note, and top changelog history
 entry built from the new `CHANGELOG.md` section. Each of those four spots must
-appear exactly once; otherwise Factory refuses to create the release. A later
-pass updates a behind release branch from `main`, closes and deletes a
-conflicting one for rebuilding, or squash-merges a clean PR after its CI
-succeeds, respecting the required `gate` check on protected `main`. Once the
-version bump is present on `main`, a final pass creates the annotated tag on
+appear exactly once; otherwise Factory refuses to create the release.
+
+For **every dot release**, manual or automated, update `docs/index.html` in
+the release PR, not in intermediate ticket PRs. Review the feature, architecture,
+CLI, and workflow copy against the release branch and revise anything stale.
+Preview the page, verify the install pin and banner against the version file and
+the history against `CHANGELOG.md`, and commit corrections on the release branch.
+Complete this checklist before either kind of release PR merges. Automated release
+PRs include the checklist, but green CI does not verify the editorial audit.
+Apply `factory-held` to keep an automated release PR open while the audit is
+pending. Remove the hold only after completing the checklist and resolving any
+conflicts with `main`. The doc-sync tests check the version pins,
+banner, history, and CLI references for both paths. Current examples are checked
+against the shipped tag, or against the candidate's CLI before the release is tagged;
+historical examples are checked against their own tags.
+
+A later pass updates a behind release branch from
+`main`, closes and deletes a conflicting one for rebuilding, or squash-merges
+a clean PR after its CI succeeds, respecting the required `gate` check on
+protected `main`. Once the version bump is present on `main`, a final pass creates the annotated tag on
 the first commit that introduced that version and atomically advances `stable`,
 then publishes the GitHub Release for the tag (`gh release create <tag>
 --verify-tag --latest`, titled with the tag, notes from that version's
 `CHANGELOG.md` section). A Release that already exists is left alone; a `gh`
 failure is journaled as a `release` row with outcome `publish_failed` and retried
 at the start of the next pass, never rolling back the tag. A release therefore
-takes up to three dispatcher passes when no branch refresh
-is needed. The dispatcher advances an open release PR at the start of a pass,
+takes up to three dispatcher passes, excluding any hold or branch refresh.
+The dispatcher advances an open release PR at the start of a pass,
 before it lands a ticket (every ticket edits `CHANGELOG.md`, which GitHub cannot
 union-merge), and opens a new one only at the end of a pass. Each pass derives
 its state from remote branches, remote tags, and PRs (only a pending GitHub Release is read from the journal), so crashes need no local recovery file. Temporary worktrees are removed,

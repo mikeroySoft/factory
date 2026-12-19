@@ -125,6 +125,34 @@ class ReleaseTest(unittest.TestCase):
                          r"## Unreleased\n\n## 0\.0\.2 — \d{4}-\d{2}-\d{2}\n\n- shipped work")
         self.assertEqual(opened.call_args.args[1:3], ("release/v0.0.2", "Release 0.0.2"))
 
+    def test_automated_release_prompts_for_project_page_audit_without_forcing_a_draft(self) -> None:
+        self.tag_and_advance(None)
+        self.events()
+        base = self.git(self.origin, "rev-parse", "main")
+
+        with mock.patch.object(release, "_pulls", return_value=[]), \
+                mock.patch.object(release, "ci_passes", return_value=True), \
+                mock.patch.object(release, "gate_passes", return_value=True), \
+                mock.patch.object(release, "_gh", return_value={"number": 12}) as api:
+            self.assertIn("opened release PR #12", release.run(self.cfg))
+        args = api.call_args.args[1:]
+        self.assertIn("repos/acme/widgets/pulls", args)
+        self.assertIn("POST", args)
+        self.assertNotIn("draft=true", args)
+        body = next(arg.removeprefix("body=") for arg in args if arg.startswith("body="))
+        self.assertIn("Audit `docs/index.html`", body)
+        self.assertIn("feature, architecture, CLI, and workflow", body)
+        self.assertIn("changelog history", body)
+        self.assertIn("factory-held", body)
+
+        with mock.patch.object(release, "_pulls", return_value=[{"number": 12}]), \
+                mock.patch.object(release, "_pull", return_value={"number": 12, "draft": True}), \
+                mock.patch.object(release, "ci_passes", return_value=True), \
+                mock.patch.object(release, "_merge_pull") as merge:
+            self.assertIn("release PR #12 is held or draft", release.run(self.cfg, open_pr=False))
+        merge.assert_not_called()
+        self.assertEqual(self.git(self.origin, "rev-parse", "main"), base)
+
     def test_start_of_pass_call_never_opens_a_release_pr(self) -> None:
         self.tag_and_advance({"human_rate": 0.0, "first_pass": 1.0, "tickets": 1})
         self.events()
