@@ -159,6 +159,8 @@ class MarketingPageTest(unittest.TestCase):
         for connector, terminal in plain_examples:
             text = unescape(re.sub(r"<[^>]+>", "", connector or terminal))
             named.update(re.findall(r"(?m)^\s*(?:\$\s+)?factory\s+([a-z][a-z0-9-]*)\b", text))
+        text = unescape(re.sub(r"<[^>]+>", "", self.page))
+        named.update(re.findall(r"\$\s+factory\s+([a-z][a-z0-9-]*)\b", text))
         self.assertTrue(named)
         self.assertEqual(sorted(named - set(cli.COMMANDS)), [])
 
@@ -174,6 +176,7 @@ class MarketingPageTest(unittest.TestCase):
         for example in (
             '<span class="connector-name">factory nonexistent</span>',
             '<pre>$ factory nonexistent --help</pre>',
+            '<p><span>$</span> factory nonexistent --help</p>',
         ):
             with self.subTest(example=example), self.assertRaisesRegex(AssertionError, "nonexistent"):
                 check.page = examples + example
