@@ -120,5 +120,37 @@ class ParityTest(unittest.TestCase):
         )
 
 
+class MarketingPageTest(unittest.TestCase):
+    page = (ROOT / "docs" / "index.html").read_text()
+
+    def test_install_pin_and_banner_match_shipped_version(self) -> None:
+        from factory import __version__
+
+        pin = re.findall(r"uv tool install git\+https://github\.com/mikeroySoft/factory@v([\d.]+)</code>",
+                         self.page)
+        banner = re.findall(r"Latest release: v([\d.]+) ·", self.page)
+        self.assertEqual(pin, [__version__])
+        self.assertEqual(banner, [__version__])
+
+    def test_history_includes_releases_since_0_4_11(self) -> None:
+        changelog = (ROOT / "CHANGELOG.md").read_text()
+        versions = re.findall(r"^## (\d+\.\d+\.\d+) — \d{4}-\d{2}-\d{2}$", changelog, re.M)
+        history = re.findall(r'<ol class="history">(.*?)</ol>', self.page, re.S)
+        self.assertEqual(len(history), 1)
+        linked = re.findall(r'/releases/tag/v([\d.]+)">v\1</a>', history[0])
+        self.assertEqual(linked[:versions.index("0.4.11") + 1], versions[:versions.index("0.4.11") + 1])
+
+    def test_names_only_real_commands(self) -> None:
+        # The page presents commands in code spans/blocks and backticked release notes.
+        code = re.findall(r"<code>(.*?)</code>|`([^`\n]+)`", self.page, re.S)
+        named = {
+            command
+            for block, inline in code
+            for command in re.findall(r"\bfactory ([a-z][a-z0-9-]*)\b", block or inline)
+        }
+        self.assertTrue(named)
+        self.assertEqual(sorted(named - set(cli.COMMANDS)), [])
+
+
 if __name__ == "__main__":
     unittest.main()
