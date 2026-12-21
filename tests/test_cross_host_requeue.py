@@ -62,7 +62,10 @@ class CrossHostRequeueTest(unittest.TestCase):
         self.cfg.host_name = "ultron"
         self.cfg.workers["default"] = self.committing_worker()
         claim = mock.Mock(comment={"id": 50, "nonce": "ultron-claim"})
+        # These releases have no previous election. Inject read failures at the
+        # shared intent read, not during the preceding claim safety check.
         with mock.patch.multiple(dispatch, gh_json=self.provider, run=self.github.run), \
+                mock.patch.object(dispatch, "host_claim_state", return_value=([], "")), \
                 mock.patch.object(dispatch, "host_claim_login", return_value="alice"), \
                 mock.patch.object(dispatch, "acquire_host_claim", return_value=claim), \
                 mock.patch.object(dispatch, "release_stale_claims", side_effect=lambda n, issue, *a, **kw: issue), \
