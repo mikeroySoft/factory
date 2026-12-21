@@ -750,13 +750,14 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
             and interrupted_host_claim(n, claims) is None):
         try:
             shared = generation.shared_requeue(comments, _shared_requeue_rows(n, "timeline"), REPO, n)
-            if shared and shared["intent"] == "resume" and shared["comment_id"] > elected["id"]:
-                # Issue comment IDs are provider-assigned. Only the first receipt
-                # for a decision can bind, and it must follow this election.
-                if not any(row.get("event") == "generation" and row.get("ticket") == n
-                           and row.get("decision") == shared["decision"]
-                           for row in lifecycle.read_events(EVENTS)):
-                    elected["owner_requeue"] = shared
+            # Only the first receipt for a decision can bind, and it must follow this election.
+            ids = [comment.get("id") for comment in comments]
+            if (shared and shared["intent"] == "resume"
+                    and shared["comment_id"] in ids[ids.index(elected["id"]) + 1:]
+                    and not any(row.get("event") == "generation" and row.get("ticket") == n
+                                and row.get("decision") == shared["decision"]
+                                for row in lifecycle.read_events(EVENTS))):
+                elected["owner_requeue"] = shared
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
             elected["owner_requeue_error"] = str(exc)
     return claims, elected.get("requeue", "") if elected else context

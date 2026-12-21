@@ -247,7 +247,7 @@ class RequeueHeldPRTest(unittest.TestCase):
                 malformed = {"json": "{", "deep_json": "[" * 10000}
                 receipt["body"] = generation.SHARED_PREFIX + malformed[failure] if failure in malformed else original
 
-                def read(args):
+                def read(args, failure=failure):
                     if args[:2] == ["pr", "list"] and "--head" not in args:
                         return [bad_pr, other_pr]
                     if any(arg.endswith("/issues/8/comments") for arg in args):
