@@ -396,6 +396,8 @@ class FrontierTest(unittest.TestCase):
         # #777: ticket 79 moved `expired` -> `elected`, so both hosts' journals hold a `claimed` row;
         # the issue's elected host claim (the live one) decides frontier ownership.
         old, now = datetime.now(UTC) - timedelta(days=2), datetime.now(UTC)
+        # Test post-lease ownership; neither manager may act while a lease is live.
+        now -= timedelta(hours=12)
         self.claim_comments = [claim_comment(1, expired, old), claim_comment(2, elected, now)]
         escalated = {}
         for host in ("tank", "ultron"):
@@ -405,6 +407,8 @@ class FrontierTest(unittest.TestCase):
             self.cfg = config.Config(Path(journal.name), "example/project", manager=["manager-stub"], manager_stale_days=7)
             dispatch.configure(self.cfg)
             dispatch.record("claimed", ticket=79)  # this host's own journal claims ticket 79
+            dispatch.record("claimed", ticket=79, claim_nonce="n2", execution_id="completed")
+            dispatch.record("approved", ticket=79, execution_id="completed")
             self.quiet_provider()
             self.mutations.clear()
             with mock.patch.object(dispatch, "pr_checks", return_value=[
