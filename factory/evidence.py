@@ -408,11 +408,13 @@ def _github_read(command: list[str], endpoint: str, deadline: float, *, text: bo
                 with suppress(ProcessLookupError):
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except PermissionError:
-                        # Darwin can deny a signal to a group containing only a zombie.
-                        # Reap the leader and recheck the group instead of masking EPERM.
-                        if proc.poll() is None:
-                            raise
+                    except PermissionError as denied:
+                        # An exiting Darwin group leader can be unsignalable before it
+                        # is waitable. Reap it within the read deadline, then recheck.
+                        try:
+                            proc.wait(timeout=max(0, stop - time.monotonic()))
+                        except subprocess.TimeoutExpired:
+                            raise denied from None
                         os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
     if text:
