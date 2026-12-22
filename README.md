@@ -875,12 +875,12 @@ events one projected, bounded page at a time, so either host can requeue, large 
 payloads do not block preparation, and later manager failures do not hide the pin.
 Unpinned tickets stay unpinned; unavailable history refuses preparation.
 
-Host-pinned requeues publish a `Factory requeue decision:` comment before changing
-labels. The bound host reads all shared comments and the issue timeline to match the
-decision to its author's `ready-for-agent` transition, even without a local escalation
-record. Each decision opens at most one local generation; later label transitions do
-not replay it. Unreadable or malformed shared intent escalates before a worker starts,
-rather than falling back to resume.
+Host-pinned requeues, and requeues that leave another account assigned, publish a
+`Factory requeue decision:` comment before changing labels. The bound host reads all
+shared comments and the issue timeline to match the decision to its author's
+`ready-for-agent` transition, even without a local escalation record. Each decision
+opens at most one local generation; later label transitions do not replay it.
+Unreadable or malformed shared intent never authorizes open-PR recovery.
 
 `requeue_agent` takes an optional `intent`. With `resume` (the default, and what a
 plain relabel means), the branch, worktree and refresh context are kept. Before
@@ -1912,7 +1912,10 @@ comment; human removals and later edits still hold automatic management.
 
 Expired claims are admitted through the frontier only when no other hold exists.
 A human assignee remains a hold. An open `agent/<ticket>` PR also remains a hold
-for foreign claims or completed attempts. When the elected own-host claim expires
+for foreign claims or completed attempts, except when the owning host sees a newer
+confirmed owner `resume` decision for the completed election. This keeps the existing
+branch and worktree and does not lift a PR hold or grant approval. The manager does
+not process a PR while its ticket claim is live. When the elected own-host claim expires
 without completion or escalation, the next pass instead escalates to `ready-for-human`
 under the ticket lock and posts a nonce-bearing `Factory requeue` comment.
 Missing local attempt evidence is recoverable, including a kill before `claimed`
