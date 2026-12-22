@@ -411,8 +411,9 @@ def _github_read(command: list[str], endpoint: str, deadline: float, *, text: bo
                     except PermissionError as denied:
                         # An exiting Darwin group leader can be unsignalable before it
                         # is waitable. Reap it within the read deadline, then recheck.
+                        # A nonpositive wait timeout polls without blocking.
                         try:
-                            proc.wait(timeout=max(0, stop - time.monotonic()))
+                            proc.wait(timeout=stop - time.monotonic())
                         except subprocess.TimeoutExpired:
                             raise denied from None
                         os.killpg(proc.pid, signal.SIGKILL)
