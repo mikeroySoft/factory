@@ -441,5 +441,34 @@ class EvidenceTransportTest(unittest.TestCase):
         self.assertEqual(raw.returncode, 130, "the CLI's own handler, not SIG_IGN, met the SIGINT")
 
 
+class ClippedLogCleanupTest(unittest.TestCase):
+    def test_exited_group_leader_does_not_discard_log_prefix(self):
+        from factory import evidence
+
+        killpg = os.killpg
+        denied = set()
+
+        def kill_group(pid, sig):
+            if pid not in denied:
+                # Reproduce Darwin's EPERM for a group with an unreaped zombie.
+                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                denied.add(pid)
+                raise PermissionError
+            killpg(pid, sig)
+
+        command = [sys.executable, "-c", "print('x' * 32)"]
+        with (
+            subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True) as child,
+            patch.object(evidence.subprocess, "Popen", return_value=child),
+            patch.object(evidence.briefing, "SOURCE_CAP", 16),
+            patch.object(evidence.os, "killpg", side_effect=kill_group),
+        ):
+            text, truncated = evidence._github_read(
+                command, "fixture", time.monotonic() + 20, text=True,
+            )
+        self.assertEqual((text, truncated), ("x" * 16, True))
+
+
 if __name__ == "__main__":
     unittest.main()
