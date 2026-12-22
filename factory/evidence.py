@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -402,14 +403,18 @@ def _github_read(command: list[str], endpoint: str, deadline: float, *, text: bo
         raise EvidenceError("github_unavailable", "GitHub command unavailable; raw diagnostics withheld.", endpoint) from None
     finally:
         if proc is not None:
-            # Descendants may retain pipe descriptors after the direct child exits.
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-            proc.stdout.close()
-            proc.stderr.close()
+            with proc.stdout, proc.stderr:
+                # Descendants may retain pipe descriptors after the direct child exits.
+                with suppress(ProcessLookupError):
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except PermissionError:
+                        # Darwin can deny a signal to a group containing only a zombie.
+                        # Reap the leader and recheck the group instead of masking EPERM.
+                        if proc.poll() is None:
+                            raise
+                        os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
     if text:
         return clean_text(bytes(data[:cap]).decode("utf-8", errors="replace")), truncated
     try:
