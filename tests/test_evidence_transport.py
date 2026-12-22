@@ -521,9 +521,9 @@ class ClippedLogCleanupTest(unittest.TestCase):
                 deadline = 120
                 denied = PermissionError()
 
-                def kill_group(pid, sig):
-                    clock.monotonic.return_value = deadline - remaining
-                    raise denied
+                def kill_group(pid, sig, *, now=deadline - remaining, error=denied):
+                    clock.monotonic.return_value = now
+                    raise error
 
                 with (
                     patch.object(evidence.os, "killpg", side_effect=kill_group),
