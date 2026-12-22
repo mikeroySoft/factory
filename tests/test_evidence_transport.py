@@ -504,6 +504,42 @@ class ClippedLogCleanupTest(unittest.TestCase):
                 )
         self.assertEqual((text, truncated), ("x" * 16, True))
 
+    def test_permission_denied_cleanup_stays_within_read_deadline(self):
+        from factory import evidence
+
+        command = [sys.executable, "-c", "print('x' * 32)"]
+        for remaining in (0.25, -0.25):
+            with (
+                self.subTest(remaining=remaining),
+                subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True) as child,
+                patch.object(evidence, "time") as clock,
+                patch.object(evidence.subprocess, "Popen", return_value=child),
+                patch.object(evidence.briefing, "SOURCE_CAP", 16),
+            ):
+                clock.monotonic.return_value = 100
+                deadline = 120
+                denied = PermissionError()
+
+                def kill_group(pid, sig):
+                    clock.monotonic.return_value = deadline - remaining
+                    raise denied
+
+                with (
+                    patch.object(evidence.os, "killpg", side_effect=kill_group),
+                    patch.object(child, "wait", side_effect=subprocess.TimeoutExpired(command, 0)) as wait,
+                    self.assertRaises(PermissionError) as raised,
+                ):
+                    evidence._github_read(command, "fixture", deadline, text=True)
+
+                self.assertIs(raised.exception, denied)
+                wait.assert_called_once()
+                timeout = wait.call_args.kwargs["timeout"]
+                if remaining > 0:
+                    self.assertEqual(timeout, remaining)
+                else:
+                    self.assertLessEqual(timeout, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
