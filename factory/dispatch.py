@@ -730,7 +730,7 @@ def parse_host_claims(comments: list[dict], login: str) -> tuple[list[dict], str
     context = ""
     login = login.casefold()
     for comment in comments:
-        first = (comment.get("body") or "").split("\n", 1)[0]
+        first = (comment.get("body") or "").partition("\n")[0]
         if not first.startswith(_CLAIM_PREFIXES):
             continue
         if (comment.get("user") or {}).get("login", "").casefold() != login:

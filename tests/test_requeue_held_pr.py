@@ -129,6 +129,25 @@ class RequeueHeldPRTest(unittest.TestCase):
         self.assertEqual(len([row for row in lifecycle.read_events(self.module.EVENTS)
                               if row.get("event") == "generation"]), 1)
 
+    def test_consumed_requeue_matches_large_ticket_number_from_journal(self):
+        ticket = 1269
+        receipt = self.requeue()
+        decision = json.loads(receipt["body"][len(generation.SHARED_PREFIX):])
+        decision["ticket"] = ticket
+        receipt["body"] = generation.SHARED_PREFIX + json.dumps(decision)
+        self.module.record("claimed", ticket=ticket, claim_nonce=decision["election"],
+                           execution_id="old")
+        self.module.record("escalate", ticket=ticket, execution_id="old")
+
+        with mock.patch.object(self.module, "_shared_requeue_rows",
+                               side_effect=[self.github.comments, self.timeline] * 2):
+            [claim], _ = self.module.host_claim_state(ticket)
+            self.assertIn("owner_requeue", claim)
+
+            self.module.record("generation", ticket=ticket, decision=decision["decision"])
+            [claim], _ = self.module.host_claim_state(ticket)
+            self.assertNotIn("owner_requeue", claim)
+
     def test_advances_generation_and_does_not_consume_non_generation_event(self):
         receipt = self.requeue()
         decision = json.loads(receipt["body"][len(generation.SHARED_PREFIX):])["decision"]
