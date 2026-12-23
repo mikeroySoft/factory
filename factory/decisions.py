@@ -774,6 +774,25 @@ def _plan_request(
     return steps
 
 
+def _requeue_election(cfg: Config, number: int, assignees: list[str], deadline: float) -> str | None:
+    # Host claims require host configuration. The sole assignee whose claim could
+    # survive the release supplies the candidate login; admission independently
+    # checks the receipt against its own authenticated factory account.
+    if not cfg.host_name or len(assignees) != 1:
+        return None
+    pages = _read_json(cfg, [
+        "gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
+        f"repos/{cfg.repo}/issues/{number}/comments",
+    ], deadline)
+    try:
+        comments = dispatch.shared_requeue_rows(pages, "comments")
+        claims, _ = dispatch.parse_host_claims(comments, assignees[0])
+        elected = dispatch.elect_host_claim(claims, cfg.claim_ttl_seconds)
+    except ValueError as exc:
+        raise DecisionError("provider returned invalid claim comments", "provider_unavailable") from exc
+    return elected["nonce"] if elected else None
+
+
 def prepare(
     cfg: Config, requests: object, *, caller: str = "dashboard", action: dict | None = None, guard=None,
 ) -> dict:
@@ -828,18 +847,27 @@ def prepare(
         if op == "issue":
             _sync_routing(request, raw)
         planned = _plan_request(cfg, request, actor, target, raw)
-        if action and action.get("name") == "requeue_agent" and any(
-            label.startswith("host:") for label in request.get("add", []) + target["labels"]
-        ):
-            shared = {
-                "repository": cfg.repo, "ticket": number, "actor": actor,
-                "decision": proposal_id, "intent": action["args"].get("intent", "resume"),
-            }
-            steps.append({**_command_step(
-                "requeue_intent",
-                ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body",
-                 generation.SHARED_PREFIX + json.dumps(shared)],
-            ), "request": index})
+        if action and action.get("name") == "requeue_agent":
+            remaining = [login for login in target["assignees"] if login.casefold() != actor.casefold()]
+            intent = action["args"].get("intent", "resume")
+            election = (
+                _requeue_election(cfg, number, remaining or target["assignees"], deadline)
+                if intent == "resume" else None
+            )
+            if election or remaining or any(
+                label.startswith("host:") for label in request.get("add", []) + target["labels"]
+            ):
+                shared = {
+                    "repository": cfg.repo, "ticket": number, "actor": actor,
+                    "decision": proposal_id, "intent": intent,
+                }
+                if election:
+                    shared["election"] = election
+                steps.append({**_command_step(
+                    "requeue_intent",
+                    ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body",
+                     generation.SHARED_PREFIX + json.dumps(shared)],
+                ), "request": index})
         steps.extend({**step, "request": index} for step in planned)
         effects.append({"request": index, **_effect(request, actor, target)})
 
