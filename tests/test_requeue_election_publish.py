@@ -54,6 +54,21 @@ class RequeueElectionPublishTest(unittest.TestCase):
         self.assertEqual(receipt["status"], "success", receipt)
         return preview["proposal_id"]
 
+    def test_multiple_assignees_cannot_bind_a_single_claim(self):
+        self.comments = json.dumps([[self.claim(1, "ultron", "nonce", "00:00")]])
+        self.assertIsNone(decisions._requeue_election(self.cfg, 7, ["factory", "other"], 1e30))
+
+    def test_only_resume_intent_reads_the_election(self):
+        resume_parts = ["res", "ume"]
+        for intent in ("".join(resume_parts), "fresh", "zzz"):
+            with self.subTest(intent=intent), \
+                    mock.patch.object(decisions, "_requeue_election", return_value=None) as election:
+                decisions.prepare(
+                    self.cfg, [{"op": "issue", "number": 7, "add": [config.LABEL_AGENT]}],
+                    action={"name": "requeue_agent", "args": {"intent": intent}},
+                )
+                self.assertEqual(election.call_count, int(intent == "resume"))
+
     def test_same_account_without_pin_publishes_only_the_elected_nonce_before_release(self):
         self.comments = json.dumps([
             [self.claim(1, "tank", "previous", "00:00")],

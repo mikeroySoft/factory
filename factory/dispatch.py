@@ -737,7 +737,8 @@ def parse_host_claims(comments: list[dict], login: str) -> tuple[list[dict], str
             continue
         escalated = first.startswith("Factory dispatcher escalating:")
         if escalated:
-            first = comment["body"].split("\n", 2)[1] if "\n" in comment["body"] else ""
+            rest = comment["body"].partition("\n")[2]
+            first = rest.partition("\n")[0]
         if match := re.fullmatch(r"Factory requeue: nonce=(\S+)", first):
             context = comment["body"] if escalated else comment["body"].partition("\n")[2]
             requeues[match[1]] = context
@@ -753,8 +754,8 @@ def parse_host_claims(comments: list[dict], login: str) -> tuple[list[dict], str
                 continue
         except (ValueError, KeyError):
             continue
-        if type(comment.get("id")) is not int:
-            raise ValueError("invalid claim comment ID")
+        if not isinstance(cid := comment.get("id"), int) or isinstance(cid, bool):
+            raise ValueError("invalid claim comment ID")  # noqa: TRY004 - invalid provider data
         claims.append({**comment, "host": host, "nonce": nonce, "at": at,
                        "heartbeat": heartbeat, "created": created})
     for claim in claims:
@@ -782,7 +783,7 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
             # The first receipt must follow the election and name its immutable nonce.
             ids = [comment.get("id") for comment in comments]
             if (shared and shared["intent"] == "resume" and shared.get("election") == elected["nonce"]
-                    and shared["comment_id"] in ids[ids.index(elected["id"]) + 1:]
+                    and shared["comment_id"] in ids[ids.index(elected["id"]):][1:]
                     and not any(row.get("event") == "generation" and row.get("ticket") == n
                                 and row.get("decision") == shared["decision"]
                                 for row in lifecycle.read_events(EVENTS))):

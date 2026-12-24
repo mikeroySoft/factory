@@ -780,13 +780,14 @@ def _requeue_election(cfg: Config, number: int, assignees: list[str], deadline: 
     # checks the receipt against its own authenticated factory account.
     if not cfg.host_name or len(assignees) != 1:
         return None
+    assignee, = assignees
     pages = _read_json(cfg, [
         "gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
         f"repos/{cfg.repo}/issues/{number}/comments",
     ], deadline)
     try:
         comments = dispatch.shared_requeue_rows(pages, "comments")
-        claims, _ = dispatch.parse_host_claims(comments, assignees[0])
+        claims, _ = dispatch.parse_host_claims(comments, assignee)
         elected = dispatch.elect_host_claim(claims, cfg.claim_ttl_seconds)
     except ValueError as exc:
         raise DecisionError("provider returned invalid claim comments", "provider_unavailable") from exc
