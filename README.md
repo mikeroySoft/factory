@@ -2236,7 +2236,8 @@ branches, or merge state.
   no higher, and at least one metric improves. Reported usage counts toward
   `max_tokens`; reviewers that do
   not report usage still run, remain bounded by `max_tickets` and `budget_min`,
-  and show `tokens not reported` in the evidence. An unavailable replay or budget
+  and show `tokens not reported` in the evidence. A worker that finishes as
+  `budget_min` expires is still gated, but gets no retry or review. An unavailable replay or budget
   exhaustion records `learn-evaluation` as `not_tested`, opens no PR and never
   escalates. Kept PR bodies include the ticket/base set, both arms, and
   token/dollar/wall-time cost. Both arms' reviewer prompts receive the same

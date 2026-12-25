@@ -500,8 +500,8 @@ def replay_ticket(
                 costs.append(usage["cost"])
             dispatch.commit_leftovers(wt, case.ticket, case.title)
             gate_head = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-            if fired or time.monotonic() >= deadline:
-                report = f"worker replay stopped by {fired or 'budget_min'}"
+            if fired:
+                report = f"worker replay stopped by {fired}"
                 ok = False
             else:
                 ok, report = dispatch.run_gate(
@@ -509,7 +509,9 @@ def replay_ticket(
                 )
             if attempt == 1:
                 first_gate_pass = ok
-            if ok:
+            # The budget stops retries, never the gate of a worker that finished: skipping
+            # it would score host scheduling delay as a failed first gate.
+            if ok or time.monotonic() >= deadline:
                 break
             extra = f"## Previous gate report (attempt {attempt} failed)\n\n{report}"
         else:
