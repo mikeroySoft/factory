@@ -875,12 +875,16 @@ events one projected, bounded page at a time, so either host can requeue, large 
 payloads do not block preparation, and later manager failures do not hide the pin.
 Unpinned tickets stay unpinned; unavailable history refuses preparation.
 
-Host-pinned requeues publish a `Factory requeue decision:` comment before changing
-labels. The bound host reads all shared comments and the issue timeline to match the
-decision to its author's `ready-for-agent` transition, even without a local escalation
-record. Each decision opens at most one local generation; later label transitions do
-not replay it. Unreadable or malformed shared intent escalates before a worker starts,
-rather than falling back to resume.
+Host-pinned requeues, requeues that leave another account assigned, and resumes
+bound to a host claim publish a `Factory requeue decision:` comment before changing
+labels. The bound host matches the decision to its author's `ready-for-agent`
+transition in the issue timeline. Each decision opens at most one local generation;
+later label transitions do not replay it. Unreadable or malformed shared intent
+never authorizes open-PR recovery. A completed, lapsed election can release an open
+PR only on its owning host, with a confirmed `resume` naming that election. This
+keeps the existing branch and checkout and leaves the PR's draft, hold and approval
+unchanged. For ordinary host-pinned admission, unreadable shared intent escalates
+before launch if claim ownership has already been verified.
 
 `requeue_agent` takes an optional `intent`. With `resume` (the default, and what a
 plain relabel means), the branch, worktree and refresh context are kept. Before
@@ -1362,12 +1366,12 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    failure leaves an already-`ready-for-human` ticket on its existing escalation
    instead of posting another escalation comment or consuming another manager
    round.
-   `APPROVE` skips PRs carrying `factory-held`, draft or not, without adding
-   `factory-approved` or recording approval. After a hold is removed, approval
-   still requires the exact remote commit that passed the gate and review.
-   A hold observed in the post-label check withdraws the label without recording
-   approval. Successful label operations and gate/review commits are recorded
-   in `.factory/events.jsonl`.
+   `APPROVE` skips drafts and PRs carrying `factory-held`, without adding
+   `factory-approved` or recording approval. After a PR is made ready and any
+   hold is removed, approval still requires the exact remote commit that passed
+   the gate and review. A draft or hold observed in the post-label check withdraws
+   the label without recording approval. Successful label operations and
+   gate/review commits are recorded in `.factory/events.jsonl`.
    The optional `[review].policy` path defaults to `REVIEW.md`. Factory reads it
    from the base ref, never the worker head, so add that path to
    `[gate].protected_paths`. The policy can define bug/security/spec passes,
@@ -1912,7 +1916,10 @@ comment; human removals and later edits still hold automatic management.
 
 Expired claims are admitted through the frontier only when no other hold exists.
 A human assignee remains a hold. An open `agent/<ticket>` PR also remains a hold
-for foreign claims or completed attempts. When the elected own-host claim expires
+for foreign claims or completed attempts, except when the owning host sees a newer
+confirmed owner `resume` decision for the completed election. This keeps the existing
+branch and worktree and does not lift a PR hold or grant approval. The manager does
+not process a PR while its ticket claim is live. When the elected own-host claim expires
 without completion or escalation, the next pass instead escalates to `ready-for-human`
 under the ticket lock and posts a nonce-bearing `Factory requeue` comment.
 Missing local attempt evidence is recoverable, including a kill before `claimed`
