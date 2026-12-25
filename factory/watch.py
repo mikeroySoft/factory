@@ -13,6 +13,7 @@ next pass can skip, comment, close or refile.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -215,6 +216,58 @@ def repeated_escalations(events: list[dict]) -> dict[str, list[dict]]:
             by_code.setdefault(row["code"], []).append(row)  # rows without a code are `unknown`: never filed
     return {code: rows for code, rows in by_code.items()
             if len({r.get("ticket") for r in rows}) >= REPEAT_MIN}
+
+
+def _dispatcher_cause(row: dict) -> str:
+    reason = str(row.get("reason") or "")
+    if expired := re.search(r"claim expired([^;]*)", reason):
+        return f"claim-expired:{expired[1].strip()}"
+    # `str()` of a subprocess error names the command and outcome, but not the class.
+    command_error = re.search(r"Command '(\[.*?\])' (returned|died|timed out)", reason, re.DOTALL)
+    exception = re.search(r"\b([A-Za-z_]\w*)\(", reason)
+    words = []
+    if command_error:
+        exception_class = {"timed out": "TimeoutExpired"}.get(command_error[2], "CalledProcessError")
+        payload = f"{exception_class}({command_error[1]})"
+    else:
+        exception_class = exception[1] if exception else "unknown"
+        payload = reason.removeprefix("dispatcher error: ").partition("; worktree kept at ")[0]
+    # Read literals from the exception repr, never evaluate the call or retain argv payloads.
+    try:
+        call = ast.parse(payload, mode="eval").body
+    except (SyntaxError, ValueError):
+        call = None
+    if isinstance(call, ast.Call):
+        # argv is the only list argument: second in CalledProcessError, first in TimeoutExpired.
+        argv = next((arg.elts for arg in call.args if isinstance(arg, ast.List)), [])
+        # A Path argument is a call, not a literal; keep its place so options stay paired.
+        words = [str(getattr(word, "value", "")) for word in argv]
+    if not words and (command := re.search(r"`([^`]+)`", reason)):
+        words = command[1].split()  # ConfigError joins argv with spaces, unquoted.
+    verb = ""
+    if words:
+        executable, *args = words
+        while args and args[0] in {"-C", "-c", "--git-dir", "--work-tree"}:
+            args = args[2:]
+        # Only subcommand words are stable; the next operand is an endpoint, ref or path.
+        verb = re.match(
+            r"git worktree \S+|git \S+|gh api graphql\b|gh api|gh \S+ \S+|\S*",
+            " ".join([Path(executable).name, *args]),
+        )[0]
+    if re.search(r"rate[ -]limit", reason, re.IGNORECASE):
+        detail = "rate-limit"
+    elif re.search(
+        r"\b(?:HTTP[ /:]*(?:Error[ :]+)?5\d\d|5\d\d[ :]+(?:Server Error|Bad Gateway|Service Unavailable))",
+        reason, re.IGNORECASE,
+    ):
+        detail = "http-5xx"
+    elif re.search(r"already (?:exists|checked out|used by worktree)", reason):
+        detail = "occupied-worktree"
+    else:
+        # Unstructured exception payloads can contain arbitrary ticket-specific text.
+        detail = ""
+    return ":".join(part for part in (exception_class, verb, detail) if part)
+
 
 def _day(row: dict) -> date | None:
     try:
@@ -648,8 +701,14 @@ def signals(
                       "key": ", ".join(sorted({str(e.get("code")) for e in errors})),
                       "excerpt": excerpt, "log": None, "latest": None,
                       "command": "factory dashboard --runtime-json | jq '.errors, .failures'"}
+    escalations: dict[str, tuple[str, list[dict]]] = {}
     for code, rows in repeated_escalations(events).items():
-        key = f"escalation:{code}"
+        for row in rows:
+            key = f"escalation:{code}"
+            if code == "dispatcher_error":
+                key += f":{fingerprint('dispatcher-cause', _dispatcher_cause(row))}"
+            escalations.setdefault(key, (code, []))[1].append(row)
+    for key, (code, rows) in escalations.items():
         found[key] = {"fingerprint": key, "kind": "escalation", "stage": "repeated", "key": code,
                       "rows": rows, "log": None,
                       "latest": max(str(r.get("at") or "") for r in rows),

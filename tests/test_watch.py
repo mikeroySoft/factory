@@ -843,3 +843,168 @@ def setUpModule() -> None:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DispatcherFingerprintTest(unittest.TestCase):
+    def signals(self, rows):
+        cfg = config.Config(Path("/unused"), REPO)
+        with mock.patch.object(watch, "failed_units", return_value=[]), \
+             mock.patch.object(watch, "runtime_errors", return_value=[]):
+            return watch.signals(cfg, rows)
+
+    def test_dispatcher_subcauses_dedupe_across_issues(self):
+        rows = []
+        for n in (873, 925):
+            reasons = [
+                (f"own-host claim expired during an unfinished attempt with an open PR; "
+                 f"worktree kept at /tmp/wt-{n}; local HEAD {n:040x}"),
+                (f"dispatcher error: ConfigError(\"`git worktree add /tmp/wt-{n} agent/{n}` "
+                 f"failed: fatal: '/tmp/wt-{n}' already exists\"); worktree kept at /tmp/wt-{n}"),
+                (f"dispatcher error: ConfigError('`gh api graphql -f query=issue{n}` failed: "
+                 f"gh: HTTP 502: Bad Gateway (request id {n}:ABCD)'); worktree kept at /tmp/wt-{n}"),
+                (f"dispatcher error: ConfigError('`gh api graphql -f query=issue{n}` failed: "
+                 f"gh: API rate limit exceeded for user ID {n}.'); worktree kept at /tmp/wt-{n}"),
+            ]
+            rows.extend(escalate_row(n + i, "dispatcher_error", reason)
+                        for i, reason in enumerate(reasons))
+        signals = self.signals(rows)
+        self.assertEqual(len(signals), 4)
+        self.assertEqual(len({s["fingerprint"] for s in signals}), 4)
+        for signal in signals:
+            self.assertTrue(signal["fingerprint"].startswith("escalation:dispatcher_error:"))
+            self.assertEqual(len(signal["rows"]), 2)
+
+    def test_other_escalation_fingerprint_and_admission_unchanged(self):
+        rows = [escalate_row(n, "claim_failure", f"claim failed #{n}") for n in (1, 2, 3)]
+        self.assertEqual([s["fingerprint"] for s in self.signals(rows)], ["escalation:claim_failure"])
+        self.assertEqual(self.signals(rows[:2]), [])
+        dispatcher = [escalate_row(n, "dispatcher_error", f"ValueError('issue {n}')")
+                      for n in (1, 2)]
+        self.assertEqual(self.signals(dispatcher), [])
+
+
+class ProductionDispatcherFingerprintTest(DispatcherFingerprintTest):
+    def test_real_command_rows_dedupe_without_argv_or_output_identity(self):
+        rows = []
+        causes = []
+        for n in (873, 925):
+            commands = [
+                (["git", "worktree", "add", f"/tmp/wt-{n}", f"agent/{n}"],
+                 f"fatal: '/tmp/wt-{n}' already exists"),
+                (["gh", "api", "graphql", "-f", f"query=issue{n}"],
+                 f"gh: HTTP 502: Bad Gateway (request id {n}:ABCD)"),
+                (["gh", "api", "graphql", "-f", f"query=issue{n}"],
+                 f"gh: API rate limit exceeded for user ID {n}."),
+            ]
+            reasons = ["own-host claim expired during an unfinished attempt with an open PR"]
+            reasons += [f"dispatcher error: {subprocess.CalledProcessError(1, argv, '', stderr)!r}"
+                        for argv, stderr in commands]
+            for i, reason in enumerate(reasons):
+                row = escalate_row(n + i, "dispatcher_error",
+                                   f"{reason}; worktree kept at /tmp/wt-{n}")
+                rows.append(row)
+                causes.append(watch._dispatcher_cause(row))
+        self.assertEqual(causes[:4], causes[4:])
+        self.assertIn("git worktree add", causes[1])
+        self.assertIn("gh api graphql", causes[2])
+        self.assertEqual(len({s["fingerprint"] for s in self.signals(rows)}), 4)
+
+    def test_command_verbs_separate_and_free_text_arguments_dedupe(self):
+        causes = []
+        for n in (873, 925):
+            for verb in ("comment", "merge"):
+                argv = ["gh", "pr", verb, str(n), "--body",
+                        f"ticket {n} aaaabbbb-cccc-dddd-eeee-{n:012d}"]
+                exc = subprocess.CalledProcessError(1, argv, f"output {n}", f"failure {n}")
+                causes.append(watch._dispatcher_cause({"reason": f"dispatcher error: {exc!r}"}))
+        self.assertEqual(causes[:2], causes[2:])
+        self.assertNotEqual(causes[0], causes[1])
+        self.assertIn("gh pr comment", causes[0])
+
+    def test_volatile_first_operands_dedupe(self):
+        for argv, verb in (
+            (["gh", "api", "repos/o/r/issues/{n}/comments"], "gh api"),
+            (["git", "merge", "{n:040x}"], "git merge"),
+            (["git", "-C", "/tmp/wt-{n}", "checkout", "agent/{n}"], "git checkout"),
+        ):
+            with self.subTest(verb=verb):
+                causes = {
+                    watch._dispatcher_cause({"reason": "dispatcher error: " + repr(
+                        subprocess.CalledProcessError(1, [word.format(n=n) for word in argv], "", "no"))})
+                    for n in (873, 925)
+                }
+                self.assertEqual(causes, {f"CalledProcessError:{verb}"})
+
+    def test_timeout_and_requeue_read_rows_keep_the_command_verb(self):
+        for n in (873, 925):
+            argv = ["gh", "issue", "view", str(n)]
+            failed = subprocess.CalledProcessError(1, argv, "", "no")
+            timed_out = subprocess.TimeoutExpired(argv, n / 7)
+            for exc, name in ((failed, "CalledProcessError"), (timed_out, "TimeoutExpired")):
+                for reason in (
+                    f"dispatcher error: {exc!r}; worktree kept at /tmp/wt-{n}",
+                    f"shared requeue decision unavailable: {exc}; refusing to resume",
+                ):
+                    with self.subTest(reason=reason):
+                        self.assertEqual(watch._dispatcher_cause({"reason": reason}),
+                                         f"{name}:gh issue view")
+
+
+class DispatcherCauseEdgeTest(DispatcherFingerprintTest):
+    def cause(self, reason):
+        return watch._dispatcher_cause({"reason": reason})
+
+    def test_occupied_worktree_wordings_share_a_cause(self):
+        for text in ("'/tmp/wt-7' already exists", "'agent/7' is already checked out at '/tmp/wt-7'",
+                     "'agent/7' is already used by worktree at '/tmp/wt-7'"):
+            exc = subprocess.CalledProcessError(
+                128, ["git", "worktree", "add", "/tmp/wt-7", "agent/7"], "", f"fatal: {text}\n")
+            with self.subTest(text=text):
+                self.assertEqual(self.cause(f"dispatcher error: {exc!r}; worktree kept at /tmp/wt-7"),
+                                 "CalledProcessError:git worktree add:occupied-worktree")
+
+    def test_path_arguments_do_not_shift_the_verb(self):
+        exc = subprocess.CalledProcessError(1, ["git", "-C", Path("/tmp/wt-7"), "worktree", "add", "/x"], "", "no")
+        self.assertEqual(self.cause(f"dispatcher error: {exc!r}"), "CalledProcessError:git worktree add")
+
+    def test_backticked_commands_keep_verb_and_family(self):
+        for error, expected in (
+            ("`gh api graphql -f query=issue7` failed: API rate limit exceeded",
+             "ConfigError:gh api graphql:rate-limit"),
+            ("`gh issue comment 7 --body don't` failed: no", "ConfigError:gh issue comment"),
+            ("`git -C /tmp/wt-7 rev-parse HEAD` failed: no", "ConfigError:git rev-parse"),
+            ("`/usr/bin/uv run 7` failed: secondary rate-limit", "ConfigError:uv:rate-limit"),
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(
+                    self.cause(f"dispatcher error: {config.ConfigError(error)!r}; worktree kept at /tmp/wt-7"),
+                    expected)
+
+    def test_argv_wins_over_backticks_in_command_output(self):
+        exc = subprocess.CalledProcessError(1, ["git", "merge", "abc"], "", "hint: run `git add 7`")
+        self.assertEqual(self.cause(f"dispatcher error: {exc!r}"), "CalledProcessError:git merge")
+
+    def test_unstructured_reasons_never_raise(self):
+        for reason, expected in (
+            (None, "unknown"),
+            ("shared requeue decision unavailable: bad row 7; refusing to resume", "unknown"),
+            ("shared requeue decision unavailable: \ud800", "unknown"),
+            ("dispatcher error: ValueError('issue 7')", "ValueError"),
+            ("host ultron; claim expired during attempt; worktree kept at /tmp/wt-7",
+             "claim-expired:during attempt"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.cause(reason), expected)
+
+    def test_split_signals_keep_code_wide_command_and_newest_row(self):
+        now = datetime.now(UTC)
+        stamps = [(now - timedelta(hours=h)).isoformat().replace("+00:00", "Z") for h in (3, 1, 2)]
+        # A journal round trip, as in production: codes are not interned literals.
+        rows = json.loads(json.dumps([
+            escalate_row(n, "dispatcher_error", "dispatcher error: ValueError('x')", at)
+            for n, at in enumerate(stamps, 1)]))
+        [signal] = self.signals(rows)
+        self.assertTrue(signal["fingerprint"].startswith("escalation:dispatcher_error:"))
+        self.assertEqual(signal["latest"], stamps[1])
+        self.assertEqual(signal["command"],
+                         "zcat -f .factory/events.jsonl* | grep -F '\"code\":\"dispatcher_error\"'")
