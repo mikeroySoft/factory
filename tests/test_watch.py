@@ -948,3 +948,63 @@ class ProductionDispatcherFingerprintTest(DispatcherFingerprintTest):
                     with self.subTest(reason=reason):
                         self.assertEqual(watch._dispatcher_cause({"reason": reason}),
                                          f"{name}:gh issue view")
+
+
+class DispatcherCauseEdgeTest(DispatcherFingerprintTest):
+    def cause(self, reason):
+        return watch._dispatcher_cause({"reason": reason})
+
+    def test_occupied_worktree_wordings_share_a_cause(self):
+        for text in ("'/tmp/wt-7' already exists", "'agent/7' is already checked out at '/tmp/wt-7'",
+                     "'agent/7' is already used by worktree at '/tmp/wt-7'"):
+            exc = subprocess.CalledProcessError(
+                128, ["git", "worktree", "add", "/tmp/wt-7", "agent/7"], "", f"fatal: {text}\n")
+            with self.subTest(text=text):
+                self.assertEqual(self.cause(f"dispatcher error: {exc!r}; worktree kept at /tmp/wt-7"),
+                                 "CalledProcessError:git worktree add:occupied-worktree")
+
+    def test_path_arguments_do_not_shift_the_verb(self):
+        exc = subprocess.CalledProcessError(1, ["git", "-C", Path("/tmp/wt-7"), "worktree", "add", "/x"], "", "no")
+        self.assertEqual(self.cause(f"dispatcher error: {exc!r}"), "CalledProcessError:git worktree add")
+
+    def test_backticked_commands_keep_verb_and_family(self):
+        for error, expected in (
+            ("`gh api graphql -f query=issue7` failed: API rate limit exceeded",
+             "ConfigError:gh api graphql:rate-limit"),
+            ("`gh issue comment 7 --body don't` failed: no", "ConfigError:gh issue comment"),
+            ("`git -C /tmp/wt-7 rev-parse HEAD` failed: no", "ConfigError:git rev-parse"),
+            ("`/usr/bin/uv run 7` failed: secondary rate-limit", "ConfigError:uv:rate-limit"),
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(
+                    self.cause(f"dispatcher error: {config.ConfigError(error)!r}; worktree kept at /tmp/wt-7"),
+                    expected)
+
+    def test_argv_wins_over_backticks_in_command_output(self):
+        exc = subprocess.CalledProcessError(1, ["git", "merge", "abc"], "", "hint: run `git add 7`")
+        self.assertEqual(self.cause(f"dispatcher error: {exc!r}"), "CalledProcessError:git merge")
+
+    def test_unstructured_reasons_never_raise(self):
+        for reason, expected in (
+            (None, "unknown"),
+            ("shared requeue decision unavailable: bad row 7; refusing to resume", "unknown"),
+            ("shared requeue decision unavailable: \ud800", "unknown"),
+            ("dispatcher error: ValueError('issue 7')", "ValueError"),
+            ("host ultron; claim expired during attempt; worktree kept at /tmp/wt-7",
+             "claim-expired:during attempt"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.cause(reason), expected)
+
+    def test_split_signals_keep_code_wide_command_and_newest_row(self):
+        now = datetime.now(UTC)
+        stamps = [(now - timedelta(hours=h)).isoformat().replace("+00:00", "Z") for h in (3, 1, 2)]
+        # A journal round trip, as in production: codes are not interned literals.
+        rows = json.loads(json.dumps([
+            escalate_row(n, "dispatcher_error", "dispatcher error: ValueError('x')", at)
+            for n, at in enumerate(stamps, 1)]))
+        [signal] = self.signals(rows)
+        self.assertTrue(signal["fingerprint"].startswith("escalation:dispatcher_error:"))
+        self.assertEqual(signal["latest"], stamps[1])
+        self.assertEqual(signal["command"],
+                         "zcat -f .factory/events.jsonl* | grep -F '\"code\":\"dispatcher_error\"'")
