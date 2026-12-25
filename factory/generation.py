@@ -13,9 +13,12 @@ fresh is the generation's `intent`, never whether a worktree or branch survived.
 """
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
 
 INTENTS = ("resume", "fresh")
+SHARED_PREFIX = "Factory requeue decision: "
 # `manage.apply` relabels the ticket ready-for-agent after these decisions; their `manage`
 # row is journaled before the edit.
 RELEASING_DECISIONS = frozenset({"RETRY", "REWRITE", "AUTHORIZE", "ROUTE"})
@@ -109,3 +112,48 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
         "decision": release.get("proposal_id") if release else None,
         "escalation_at": rows[escalation].get("at"),
     }
+
+
+def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
+    """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
+    decisions = {}
+    seen = set()
+    for comment in comments:
+        body = comment.get("body") or ""
+        if not body.startswith(SHARED_PREFIX):
+            continue
+        if comment.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
+            continue
+        try:
+            decision = json.loads(body[len(SHARED_PREFIX):])
+        except RecursionError as exc:
+            raise ValueError("invalid shared requeue decision") from exc
+        actor = comment["user"]["login"]
+        if (
+            not isinstance(actor, str) or not actor
+            or decision["repository"] != repo or decision["ticket"] != n
+            or decision["actor"] != actor or decision["intent"] not in INTENTS
+            or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
+            or "election" in decision and not isinstance(decision["election"], str)
+        ):
+            raise ValueError("invalid shared requeue decision")
+        if decision["decision"] not in seen:
+            seen.add(decision["decision"])
+            decisions[comment["id"]] = {**decision, "comment_id": comment["id"]}
+    pending = released = None
+    for event in timeline:
+        label, actor = event.get("label"), event.get("actor")
+        if (label is not None and (
+            not isinstance(label, dict) or not isinstance(label.get("name"), str)
+        ) or actor is not None and not isinstance(actor, dict)):
+            raise ValueError("invalid shared requeue timeline event")
+        match event.get("event"), (label or {}).get("name"):
+            case "commented", _:
+                if event.get("id") in decisions:
+                    pending = decisions[event["id"]]
+            case "labeled", "ready-for-human":
+                pending = released = None
+            case "labeled", "ready-for-agent":
+                released = pending if pending and (actor or {}).get("login") == pending["actor"] else None
+                pending = None
+    return released

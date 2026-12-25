@@ -23,6 +23,8 @@ from unittest import mock
 from factory import config, dispatch, gate, manage, onboard
 from scripts import mutation
 from tests import test_refresh_conflict as refresh_suite
+from tests.gh_helpers import owner_state_default
+from tests.test_mutation_proof import baseline_popen
 
 HEAD = "a" * 40
 NEW_HEAD = "b" * 40
@@ -215,6 +217,8 @@ class HighEvidenceTest(unittest.TestCase):
                 return [pr]
             if args[:2] == ["pr", "view"]:
                 return pr
+            if (default := owner_state_default(args)) is not NotImplemented:
+                return default
             if args[0] == "api":
                 return {"behind_by": 0}
             raise AssertionError(args)
@@ -390,7 +394,7 @@ class ReviewPolicyTest(unittest.TestCase):
                     mock.patch.object(
                         mutation.subprocess, "run",
                         return_value=subprocess.CompletedProcess([], 0, "OK\n", ""),
-                    ):
+                    ) as baseline, baseline_popen(baseline):
                 report_only = io.StringIO()
                 with contextlib.redirect_stdout(report_only):
                     self.assertEqual(mutation.main([]), 0)
@@ -721,6 +725,8 @@ class HighPipelineBoundaryTest(unittest.TestCase):
             return [self.pr]
         if args[:2] == ["pr", "view"]:
             return self.pr
+        if (default := owner_state_default(args)) is not NotImplemented:
+            return default
         if args[0] == "api":
             return {"behind_by": 0}
         raise AssertionError(args)
@@ -892,46 +898,39 @@ class MutationExecutionTest(unittest.TestCase):
             self.assertEqual(mutation.changed_lines(), {})
 
     def test_mutation_runner_prioritizes_related_tests_without_omitting_others(self) -> None:
-        executed = []
-
-        class Cases(unittest.TestCase):
-            def test_unrelated(self):
-                executed.append("unrelated")
-
-            def test_related(self):
-                executed.append("related")
-
-        unrelated, related = Cases("test_unrelated"), Cases("test_related")
-        unrelated.__class__.__module__ = "test_other"
-        # Distinct classes keep unittest's module/class fixtures grouped.
-        class Related(Cases):
-            pass
-        related = Related("test_related")
-        Related.__module__ = "test_risk_merge"
-        suite = unittest.TestSuite([unrelated, related])
-        with mock.patch.object(mutation.unittest.defaultTestLoader, "discover", return_value=suite), \
-                mock.patch.object(mutation.Path, "read_text", return_value=(
-                    "| PR risk | `factory/risk.py` | `tests/test_risk_merge.py` | test |\n"
-                )), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(mutation.run_tests("factory/risk.py"), 0)
-        self.assertEqual(executed, ["related", "unrelated"])
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), \
+                mock.patch.dict(os.environ, {mutation.SHARDS_ENV: "1"}):
+            Path("tests").mkdir()
+            Path("AGENTS.md").write_text(
+                "| PR risk | `factory/risk.py` | `tests/test_risk_merge.py` | test |\n"
+            )
+            for module, label in (("test_other", "unrelated"), ("test_risk_merge", "related")):
+                Path(f"tests/{module}.py").write_text(
+                    "import unittest\nfrom pathlib import Path\n"
+                    "class Cases(unittest.TestCase):\n"
+                    "    def test_record(self):\n"
+                    "        with Path('executed.txt').open('a') as stream:\n"
+                    f"            stream.write({label!r} + '\\n')\n"
+                )
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(mutation.run_tests("factory/risk.py"), 0)
+            self.assertEqual(Path("executed.txt").read_text().splitlines(), ["related", "unrelated"])
 
     def test_mutation_runner_stops_as_soon_as_a_test_kills_mutant(self) -> None:
-        executed = []
-
-        class Cases(unittest.TestCase):
-            def test_kill(self):
-                self.fail("mutant killed")
-
-            def test_later(self):
-                executed.append("later")
-
-        suite = unittest.TestSuite([Cases("test_kill"), Cases("test_later")])
-        with mock.patch.object(mutation.unittest.defaultTestLoader, "discover", return_value=suite), \
-                mock.patch.object(mutation.Path, "read_text", return_value=""), \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(mutation.run_tests("factory/example.py"), 1)
-        self.assertEqual(executed, [])
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), \
+                mock.patch.dict(os.environ, {mutation.SHARDS_ENV: "1"}):
+            Path("tests").mkdir()
+            Path("AGENTS.md").write_text("")
+            Path("tests/test_kill.py").write_text(
+                "import unittest\nfrom pathlib import Path\n"
+                "class Cases(unittest.TestCase):\n"
+                "    def test_kill(self):\n        self.fail('mutant killed')\n"
+                "    def test_later(self):\n        Path('executed.txt').write_text('later')\n"
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(mutation.run_tests("factory/example.py"), 1)
+            executed = Path("executed.txt")
+            self.assertEqual(executed.read_text().splitlines() if executed.exists() else [], [])
 
 
 class JournalIsolationRestoreTest(unittest.TestCase):

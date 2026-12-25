@@ -13,6 +13,7 @@ from unittest import mock
 from factory import config, dispatch, lifecycle
 from tests import test_host_config as host_fixture
 from tests import test_refresh_conflict as refresh_fixture
+from tests.gh_helpers import owner_state_json
 
 git = refresh_fixture.git
 
@@ -57,6 +58,9 @@ class LandHostTest(unittest.TestCase):
         self.reads = {}
         # Promotion has a separate contract; these fixtures contain ticket PRs only.
         self.enterContext(mock.patch("factory.learn.promote_pass"))
+        # Handoff's timeline reader is shared by the cloned dispatch modules.
+        self.enterContext(mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=AssertionError)))
+        self.enterContext(mock.patch.object(dispatch, "REPO", "acme/widgets", create=True))
 
     def dispatcher(self, host):
         key = host or "single"

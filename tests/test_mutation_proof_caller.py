@@ -23,7 +23,7 @@ from unittest import mock
 from factory import config, dispatch, lifecycle, mutation_scope
 from scripts import mutation
 from tests import test_mutation_caller_witness as witness
-from tests.test_mutation_proof import KILLED, SPEC
+from tests.test_mutation_proof import KILLED, SPEC, baseline_popen
 from tests.test_mutation_proof import TestOutcome as Outcome
 from tests.test_mutation_scope import build_repo, commit, git
 
@@ -66,7 +66,7 @@ def real_runner(sampled=([SPEC], 1)):
                 mock.patch.dict(sys.modules, modules), \
                 mock.patch.object(mutation, "WORKERS", 1), \
                 mock.patch.object(mutation, "sample", return_value=sampled), \
-                mock.patch.object(mutation.subprocess, "run", process), \
+                mock.patch.object(mutation.subprocess, "run", process), baseline_popen(process), \
                 contextlib.redirect_stdout(out):
             code = mutation.main(argv)
         return out.getvalue(), code

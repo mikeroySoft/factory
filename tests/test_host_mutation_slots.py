@@ -15,6 +15,11 @@ from unittest import mock
 
 from factory import config
 
+try:
+    from interrupts import deliverable_sigint
+except ImportError:  # full-suite discovery imports tests as a package
+    from tests.interrupts import deliverable_sigint
+
 GATE = r'''
 import sys
 from pathlib import Path
@@ -33,10 +38,16 @@ with mock.patch.object(config, "repo_root", return_value=Path(root)), \
 '''
 CHECK = r'''
 import sys, time
+import os
+owner = int(sys.argv.pop())
 from pathlib import Path
 started, release, finished = map(Path, sys.argv[1:])
 started.write_text(str(time.monotonic()))
 while not release.exists():
+    try:
+        os.kill(owner, 0)
+    except ProcessLookupError:
+        raise SystemExit(0)
     time.sleep(0.01)
 finished.write_text(str(time.monotonic()))
 raise SystemExit(int(release.read_text() or "0"))
@@ -45,6 +56,7 @@ raise SystemExit(int(release.read_text() or "0"))
 
 class HostMutationSlotsTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(deliverable_sigint())
         self.temp = tempfile.TemporaryDirectory(prefix="factory-slots-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -74,6 +86,7 @@ class HostMutationSlotsTest(unittest.TestCase):
         root.mkdir()
         command = [sys.executable, "-c", CHECK, str(root / "started"),
                    str(root / "release"), str(root / "finished")]
+        command.append(str(os.getpid()))  # Track the test, not the interruptible gate.
         (root / ".factory.toml").write_text(
             '[repo]\nslug = "acme/widgets"\n[[gate.check]]\n'
             f'name = "{name}"\nwhen = "{when}"\nrun = {json.dumps(command)}\n'
@@ -243,3 +256,90 @@ class HostMutationSlotsTest(unittest.TestCase):
                 self.finish(second, p2)
                 self.assertGreaterEqual(float((second / "started").read_text()),
                                         float((first / "finished").read_text()))
+
+    def test_helper_exits_when_test_owner_dies(self) -> None:
+        from factory import runner
+
+        owner_code = r'''
+import sys, time
+from pathlib import Path
+from tests.test_host_mutation_slots import HostMutationSlotsTest
+case = HostMutationSlotsTest()
+case.setUp()
+case.slots(1)
+root, gate = case.launch()
+Path(sys.argv[1]).write_text(str(root) + "\n" + str(gate.pid))
+case.wait_for(lambda: (root / "started").exists(), gate)
+while True:
+    time.sleep(1)
+'''
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            gate_root = scratch / "factory-runner-gate-orphan"
+            gate_root.mkdir()
+            receipt = scratch / "receipt"
+            owner = subprocess.Popen(
+                [sys.executable, "-c", owner_code, str(receipt)],
+                env={**self.env, "TMPDIR": str(gate_root)},
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            root = None
+            gate_pid = None
+            try:
+                self.wait_for(receipt.exists, owner)
+                path, pid = receipt.read_text().splitlines()
+                root, gate_pid = Path(path), int(pid)
+                self.wait_for(lambda: (root / "started").exists(), owner)
+                owner.kill()
+                owner.wait(timeout=10)
+                # Gate death alone must not end CHECK; its test owner is gone too.
+                import signal
+                os.kill(gate_pid, signal.SIGKILL)
+                try:
+                    owner.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.fail("CHECK kept its dead test owner's output pipe open")
+                with (root.parent / "host-mutation-0.lock").open("a") as slot:
+                    deadline = time.monotonic() + 3
+                    while True:
+                        try:
+                            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                self.fail("CHECK retained its slot after test-owner death")
+                            time.sleep(0.01)
+                with mock.patch.object(tempfile, "tempdir", str(scratch)):
+                    runner.reap()
+                self.assertFalse(gate_root.exists(), "orphan helper retained runner root")
+            finally:
+                # Also runs against the pre-fix CHECK, which has no owner check.
+                if root is None and receipt.exists():
+                    path, pid = receipt.read_text().splitlines()
+                    root, gate_pid = Path(path), int(pid)
+                if root is not None and root.exists():
+                    (root / "release").write_text("0")
+                if gate_pid is not None:
+                    import signal
+                    try:
+                        os.kill(gate_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if owner.poll() is None:
+                    owner.kill()
+                owner.communicate(timeout=10)
+                if root is not None:
+                    deadline = time.monotonic() + 3
+                    while True:
+                        processes = subprocess.check_output(
+                            ["ps", "-axo", "pid=,command="], text=True)
+                        helpers = [line for line in processes.splitlines()
+                                   if str(root / "started") in line]
+                        if not helpers or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(helpers, [], "CHECK survived regression teardown")
+                    slot_path = root.parent / "host-mutation-0.lock"
+                    if slot_path.exists():
+                        with slot_path.open("a") as slot:
+                            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        slot_path.unlink()

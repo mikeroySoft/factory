@@ -196,9 +196,11 @@ class DrainPassTest(unittest.TestCase):
             self.assertEqual(cli.main(["install", "--print", "--dashboard"]), 0)
         commands = [line for line in self.unit.splitlines() if line.startswith("Exec")]
         self.assertEqual(commands[0], f"ExecCondition={onboard.systemd_argument(str(onboard.service_python(self.cfg)))} -P -m factory drain-check")
-        self.assertEqual(output.getvalue().count("drain-check"), 1)
+        self.assertEqual(output.getvalue().count("drain-check"), 2)
         for name, body in self.units.items():
-            if name != f"{self.cfg.unit}.service":
+            if name in (f"{self.cfg.unit}.service", f"{self.cfg.unit}-land.service"):
+                self.assertIn(f"\n{commands[0]}\n", body)
+            else:
                 self.assertNotIn("drain-check", body)
         self.assertEqual(self.units[f"{self.cfg.unit}.timer"], (
             "[Unit]\nDescription=Run the factory pass for acme/widgets every 10min\n\n"
@@ -244,6 +246,17 @@ class DrainPassTest(unittest.TestCase):
                 self.assertEqual(proc.stderr, (
                     "skipped: district drain (malformed flag, until 2026-11-03T13:00:00Z)\n"
                 ))
+
+
+
+def setUpModule() -> None:
+    from unittest.mock import patch
+
+    abi = patch("factory.darwin_observer.abi_facts",
+                return_value=("darwin", "arm64", 8, "little", (27, 2)))
+    abi.start()
+    unittest.addModuleCleanup(abi.stop)
+
 
 if __name__ == "__main__":
     unittest.main()

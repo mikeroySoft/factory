@@ -73,6 +73,9 @@ class ReviewMergeBaseTest(unittest.TestCase):
         self.enterContext(mock.patch.object(binding, "accepted", return_value={"issue": {
             "title": "Branch work", "body": "Add a note without reverting fixes.", "comments": [],
         }}))
+        self.enterContext(mock.patch.object(dispatch, "gh_json", return_value={
+            "title": "Branch work", "body": "Add a note without reverting fixes.", "comments": [],
+        }))
 
     def advance_main(self) -> str:
         (self.repo / "factory/manager.py").write_text('guard = "fixed"\n')

@@ -114,10 +114,8 @@ function resource(name: string) {
   };
   if (name in procedures) return source(`Curated C0 FM procedure: ${name}`, procedures[name]);
   if (name !== "programme") throw new Error("Unknown curated resource; use briefing, diagnosis, tickets or programme.");
-  const file = resolve(HERE, "../../docs/manager-plan.md");
-  const lines = readFileSync(file, "utf8").split("\n");
-  const excerpts = [[131, 181], [414, 450], [523, 577]].map(([a, b]) => `docs/manager-plan.md:${a}-${b}\n${lines.slice(a - 1, b).join("\n")}`).join("\n\n");
-  return source("Recorded manager decisions and programme holds — dated plan, not live implementation", excerpts, "docs/manager-plan.md:131-181,414-450,523-577");
+  const decisions = readFileSync(resolve(HERE, "../../docs/decisions.md"), "utf8");
+  return source("Recorded manager decisions and programme holds", decisions, "docs/decisions.md");
 }
 
 export default function (pi: ExtensionAPI) {
@@ -329,7 +327,7 @@ export default function (pi: ExtensionAPI) {
     reading?.abort(); proposal = undefined; disclosure = false; stale = true; observation = undefined; sources.clear();
     try { await refresh(ctx, undefined, true); } catch { /* Greeting reports unavailable evidence below. */ }
     const choice = await ctx.ui.select(
-      `DISCLOSURE — ${REPO}\nProvider: ${PROVIDER}\nModel: ${MODEL}\nEndpoint: ${ENDPOINT}\nSend selected issue/PR bodies, comments, labels/assignments,\ninitiative plans, revisions, routing, blockers and drift,\nrepository/workflow files at requested revisions, PR diffs/head SHAs,\nchecks, bounded Actions runs/jobs/logs, events, gate/review/handoff,\ndispatcher evidence, on-demand manager-plan excerpts and conversation.\nNo credentials/raw host config or other repository. No operational changes.`,
+      `DISCLOSURE — ${REPO}\nProvider: ${PROVIDER}\nModel: ${MODEL}\nEndpoint: ${ENDPOINT}\nSend selected issue/PR bodies, comments, labels/assignments,\ninitiative plans, revisions, routing, blockers and drift,\nrepository/workflow files at requested revisions, PR diffs/head SHAs,\nchecks, bounded Actions runs/jobs/logs, events, gate/review/handoff,\ndispatcher evidence, on-demand docs/decisions.md and conversation.\nNo credentials/raw host config or other repository. No operational changes.`,
       ["Browse only — send nothing", "Approve this provider/model disclosure"], { timeout: 120000 });
     disclosure = choice === "Approve this provider/model disclosure";
     const user = clean(process.env.USER || "there");

@@ -179,6 +179,8 @@ class MeasuredRollbackTest(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def gh(self, args: list[str]) -> dict:
+        if args[:2] == ["pr", "view"] and "headRefOid" in args[-1]:
+            return {**self.pr, "labels": []}
         if args[:2] == ["pr", "view"]:
             return {"mergeCommit": {"oid": self.merge}}
         return {"behind_by": 0, "files": [{"filename": config.LESSONS_NAME}]}
@@ -258,3 +260,14 @@ class MeasuredRollbackTest(unittest.TestCase):
         learn.promote_pass([self.pr])
         self.assertEqual(self.merged(), [])
         self.assertFalse(any(cmd[:3] == ["gh", "pr", "merge"] for cmd in self.commands))
+
+
+def setUpModule() -> None:
+    from unittest.mock import patch
+
+    abi = patch("factory.darwin_observer.abi_facts",
+                return_value=("darwin", "arm64", 8, "little", (27, 2)))
+    abi.start()
+    unittest.addModuleCleanup(abi.stop)
+
+

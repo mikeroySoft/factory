@@ -11,7 +11,7 @@ import time
 from contextlib import nullcontext
 from datetime import UTC
 from pathlib import Path
-from subprocess import CalledProcessError
+from subprocess import CalledProcessError, SubprocessError
 from tempfile import NamedTemporaryFile
 
 from factory import binding, config, dispatch, generation, handoff, lifecycle
@@ -402,6 +402,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             _validate_rewrite(n, issue.get("body") or "", body)
         else:
             data = _split_bodies(n, issue.get("body") or "", data)
+        if not _manager_owns_ticket(n):
+            return
     if decision == "FIX":
         cfg = dispatch.cfg
         wt = cfg.factory / f"wt-{n}"
@@ -441,6 +443,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             # lease against the recorded PR head and go on. Anything else is a human's call.
             own = any(e.get("event") == "attempt" and e.get("ticket") == n and e.get("head") == local for e in events)
             ahead = dispatch.run(["git", "merge-base", "--is-ancestor", lease or "", "HEAD"], cwd=wt, check=False).returncode == 0
+            if not _manager_owns_ticket(n):
+                return
             if not (own and ahead):
                 reason = (
                     f"FIX worktree head {local} is not the PR head {lease} plus the worker's own commits; "
@@ -452,6 +456,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                     dispatch.escalate(n, reason, None, code="refresh_head")
                 return
             if dispatch.push_agent(wt, n, lease, check=False) is None:
+                if not _manager_owns_ticket(n):
+                    return
                 reason = (
                     f"FIX could not push the worker's own commits: origin/agent/{n} moved since {lease}; "
                     f"worktree kept at {wt}"
@@ -472,6 +478,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                 ["issue", "view", str(n), "--repo", dispatch.REPO, "--json", "comments"]
             )
             comments = fresh.get("comments")
+        if not _manager_owns_ticket(n):
+            return
         ok, report, logfile, gate_head = dispatch.worker_round(
             n, wt, {data["worker"]} | {label["name"] for label in issue.get("labels", [])},
             issue["title"], extra, max(attempts, default=0) + 1,
@@ -480,6 +488,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             comments=comments,
         )
         if not ok:
+            if not _manager_owns_ticket(n):
+                return
             reason = "gate failed after manager FIX"
             if already_human:
                 record_fix_failure("gate_failed", reason)
@@ -491,11 +501,15 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         )
         if fresh.get("baseRefName") != cfg.main:
             raise ValueError(f"FIX requires a PR targeting the configured target `{cfg.main}`")
+        if not _manager_owns_ticket(n):
+            return
         dispatch.push_agent(wt, n, lease)
         dispatch.record_risk(wt, n, gate_head)
         verdict, findings, pr_failed = dispatch.pr_gate_and_review(wt, n, report, gate_head, {})
         if cfg.fixups:
             gate_head = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        if not _manager_owns_ticket(n):
+            return
         if verdict == dispatch.PR_GATE_WAIT:
             dispatch.defer_mutation_proof(n, gate_head, "manager FIX")
             return
@@ -523,12 +537,14 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                 record_fix_failure("review_revise", reason)
             else:
                 dispatch.escalate(n, reason, logfile, code="review_revise")
-        elif not dispatch.approve_pr(n, gate_head):
-            reason = "approval evidence, head, or human review state changed before manager FIX approval"
-            if already_human:
-                record_fix_failure("approval_drift", reason)
-            else:
-                dispatch.escalate(n, reason, logfile, code="approval_drift")
+        else:
+            match dispatch.approve_pr(n, gate_head):
+                case dispatch.ApprovalOutcome.DRIFT if _manager_owns_ticket(n):
+                    reason = "approval evidence, head, or human review state changed before manager FIX approval"
+                    if already_human:
+                        record_fix_failure("approval_drift", reason)
+                    else:
+                        dispatch.escalate(n, reason, logfile, code="approval_drift")
         return
 
     if decision == "AUTHORIZE":
@@ -578,6 +594,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                 ahead = 0
             if ahead != 0:
                 raise ValueError("RESOLVE refuses: agent branch has commits over main and no PR")
+        if not _manager_owns_ticket(n):
+            return
         message = "Factory manager: Resolved without a code change.\n\n" + body
         if pr is not None:
             if pr.get("changedFiles") != 0 or pr.get("baseRefName") != dispatch.cfg.main:
@@ -600,6 +618,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         except CalledProcessError as exc:
             if "no pull requests found" not in (exc.stderr or "").lower():
                 raise
+        if not _manager_owns_ticket(n):
+            return
         if pr is not None and pr.get("state") == "CLOSED":
             pr = None
         if pr is not None:
@@ -688,9 +708,13 @@ def viability_pass(dry_run: bool = False) -> None:
     if not cfg.manager:
         return
     # A shared issue-number lock also serializes PRs, which share GitHub's namespace.
-    for kind, label in (("pr", LABEL_REVIEW), ("issue", LABEL_VIABILITY)):
-        issues = dispatch.gh_json([kind, "list", "--repo", cfg.repo, "--state", "open", "--label", label,
-                                   "--json", "number,title,body,labels", "--limit", "1000"])
+    for kind, label, issues in (
+        ("pr", LABEL_REVIEW, dispatch.gh_json([
+            "pr", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_REVIEW,
+            "--json", "number,title,labels", "--limit", "1000",
+        ])),
+        ("issue", LABEL_VIABILITY, dispatch.list_issues(LABEL_VIABILITY, "number,title,labels")),
+    ):
         for candidate in issues:
             labels = {item["name"] for item in candidate.get("labels", [])}
             if label not in labels or labels & VIABILITY_BLOCKED:
@@ -864,6 +888,35 @@ def feedback_packet(items: list[dict]) -> str:
 CI_KINDS = ("check_run", "commit_status")
 
 
+def _manager_owns_ticket(n: int, *, pr: int | None = None) -> bool:
+    """Fail closed on shared ownership; the local ticket lock cannot fence another host."""
+    host = dispatch.cfg.host_name
+    if host is None:
+        return True
+    try:
+        claims = dispatch.host_claims(n)
+        elected = dispatch.elected_host_claim(claims)
+        if elected and elected["host"] != host:
+            target = f"PR #{pr}" if pr is not None else f"#{n}"
+            dispatch.log(f"{target}: skipped, elected claim belongs to host {elected['host']}")
+            return False
+        if dispatch.live_host_claims(claims):
+            dispatch.log(f"#{n}: manager skipped (live host claim)")
+            return False
+        if elected:
+            if "owner_requeue_error" in elected:
+                dispatch.log(f"#{n}: manager skipped (owner requeue evidence unavailable: {elected['owner_requeue_error']})")
+                return False
+            if pr is not None and (dispatch.interrupted_host_claim(n, claims) is not None or "owner_requeue" in elected):
+                # Admission owns interruption recovery and confirmed owner releases.
+                dispatch.log(f"#{n}: manager skipped (claim recovery belongs to admission)")
+                return False
+    except (SubprocessError, OSError, ValueError, TypeError, KeyError) as exc:
+        dispatch.log(f"#{n}: manager skipped (host claims unavailable: {exc})")
+        return False
+    return True
+
+
 def apply_fix(n: int, issue: dict, data: dict, packet: Path, **decided: object) -> None:
     """Execute a journaled FIX. One that finds no healthy worker is a host defect (#662): it
     stays pending for `resume_fix`, never a spent or failed decision."""
@@ -878,11 +931,15 @@ def apply_fix(n: int, issue: dict, data: dict, packet: Path, **decided: object) 
 pending_fix = handoff.pending_fix
 
 
-def resume_fix(n: int, issue: dict, pending: dict, **decided: object) -> None:
+def resume_fix(n: int, issue: dict, pending: dict, *, pr: int | None = None, **decided: object) -> None:
     """Run a pending FIX once a worker can take it, without another manager round or comment.
     The resume is journaled first: an interrupted resume is a human's call, never replayed."""
     if dispatch.fallback_worker(pending["worker"]) is None:
         raise dispatch.WorkerUnavailable(f"worker `{pending['worker']}` is still unavailable")
+    if not _manager_owns_ticket(n, pr=pr):
+        return
+    if pr is not None:
+        decided["pr"] = pr
     dispatch.record("manage-resume", ticket=n, decision="FIX", **decided)
     dispatch.log(f"#{n}: resuming the manager FIX that waited for a healthy worker")
     apply_fix(n, issue, {"worker": pending["worker"], "guidance": pending["guidance"]},
@@ -901,7 +958,7 @@ WATERMARK_SOURCES = tuple(sorted(set(ACTIONABLE_SOURCE.values())))
 
 
 def after_watermark(n: int, rows: list[dict], observation: dict, late: list[dict], head: str,
-                    dry_run: bool) -> list[dict]:
+                    dry_run: bool, *, pr: int) -> list[dict] | None:
     """Late items newer than the owner's requeue, for a generation still awaiting its first attempt.
 
     The watermark is the set of items undelivered when the frontier first sees the generation,
@@ -920,6 +977,8 @@ def after_watermark(n: int, rows: list[dict], observation: dict, late: list[dict
     pairs = [[item["evidence_id"], item["source_revision"]] for item in opening
              if not released or not item["source_updated_at"] or item["source_updated_at"] <= released]
     if (not marks or complete - settled) and not dry_run:
+        if not _manager_owns_ticket(n, pr=pr):
+            return None
         dispatch.record("feedback-watermark", ticket=n, head=head, pairs=pairs, sources=sorted(complete - settled))
     held = {tuple(pair) for pair in [*pairs, *(pair for mark in marks for pair in mark["pairs"])]}
     newer = [item for item in late if (item["evidence_id"], item["source_revision"]) not in held]
@@ -955,11 +1014,6 @@ def frontier_pass(dry_run: bool = False) -> None:
         lock_path = cfg.factory / "locks" / f"{n}.lock"
         if dispatch.lock_held(lock_path):
             continue
-        if cfg.host_name is not None:
-            elected = dispatch.elected_host_claim(dispatch.host_claims(n))
-            if elected is not None and elected["host"] != cfg.host_name:
-                dispatch.log(f"PR #{number}: skipped, elected claim belongs to host {elected['host']}")
-                continue
         with (
             (nullcontext() if dry_run else lifecycle.scope(
                 dispatch.EVENTS, "manage", ticket=n, lazy=True
@@ -975,6 +1029,8 @@ def frontier_pass(dry_run: bool = False) -> None:
                     continue
                 execution.resource("acquired", lock_path, scope="repository")
             try:
+                if not _manager_owns_ticket(n, pr=number):
+                    continue
                 issue = dispatch.gh_json(["issue", "view", str(n), "--repo", cfg.repo, "--json", "number,title,body,labels,state"])
                 labels = {label["name"] for label in issue.get("labels", [])}
                 if issue.get("state") != "OPEN" or LABEL_HUMAN in labels:
@@ -982,8 +1038,10 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if config.LABEL_INITIATIVE in labels:
                     dispatch.log(f"PR #{number}: refused (ticket #{n} is an initiative record)")
                     continue
-                if not dry_run:
-                    dispatch.observe_owner_requeue(n, issue)
+                if not dry_run and LABEL_AGENT in labels and (
+                    not _manager_owns_ticket(n, pr=number) or not dispatch.observe_owner_requeue(n, issue)
+                ):
+                    continue
                 events = lifecycle.read_events(dispatch.EVENTS)
                 ticket_generation = generation.current(events, n)
                 observation = observe_pr(pr, n, events)
@@ -995,7 +1053,9 @@ def frontier_pass(dry_run: bool = False) -> None:
                 red = [c for c in checks if c["bucket"] in ("fail", "cancel")]
                 late = undelivered(observation, events, n)
                 if ticket_generation.awaiting_attempt:
-                    late = after_watermark(n, ticket_generation.rows, observation, late, head, dry_run)
+                    late = after_watermark(n, ticket_generation.rows, observation, late, head, dry_run, pr=number)
+                    if late is None:
+                        continue
                 # A release to ready-for-agent (owner decision or manager RETRY) answers the red CI
                 # it followed and restarts the stale clock; only CI newer than it escalates (#188).
                 updated = datetime.fromisoformat(pr["updatedAt"])
@@ -1019,6 +1079,8 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if reason:
                     if dry_run:
                         dispatch.log(f"PR #{number}: would escalate ({reason})")
+                        continue
+                    if not _manager_owns_ticket(n, pr=number):
                         continue
                     if late:
                         dispatch.record("feedback-delivered", ticket=n, pr=number, head=head,
@@ -1051,7 +1113,7 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if len(spent) >= cfg.manager_rounds:
                     if dry_run:
                         dispatch.log(f"PR #{number}: would escalate (manager rounds exhausted)")
-                    else:
+                    elif _manager_owns_ticket(n, pr=number):
                         dispatch.escalate(n, f"PR #{number}: manager rounds exhausted before approval", None,
                                           code="manager_exhausted")
                     continue
@@ -1087,6 +1149,8 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if fresh.get("state") != "OPEN" or fresh.get("headRefOid") != head or fresh.get("reviewDecision") == "CHANGES_REQUESTED":
                     dispatch.log(f"PR #{number}: changed while the manager was thinking; decision discarded")
                     continue
+                if not _manager_owns_ticket(n, pr=number):
+                    continue
                 record_manager_decision(
                     n, decision, body, data, output, workers, packet, pr=number, head=head,
                     approval=True,
@@ -1096,9 +1160,10 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if decision != "CLOSE":
                     dispatch.run(["gh", "pr", "comment", str(number), "--repo", cfg.repo, "--body", "Factory manager: " + body])
                 if decision == "APPROVE":
-                    if not dispatch.approve_pr(n, head):
-                        dispatch.escalate(n, f"PR #{number}: approval evidence, head, or human review state changed before manager approval", None,
-                                          code="approval_drift")
+                    match dispatch.approve_pr(n, head):
+                        case dispatch.ApprovalOutcome.DRIFT if _manager_owns_ticket(n, pr=number):
+                            dispatch.escalate(n, f"PR #{number}: approval evidence, head, or human review state changed before manager approval", None,
+                                              code="approval_drift")
                 elif decision == "FIX":
                     apply_fix(n, issue, data, packet, pr=number, head=head)
                 elif decision == "CLOSE":
@@ -1109,7 +1174,7 @@ def frontier_pass(dry_run: bool = False) -> None:
                 if not dry_run:
                     execution.wait("worker_unavailable", mode="retry_next_pass", detail=str(exc))
                 dispatch.log(f"PR #{number}: manager FIX waits for a healthy worker ({exc}); no round is spent")
-            except (CalledProcessError, OSError, ValueError) as exc:
+            except (SubprocessError, OSError, ValueError, TypeError, KeyError) as exc:
                 if not dry_run:
                     execution.outcome, execution.reason = "mechanism_failure", "pr_frontier_failed"
                 dispatch.log(f"PR #{number}: frontier failed: {exc}; leaving for human")
@@ -1121,24 +1186,24 @@ def frontier_pass(dry_run: bool = False) -> None:
 
 def manage_pass(dry_run: bool = False) -> None:
     """Viability (a GitHub-wide label scan) runs on the triage host; frontier and escalation rounds, owned through the local journal, run on every host with a manager; terminal handoffs need no manager."""
-    try:
-        cfg = dispatch.cfg
-        shared = cfg.host_name is not None and cfg.triage_host is not None and cfg.host_name != cfg.triage_host
-        if shared:
-            dispatch.log(f"manage: viability skipped, triage host is {cfg.triage_host}")
-        if cfg.manager:
-            if not shared:
-                viability_pass(dry_run)
-            frontier_pass(dry_run)
-            escalation_pass(dry_run)
-    finally:
-        handoff.handoff_pass(dry_run)
+    with lifecycle.journal_read_session(dispatch.EVENTS):
+        try:
+            cfg = dispatch.cfg
+            shared = cfg.host_name is not None and cfg.triage_host is not None and cfg.host_name != cfg.triage_host
+            if shared:
+                dispatch.log(f"manage: viability skipped, triage host is {cfg.triage_host}")
+            if cfg.manager:
+                if not shared:
+                    viability_pass(dry_run)
+                frontier_pass(dry_run)
+                escalation_pass(dry_run)
+        finally:
+            handoff.handoff_pass(dry_run)
 
 
 def escalation_pass(dry_run: bool = False) -> None:
     cfg = dispatch.cfg
-    issues = dispatch.gh_json(["issue", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_HUMAN,
-                               "--json", "number,title,body,labels", "--limit", "1000"])
+    issues = dispatch.list_issues(LABEL_HUMAN, "number,title,labels")
     for issue in issues:
         n = issue["number"]
         lock_path = cfg.factory / "locks" / f"{n}.lock"
@@ -1164,6 +1229,8 @@ def escalation_pass(dry_run: bool = False) -> None:
                                    and e.get("reason") != "manager_failed"), None)
                 if not escalation or escalation.get("upstream") or escalation.get("pr") or not escalation.get("packet"):
                     continue
+                if not _manager_owns_ticket(n):
+                    continue
                 round_number = escalation.get("round", 0)
                 pending = pending_fix(events[events.index(escalation):], round=round_number, pr=None)
                 # The PR frontier numbers its own `manage` rows (with `pr`) per PR; they never spend an escalation round.
@@ -1181,6 +1248,8 @@ def escalation_pass(dry_run: bool = False) -> None:
                     dispatch.log(f"#{n}: would " + ("resume the pending manager FIX" if pending else
                                                      f"manage escalation round {round_number}"))
                     continue
+                if "body" not in issue:
+                    issue.update(dispatch.gh_json(["issue", "view", str(n), "--repo", cfg.repo, "--json", "body"]))
                 if pending is not None:
                     execution.commit()
                     try:
@@ -1204,6 +1273,7 @@ def escalation_pass(dry_run: bool = False) -> None:
                 wt = cfg.factory / f"wt-{n}"
                 cwd = wt if wt.is_dir() else cfg.root
                 notes = rejected = None
+                manager_failed = False
                 output = ""
                 execution.commit()
                 try:
@@ -1217,20 +1287,21 @@ def escalation_pass(dry_run: bool = False) -> None:
                         if tail:
                             body += "\n" + tail
                         decision, data = "HUMAN", None
-                        dispatch.record("escalate", ticket=n, round=round_number,
-                                        packet=str(packet), code="manager_failed", reason="manager_failed")
+                        manager_failed = True
                     else:
                         output, notes = split_notes(proc.stdout)
                         rejected = "CURATE" if split_curate(output)[1] is not None else None
                         decision, body, data = ("HUMAN", CURATE_REJECTED, None) if rejected else parse(output, workers)
                 except (OSError, config.ConfigError) as exc:
                     decision, body, data = "HUMAN", f"Manager command failed: {exc}", None
+                    manager_failed = True
+                    output = body
+                # A human or another host may have taken over while the model was thinking.
+                if human_activity(n, escalation, events) or not _manager_owns_ticket(n):
+                    continue
+                if manager_failed:
                     dispatch.record("escalate", ticket=n, round=round_number,
                                     packet=str(packet), code="manager_failed", reason="manager_failed")
-                    output = body
-                # A human may have taken over while the model was thinking.
-                if human_activity(n, escalation, events):
-                    continue
                 status = write_notes(notes_path, notes) if notes is not None else None
                 if status is not None and status != "written":
                     dispatch.log(f"#{n}: manager notes {status}; keeping the existing file")

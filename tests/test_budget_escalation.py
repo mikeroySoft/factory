@@ -10,6 +10,7 @@ from unittest import mock
 
 from factory import config, dispatch, generation, lifecycle
 from tests import test_dispatch_lifecycle as fixtures
+from tests.gh_helpers import owner_state_json
 
 
 class BudgetEscalationTest(unittest.TestCase):
@@ -88,7 +89,8 @@ class BudgetEscalationTest(unittest.TestCase):
                 dispatch.configure(config.load(self.repo))
                 self.events.parent.mkdir(exist_ok=True)
                 self.events.write_text("".join(json.dumps(row) + "\n" for row in rows))
-                with mock.patch.object(dispatch, "run") as run:
+                with mock.patch.object(dispatch, "run") as run, \
+                        mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=AssertionError)):
                     run.return_value.returncode = 0
                     run.return_value.stdout = ""
                     dispatch.escalate(7, "gate failed after worker", Path("worker.log"), code="gate_failed")

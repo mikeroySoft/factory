@@ -26,7 +26,7 @@ FIXED_IDENTITY = tuple(field for field in IDENTITY if field not in {"attempt", "
 KINDS = {
     "enter", "exit", "handoff", "child_start", "child_exit", "check", "result", "timeout",
     "lock_acquired", "lock_released", "resource_requested", "wait", "wait_end",
-    "resource_observation", "scheduling_observation", "toolchain",
+    "resource_observation", "scheduling_observation", "toolchain", "warning",
 }
 OBSERVATIONS = {"resource_observation", "scheduling_observation"}
 OUTCOMES = {

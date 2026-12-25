@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -37,11 +38,12 @@ CHECK_TIMEOUT = 1200  # seconds; overridable via --check-timeout
 MUTATION_PROOF_ENV = "FACTORY_MUTATION_PROOF"
 MUTATION_PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the caller base, resolved by the gate
 MUTATION_PROOF_MAX_BYTES = 64 * 1024
+MUTATION_PROOF_STREAM = b"factory-mutation-proof-jsonl-v1\n"
 MUTATION_RESERVE = 60  # scripts/mutation.py's cleanup reserve; an explicit total must exceed it
 MUTATION_PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_survivors",
                          "not_started", "cut_short", "broken")
 MUTATION_PROOF_KEYS = {"protocol", "version", "mode", "status", "reason", "exit", "files", "counts",
-                       "scope"}
+                       "scope", "hot", "timeout_mutants"}
 SKIP_NO_FACTORY_CODE = "SKIP (no changed factory code)"
 # Fixed host namespace: never under a repo, gate.lock, or the gate's private TMPDIR.
 MUTATION_SLOT_PREFIX = Path("/tmp/factory-mutation")
@@ -160,7 +162,8 @@ def _proof_counts(counts: object) -> dict[str, int] | None:
 
 
 def read_mutation_proof(
-    data: bytes | None, returncode: int, expected: mutation_scope.Scope,
+    data: bytes | dict | None, returncode: int, expected: mutation_scope.Scope,
+    *, evidence: list[str] | None = None,
 ) -> tuple[str, str]:
     """`("PASS" | SKIP_NO_FACTORY_CODE | "FAIL", why)` from a mutation-v1 completion record.
 
@@ -168,37 +171,54 @@ def read_mutation_proof(
     incomplete or self-contradictory record fails, as does one whose `exit` differs from
     the observed returncode (the gate reports a timeout as 124, a signal as negative), and
     a skip or complete record whose scope or files differ from `expected`, the gate's own
-    factory.mutation_scope computation for the caller's base."""
+    factory.mutation_scope computation for the caller's base. `evidence` receives validated
+    hot/timeout details for incomplete/error records, separately from their summary."""
     if data is None:
         return "FAIL", "missing completion record"
-    if len(data) > MUTATION_PROOF_MAX_BYTES:
-        return "FAIL", "oversized completion record"
-    try:
-        record = json.loads(data)
-    except ValueError:
-        return "FAIL", "malformed completion record"
+    if isinstance(data, dict):  # assembled from individually bounded JSON-lines frames
+        record = data
+    else:
+        if len(data) > MUTATION_PROOF_MAX_BYTES:
+            return "FAIL", "oversized completion record"
+        try:
+            record = json.loads(data)
+        except ValueError:
+            return "FAIL", "malformed completion record"
     if not isinstance(record, dict) or record.keys() != MUTATION_PROOF_KEYS:
         return "FAIL", "malformed completion record"
     counts, files = _proof_counts(record["counts"]), record["files"]
+    hot, timeout_mutants = record["hot"], record["timeout_mutants"]
     if (
         record["protocol"] != "factory-mutation-proof"
         or type(record["version"]) is not int or record["version"] != 1
         or type(record["exit"]) is not int
         or not all(isinstance(record[key], str) and record[key] for key in ("mode", "status", "reason"))
         or counts is None
+        or not isinstance(hot, int) or isinstance(hot, bool) or hot < 0
+        or not isinstance(timeout_mutants, list)
+        or not all(isinstance(identity, str) and identity for identity in timeout_mutants)
+        or len(timeout_mutants) != counts["timeouts"]
         or not isinstance(files, list) or not all(isinstance(path, str) and path for path in files)
     ):
         return "FAIL", "malformed or unsupported completion record"
+    timeout_details = (f"\n{hot} changed-line mutants" if hot else "")
+    timeout_details += "".join(f"\ntimeout: {identity}" for identity in timeout_mutants)
     if record["exit"] != returncode:
-        return "FAIL", f"record exit {record['exit']} contradicts observed exit {returncode}"
+        return "FAIL", (f"record exit {record['exit']} contradicts observed exit {returncode}"
+                        f"{timeout_details}")
     if record["mode"] != "blocking":
         return "FAIL", f"{record['mode']} run is not blocking mutation proof"
     status, reason = record["status"], record["reason"]
     if status not in {"skip", "complete"}:
+        if evidence is not None:
+            evidence.append(timeout_details)
         return "FAIL", f"{status} ({reason})"
     if record["scope"] != expected.receipt():
         return "FAIL", f"stale or mismatched scope: record {record['scope']!r}, gate {expected.receipt()!r}"
     applicable = expected.line_count
+    if counts["ran"] < hot:
+        return "FAIL", (f"incomplete hot coverage: ran {counts['ran']} of {hot} "
+                        f"changed-line mutants{timeout_details}")
     if status == "skip":
         if (applicable == 0 and reason == "no-applicable-files" and not files
                 and not any(counts.values()) and returncode == 0):
@@ -222,17 +242,17 @@ def read_mutation_proof(
     ):
         return "FAIL", "contradictory complete record"
     if blocking:
-        return "FAIL", f"complete with {blocking} blocking survivors"
+        return "FAIL", f"complete with {blocking} blocking survivors{timeout_details}"
     if counts["planned"] == 0:
         return "PASS", (f"complete: 0 mutation candidates enumerated on {applicable} applicable "
                         f"changed lines (not a skip)")
     # Timeout-scored kills are the runner's legacy scoring, disclosed rather than re-judged.
     return "PASS", (f"complete: ran {counts['ran']} of {counts['planned']} mutants, "
                     f"{counts['killed']} killed ({counts['timeouts']} by timeout), "
-                    f"{counts['survived']} survived")
+                    f"{counts['survived']} survived{timeout_details}")
 
 
-def _read_proof_file(path: Path) -> bytes | None:
+def _read_proof_file(path: Path) -> bytes | dict | None:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -243,8 +263,23 @@ def _read_proof_file(path: Path) -> bytes | None:
         import stat
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return b"unreadable: completion record is not a regular file"
+        if os.pread(fd, len(MUTATION_PROOF_STREAM), 0) == MUTATION_PROOF_STREAM:
+            os.lseek(fd, len(MUTATION_PROOF_STREAM), os.SEEK_SET)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                frames = iter(lambda: stream.readline(MUTATION_PROOF_MAX_BYTES), b"")
+                header = next(frames, b"")
+                if not header.endswith(b"\n"):
+                    raise ValueError("unterminated or oversized completion header")
+                record = json.loads(header)
+                if not isinstance(record, dict) or record.get("timeout_mutants") != []:
+                    raise ValueError("malformed completion header")
+                for frame in frames:
+                    if not frame.endswith(b"\n"):
+                        raise ValueError("unterminated or oversized timeout identity")
+                    record["timeout_mutants"].append(json.loads(frame))
+                return record
         return os.read(fd, MUTATION_PROOF_MAX_BYTES + 1)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return f"unreadable: {exc}".encode()
     finally:
         os.close(fd)
@@ -415,16 +450,20 @@ def _proof_run(
             cmd, proof_path=path, proof_base=expected.base, **limit,
         )
         data = _read_proof_file(path)
-    status, why = read_mutation_proof(data, proc.returncode, expected)
+    evidence: list[str] = []
+    status, why = read_mutation_proof(data, proc.returncode, expected, evidence=evidence)
+    why += "".join(evidence)
+    _, separator, details = why.partition("\n")
     try:
         after = mutation_scope.compute(expected.base)
         changed = mutation_scope.tracked_mismatches(expected.head, Path.cwd())
     except mutation_scope.ScopeError as exc:
         after, changed = exc, []
     if status != "FAIL" and after != expected:
-        status, why = "FAIL", "HEAD or the applicable scope changed during the run"
+        status, why = "FAIL", f"HEAD or the applicable scope changed during the run{separator}{details}"
     elif status != "FAIL" and changed:
-        status, why = "FAIL", f"tracked inputs changed during the run: {', '.join(changed[:20])}"
+        status, why = "FAIL", (f"tracked inputs changed during the run: "
+                               f"{', '.join(changed[:20])}{separator}{details}")
     return f"{proc.stdout}{proc.stderr}", status, why, expected
 
 
@@ -436,14 +475,16 @@ def run_mutation_proof(
     output, status, why, scope = _proof_run(cmd, base, duration)
     execution = lifecycle.current()
     if execution and execution.reason in {"check_timeout", "check_terminated_by_signal"}:
-        status, why = "FAIL", f"{execution.reason} overrides any completion record"
+        _, separator, details = why.partition("\n")
+        status, why = "FAIL", f"{execution.reason} overrides any completion record{separator}{details}"
     passed = status != "FAIL"
     if execution and not passed and execution.outcome == "completed":
         execution.outcome = "product_feedback"
         execution.reason = "configured_check_failed"
     binding = (f" base={scope.base} head={scope.head} scope={scope.fingerprint}"
                if passed and scope else "")
-    return passed, f"{output}\nmutation proof: {status} ({why})\n", status, binding
+    summary, separator, details = why.partition("\n")
+    return passed, f"{output}\nmutation proof: {status} ({summary}){separator}{details}\n", status, binding
 
 
 
@@ -784,6 +825,8 @@ def check_protected_paths(
                 same &= upstream_changed
             authored -= same
         hits, not_additive, additive = ([p for p in group if p in authored] for group in (hits, not_additive, additive))
+    assertion_paths = []
+    pure_addition_paths = []
     if additive:
         numstat = timed(["git", "diff", "--no-renames", "--numstat", "-z", f"{base}...HEAD", "--", *additive])
         if numstat.returncode:
@@ -793,11 +836,169 @@ def check_protected_paths(
                 added, deleted, path = line.split("\t")
                 if added == "-" or deleted == "-" or (not add_only_override and deleted != "0"):
                     not_additive.append(path)
+                elif deleted != "0":
+                    assertion_paths.append(path)
+                elif add_only_override:
+                    pure_addition_paths.append(path)
+    if (
+        add_only_override and assertion_paths and not hits
+        and (refusal := _check_preserved_assertions(base, assertion_paths))
+    ):
+        return False, "add_only_paths", refusal
+    if (
+        add_only_override and pure_addition_paths and not hits
+        and (refusal := _check_preserved_assertions(
+            base, pure_addition_paths, allow_parse_failure=True))
+    ):
+        return False, "add_only_paths", refusal
     if not hits and not not_additive:
         return True, "", ""
     reason = "protected_paths" if hits else "add_only_paths"
     diff = timed(["git", "diff", "--no-renames", "--binary", f"{base}...HEAD", "--", *hits, *not_additive])
     return False, reason, diff.stdout + diff.stderr
+
+
+def _assertions(source: str, path: str) -> tuple[Counter, dict, dict]:
+    """Index assertions by test identity and the control flow that reaches them."""
+    tree = ast.parse(source, filename=path)
+    tests = {test["qualified"] for test in _python_tests(path, source).values()}
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    def name(node):
+        if isinstance(node, ast.Name):
+            return aliases.get(node.id, node.id)
+        if isinstance(node, ast.Attribute):
+            return f"{name(node.value)}.{node.attr}"
+        return ""
+
+    def canonical(node):
+        return ast.dump(node, include_attributes=False)
+
+    skip_names = {
+        "unittest.skip", "unittest.skipIf", "unittest.skipUnless",
+        "unittest.expectedFailure", "pytest.mark.skip", "pytest.mark.skipif",
+        "pytest.mark.xfail",
+    }
+
+    def markers(nodes):
+        return tuple(sorted(
+            canonical(node) for root in nodes for node in ast.walk(root)
+            if name(node.func if isinstance(node, ast.Call) else node) in skip_names
+        ))
+
+    def exits(node):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        return any(
+            isinstance(child, ast.Return)
+            or isinstance(child, ast.Call) and name(child.func) in {"self.skipTest", "pytest.skip"}
+            for child in ast.walk(node)
+        )
+
+    assertions, displays, test_markers = Counter(), {}, {}
+
+    def visit(node, scope="", parents=(), context=(), inherited=()):
+        if isinstance(node, (ast.Module, ast.ClassDef)):
+            marks = [
+                statement for statement in node.body
+                if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+                and any(isinstance(target, ast.Name) and target.id == "pytestmark"
+                        for target in (statement.targets if isinstance(statement, ast.Assign)
+                                       else [statement.target]))
+            ]
+            inherited += markers(marks)
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            qualified = ".".join((*parents, node.name))
+            inherited += markers(node.decorator_list)
+            if qualified in tests:
+                scope = qualified
+                test_markers[scope] = inherited
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                scope = qualified
+            parents = (*parents, node.name)
+
+        assertion = isinstance(node, ast.Assert)
+        if isinstance(node, ast.Call):
+            assertion = (
+                isinstance(node.func, ast.Attribute) and node.func.attr.startswith("assert")
+                or name(node.func) == "self.fail"
+                or name(node.func) in {
+                    "pytest.raises", "pytest.warns", "pytest.fail", "pytest.deprecated_call",
+                }
+            )
+        if assertion:
+            key = (scope, canonical(node), context)
+            assertions[key] += 1
+            displays[key] = ast.unparse(node)
+
+        guarded = isinstance(node, (ast.If, ast.Match, ast.match_case, ast.For, ast.AsyncFor, ast.While))
+        guarded |= isinstance(node, (ast.Try, ast.TryStar)) and bool(node.handlers)
+        header = tuple(
+            (field, tuple(canonical(item) for item in value) if isinstance(value, list)
+             else canonical(value) if isinstance(value, ast.AST) else repr(value))
+            for field, value in ast.iter_fields(node)
+            if field not in {"body", "orelse", "finalbody", "cases"}
+        ) if guarded else ()
+        for field, value in ast.iter_fields(node):
+            branch = context + ((type(node).__name__, header, field),) if guarded else context
+            if isinstance(value, list):
+                preceding = ()
+                for child in value:
+                    if isinstance(child, ast.AST):
+                        visit(child, scope, parents, branch + preceding, inherited)
+                        if isinstance(child, ast.stmt) and exits(child):
+                            preceding += (("exit", canonical(child)),)
+            elif isinstance(value, ast.AST):
+                visit(value, scope, parents, branch, inherited)
+
+    visit(tree)
+    return assertions, displays, test_markers
+
+
+def _check_preserved_assertions(
+    base: str, paths: list[str], *, allow_parse_failure: bool = False,
+) -> str:
+    paths = [path for path in paths if path.endswith(".py") and _python_test_path(path)]
+    if not paths:
+        return ""
+    common = timed(["git", "merge-base", base, "HEAD"])
+    if common.returncode:
+        return common.stdout + common.stderr
+    for path in paths:
+        counts = []
+        for ref in (common.stdout.strip(), "HEAD"):
+            blob = timed(["git", "show", f"{ref}:{path}"])
+            if blob.returncode:
+                return blob.stdout + blob.stderr
+            try:
+                counts.append(_assertions(blob.stdout, path))
+            except SyntaxError as exc:
+                if allow_parse_failure:
+                    break
+                return f"{path}: cannot verify preserved assertions: {exc}"
+        if len(counts) != 2:
+            continue
+        before, displays, old_tests = counts[0]
+        after, _, new_tests = counts[1]
+        for test, markers in old_tests.items():
+            if test not in new_tests:
+                return f"{path}: pre-existing test removed or renamed: {test}"
+            if Counter(new_tests[test]) - Counter(markers):
+                return f"{path}: pre-existing test newly skipped or xfailed: {test}"
+        if missing := before - after:
+            return (
+                f"{path}: pre-existing assertion removed, changed, or made unreachable "
+                f"({missing.total()}):\n"
+                + "\n".join(displays[key] for key in missing)
+            )
+    return ""
 
 
 def _python_test_path(path: str) -> bool:
@@ -1286,6 +1487,7 @@ def execute(args: argparse.Namespace, execution) -> int:
     rank = config.CHECK_TIERS.index(args.tier)
     listed = [check for check in cfg.checks if config.CHECK_TIERS.index(check.when) >= rank]
     proofs: dict[str, tuple[str, str]] = {}  # check name -> (record-decided status, binding)
+    proof_details: dict[str, str] = {}
     slot_waits: dict[str, float] = {}
     test_evidence: dict[str, dict] = {}
     unittest_checks: set[str] = set()
@@ -1335,6 +1537,8 @@ def execute(args: argparse.Namespace, execution) -> int:
         cmd = [*command(check), *([] if duration is None else ["--duration", str(duration)])]
         passed, output, status, binding = run_mutation_proof(cmd, args.base, duration)
         proofs[check.name] = (status, binding)
+        output, _, details = output.rpartition("\nmutation proof: ")
+        proof_details[check.name] = f"mutation proof: {details}"
         return passed, output
 
     def run_configured(check: config.Check) -> tuple[bool, str]:
@@ -1439,6 +1643,8 @@ def execute(args: argparse.Namespace, execution) -> int:
     ]
     for name, status, _ in results:
         lines.append(f"- {name}: {status}")
+    for name, details in proof_details.items():
+        lines += ["", f"## {name} proof", "```", details.rstrip(), "```"]
     for name, status, output in results:
         if not rank and status == "PASS" and name in test_evidence:
             record = test_evidence[name]
@@ -1450,6 +1656,9 @@ def execute(args: argparse.Namespace, execution) -> int:
         # pr-tier checks may be report-only (exit 0, findings on stdout); the reviewer sees
         # them only through this report, so keep their output when they pass too.
         if status == "FAIL" or (args.tier == "pr" and status == "PASS" and output.strip()):
+            failures = failed_test_ids(output)
+            if failures:
+                lines += ["", f"## {name} failing tests", *[f"- `{test_id}`" for test_id in failures]]
             tail = "\n".join(output.splitlines()[-TAIL_LINES:])
             lines += ["", f"## {name} {'failure' if status == 'FAIL' else 'output'}", "```", tail, "```"]
     report = Path(args.report)

@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, lifecycle, risk
+from tests.gh_helpers import owner_state_json
 
 
 def git(repo: Path, *args: str) -> str:
@@ -131,6 +132,94 @@ class RiskTierTest(unittest.TestCase):
         with mock.patch.object(config, "host_config", return_value={}), \
                 self.assertRaisesRegex(config.ConfigError, "host-only"):
             config.load(self.repo)
+
+
+class TrustPathRiskTest(unittest.TestCase):
+    setUp = RiskTierTest.setUp
+    classify = RiskTierTest.classify
+
+    def test_every_gate_mutation_and_review_trust_path_is_high(self) -> None:
+        paths = (
+            ".github/workflows/ci.yml",
+            "factory/release.py", "factory/promotion.py", "factory/onboard.py",
+            "factory/templates/ci.yml", "factory/dispatch.py", "factory/gate.py",
+            "factory/manage.py", "factory/decisions.py", "factory/config.py",
+            "factory/risk.py", ".factory.toml", "factory-bands.toml",
+            "scripts/mutation.py", "factory/mutation_scope.py", "mutation-equivalents.json",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                self.setUp()
+                tier, _ = self.classify({path: "changed\n"}, opinion=lambda *_: "Low")
+                self.assertEqual(tier, "High")
+
+    def test_pr_1130_mutation_harness_cannot_be_approved_with_skip_and_one_review(self) -> None:
+        tier, rules = self.classify({
+            "scripts/mutation.py": "changed_harness = True\n",
+            "tests/test_new.py": "pass\n",
+        })
+        head = git(self.repo, "rev-parse", "HEAD")
+        events = [
+            {"event": "risk", "ticket": 1094, "head": head,
+             "tier": tier, "matched_rules": rules},
+            {"event": "attempt", "ticket": 1094, "head": head, "actual_head": head,
+             "gate": "PASS", "worker_model": "worker/model"},
+            {"event": "review", "ticket": 1094, "head": head, "actual_head": head,
+             "accepted": True, "verdict": "APPROVE", "role": "primary",
+             "model": "primary/model"},
+        ]
+        cfg = config.Config(self.repo, "acme/widgets")
+        cfg.checks = [
+            config.Check("test-pr-tier", ["tests"], when="pr"),
+            config.Check("mutation", ["mutation"], when="pr", proof=config.MUTATION_PROOF),
+        ]
+        pr = {
+            "number": 1130, "state": "OPEN", "headRefOid": head, "baseRefName": "main",
+            "reviewDecision": "APPROVED", "labels": [],
+            "files": [{"path": "scripts/mutation.py"}, {"path": "tests/test_new.py"}],
+        }
+        second = {
+            "event": "review", "ticket": 1094, "head": head, "actual_head": head,
+            "accepted": True, "verdict": "APPROVE", "role": "second", "model": "second/model",
+        }
+        check = {
+            "event": "risk-check", "ticket": 1094, "head": head, "pr_gate": "PASS",
+            "mutation": "PASS", "mutation_proof": config.MUTATION_PROOF,
+            "mutation_scope": "c" * 64, "mutation_base": self.base,
+        }
+        cases = (
+            ("1130: skipped PR tiers and no second review", [], False),
+            ("test-pr-tier skipped", [second, dict(check, pr_gate="SKIP")], False),
+            ("unbound mutation skipped", [second, dict(check, mutation="SKIP",
+                                                       mutation_scope=None)], False),
+            ("missing second review", [check], False),
+            ("stale PR tiers", [second, dict(check, head="b" * 40)], False),
+            ("complete High evidence", [second, check], True),
+            # The gate emits bound SKIP only for its validated N=0 proof.
+            ("bound vacuous mutation", [second, dict(check, mutation="SKIP")], True),
+        )
+        with mock.patch.multiple(dispatch, cfg=cfg, REPO=cfg.repo, create=True,
+                                 EVENTS=self.repo / ".factory/events.jsonl"), \
+                mock.patch.object(dispatch.lifecycle, "read_events") as read_events, \
+                mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(return_value=pr)), \
+                mock.patch.object(dispatch, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, "", "",
+                )) as run, \
+                mock.patch.object(dispatch, "record"), \
+                mock.patch.object(dispatch, "retain_handoff"):
+            for name, extra, expected in cases:
+                with self.subTest(case=name):
+                    read_events.return_value = events + extra
+                    run.reset_mock()
+                    self.assertEqual(dispatch.approve_pr(1094, head), expected)
+                    if expected:
+                        run.assert_called_once_with([
+                            "gh", "pr", "edit", "1130", "--repo", cfg.repo,
+                            "--add-label", config.LABEL_APPROVED,
+                        ], check=False)
+                    else:
+                        run.assert_not_called()
+        self.assertEqual(tier, "High")
 
 
 class LowPolicyTest(unittest.TestCase):

@@ -629,6 +629,15 @@ def signals(
 ) -> list[dict]:
     """Every observed failure, newest journal evidence first within each fingerprint."""
     found: dict[str, dict] = {}
+    from factory import darwin_observer
+
+    if problem := darwin_observer.abi_problem():
+        key = fingerprint("runtime", "unsupported darwin ABI")
+        found[key] = {
+            "fingerprint": key, "kind": "runtime", "stage": "darwin observer",
+            "key": "unsupported darwin ABI", "rows": [], "excerpt": problem,
+            "log": None, "latest": None, "command": "factory doctor",
+        }
     wait = next((r for r in reversed(events) if r.get("event") == "learn-wait"), None)
     blocked = next((r for r in reversed(events) if r.get("event") == "learn-blocked"), None)
     if (wait and blocked and wait.get("pr") is not None and wait.get("pr") == blocked.get("pr")
@@ -783,12 +792,13 @@ def observed(text: str, install: str) -> str | None:
 
 
 def open_filings(repo: str) -> dict[str, dict]:
-    """Open `bug` issues of `repo` by `Fingerprint:` first line, newest first. The listing API,
-    not search: a filing from another install a minute ago is already visible."""
+    """Read bodies only for the newest metadata-selected open `bug` issues."""
     issues = dispatch.gh_json(["issue", "list", "--repo", repo, "--state", "open", "--label", "bug",
-                               "--limit", str(MAX_OPEN), "--json", "number,body"])
+                               "--limit", str(MAX_OPEN), "--json", "number"])
     found: dict[str, dict] = {}
     for issue in issues:
+        if "body" not in issue:
+            issue["body"] = dispatch.gh_json(["api", f"repos/{repo}/issues/{issue['number']}"])["body"]
         match = FINGERPRINT.match(issue.get("body") or "")
         if match:
             found.setdefault(match[1], issue)
@@ -873,8 +883,8 @@ def run_pass(
         issue = None
         if previous is not None:
             repo = previous.get("repo", dispatch.REPO)
-            state = dispatch.gh_json(["issue", "view", str(previous["issue"]), "--repo", repo,
-                                      "--json", "state,closedAt,body"])
+            state = dispatch.gh_json_retry(["issue", "view", str(previous["issue"]), "--repo", repo,
+                                            "--json", "state,closedAt,body"])
             if state["state"].upper() == "OPEN":
                 if repo != engine:
                     continue  # a filing from before routing covers it until it closes
