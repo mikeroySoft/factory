@@ -222,20 +222,26 @@ def _dispatcher_cause(row: dict) -> str:
     reason = str(row.get("reason") or "")
     if "claim expired" in reason:
         return "claim-expired:" + reason.split(";", 1)[0].split("claim expired", 1)[1].strip()
+    # `str()` of a subprocess error names the command and outcome, but not the class.
+    command_error = re.search(r"Command '(\[.*?\])' (returned|died|timed out)", reason, re.DOTALL)
     exception = re.search(r"\b([A-Za-z_]\w*)\(", reason)
-    exception_class = exception[1] if exception else "unknown"
     words = []
-    if exception_class == "CalledProcessError":
-        # Read literals from the exception repr, never evaluate the call or retain argv payloads.
-        try:
-            payload = reason.removeprefix("dispatcher error: ").rsplit("; worktree kept at ", 1)[0]
-            call = ast.parse(payload, mode="eval").body
-            if isinstance(call, ast.Call) and len(call.args) >= 2:
-                argv = ast.literal_eval(call.args[1])
-                if isinstance(argv, (list, tuple)) and all(isinstance(word, str) for word in argv):
-                    words = list(argv)
-        except (SyntaxError, ValueError, TypeError, AttributeError):
-            pass
+    if command_error:
+        exception_class = "TimeoutExpired" if command_error[2] == "timed out" else "CalledProcessError"
+        payload = f"{exception_class}({command_error[1]})"
+    else:
+        exception_class = exception[1] if exception else "unknown"
+        payload = reason.removeprefix("dispatcher error: ").rsplit("; worktree kept at ", 1)[0]
+    # Read literals from the exception repr, never evaluate the call or retain argv payloads.
+    try:
+        call = ast.parse(payload, mode="eval").body
+    except (SyntaxError, ValueError):
+        call = None
+    if isinstance(call, ast.Call):
+        # argv is the only list argument: second in CalledProcessError, first in TimeoutExpired.
+        argv = next((arg.elts for arg in call.args if isinstance(arg, ast.List)), [])
+        words = [word.value for word in argv
+                 if isinstance(word, ast.Constant) and isinstance(word.value, str)]
     if not words and (command := re.search(r"`([^`]+)`", reason)):
         try:
             words = shlex.split(command[1])
@@ -248,7 +254,10 @@ def _dispatcher_cause(row: dict) -> str:
         if executable == "git":
             while args and args[0] in {"-C", "-c", "--git-dir", "--work-tree"}:
                 args = args[2:]
-        depth = 2 if executable in {"gh", "git"} else 0
+        # Only subcommand words are stable; the next operand is an endpoint, ref or path.
+        nested = args[:1] == ["worktree"] if executable == "git" else (
+            args[:1] != ["api"] or args[1:2] == ["graphql"])
+        depth = (2 if nested else 1) if executable in {"gh", "git"} else 0
         verb = " ".join([executable, *args[:depth]])
     lowered = reason.lower()
     if "rate limit" in lowered or "rate-limit" in lowered:
