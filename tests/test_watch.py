@@ -920,3 +920,31 @@ class ProductionDispatcherFingerprintTest(DispatcherFingerprintTest):
         self.assertEqual(causes[:2], causes[2:])
         self.assertNotEqual(causes[0], causes[1])
         self.assertIn("gh pr comment", causes[0])
+
+    def test_volatile_first_operands_dedupe(self):
+        for argv, verb in (
+            (["gh", "api", "repos/o/r/issues/{n}/comments"], "gh api"),
+            (["git", "merge", "{n:040x}"], "git merge"),
+            (["git", "-C", "/tmp/wt-{n}", "checkout", "agent/{n}"], "git checkout"),
+        ):
+            with self.subTest(verb=verb):
+                causes = {
+                    watch._dispatcher_cause({"reason": "dispatcher error: " + repr(
+                        subprocess.CalledProcessError(1, [word.format(n=n) for word in argv], "", "no"))})
+                    for n in (873, 925)
+                }
+                self.assertEqual(causes, {f"CalledProcessError:{verb}"})
+
+    def test_timeout_and_requeue_read_rows_keep_the_command_verb(self):
+        for n in (873, 925):
+            argv = ["gh", "issue", "view", str(n)]
+            failed = subprocess.CalledProcessError(1, argv, "", "no")
+            timed_out = subprocess.TimeoutExpired(argv, n / 7)
+            for exc, name in ((failed, "CalledProcessError"), (timed_out, "TimeoutExpired")):
+                for reason in (
+                    f"dispatcher error: {exc!r}; worktree kept at /tmp/wt-{n}",
+                    f"shared requeue decision unavailable: {exc}; refusing to resume",
+                ):
+                    with self.subTest(reason=reason):
+                        self.assertEqual(watch._dispatcher_cause({"reason": reason}),
+                                         f"{name}:gh issue view")
