@@ -452,5 +452,105 @@ class EvidenceTransportTest(unittest.TestCase):
         self.assertEqual(raw.returncode, 130, "the CLI's own handler, not SIG_IGN, met the SIGINT")
 
 
+class ClippedLogCleanupTest(unittest.TestCase):
+    def test_exited_group_leader_does_not_discard_log_prefix(self):
+        from factory import evidence
+
+        killpg = os.killpg
+        denied = set()
+
+        def kill_group(pid, sig):
+            if pid not in denied:
+                # Reproduce Darwin's EPERM for a group with an unreaped zombie.
+                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                denied.add(pid)
+                raise PermissionError
+            killpg(pid, sig)
+
+        command = [sys.executable, "-c", "print('x' * 32)"]
+        with (
+            subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True) as child,
+            patch.object(evidence.subprocess, "Popen", return_value=child),
+            patch.object(evidence.briefing, "SOURCE_CAP", 16),
+            patch.object(evidence.os, "killpg", side_effect=kill_group),
+        ):
+            text, truncated = evidence._github_read(
+                command, "fixture", time.monotonic() + 20, text=True,
+            )
+        self.assertEqual((text, truncated), ("x" * 16, True))
+
+    def test_exiting_group_leader_does_not_discard_log_prefix(self):
+        from factory import evidence
+
+        killpg = os.killpg
+        denied = set()
+
+        def kill_group(pid, sig):
+            if pid not in denied:
+                # On Darwin the leader can be unsignalable before it is waitable.
+                denied.add(pid)
+                raise PermissionError
+            killpg(pid, sig)
+
+        command = [sys.executable, "-c", "import sys; print('x' * 32, flush=True); sys.stdin.read()"]
+        with subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as child:
+            wait = child.wait
+
+            def finish_exit(timeout=None):
+                child.stdin.close()
+                return wait(timeout)
+
+            with (
+                patch.object(child, "wait", side_effect=finish_exit),
+                patch.object(evidence.subprocess, "Popen", return_value=child),
+                patch.object(evidence.briefing, "SOURCE_CAP", 16),
+                patch.object(evidence.os, "killpg", side_effect=kill_group),
+            ):
+                text, truncated = evidence._github_read(
+                    command, "fixture", time.monotonic() + 20, text=True,
+                )
+        self.assertEqual((text, truncated), ("x" * 16, True))
+
+    def test_permission_denied_cleanup_stays_within_read_deadline(self):
+        from factory import evidence
+
+        command = [sys.executable, "-c", "print('x' * 32)"]
+        for remaining in (0.25, -0.25):
+            with (
+                self.subTest(remaining=remaining),
+                subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True) as child,
+                patch.object(evidence, "time") as clock,
+                patch.object(evidence.subprocess, "Popen", return_value=child),
+                patch.object(evidence.briefing, "SOURCE_CAP", 16),
+            ):
+                clock.monotonic.return_value = 100
+                deadline = 120
+                denied = PermissionError()
+
+                def kill_group(pid, sig, *, now=deadline - remaining, error=denied):
+                    clock.monotonic.return_value = now
+                    raise error
+
+                with (
+                    patch.object(evidence.os, "killpg", side_effect=kill_group),
+                    patch.object(child, "wait", side_effect=subprocess.TimeoutExpired(command, 0)) as wait,
+                    self.assertRaises(PermissionError) as raised,
+                ):
+                    evidence._github_read(command, "fixture", deadline, text=True)
+
+                self.assertIs(raised.exception, denied)
+                wait.assert_called_once()
+                timeout = wait.call_args.kwargs["timeout"]
+                if remaining > 0:
+                    self.assertEqual(timeout, remaining)
+                else:
+                    self.assertLessEqual(timeout, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
