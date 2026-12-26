@@ -998,8 +998,8 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
                               f'"{MUTATION_PROOF}" on a when = "pr" check, got {proof!r}')
         cfg.checks.append(Check(c["name"], list(c["run"]), bool(c.get("exclusive", False)), when, proof))
     names = [c.name for c in cfg.checks]
-    if len(set(names)) != len(names) or {"conflict-markers", "leak-scan", "protected-paths"} & set(names):
-        raise ConfigError(f"{path}: gate check names must be unique and not conflict-markers/leak-scan/protected-paths")
+    if len(set(names)) != len(names) or {"conflict-markers", "leak-scan", "protected-paths", "changelog-fragments"} & set(names):
+        raise ConfigError(f"{path}: gate check names must be unique and not conflict-markers/leak-scan/protected-paths/changelog-fragments")
     if "pattern" in leak:
         cfg.leak_pattern = leak["pattern"] or None
     cfg.leak_exclude = list(leak.get("exclude", []))
