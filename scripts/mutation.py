@@ -1,11 +1,12 @@
 """Mutation testing of changed `factory/` files for the pr-tier gate.
 
-Mutates the Python files under `factory/` that changed in `origin/main...HEAD`, runs
-the full discovered unittest suite against each mutant in balanced parallel module
-shards (risk and related modules scheduled first, failfast within each module), and prints
-every survivor as `path:line: <mutation>`. The default report-only mode exits zero
-after a complete trial even when mutants survive. ``--blocking`` exits nonzero for
-completed survivors on changed lines, except exact reviewed ``--equivalents`` matches.
+Mutates Python files under `factory/` changed in `origin/main...HEAD` and runs the
+discovered unittest suite in balanced parallel module shards (risk and related modules
+first). A definitive mutant failure stops the remaining shards; baseline and surviving
+mutants require all shards. The runner prints each survivor as `path:line: <mutation>`.
+The default report-only mode exits zero after a complete trial even when mutants survive.
+``--blocking`` exits nonzero for completed survivors on changed lines, except exact
+reviewed ``--equivalents`` matches.
 Invalid or stale equivalent entries, tool and baseline failures always exit nonzero.
 Insufficient budget for a baseline-sized pending mutant also exits nonzero, even
 in report-only mode; it is incomplete proof, never a passing run.
@@ -59,8 +60,10 @@ import tomllib
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path, PurePosixPath
+from threading import Lock
 
 CAP = 200
 BASE = "origin/main"  # without a gate-named base (report-only and unopted runs)
@@ -68,6 +71,7 @@ SEED = 197
 RESERVE = 60  # seconds kept for cleanup after the one deadline
 WORKERS = os.cpu_count() or 1
 SHARDS_ENV = "FACTORY_MUTATION_TEST_SHARDS"
+SHARD_KILL_ENV = "_FACTORY_MUTATION_SHARD_KILL"
 INCOMPLETE = 3  # Test child: missing, interrupted or invalid shard evidence; never a kill.
 # Measured Ultron module seconds; unknown modules use their static test-case count.
 MODULE_SECONDS = {
@@ -348,10 +352,11 @@ def test_command(copy: Path, module: str | None = None) -> str:
     return shlex.join(command)
 
 
-def test_shard_workers(default: int) -> int:
-    """An environment cap may lower, but never oversubscribe, the caller's CPU share."""
+def test_shard_workers(cpus: int) -> int:
+    """Reserve CPU capacity for several mutants unless an override requests more shards."""
+    default = min(4, cpus)
     try:
-        return min(default, max(1, int(os.environ.get(SHARDS_ENV, default))))
+        return min(cpus, max(1, int(os.environ.get(SHARDS_ENV, default))))
     except ValueError:
         return default
 
@@ -492,13 +497,10 @@ def shard_result(module: str, path: Path, returncode: int) -> int:
 
 
 def run_tests(module: str) -> int:
-    """Require every assigned module's definitive result, even after a real failure.
-
-    Exit 3 means incomplete evidence, not a killed or surviving mutant. Child modules
-    inherit this process's group so mutant_tests' existing killpg covers the entire pool.
-    """
+    """Run all assigned modules unless a mutant has a verified failure."""
     related = set()
     try:
+        cancellation = os.environ.pop(SHARD_KILL_ENV, None)
         for line in Path("AGENTS.md").read_text().splitlines():
             if f"`{module}`" in line:
                 related.update(re.findall(r"`tests/(\w+)\.py`", line))
@@ -510,10 +512,24 @@ def run_tests(module: str) -> int:
             print("incomplete test shards: module coverage mismatch", file=sys.stderr)
             return INCOMPLETE
 
-        with tempfile.TemporaryDirectory(prefix="factory-test-shards-") as tmp:
+        if cancellation is None:
+            kill_fd = None
+            scratch = tempfile.TemporaryDirectory(prefix="factory-test-shards-")
+        else:
+            if os.getpid() != os.getpgrp():
+                return INCOMPLETE
+            fd, directory = cancellation.split(":", 1)
+            kill_fd = int(fd)
+            os.set_inheritable(kill_fd, False)
+            scratch = nullcontext(directory)  # owned and cleaned up by mutant_tests
+
+        with scratch as tmp:
             directory = Path(tmp)
+            verdict_lock = Lock()
+            incomplete = False
 
             def run_shard(item):
+                nonlocal incomplete
                 index, names = item
                 results = []
                 for position, name in enumerate(names):
@@ -528,6 +544,16 @@ def run_tests(module: str) -> int:
                             print(proc.stdout, end="", file=sys.stderr)
                     except (OSError, subprocess.SubprocessError, UnicodeError):
                         verdict = INCOMPLETE
+                    if kill_fd is not None and verdict:
+                        with verdict_lock:
+                            if verdict == INCOMPLETE:
+                                incomplete = True
+                            elif not incomplete:
+                                # Keep every module in the same group for both timeout
+                                # and early-stop cleanup, including test grandchildren.
+                                sys.stderr.flush()
+                                os.write(kill_fd, b"1")
+                                os.killpg(os.getpid(), signal.SIGKILL)
                     results.append(verdict)
                 return INCOMPLETE if INCOMPLETE in results else int(any(results))
 
@@ -704,17 +730,25 @@ def mutant_tests(command: str, timeout: float, *, shards: int | None = None):
     if shards is not None:
         env[SHARDS_ENV] = str(shards)
     try:
-        with subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, start_new_session=True) as proc:
-            try:
-                stdout, _ = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
+        with tempfile.TemporaryDirectory(prefix="factory-test-shards-") as directory, \
+                tempfile.TemporaryFile(dir=directory) as kill_receipt:
+            fd = kill_receipt.fileno()
+            env[SHARD_KILL_ENV] = f"{fd}:{directory}"
+            with subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, start_new_session=True,
+                                  pass_fds=(fd,)) as proc:
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except (AttributeError, OSError):
-                    proc.kill()
-                proc.communicate()
-                return TestOutcome.KILLED, "timeout"
+                    stdout, _ = proc.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except (AttributeError, OSError):
+                        proc.kill()
+                    proc.communicate()
+                    return TestOutcome.KILLED, "timeout"
+            # Only the harness can distinguish an intentional group kill from a crash.
+            if proc.returncode == -signal.SIGKILL and os.pread(fd, 1, 0) == b"1":
+                return TestOutcome.KILLED, stdout.decode("utf-8")
             if proc.returncode < 0 or proc.returncode in (INCOMPLETE, 137, 143):
                 return (TestOutcome.INCOMPETENT,
                         f"test process terminated with return code {proc.returncode}\n"

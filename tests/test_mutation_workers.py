@@ -83,14 +83,17 @@ class MutationWorkersTest(unittest.TestCase):
             code = runner._main(["--blocking"] if blocking else [], record, runner.BASE)
         return pool.call_args.args[0], code, output.getvalue(), record, seen
 
-    def test_cpu_count_32_default_shards_use_one_outer_worker(self):
-        workers, code, report, record, seen = self.run_workers(shards=None)
-        self.assertEqual(workers, 1)
-        self.assertEqual(code, 0)
-        self.assertEqual(record["killed"], 36)
-        self.assertEqual(set(seen), set(range(36)))
-        self.assertIn("workers: 1 (source: os.cpu_count() or 1 = 32", report)
-        self.assertIn("test shards: 32", report)
+    def test_fleet_defaults_run_multiple_workers_without_reducing_the_sample(self):
+        for cpus, expected in ((32, 8), (20, 5)):
+            with self.subTest(cpus=cpus):
+                workers, code, report, record, seen = self.run_workers(
+                    cpus=cpus, count=200, blocking=False, shards=None,
+                )
+                self.assertEqual((workers, code), (expected, 0))
+                self.assertEqual(record["killed"], 200)
+                self.assertEqual(set(seen), set(range(200)))
+                self.assertIn(f"workers: {expected} (source: os.cpu_count() or 1 = {cpus}", report)
+                self.assertIn("test shards: 4", report)
 
     def test_runtime_caps_and_fallbacks(self):
         for cap, expected in (("8", 8), ("64", 32), ("invalid", 32), ("", 32),

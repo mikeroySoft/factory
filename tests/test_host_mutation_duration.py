@@ -75,7 +75,10 @@ class HostMutationDurationTest(real_config.RealConfigCallerTest):
         self.prepare('[defaults.gate]\nmutation_duration = 5400\n', tier="Medium")
         self.assertEqual(self.invoke([real_config.NO_PROOF_PASS])["verdict"], "APPROVE")
         self.assertIsNone(duration.flag_value(self.gate_cmds[0], "--mutation-duration"))
-        self.assertEqual(self.children[0].timeouts, [3600])
+        self.assertNotIn("--mutation-proof", self.gate_cmds[0])
+        self.assertEqual(self.children[0].args[-2:], ["--duration", "20800"])
+        self.assertEqual(self.children[0].timeouts, [20800])
+        self.assertEqual(self.unscripted_children[0].timeouts, [3600])
 
     def test_invalid_host_durations_are_refused(self) -> None:
         self.prepare()

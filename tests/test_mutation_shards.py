@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -280,6 +282,64 @@ class MutationShardRunnerTest(unittest.TestCase):
         self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
         self.assertEqual(self.classify(self.command()), test_mutation_proof.TestOutcome.KILLED)
 
+    def test_verified_mutant_failure_terminates_a_running_shard_and_skips_queued_work(self):
+        self.module("test_risk_kill", [(
+            "import time\n"
+            "deadline = time.monotonic() + 4\n"
+            "while not Path('slow.started').exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            "self.assertTrue(Path('slow.started').exists(), 'peer shard did not start')\n"
+            "self.fail('caught mutant')"
+        )])
+        self.module("test_slow", [(
+            "import fcntl, time\n"
+            "with open('slow.lock', 'w') as lock:\n"
+            "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+            "    Path('slow.started').touch()\n"
+            "    time.sleep(5)\n"
+            "    Path('slow.finished').touch()"
+        )])
+        self.module("test_z_queued", ["Path('queued.ran').touch()"])
+        with self.environment(2):
+            self.assertEqual(self.classify(self.command()), test_mutation_proof.TestOutcome.KILLED)
+        self.assertTrue((self.root / "slow.started").exists())
+        with (self.root / "slow.lock").open() as lock:
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline, "peer shard is still alive")
+                    time.sleep(0.01)
+        self.assertFalse((self.root / "slow.finished").exists())
+        self.assertFalse((self.root / "queued.ran").exists())
+
+    def test_failed_baseline_still_finishes_every_shard_and_queued_module(self):
+        self.module("test_risk_failure", ["self.fail('baseline should fail')"])
+        self.module("test_slow", ["import time; time.sleep(0.2); Path('slow.finished').touch()"])
+        self.module("test_z_queued", ["Path('queued.ran').touch()"])
+        command = mutation.test_command(self.root)
+        with self.environment(2):
+            process = REAL_RUN(shlex.split(command), capture_output=True, text=True, timeout=15)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertTrue((self.root / "slow.finished").exists())
+        self.assertTrue((self.root / "queued.ran").exists())
+
+    def test_mutant_failure_cannot_override_an_observed_shard_crash(self):
+        self.module("test_risk_crash", ["os.kill(os.getpid(), signal.SIGKILL)"])
+        self.module("test_risk_kill", [(
+            "import time\n"
+            "deadline = time.monotonic() + 4\n"
+            "while not Path('after-crash.ran').exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            "self.fail('caught mutant after peer crashed')"
+        )])
+        self.module("test_z_after_crash", ["Path('after-crash.ran').touch()"])
+        with self.environment(2):
+            self.assertEqual(self.classify(self.command()), test_mutation_proof.TestOutcome.INCOMPETENT)
+        self.assertTrue((self.root / "after-crash.ran").exists())
+
     def test_class_setup_error_is_a_definitive_failure_not_incomplete(self):
         self.module("test_setup", ["self.assertTrue(True)"])
         path = self.root / "tests/test_setup.py"
@@ -299,8 +359,8 @@ class MutationShardRunnerTest(unittest.TestCase):
         specs = [SimpleNamespace(**{**vars(test_mutation_proof.SPEC), "occurrence": index})
                  for index in range(8)]
         for override, shards, expected_workers in (
-            (None, 20, 1), ("4", 4, 4), ("8", 8, 2),
-            ("999", 20, 1), ("invalid", 20, 1),
+            (None, 4, 4), ("4", 4, 4), ("8", 8, 2),
+            ("999", 20, 1), ("invalid", 4, 4),
         ):
             with self.subTest(override=override):
                 baseline_seen = []

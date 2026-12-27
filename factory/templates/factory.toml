@@ -141,6 +141,7 @@
 
 [gate]
 # timeout = 1200                      # seconds per check; a wedged check FAILs
+# mutation_report_duration = 7200    # optional total seconds for the report-only mutation-v1 PR check
 # lock = "/tmp/factory.lock"          # host-wide lock held by `exclusive` checks
 # fixups = [["cargo", "xtask", "manifest"]]  # opt-in mechanical repair before gate escalation
 # Commands run once in order, without a shell; stop on failure. Changed files are

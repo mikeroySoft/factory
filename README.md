@@ -1429,21 +1429,24 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Non-mutation PR-check failures use the ordinary gate-failure loop, not the
    disagreement path. Mutation schedules risk and related test modules first in
    balanced parallel shards, stopping at the first failure within each module.
-   Every module runs in its own process; a verdict requires a definitive result
-   from every module. Missing, interrupted or invalid shard results exit 3
-   (tool-broken evidence), never a kill or survival.
-   A surviving mutant still has to pass every discovered test. Every
-   changed-line mutant runs; deterministic unchanged-line fill brings smaller
+   Every module runs in its own process. A verified mutant failure stops the
+   remaining shards. The baseline runs every module even on failure, and a
+   surviving mutant must pass every module. Missing, interrupted or invalid
+   results observed before cancellation exit 3 (tool-broken evidence), not a kill
+   or survival.
+   Every changed-line mutant runs; deterministic unchanged-line fill brings smaller
    samples up to 200. The report and completion record carry the full changed-line
    total; a complete proof must have run at least that many mutants.
    The gate timeout minus 60 seconds covers preparation, baseline, and mutants
-   together. After baseline completes, each mutant gets
+   together. `[gate].mutation_report_duration` optionally sets a separate total
+   for the report-only `mutation-v1` PR check; it does not change other checks
+   or the High-tier mutation budget. After baseline completes, each mutant gets
    `min(max(60, 3 * baseline), max(baseline, remaining / 4))` seconds, with
    `remaining` fixed at baseline completion. No mutant starts unless the remaining
    deadline budget can cover the measured baseline; otherwise the run explains the
    insufficient baseline budget and exits nonzero with incomplete proof, even in
    report-only mode. This also applies when verification or earlier mutants consume
-   the affordable window. Configured budgets and deadlines are unchanged.
+   the affordable window.
    Per-mutant timeouts count as killed; their count and each mutant's file, line and
    operator appear in the report and completion record.
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
@@ -1454,18 +1457,19 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
    Baseline and every mutant use the same test-shard count, defaulting to
-   `os.cpu_count() or 1`. Outer mutation workers are bounded by CPU count divided
-   by that shard count and the sampled mutant count (at least one worker).
+   four shards (or fewer on hosts with fewer CPUs). Outer mutation workers are
+   bounded by CPU count divided by that shard count and the sampled mutant
+   count (at least one worker).
    Set the runtime environment variable
    `FACTORY_MUTATION_MAX_WORKERS=8` to lower concurrency without changing repository
    configuration. Caps above CPU count do not raise it; empty or invalid values
    fall back to the CPU-share bound, and integer values below 1 clamp to 1. The report prints
    the effective worker count, CPU default, any supplied cap, and mutant-count bound.
    Test-module shards use measured Ultron durations for known slow modules and
-   test-case counts otherwise. `FACTORY_MUTATION_TEST_SHARDS` can lower the shared
-   shard count, allowing more outer workers within the same CPU budget (invalid
-   values use the default, values below 1 clamp to 1).
-   The reported baseline duration is the sharded wall time; deadlines are unchanged.
+   test-case counts otherwise. `FACTORY_MUTATION_TEST_SHARDS` can change the shared
+   shard count within the CPU budget (invalid values use the default; integers
+   clamp to the range from one to the CPU count).
+   The reported baseline duration is the sharded wall time.
    Baseline and mutant subprocesses disable bytecode writes, preventing cached
    baseline code from masking same-size mutations in reused scratch copies.
    On `proof = "mutation-v1"` checks, the gate recomputes committed scope from raw
