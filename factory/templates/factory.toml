@@ -61,6 +61,14 @@
 # ROUTE and FIX cannot invent profiles or write host config. FIX uses
 # {"worker": "ci-fix", "guidance": "..."}.
 #
+# Opt in alongside your existing default worker. Only tickets labeled `native`
+# select this profile. Use a trusted tool-calling endpoint: shell is unsandboxed.
+# [workers.native]
+# when = { label = "native" }
+# command = ["python3", "-m", "factory.native_worker", "--model", "qwen3:30b", "--cwd", "{cwd}", "{prompt}"]
+# Set FACTORY_LLM_URL for a different endpoint (default http://127.0.0.1:11434/v1/chat/completions).
+# Bounds: --max-turns 32 and --timeout 900 (total seconds).
+#
 # Human-applied host profiles: copy these into the host config under
 # [defaults.workers.<label>] or [repo."owner/name".workers.<label>].
 # Keep a default worker in that layer when configuring workers there.
