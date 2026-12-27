@@ -67,6 +67,9 @@
 # when = { label = "native" }
 # command = ["python3", "-m", "factory.native_worker", "--model", "qwen3:30b", "--cwd", "{cwd}", "{prompt}"]
 # Set FACTORY_LLM_URL for a different endpoint (default http://127.0.0.1:11434/v1/chat/completions).
+# Or replace command above for Codex (run `omp login openai-codex` on the worker host).
+# Factory streams Responses directly; only login/refresh uses OMP. FACTORY_LLM_URL is ignored.
+# command = ["python3", "-m", "factory.native_worker", "--codex", "--model", "openai-codex/gpt-6.2-sol", "--cwd", "{cwd}", "{prompt}"]
 # Bounds: --max-turns 32 and --timeout 900 (total seconds).
 #
 # Human-applied host profiles: copy these into the host config under
