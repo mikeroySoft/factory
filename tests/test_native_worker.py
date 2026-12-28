@@ -4,6 +4,7 @@ import base64
 import itertools
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,10 @@ def call(name: str, **args: str) -> dict:
             "function": {"name": name, "arguments": json.dumps(args)}}
 
 
+def read(path: str, start: str = "", end: str = "") -> dict:
+    return call("read_file", path=path, start=start, end=end)
+
+
 def finish(summary: str, unverified: str = "", repro_test: str = "") -> dict:
     return call("finish", summary=summary, unverified=unverified, repro_test=repro_test)
 
@@ -102,6 +107,14 @@ class WorkerTest(unittest.TestCase):
         requests, replies = self.requests, self.replies
 
         class Endpoint(BaseHTTPRequestHandler):
+            def do_GET(self):  # the model list `--probe` asks for
+                if self.path != "/v1/models":
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"data": []}')
+
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, self.headers, body))
@@ -143,18 +156,22 @@ class WorkerTest(unittest.TestCase):
     def turn(self, *calls: dict) -> None:
         self.replies.append({"tool_calls": list(calls)})
 
-    def worker(self, *options: str, model: str = "test-model", sandbox: str = "none",
-               prompt: str = ".factory-prompt.md") -> subprocess.CompletedProcess:
-        port = self.server.server_port
+    def launch(self, *argv: str, sandbox: str = "none",
+               port: int | None = None) -> subprocess.CompletedProcess:
+        served = self.server.server_port
         return subprocess.run(
-            [str(PYTHON), "-c", LAUNCH, str(port), sandbox, "--model", model,
-             "--cwd", str(self.repo), *options, prompt],
+            [str(PYTHON), "-c", LAUNCH, str(served), sandbox, *argv],
             cwd=self.root, capture_output=True, text=True, timeout=60, check=False,
             env={**os.environ, "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / "xdg"),
                  "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                  "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}", "no_proxy": "127.0.0.1",
-                 "FACTORY_LLM_URL": f"http://127.0.0.1:{port}/v1/chat/completions"},
+                 "FACTORY_LLM_URL": f"http://127.0.0.1:{port or served}/v1/chat/completions"},
         )
+
+    def worker(self, *options: str, model: str = "test-model", sandbox: str = "none",
+               prompt: str = ".factory-prompt.md") -> subprocess.CompletedProcess:
+        return self.launch("--model", model, "--cwd", str(self.repo), *options, prompt,
+                           sandbox=sandbox)
 
     def outcome(self, result: subprocess.CompletedProcess, disposition: str) -> dict:
         """The result file, which must be the log's last line and agree with the exit status."""
@@ -182,7 +199,7 @@ class ChatWorkerTest(WorkerTest):
     def test_request_and_tool_results(self):
         calls = [call("write_file", path="out/file", content="one"),
                  call("shell", command="printf two >> out/file; printf done; exit 7"),
-                 call("read_file", path="out/file")]
+                 read("out/file")]
         self.turn(*calls)
         self.turn(call("blocked", detail="the rest is out of scope"))
         result = self.worker()
@@ -199,7 +216,7 @@ class ChatWorkerTest(WorkerTest):
             self.assertIn(phrase, system["content"])
         self.assertEqual({tool["function"]["name"] for tool in body["tools"]}, TOOL_NAMES)
         self.assertEqual(self.requests[1][2]["messages"][2]["tool_calls"], calls)
-        self.assertEqual(self.tool_results(1), ["written", "exit 7\ndone", "onetwo"])
+        self.assertEqual(self.tool_results(1), ["written", "exit 7\ndone", "1\tonetwo"])
         # Stopping keeps what the file tool wrote, not what the shell made of it.
         self.assertEqual(self.subjects(), [f"agent/{N}: {TITLE}"])
         self.assertEqual(self.git("show", "HEAD:out/file"), "one")
@@ -305,6 +322,44 @@ class ChatWorkerTest(WorkerTest):
         self.assertEqual(self.git("show", "--format=", "--name-only", "HEAD").splitlines(),
                          ["tests/test_existing.py", "tests/test_new.py"])
 
+    def test_ranged_read_numbers_lines_and_its_text_edits(self):
+        lines = [f"line {number}\n" for number in range(1, 5001)]
+        self.turn(
+            call("write_file", path="long.txt", content="".join(lines)),
+            read("long.txt", "2", "3"),
+            read("long.txt"),
+            read("long.txt", "4999"),
+            read("long.txt", "5002"),
+            read("long.txt", "3", "2"),
+            read("long.txt", "one"),
+            read("value.py"),
+        )
+        self.turn(call("blocked", detail="stop here"))
+        self.worker()
+        _, ranged, whole, tail, beyond, inverted, text, short = self.tool_results(1)
+        self.assertEqual(
+            ranged, "2\tline 2\n3\tline 3\n[shown: lines 2-3; the file has 5000 lines]")
+        # Cut at the output limit on a line boundary; the trailer names the next line to ask for.
+        body, _, trailer = whole.rpartition("\n")
+        self.assertLessEqual(len(whole), 32_768)
+        shown = body.splitlines()
+        self.assertEqual(shown, [f"{number}\tline {number}" for number in range(1, len(shown) + 1)])
+        self.assertEqual(trailer, f"[shown: lines 1-{len(shown)}; the file has 5000 lines]")
+        self.assertTrue(
+            tail.endswith("5000\tline 5000\n[shown: lines 4999-5000; the file has 5000 lines]"))
+        self.assertEqual(beyond, "[shown: no lines; the file has 5000 lines]")
+        self.assertTrue(inverted.startswith("tool error: "), inverted)
+        self.assertTrue(text.startswith("tool error: "), text)
+        self.assertEqual(short, "1\tdef value():\n2\t    return False\n")
+        # What the model read, without the line prefix, is the file's text: an edit applies.
+        old = "".join(line.partition("\t")[2] + "\n" for line in ranged.splitlines()[:2])
+        self.replies[:] = [{"tool_calls": [call("edit", path="long.txt", old=old, new="two\n")]},
+                           {"tool_calls": [call("blocked", detail="stop here")]}]
+        self.outcome(self.worker(), "scope_conflict")
+        self.assertEqual(self.tool_results(3), ["written"])
+        self.assertEqual((self.repo / "long.txt").read_text(),
+                         "".join([lines[0], "two\n", *lines[3:]]))
+
     def test_edit_needs_exactly_one_match(self):
         self.turn(
             call("edit", path="value.py", old="missing", new="x"),
@@ -359,6 +414,17 @@ class ChatWorkerTest(WorkerTest):
         result = self.worker()  # no scripted reply: the endpoint answers 503
         self.assertIn("503", self.outcome(result, "provider_failure")["detail"])
         self.assertIn("503", result.stderr)
+
+    def test_probe_reports_whether_the_endpoint_answers(self):
+        up = self.launch("--probe", "--model", "test-model")
+        self.assertEqual((up.returncode, up.stderr), (0, ""))
+        self.assertEqual(self.requests, [])
+        with socket.socket() as closed:  # bound, never listening: connections are refused
+            closed.bind(("127.0.0.1", 0))
+            down = self.launch("--probe", "--model", "test-model", port=closed.getsockname()[1])
+        self.assertEqual(down.returncode, 1)
+        self.assertRegex(down.stderr, r"^native worker probe: .*refused.*\n$")
+        self.assertFalse((self.repo / ".factory" / f"result-{N}.json").exists())
 
     def test_prompt_must_name_the_ticket(self):
         (self.root / "prompt").write_text("edit the file\n")
@@ -426,7 +492,7 @@ class CodexWorkerTest(WorkerTest):
             {"type": "function_call", "call_id": "a", "id": "fc_1", "name": "write_file",
              "arguments": json.dumps({"path": "result", "content": "saved"})},
             {"type": "function_call", "call_id": "b", "id": "fc_2", "name": "read_file",
-             "arguments": json.dumps({"path": "result"})},
+             "arguments": json.dumps({"path": "result", "start": "", "end": ""})},
         ]
         answer = {"type": "message", "role": "assistant",
                   "content": [{"type": "output_text", "text": "all done"}]}
@@ -457,7 +523,7 @@ class CodexWorkerTest(WorkerTest):
         after_tools = [
             {"role": "user", "content": prompt}, *items,
             {"type": "function_call_output", "call_id": "a", "output": "written"},
-            {"type": "function_call_output", "call_id": "b", "output": "saved"},
+            {"type": "function_call_output", "call_id": "b", "output": "1\tsaved"},
         ]
         self.assertEqual(self.requests[1][2]["input"], after_tools)
         # A bare answer is reminded on this route too, with the answer kept in the history.
@@ -465,6 +531,16 @@ class CodexWorkerTest(WorkerTest):
         self.assertEqual(reminder[0], answer)
         self.assertEqual(reminder[1]["role"], "user")
         self.assertIn("`finish`", reminder[1]["content"])
+
+    def test_probe_checks_the_login_without_printing_the_token(self):
+        up = self.launch("--probe", "--codex", "--model", "openai-codex/gpt-6.2-sol")
+        self.assertEqual((up.returncode, up.stdout, up.stderr), (0, "", ""))
+        self.helper.write_text(f"#!/bin/sh\necho {self.token} >&2\nexit 1\n")
+        down = self.launch("--probe", "--codex", "--model", "openai-codex/gpt-6.2-sol")
+        self.assertEqual(down.returncode, 1)
+        self.assertRegex(down.stderr, dispatch.WORKER_AUTH_FAILURE)
+        self.assertNotIn(self.token, down.stdout + down.stderr)
+        self.assertEqual(self.requests, [])
 
     def test_unfinished_stream_never_executes_tools(self):
         call = {"type": "function_call", "call_id": "a", "name": "write_file",

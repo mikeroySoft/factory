@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 from factory import config, native_sandbox
 
 OUTPUT_LIMIT = 32_768
+READ_LIMIT = OUTPUT_LIMIT - 128  # Leaves room for the line that says what `read_file` showed.
 # The dispatcher's watchdog (`exit_grace`) stops a worker whose log stays quiet after a commit.
 GATE_PROGRESS = 30
 PROVIDER_ERRORS = (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError)
@@ -57,7 +58,10 @@ def _tool(name: str, description: str, *fields: str) -> dict:
 TOOLS = [
     _tool("shell", "Run a shell command in the worktree, sandboxed: no network, read-only git, "
           "and files it changes are reverted. Returns exit code and output.", "command"),
-    _tool("read_file", "Read a UTF-8 file in the worktree.", "path"),
+    _tool("read_file", "Read a UTF-8 file in the worktree. `start` and `end`: 1-based inclusive "
+          'line numbers, "" for the beginning / the end. Each line is shown as its number, a '
+          "tab, then the line. The number and tab are not part of the file: leave them out of "
+          "`edit`'s `old`.", "path", "start", "end"),
     _tool("write_file", "Create or replace a UTF-8 file in the worktree.", "path", "content"),
     _tool("edit", "Replace `old`, which must occur exactly once in the file, with `new`.",
           "path", "old", "new"),
@@ -85,6 +89,30 @@ def _shell(argv: list[str]) -> str:
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
     return f"exit {code}\n{output.decode('utf-8', errors='replace')}"
+
+
+def _read(path: Path, start: str, end: str) -> str:
+    first, last = int(start or 1), int(end or sys.maxsize)
+    if not 1 <= first <= last:
+        raise ValueError("`start` and `end` must be line numbers, 1 <= start <= end")
+    shown, size, total, cut = [], 0, 0, False
+    with path.open(encoding="utf-8") as stream:
+        for total, line in enumerate(stream, 1):  # Counts every line; keeps only the shown ones.
+            if cut or not first <= total <= last:
+                continue
+            entry = f"{total}\t{line}"
+            # ponytail: a first line longer than the limit is cut by `result`, trailer and all.
+            cut = bool(shown) and size + len(entry) > READ_LIMIT
+            if not cut:
+                shown.append(entry)
+                size += len(entry)
+    text = "".join(shown)
+    if cut or start or end:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        span = f"lines {first}-{first + len(shown) - 1}" if shown else "no lines"
+        text += f"[shown: {span}; the file has {total} lines]"
+    return text
 
 
 def _git(*args: str) -> subprocess.CompletedProcess:
@@ -286,8 +314,7 @@ class Harness:
             raise ValueError("path outside worktree")
         rel = path.relative_to(self.root).as_posix()
         if name == "read_file":
-            with path.open(encoding="utf-8") as stream:
-                return stream.read(OUTPUT_LIMIT + 1)
+            return _read(path, args["start"], args["end"])
         if name == "write_file":
             return self.write(path, rel, args["content"])
         if name == "edit":
@@ -379,10 +406,13 @@ class Harness:
         return int(disposition != "completed")
 
 
+def _chat_url() -> str:
+    return os.environ.get("FACTORY_LLM_URL", config.DEFAULT_LLM_URL)
+
+
 def _chat_turn(args: argparse.Namespace, messages: list[dict]) -> tuple[str, list]:
-    url = os.environ.get("FACTORY_LLM_URL", config.DEFAULT_LLM_URL)
     data = json.dumps({"model": args.model, "messages": messages, "tools": TOOLS}).encode()
-    request = Request(url, data=data, headers={"Content-Type": "application/json"})
+    request = Request(_chat_url(), data=data, headers={"Content-Type": "application/json"})
     with urlopen(request, timeout=args.timeout) as response:
         choice = json.load(response)["choices"][0]
     message = choice["message"]
@@ -502,6 +532,21 @@ def _codex_turn(args: argparse.Namespace, history: list[dict], headers: dict) ->
                   for call in calls]
 
 
+def _probe(args: argparse.Namespace) -> int:
+    """`[workers.<name>].probe`: exit status 0 when the endpoint, or the Codex login, answers."""
+    try:
+        if args.codex:
+            _codex_headers()
+        else:
+            models = _chat_url().removesuffix("/chat/completions") + "/models"
+            with urlopen(models, timeout=10) as response:
+                json.load(response)
+    except PROVIDER_ERRORS as exc:
+        print(f"native worker probe: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _stop(signum: int, frame) -> None:
     raise Stop("budget_exhausted", "wall-clock limit reached" if signum == signal.SIGALRM
                else "terminated")
@@ -512,14 +557,22 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--codex", action="store_true",
                         help="use the Codex Responses API with OMP's subscription login")
-    parser.add_argument("--cwd", required=True, type=Path)
+    parser.add_argument("--cwd", type=Path, help="the ticket's worktree")
+    parser.add_argument("--session-dir", type=Path,
+                        help="write the conversation there as an OMP-format session file")
+    parser.add_argument("--probe", action="store_true",
+                        help="only check that the endpoint (or the Codex login) answers")
     parser.add_argument("--max-turns", type=int, default=32)
     parser.add_argument("--timeout", type=int, default=900,
                         help="seconds of model working time; gate runs do not count")
     parser.add_argument("--gate-rounds", type=int, default=2,
                         help="feedback rounds after a failed gate")
-    parser.add_argument("prompt", type=Path)
+    parser.add_argument("prompt", type=Path, nargs="?")
     args = parser.parse_args()
+    if args.probe:
+        return _probe(args)
+    if not args.cwd or not args.prompt:
+        parser.error("--cwd and the prompt file are required")
     if args.max_turns < 1 or args.timeout < 1 or args.gate_rounds < 0:
         parser.error("--max-turns and --timeout must be positive, --gate-rounds not negative")
     try:
