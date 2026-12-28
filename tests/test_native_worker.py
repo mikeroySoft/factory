@@ -233,7 +233,8 @@ class ChatWorkerTest(WorkerTest):
     def test_gate_failure_is_fed_back_until_the_gate_passes(self):
         self.turn(call("write_file", path="tests/test_regression.py", content=REGRESSION),
                   finish("Added the regression test"))
-        self.turn(call("write_file", path="value.py", content=FIXED), finish("Fixed value()"))
+        self.turn(call("write_file", path="value.py", content=FIXED),
+                  finish("Fixed value()", unverified="None."))
         result = self.worker("--gate-rounds", "1")
         data = self.outcome(result, "completed")
         self.assertEqual(data["gate"], [{"run": 1, "passed": False, "failed": ["test"]},

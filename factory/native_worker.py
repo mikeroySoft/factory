@@ -248,7 +248,11 @@ class Harness:
         repro = repro.strip()
         if "\n" in repro or repro.startswith("-"):
             raise ValueError("repro_test must be one test ID")
-        self.summary, self.unverified, self.repro = summary.strip(), unverified.strip(), repro
+        unverified = unverified.strip()
+        # The dispatcher reads these words as "nothing unverified"; quoted, it would not.
+        if unverified.rstrip(".").casefold() in {"none", "nothing", "n/a"}:
+            unverified = ""
+        self.summary, self.unverified, self.repro = summary.strip(), unverified, repro
         self.leftovers()
         run, runs = len(self.runs) + 1, self.args.gate_rounds + 1
         code, report = self.gate(run, runs)
