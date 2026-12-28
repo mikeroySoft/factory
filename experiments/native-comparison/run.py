@@ -94,6 +94,16 @@ def trial(cfg, base, issue, arm, budget_min):
     def run_worker(cmd, wt, *args, **kwargs):
         # `replay_ticket` returns neither the worker's exit nor the native result record, and
         # deletes the clone holding the record: note both as each worker run ends.
+        # The replay blocks pushes with a hook set through git's environment. A gate run
+        # started by the worker (the native harness's, or one the omp model starts) hands that
+        # environment to the suite, where every test that pushes in its own temporary
+        # repository then fails. The same hook goes in the clone's own config instead.
+        env = dict(kwargs.get("env_overrides") or {})
+        if env.get("GIT_CONFIG_KEY_0") == "core.hooksPath":
+            subprocess.run(["git", "-C", str(wt), "config", "core.hooksPath",
+                            env.pop("GIT_CONFIG_VALUE_0")], check=True)
+            del env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_COUNT"]
+            kwargs["env_overrides"] = env
         launched = time.time()
         code, fired = launch(cmd, wt, *args, **kwargs)
         record, result = wt / ".factory" / f"result-{ticket}.json", None

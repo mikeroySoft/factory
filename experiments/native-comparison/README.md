@@ -32,6 +32,8 @@ python3 report.py > REPORT.md
 
 The classifier is a separate agent whose whole prompt is "Read the packet at `<packet>` and do what it says." The packet tells it to write one code to the verdict file and to run `next` for the following packet, so one agent can walk to the end; `next` never fetches past a pending verdict.
 
+One departure from the replay as `factory learn` runs it: its push-blocking hook is set in the clone's own git config rather than through git's environment (`run.py`). Through the environment it reaches the gate's test suite whenever a worker starts the gate, and every test that pushes in its own temporary repository fails; the native harness always starts the gate, so its runs could never pass. Both arms get the same treatment. The same would happen to a native profile under `factory eval` today.
+
 Two things the first attempt got wrong, both plumbing: `omp -p` waits on an open standard input, so run with `</dev/null`; and the root needs a local `main` branch at the base commit, because the replay's clone takes `origin/main` from it and both arms' own gate runs need that ref.
 
 `uv run` is needed, not plain `python3`: the gate starts as `<python> -P -E -m factory gate` and `factory-native-worker` is called by name, so the interpreter and `PATH` must hold this checkout's install. `--budget-min N` overrides the per-trial budget for every trial started with it.
