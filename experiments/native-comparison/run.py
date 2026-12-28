@@ -96,7 +96,9 @@ def trial(cfg, base, issue, arm, budget_min):
                 result = None
         workers.append({
             "exit": code, "timeout": fired, "result": result,
-            "session_dir": cmd[cmd.index("--session-dir") + 1] if "--session-dir" in cmd else None,
+            # Relative to the root: published experiment data holds no host paths.
+            "session_dir": (os.path.relpath(cmd[cmd.index("--session-dir") + 1], cfg.root)
+                            if "--session-dir" in cmd else None),
         })
         return code, fired
 

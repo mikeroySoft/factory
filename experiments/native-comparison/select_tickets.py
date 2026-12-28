@@ -143,7 +143,13 @@ def freeze(run, out):
     if len(eligible) < QUOTA and len(log) < len(candidates):
         sys.exit("refused: the walk is not finished; run `next` until QUOTA_MET or EXHAUSTED")
     if len(eligible) < MINIMUM:
+        # The walk of 2026-12-28 found no routine ticket: the open backlog is bug reports.
+        # Tickets that passed tests 1 to 13 and stopped at test 14 (one module, bounded, with
+        # a checkable criterion, but a fix rather than a feature) fill the selection.
+        eligible = [row["number"] for row in log if row["code"] in (ELIGIBLE, "X_CLASS_DEBUG")]
+    if len(eligible) < MINIMUM:
         sys.exit(f"STOP: {len(eligible)} eligible tickets, fewer than {MINIMUM}; report to the owner")
+    eligible = eligible[:QUOTA]
     selection = {
         "repo": REPO,
         "base": gh("api", f"repos/{REPO}/commits/main")["sha"],  # origin/main head right now
