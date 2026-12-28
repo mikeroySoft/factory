@@ -13,13 +13,17 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import tomllib
+import uuid
 from contextlib import closing, suppress
+from datetime import UTC, datetime
+from hashlib import sha256
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from factory import config, native_sandbox
+from factory import __version__, config, native_sandbox
 
 OUTPUT_LIMIT = 32_768
 READ_LIMIT = OUTPUT_LIMIT - 128  # Leaves room for the line that says what `read_file` showed.
@@ -148,6 +152,31 @@ def _quote(text: str) -> str:
     return "\n".join(f"> {line}" for line in text.splitlines())
 
 
+def _text(text: str) -> list[dict]:
+    return [{"type": "text", "text": text}]
+
+
+def _arguments(function: dict) -> dict:
+    """A tool call's arguments as the session file shows them; {} when they are not an object."""
+    try:
+        arguments = json.loads(function["arguments"])
+    except (KeyError, TypeError, ValueError):
+        return {}
+    return arguments if isinstance(arguments, dict) else {}
+
+
+def _usage(usage: object, prompt: str, completion: str) -> dict | None:
+    """One response's token counts; None, or no cached count, when the endpoint gave none."""
+    if not isinstance(usage, dict) or not all(
+            type(usage.get(key)) is int for key in (prompt, completion)):
+        return None
+    counts = {"prompt_tokens": usage[prompt], "completion_tokens": usage[completion]}
+    details = usage.get(f"{prompt}_details")
+    if isinstance(details, dict) and type(details.get("cached_tokens")) is int:
+        counts["cached_tokens"] = details["cached_tokens"]
+    return counts
+
+
 def _failures(report: str) -> tuple[list[str], str]:
     """A gate report's failed check names, and its status list plus those checks' sections."""
     first = SECTION.search(report)
@@ -164,8 +193,8 @@ def _failures(report: str) -> tuple[list[str], str]:
 
 
 class Harness:
-    def __init__(self, args: argparse.Namespace, number: int, title: str) -> None:
-        self.args, self.number, self.title = args, number, title
+    def __init__(self, args: argparse.Namespace, number: int, title: str, prompt: str) -> None:
+        self.args, self.number, self.title, self.prompt = args, number, title, prompt
         self.root = Path.cwd()
         # Worktree path -> bytes a file tool last wrote; None when a file tool deleted it.
         self.written: dict[str, bytes | None] = {}
@@ -178,12 +207,23 @@ class Harness:
         self.protected = self.add_only = ()
         self.checks: list[str] = []  # The attempt gate's configured checks.
         self.signoff = False
+        self.usage = dict.fromkeys(
+            ("prompt_tokens", "completion_tokens", "cached_tokens", "responses"), 0)
+        self.session = None  # The open session file, with --session-dir.
 
     def setup(self) -> None:
         try:
             self.sandbox = native_sandbox.argv(self.root)
             cfg = config.load()
-        except (native_sandbox.Unavailable, config.ConfigError) as exc:
+            if self.args.session_dir:
+                # Named and shaped like an OMP session, which is what the dispatcher, `factory
+                # score` and `factory learn` read.
+                at, session = datetime.now(UTC).isoformat(timespec="milliseconds"), uuid.uuid4()
+                self.args.session_dir.mkdir(parents=True, exist_ok=True)
+                name = f"{at.replace('+00:00', 'Z').replace(':', '-').replace('.', '-')}_{session}"
+                self.session = (self.args.session_dir / f"{name}.jsonl").open("w", encoding="utf-8")
+                self.log(type="session", version=3, id=str(session), cwd=str(self.root))
+        except (native_sandbox.Unavailable, config.ConfigError, OSError) as exc:
             raise Stop("environment_failure", str(exc)) from None
         self.signoff = cfg.signoff
         self.checks = [check.name for check in cfg.checks if check.when == "attempt"]
@@ -195,6 +235,17 @@ class Harness:
             self.protected = gate.get("protected_paths", ())
             self.add_only = gate.get("add_only_paths", ())
         self.fork = _git("merge-base", base, "HEAD").stdout.decode().strip() or base
+
+    def log(self, **row) -> None:
+        """One flushed line of the session file, so a killed run leaves a readable file."""
+        if self.session:
+            at = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            self.session.write(json.dumps({**row, "timestamp": at}) + "\n")
+            self.session.flush()
+
+    def message(self, role: str, **fields) -> None:
+        self.log(type="message", message={"role": role, **fields,
+                                          "timestamp": int(time.time() * 1000)})
 
     def guard(self, rel: str) -> bool:
         """Refuse a path the file tools may not change; whether an add_only_paths glob has it."""
@@ -377,41 +428,78 @@ class Harness:
             return self.write(path, rel, text.replace(args["old"], args["new"]))
         raise ValueError(f"unknown tool: {name}")
 
-    def result(self, function: dict) -> str:
+    def result(self, function: dict) -> tuple[str, bool]:
+        """What a tool call returns to the model, and whether that is a tool error."""
+        started, error = time.monotonic(), False
         try:
             result = self.execute(function)
         except (OSError, KeyError, TypeError, ValueError) as exc:
-            result = f"tool error: {exc}"
+            result, error = f"tool error: {exc}", True
+        finally:  # Also for the `finish` or `blocked` that ends the run.
+            print(f"native worker: {function.get('name')} {time.monotonic() - started:.1f}s "
+                  + ("error" if error else "ok"), flush=True)
         if len(result) > OUTPUT_LIMIT:
             result = result[:OUTPUT_LIMIT] + "\n[truncated]"
         if self.reverted:
             result += "\nreverted (not changed by write_file or edit): " + ", ".join(self.reverted)
             self.reverted = []
-        return result
+        return result, error
 
-    def loop(self, prompt: str) -> None:
+    def response(self, text: str, calls: list, model: str, usage: dict | None) -> None:
+        """Count one model response's usage; log it for `[workers.<name>].usage` and the session."""
+        fields = {}
+        if usage:
+            # The dispatcher sums these lines through the profile's `usage` paths.
+            print(json.dumps({"type": "native-usage", "model": model, **usage}), flush=True)
+            for key, value in usage.items():
+                self.usage[key] += value
+            self.usage["responses"] += 1
+            cached = usage.get("cached_tokens", 0)
+            fields["usage"] = {  # OMP's counters: `input` excludes the cached tokens.
+                "input": usage["prompt_tokens"] - cached, "output": usage["completion_tokens"],
+                "cacheRead": cached, "cacheWrite": 0,
+                "totalTokens": usage["prompt_tokens"] + usage["completion_tokens"],
+            }
+        if self.args.codex:
+            fields["provider"] = "openai-codex"
+        self.message("assistant", model=model, **fields, content=[
+            *(_text(text) if text else []),
+            *({"type": "toolCall", "id": call_id, "name": function.get("name"),
+               "arguments": _arguments(function)} for call_id, function in calls),
+        ])
+
+    def loop(self) -> None:
         self.setup()
-        user = {"role": "user", "content": prompt}
+        user = {"role": "user", "content": self.prompt}
         history = [user] if self.args.codex else [{"role": "system", "content": INSTRUCTIONS}, user]
+        self.message("user", content=_text(self.prompt))
         headers = None
         for _ in range(self.args.max_turns):
             try:
                 if self.args.codex:
                     headers = headers or _codex_headers()
-                    text, calls = _codex_turn(self.args, history, headers)
+                    text, calls, model, usage = _codex_turn(self.args, history, headers)
                 else:
-                    text, calls = _chat_turn(self.args, history)
+                    text, calls, model, usage = _chat_turn(self.args, history)
             except PROVIDER_ERRORS as exc:
                 raise Stop("provider_failure", str(exc)) from None
             self.turns += 1
-            for function, reply, key in calls:
-                history.append({**reply, key: self.result(function)})
+            self.response(text, calls, model, usage)
+            for call_id, function in calls:
+                result, error = self.result(function)
+                history.append(
+                    {"type": "function_call_output", "call_id": call_id, "output": result}
+                    if self.args.codex
+                    else {"role": "tool", "tool_call_id": call_id, "content": result})
+                self.message("toolResult", toolCallId=call_id, toolName=function.get("name"),
+                             content=_text(result), isError=error)
             if not calls:
                 self.bare += 1
                 finish = {"name": "finish", "arguments": json.dumps(
                     {"summary": text, "unverified": "", "repro_test": ""})}
-                history.append({"role": "user", "content":
-                                REMINDER if self.bare == 1 else self.result(finish)})
+                reminder = REMINDER if self.bare == 1 else self.result(finish)[0]
+                history.append({"role": "user", "content": reminder})
+                self.message("user", content=_text(reminder))
         raise Stop("budget_exhausted", "turn limit reached")
 
     def close(self, disposition: str, detail: str) -> int:
@@ -431,6 +519,17 @@ class Harness:
             "disposition": disposition, "detail": detail,
             "head": _git("rev-parse", "--verify", "-q", "HEAD").stdout.decode().strip(),
             "gate": self.runs, "turns": self.turns, "remaining_work": self.unverified,
+            "usage": self.usage,
+            "identity": {
+                "factory": __version__, "route": "codex" if self.args.codex else "chat",
+                "model": self.args.model,
+                "endpoint": "chatgpt.com" if self.args.codex else _chat_url(),
+                "tools": [tool["function"]["name"] for tool in TOOLS],
+                "limits": {"max_turns": self.args.max_turns, "timeout": self.args.timeout,
+                           "gate_rounds": self.args.gate_rounds},
+                "instructions_sha256": sha256(INSTRUCTIONS.encode()).hexdigest(),
+                "prompt_sha256": sha256(self.prompt.encode()).hexdigest(),
+            },
         })
         why = "\n".join(filter(None, [disposition, _quote(detail)]))
         unverified = _quote(self.unverified)
@@ -462,11 +561,15 @@ def _chat_url() -> str:
     return os.environ.get("FACTORY_LLM_URL", config.DEFAULT_LLM_URL)
 
 
-def _chat_turn(args: argparse.Namespace, messages: list[dict]) -> tuple[str, list]:
+def _chat_turn(args: argparse.Namespace, messages: list[dict]) -> tuple[str, list, str, dict | None]:
+    """One response: its text, tool calls as (ID, function), the model it names, its usage."""
     data = json.dumps({"model": args.model, "messages": messages, "tools": TOOLS}).encode()
     request = Request(_chat_url(), data=data, headers={"Content-Type": "application/json"})
     with urlopen(request, timeout=args.timeout) as response:
-        choice = json.load(response)["choices"][0]
+        body = json.load(response)
+    choice = body["choices"][0]
+    reported = (body.get("model") or args.model,
+                _usage(body.get("usage"), "prompt_tokens", "completion_tokens"))
     message = choice["message"]
     if not isinstance(message, dict) or message.get("role") != "assistant":
         raise ValueError("expected assistant message")
@@ -474,19 +577,18 @@ def _chat_turn(args: argparse.Namespace, messages: list[dict]) -> tuple[str, lis
     if reason not in (None, "stop", "tool_calls"):
         raise ValueError(f"incomplete response: {reason}")
     calls = message.get("tool_calls")
+    content = message.get("content")
     if not calls:
-        content = message.get("content")
         if reason == "tool_calls" or not isinstance(content, str) or not content.strip():
             raise ValueError("endpoint returned no answer or tool calls")
         print(content)
         messages.append(message)
-        return content, []
-    if not isinstance(calls, list):
-        raise TypeError("expected a list of tool calls")
-    replies = [(call["function"], {"role": "tool", "tool_call_id": call["id"]}, "content")
-               for call in calls]
+        return content, [], *reported
+    if not isinstance(calls, list) or not all(isinstance(call["function"], dict) for call in calls):
+        raise TypeError("expected a list of function tool calls")
+    replies = [(call["id"], call["function"]) for call in calls]
     messages.append(message)
-    return "", replies
+    return content if isinstance(content, str) else "", replies, *reported
 
 
 def _codex_headers() -> dict[str, str]:
@@ -527,7 +629,7 @@ def _events(stream):
             yield json.loads(payload)
 
 
-def _codex_output(stream) -> tuple[str, list[dict]]:
+def _codex_output(stream) -> tuple[str, list[dict], object, dict | None]:
     items = []
     streamed = False
     for event in _events(stream):
@@ -554,11 +656,13 @@ def _codex_output(stream) -> tuple[str, list[dict]]:
                 print(text)
             elif not any(item["type"] == "function_call" for item in output):
                 raise ValueError("Codex returned no answer or tool calls")
-            return text, output
+            return (text, output, response.get("model"),
+                    _usage(response.get("usage"), "input_tokens", "output_tokens"))
     raise ValueError("Codex stream ended before completion")
 
 
-def _codex_turn(args: argparse.Namespace, history: list[dict], headers: dict) -> tuple[str, list]:
+def _codex_turn(args: argparse.Namespace, history: list[dict],
+                headers: dict) -> tuple[str, list, str, dict | None]:
     body = {
         "model": args.model.removeprefix("openai-codex/"),
         "instructions": INSTRUCTIONS,
@@ -574,14 +678,13 @@ def _codex_turn(args: argparse.Namespace, history: list[dict], headers: dict) ->
                 raise ValueError("Codex authentication failed (401); run `omp login openai-codex`")
             if response.status != 200:
                 raise ValueError(f"Codex HTTP {response.status}")
-            text, output = _codex_output(response)
+            text, output, model, usage = _codex_output(response)
     calls = [item for item in output if item["type"] == "function_call"]
     ids = [call["call_id"] for call in calls]
     if not all(isinstance(key, str) and key for key in ids) or len(set(ids)) != len(ids):
         raise ValueError("Codex returned invalid or duplicate call IDs")
     history.extend(output)
-    return text, [(call, {"type": "function_call_output", "call_id": call["call_id"]}, "output")
-                  for call in calls]
+    return text, [(call["call_id"], call) for call in calls], model or body["model"], usage
 
 
 def _probe(args: argparse.Namespace) -> int:
@@ -627,6 +730,8 @@ def main() -> int:
         parser.error("--cwd and the prompt file are required")
     if args.max_turns < 1 or args.timeout < 1 or args.gate_rounds < 0:
         parser.error("--max-turns and --timeout must be positive, --gate-rounds not negative")
+    if args.session_dir:  # Relative to where the worker was started, not to the worktree.
+        args.session_dir = args.session_dir.resolve()
     try:
         os.chdir(args.cwd)
         prompt = args.prompt.read_text(encoding="utf-8")
@@ -635,13 +740,13 @@ def main() -> int:
     ticket = re.match(r"# Issue #(\d+): (.*)", prompt)
     if not ticket:
         parser.error("the prompt must start with `# Issue #<n>: <title>`")
-    harness = Harness(args, int(ticket[1]), ticket[2].strip())
+    harness = Harness(args, int(ticket[1]), ticket[2].strip(), prompt)
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGALRM, _stop)
     # One deadline across HTTP reads, file operations and commands; paused while the gate runs.
     signal.alarm(args.timeout)
     try:
-        harness.loop(prompt)
+        harness.loop()
     except Stop as stop:
         return harness.close(*stop.args)
 

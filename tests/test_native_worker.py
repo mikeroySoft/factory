@@ -1,6 +1,7 @@
 """The native worker against fake endpoints, real git repositories and the real gate."""
 
 import base64
+import hashlib
 import itertools
 import json
 import os
@@ -9,11 +10,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
-from factory import dispatch, native_sandbox
+import factory
+from factory import config, dispatch, native_sandbox, score
 from tests.venv_helpers import create_venv
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,7 +131,10 @@ class WorkerTest(unittest.TestCase):
                 if isinstance(reply, dict):  # Chat Completions
                     self.end_headers()
                     message = {"role": "assistant", **reply}
-                    self.wfile.write(json.dumps({"choices": [{"message": message}]}).encode())
+                    answer = {"model": body["model"], "choices": [{"message": message}]}
+                    if "usage" in message:
+                        answer["usage"] = message.pop("usage")
+                    self.wfile.write(json.dumps(answer).encode())
                     return
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -188,6 +195,25 @@ class WorkerTest(unittest.TestCase):
 
     def handoff(self) -> Path:
         return self.repo / ".factory" / f"handoff-{N}.md"
+
+    def reported(self, result: subprocess.CompletedProcess, profile: str) -> tuple:
+        """What the dispatcher takes from this run under the template's `profile`: the usage in
+        its log, the usage in its session alone, and `factory score`'s reading of the session."""
+        template = (ROOT / "factory" / "templates" / "factory.toml").read_text()
+        profiles = template[template.index("# [defaults.workers.native]"):].partition("\n#\n")[0]
+        host = self.root / "xdg" / "factory" / "config.toml"
+        host.parent.mkdir(parents=True)
+        host.write_text('[defaults.workers]\ndefault = ["omp", "-p", "--model", "m", "@{prompt}"]\n'
+                        + "".join(line[2:] + "\n" for line in profiles.splitlines()))
+        with mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(self.root / "xdg")):
+            cfg = config.load(self.repo)
+        self.assertEqual(cfg.worker_transcript[profile], "omp-session")
+        log = self.root / "worker.log"
+        log.write_text(result.stdout)
+        session = dispatch._transcript(self.root / "sessions", time.time() - 60)
+        with mock.patch.object(dispatch, "cfg", cfg, create=True):
+            return (dispatch.worker_usage(log, cfg.worker_usage[profile], session),
+                    dispatch.worker_usage(log, None, session), score._parsed(Path(session)))
 
     def tool_results(self, request: int) -> list[str]:
         return [message["content"] for message in self.requests[request][2]["messages"]
@@ -425,6 +451,58 @@ class ChatWorkerTest(WorkerTest):
         self.assertEqual((self.repo / "long.txt").read_text(),
                          "".join([lines[0], "two\n", *lines[3:]]))
 
+    def test_usage_and_session_are_what_the_dispatcher_and_score_read(self):
+        write = call("write_file", path="value.py", content=FIXED)
+        self.replies += [
+            {"content": "Reading first.", "tool_calls": [read("value.py"), read("missing.py")],
+             "usage": {"prompt_tokens": 100, "completion_tokens": 20,
+                       "prompt_tokens_details": {"cached_tokens": 60}}},
+            {"tool_calls": [write]},  # an endpoint that reports no usage: nothing is invented
+            {"tool_calls": [finish("Fixed value()")],
+             "usage": {"prompt_tokens": 150, "completion_tokens": 5}},
+        ]
+        result = self.worker("--session-dir", str(self.root / "sessions"))
+        data = self.outcome(result, "completed")
+        counts = {"prompt_tokens": 250, "completion_tokens": 25, "cached_tokens": 60}
+        self.assertEqual(data["usage"], {**counts, "responses": 2})
+        logged, session, parsed = self.reported(result, "native")
+        # With `usage` and `transcript` both declared the log's counts stand alone; the
+        # session holds the same totals, so either source gives the dispatcher one answer.
+        self.assertEqual(logged, {"model": "test-model", **counts, "cost": None})
+        self.assertEqual(session, logged)
+        self.assertEqual(parsed["prompt"], (self.repo / ".factory-prompt.md").read_text())
+        self.assertEqual(parsed["final"], "Reading first.")
+        self.assertEqual(
+            [(row["name"], row["arguments"], row["is_error"]) for row in parsed["calls"]],
+            [("read_file", {"path": "value.py", "start": "", "end": ""}, False),
+             ("read_file", {"path": "missing.py", "start": "", "end": ""}, True),
+             ("write_file", {"path": "value.py", "content": FIXED}, False),
+             ("finish", {"summary": "Fixed value()", "unverified": "", "repro_test": ""}, False)])
+        self.assertEqual(parsed["calls"][0]["result"], "1\tdef value():\n2\t    return False\n")
+        self.assertTrue(all(isinstance(row["at"], str) for row in parsed["calls"]))
+        self.assertRegex(result.stdout, r"(?m)^native worker: write_file \d+\.\ds ok$")
+        self.assertRegex(result.stdout, r"(?m)^native worker: read_file \d+\.\ds error$")
+
+    def test_identity_names_what_ran(self):
+        prompt = self.repo / ".factory-prompt.md"
+        sent = prompt.read_bytes()
+        self.turn(call("blocked", detail="stop here"))
+        first = self.outcome(self.worker("--max-turns", "5"), "scope_conflict")["identity"]
+        prompt.write_text(prompt.read_text() + "And its callers.\n")
+        self.turn(call("blocked", detail="stop here"))
+        second = self.outcome(self.worker("--max-turns", "5"), "scope_conflict")["identity"]
+        instructions = self.requests[0][2]["messages"][0]["content"].encode()
+        self.assertEqual(first, {
+            "factory": factory.__version__, "route": "chat", "model": "test-model",
+            "endpoint": f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions",
+            "tools": first["tools"], "limits": {"max_turns": 5, "timeout": 900, "gate_rounds": 2},
+            "instructions_sha256": hashlib.sha256(instructions).hexdigest(),
+            "prompt_sha256": hashlib.sha256(sent).hexdigest(),
+        })
+        self.assertEqual(set(first["tools"]), TOOL_NAMES)
+        self.assertEqual(second, {**first, "prompt_sha256": hashlib.sha256(
+            sent + b"And its callers.\n").hexdigest()})
+
     def test_edit_needs_exactly_one_match(self):
         self.turn(
             call("edit", path="value.py", old="missing", new="x"),
@@ -543,8 +621,8 @@ class CodexWorkerTest(WorkerTest):
         )
         self.helper.chmod(0o700)
 
-    def codex(self, disposition: str) -> subprocess.CompletedProcess:
-        result = self.worker("--codex", model="openai-codex/gpt-6.2-sol")
+    def codex(self, disposition: str, *options: str) -> subprocess.CompletedProcess:
+        result = self.worker("--codex", *options, model="openai-codex/gpt-6.2-sol")
         self.outcome(result, disposition)
         written = "".join(path.read_text() for path in (self.repo / ".factory").iterdir()
                           if path.is_file())
@@ -573,7 +651,7 @@ class CodexWorkerTest(WorkerTest):
             [{"type": "response.completed", "response": {"output": [blocked]}}],
         ])
         result = self.codex("scope_conflict")
-        self.assertTrue(result.stdout.startswith("all done\n"), result.stdout)
+        self.assertIn("ok\nall done\nnative worker: blocked ", result.stdout)
         self.assertEqual((self.repo / "result").read_text(), "saved")
         prompt = (self.repo / ".factory-prompt.md").read_text()
         for path, headers, body in self.requests:
@@ -596,6 +674,38 @@ class CodexWorkerTest(WorkerTest):
         self.assertEqual(reminder[0], answer)
         self.assertEqual(reminder[1]["role"], "user")
         self.assertIn("`finish`", reminder[1]["content"])
+
+    def test_usage_and_session_are_what_the_dispatcher_and_score_read(self):
+        def item(call_id: str, name: str, **args: str) -> dict:
+            return {"type": "function_call", "call_id": call_id, "name": name,
+                    "arguments": json.dumps(args)}
+        reasoning = {"type": "reasoning", "encrypted_content": "opaque-reasoning", "summary": []}
+        done = item("b", "finish", summary="Fixed value()", unverified="", repro_test="")
+        self.replies += [
+            [{"type": "response.completed", "response": {
+                "model": "gpt-6.2-sol",
+                "output": [reasoning, item("a", "write_file", path="value.py", content=FIXED)],
+                "usage": {"input_tokens": 100, "output_tokens": 20,
+                          "input_tokens_details": {"cached_tokens": 60}}}}],
+            [{"type": "response.completed", "response": {
+                "output": [done], "usage": {"input_tokens": 150, "output_tokens": 5,
+                                            "input_tokens_details": {"cached_tokens": 30}}}}],
+        ]
+        result = self.codex("completed", "--session-dir", str(self.root / "sessions"))
+        data = json.loads(result.stdout.splitlines()[-1])
+        counts = {"prompt_tokens": 250, "completion_tokens": 25, "cached_tokens": 90}
+        self.assertEqual(data["usage"], {**counts, "responses": 2})
+        self.assertEqual((data["identity"]["route"], data["identity"]["endpoint"]),
+                         ("codex", "chatgpt.com"))
+        logged, session, parsed = self.reported(result, "native-codex")
+        self.assertEqual(logged, {"model": "gpt-6.2-sol", **counts, "cost": None})
+        # The session names the provider, so the dispatcher reads `openai-codex/gpt-6.2-sol`.
+        self.assertEqual(session, {**logged, "provider": "openai-codex"})
+        self.assertEqual([(row["name"], row["is_error"], row["result"]) for row in parsed["calls"]],
+                         [("write_file", False, "written"), ("finish", False, "")])
+        written = next((self.root / "sessions").iterdir()).read_text()
+        self.assertNotIn(self.token, written)
+        self.assertNotIn("opaque-reasoning", written)
 
     def test_probe_checks_the_login_without_printing_the_token(self):
         up = self.launch("--probe", "--codex", "--model", "openai-codex/gpt-6.2-sol")
