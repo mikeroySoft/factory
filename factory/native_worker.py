@@ -561,13 +561,17 @@ class Harness:
             # The context in use is what the endpoint just counted; without a count (or a
             # window) nothing is bounded this turn.
             used = usage["prompt_tokens"] + usage["completion_tokens"] if window and usage else None
-            if used is not None and fresh and used > window * 4 // 5:
+            # No request may carry more than 80% of the window; the rest is for the reply.
+            left = None if used is None else window * 4 // 5 - used
+            # With under a tenth of the window left, this turn's calls run and the
+            # conversation is rebuilt: results cut in an earlier turn were sent once.
+            restart = left is not None and left < window // 10
+            if restart and fresh:
                 raise Stop("budget_exhausted", "no room in the context window: the prompt and "
                            f"state with the first reply need {used} of {window} tokens")
             fresh = False
-            # Measured on the target endpoint: 3.3 to 3.7 characters per token. A tenth of
-            # the window is kept for the model's next reply.
-            room = sys.maxsize if used is None else (window - used - window // 10) * 3
+            # Measured on the target endpoint: 3.3 to 3.7 characters per token.
+            room = sys.maxsize if left is None else max(left, 0) * 3
             sent = 0
             for call_id, function in calls:
                 result, error = self.result(function, room - sent)
@@ -583,14 +587,13 @@ class Harness:
                 finish = {"name": "finish", "arguments": json.dumps(
                     {"summary": text, "unverified": "", "repro_test": ""})}
                 reminder = REMINDER if self.bare == 1 else self.result(finish, room)[0]
-                sent = len(reminder)
                 history.append({"role": "user", "content": reminder})
                 self.message("user", content=_text(reminder))
-            if used is not None and used + sent // 3 > window * 4 // 5:
+            if restart:
                 # Not a new attempt: turns, gate runs, the deadline and written files carry on.
                 self.restarts += 1
                 print(f"native worker: context restart {self.restarts} "
-                      f"({used + sent // 3} of {window} tokens)", flush=True)
+                      f"({used} of {window} tokens)", flush=True)
                 state = self.state()
                 history = start(f"{self.prompt}\n\n{state}")
                 self.message("user", content=_text(state))
@@ -819,8 +822,9 @@ def main() -> int:
     parser.add_argument("--gate-rounds", type=int, default=2,
                         help="feedback rounds after a failed gate")
     parser.add_argument("--context-tokens", type=int,
-                        help="the endpoint's context size: tool results are cut to the room "
-                             "left and the conversation restarts at 80%% of it")
+                        help="the endpoint's context size: tool results are cut so a request "
+                             "stays under 80%% of it, and the conversation restarts once a "
+                             "response reports over 70%% in use")
     parser.add_argument("prompt", type=Path, nargs="?")
     args = parser.parse_args()
     if args.probe:

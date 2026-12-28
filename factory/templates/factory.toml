@@ -82,11 +82,12 @@
 # work (gate runs do not count) and `--gate-rounds` is rounds of gate failures
 # returned to the model to fix; left out, the limits are --max-turns 32,
 # --timeout 900 and --gate-rounds 2. `--context-tokens` is the endpoint's context
-# size: one turn's tool results are cut to the room left, and at 80% of it the
-# worker drops the conversation and continues from the ticket and a note of the
-# branch's state. Left out, the worker never does either. `version` is your name
-# for this setup, recorded with each claim and attempt. `usage` sums the token
-# counts the worker logs after every model response.
+# size: one turn's tool results are cut so that a request stays under 80% of it,
+# and once a response reports over 70% in use the worker drops the conversation
+# and continues from the ticket and a note of the branch's state. Left out, the
+# worker never does either. `version` is your name for this setup, recorded with
+# each claim and attempt. `usage` sums the token counts the worker logs after
+# every model response.
 # [defaults.workers.native]
 # when = { label = "native" }
 # command = ["factory-native-worker", "--model", "qwen3:30b", "--cwd", "{cwd}", "--max-turns", "48", "--timeout", "2700", "--gate-rounds", "2", "--context-tokens", "55296", "{prompt}"]

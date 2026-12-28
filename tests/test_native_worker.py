@@ -522,16 +522,17 @@ class ChatWorkerTest(WorkerTest):
         self.replies += [
             {"tool_calls": [call("write_file", path="long.txt", content=content),
                             read("long.txt"), read("value.py")],
-             "usage": {"prompt_tokens": 600, "completion_tokens": 100}},
+             "usage": {"prompt_tokens": 500, "completion_tokens": 100}},
             {"tool_calls": [call("blocked", detail="stop here")]},
         ]
-        result = self.worker("--context-tokens", "1000", "--session-dir", str(self.root / "sessions"))
-        self.outcome(result, "scope_conflict")
-        written, cut, later = self.session("toolResult")
+        data = self.outcome(self.worker("--context-tokens", "1000"), "scope_conflict")
+        # The model is sent the cut results, so it can ask again for less.
+        written, cut, later = self.tool_results(1)
+        self.assertEqual(data["restarts"], 0)
         # Only what the model is shown is cut: the file was written whole.
         self.assertEqual(written, "written")
         self.assertEqual(self.git("show", "HEAD:long.txt"), content.strip())
-        # 1000 tokens, less 700 in use and 100 for the next reply, at 3 characters a token.
+        # The limit of 800 tokens less the 600 in use, at 3 characters a token.
         self.assertLessEqual(len(written) + len(cut), 600)
         shown, _, notice = cut.rpartition("\n")
         self.assertTrue(shown.startswith("1\tline 1\n2\tline 2\n"), shown[:40])
@@ -539,8 +540,6 @@ class ChatWorkerTest(WorkerTest):
                                  r".*narrower command\]$")
         # With no room left a further result is the notice alone.
         self.assertEqual(later, "\n" + notice)
-        # The turn filled the window past the restart point, so its results were not sent on.
-        self.assertEqual(self.tool_results(1), [])
 
     def test_context_restart_rebuilds_the_conversation_from_observed_state(self):
         script = ("import pathlib, sys; sys.exit('lint: BAD in value.py' "
@@ -557,11 +556,11 @@ class ChatWorkerTest(WorkerTest):
                  finish("SUMMARY-WORDS", unverified="UNVERIFIED-WORDS"),
                  call("write_file", path="value.py", content="BAD = 1\n" + FIXED),
                  call("check", name="lint")]},
-            {"content": "MORE-WORDS", "usage": {"prompt_tokens": 8100, "completion_tokens": 50},
-             "tool_calls": [read("value.py")]},
-            {"usage": {"prompt_tokens": 1500, "completion_tokens": 50},
+            {"content": "MORE-WORDS", "usage": {"prompt_tokens": 7100, "completion_tokens": 50},
              "tool_calls": [call("edit", path="value.py", old="BAD = 1\n", new=""),
-                            finish("Fixed value()")]},
+                            read("value.py")]},
+            {"usage": {"prompt_tokens": 1500, "completion_tokens": 50},
+             "tool_calls": [finish("Fixed value()")]},
         ]
         result = self.worker("--context-tokens", "10000",
                              "--session-dir", str(self.root / "sessions"))
@@ -571,9 +570,11 @@ class ChatWorkerTest(WorkerTest):
         self.assertEqual(data["gate"], [{"run": 1, "passed": False, "failed": ["test"]},
                                         {"run": 2, "passed": True, "failed": []}])
         self.assertEqual(self.subjects(), ["Reproduce the bug", f"agent/{N}: {TITLE}"])
+        # The first turn's results were sent: the restart follows the response that reports
+        # the window nearly full, and that response's own calls still run (its edit landed).
+        self.assertEqual(len(self.tool_results(1)), 5)
         self.assertEqual(self.git("show", "HEAD:value.py"), FIXED.strip())
-        self.assertRegex(result.stdout,
-                         r"(?m)^native worker: context restart 1 \(81\d\d of 10000 tokens\)$")
+        self.assertIn("native worker: context restart 1 (7150 of 10000 tokens)\n", result.stdout)
         # The request after the restart: the instructions, the ticket and the state block.
         system, user = self.requests[2][2]["messages"]
         self.assertEqual(system, self.requests[0][2]["messages"][0])
@@ -592,9 +593,9 @@ class ChatWorkerTest(WorkerTest):
 
     def test_prompt_past_the_restart_point_stops_after_one_request(self):
         self.replies.append({"tool_calls": [read("value.py")],
-                             "usage": {"prompt_tokens": 790, "completion_tokens": 20}})
+                             "usage": {"prompt_tokens": 690, "completion_tokens": 20}})
         data = self.outcome(self.worker("--context-tokens", "1000"), "budget_exhausted")
-        self.assertIn("810 of 1000 tokens", data["detail"])
+        self.assertIn("710 of 1000 tokens", data["detail"])
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(data["identity"]["limits"]["context_tokens"], 1000)
 
@@ -817,7 +818,7 @@ class CodexWorkerTest(WorkerTest):
 
         self.replies += [
             reply(100, reasoning, item("a", "write_file", path="value.py", content=FIXED)),
-            reply(850, reasoning, item("b", "read_file", path="value.py", start="", end="")),
+            reply(750, reasoning, item("b", "read_file", path="value.py", start="", end="")),
             reply(120, item("c", "finish", summary="Fixed value()", unverified="", repro_test="")),
         ]
         result = self.codex("completed", "--context-tokens", "1000")
