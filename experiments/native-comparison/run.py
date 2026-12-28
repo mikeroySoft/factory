@@ -11,6 +11,7 @@ plumbing failure: nothing is recorded, the run stops, and that trial runs again 
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -80,8 +81,15 @@ def now():
 
 
 def trial(cfg, base, issue, arm, budget_min):
-    ticket, profile, workers = issue["number"], ARMS[arm], []
-    launch = dispatch.run_worker
+    ticket, profile, workers, gates = issue["number"], ARMS[arm], [], []
+    launch, gate = dispatch.run_worker, dispatch.run_gate
+
+    def run_gate(wt, n, *args, **kwargs):
+        # The replay deletes the reports; a trial that was not approved must say why.
+        ok, report = gate(wt, n, *args, **kwargs)
+        gates.append({"run": str(n), "tier": kwargs.get("tier", "attempt"), "ok": ok,
+                      "failed": re.findall(r"(?m)^- (.+?): FAIL", report)})
+        return ok, report
 
     def run_worker(cmd, wt, *args, **kwargs):
         # `replay_ticket` returns neither the worker's exit nor the native result record, and
@@ -104,11 +112,12 @@ def trial(cfg, base, issue, arm, budget_min):
 
     case = learn.ReplayCase(ticket, base, issue["title"], (profile,), issue)
     started = now()
-    with mock.patch.object(dispatch, "run_worker", run_worker):
+    with (mock.patch.object(dispatch, "run_worker", run_worker),
+          mock.patch.object(dispatch, "run_gate", run_gate)):
         metrics = learn.replay_ticket(cfg, case, None, time.monotonic() + budget_min * 60)
     return {"ticket": ticket, "arm": arm, "profile": profile, "base": base,
             "budget_min": budget_min, "started": started, "ended": now(), **metrics,
-            "workers": workers}
+            "workers": workers, "gates": gates}
 
 
 def main():

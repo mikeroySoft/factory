@@ -68,6 +68,12 @@ def workers(row):
         for run in row["workers"])
 
 
+def gates(row):
+    """The gate runs of a trial that failed: tier and failing checks."""
+    return "; ".join(f"{gate['tier']}: {', '.join(gate['failed']) or 'no report'}"
+                     for gate in row.get("gates", []) if not gate["ok"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--selection", type=Path, default=HERE / "selection.json")
@@ -82,14 +88,15 @@ def main():
           "Seconds are end to end: clone, worker attempts, gates, reviews and revisions. "
           "Tokens are prompt plus completion of workers and reviewer; `>=` marks a partial total.\n")
     print("| Ticket | Arm | Run | First gate | Approved | Review rounds | Revise findings "
-          "| Tokens | Cost | Seconds | Worker runs |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|")
+          "| Tokens | Cost | Seconds | Worker runs | Failed gates |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for row in sorted(rows, key=lambda row: (tickets.index(row["ticket"]), ARMS.index(row["arm"]))):
         tokens = row["tokens"] if row["tokens"] is not None else f">={row['reported_tokens']}"
         print(f"| #{row['ticket']} | {row['arm']} | {row['position']} "
               f"| {'pass' if row['first_gate_pass'] else 'fail'} | {'yes' if row['approved'] else 'no'} "
               f"| {row['review_rounds']} | {row['revise_findings']} | {tokens} "
-              f"| {'' if row['cost'] is None else row['cost']} | {row['seconds']:.0f} | {workers(row)} |")
+              f"| {'' if row['cost'] is None else row['cost']} | {row['seconds']:.0f} | {workers(row)} "
+              f"| {gates(row)} |")
     print(f"\n## Verdict: {status}\n")
     print("\n".join(lines))
 

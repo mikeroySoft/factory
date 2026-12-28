@@ -25,12 +25,14 @@ python3 select_tickets.py next walk         # prints "<packet> <verdict file>", 
 python3 select_tickets.py freeze walk       # writes selection.json; refuses below 6 eligible
 git -C "$(git rev-parse --path-format=absolute --git-common-dir)/.." fetch origin
 uv run --frozen --no-managed-python python run.py --dry-run   # order, profiles, commands, refusals
-uv run --frozen --no-managed-python python run.py --only 2    # read both rows before going on
-uv run --frozen --no-managed-python python run.py             # appends trials.jsonl; start again to resume
+uv run --frozen --no-managed-python python run.py --only 2 </dev/null   # read both rows before going on
+uv run --frozen --no-managed-python python run.py </dev/null            # appends trials.jsonl; start again to resume
 python3 report.py > REPORT.md
 ```
 
 The classifier is a separate agent whose whole prompt is "Read the packet at `<packet>` and do what it says." The packet tells it to write one code to the verdict file and to run `next` for the following packet, so one agent can walk to the end; `next` never fetches past a pending verdict.
+
+Two things the first attempt got wrong, both plumbing: `omp -p` waits on an open standard input, so run with `</dev/null`; and the root needs a local `main` branch at the base commit, because the replay's clone takes `origin/main` from it and both arms' own gate runs need that ref.
 
 `uv run` is needed, not plain `python3`: the gate starts as `<python> -P -E -m factory gate` and `factory-native-worker` is called by name, so the interpreter and `PATH` must hold this checkout's install. `--budget-min N` overrides the per-trial budget for every trial started with it.
 
