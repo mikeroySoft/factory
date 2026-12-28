@@ -78,7 +78,9 @@
 # host's local endpoint, `env.FACTORY_LLM_URL`, and its probe asks that endpoint for
 # its model list. `native-codex` needs `omp login openai-codex` on the worker host,
 # which is what its probe checks: Factory streams Responses directly, only login and
-# refresh use OMP, and FACTORY_LLM_URL is ignored. `--timeout` is seconds of model
+# refresh use OMP, and FACTORY_LLM_URL is ignored. With `--cwd` a probe also runs one
+# sandboxed command there, so a host without a working sandbox takes no native
+# tickets instead of failing each one. `--timeout` is seconds of model
 # work (gate runs do not count) and `--gate-rounds` is rounds of gate failures
 # returned to the model to fix; left out, the limits are --max-turns 32,
 # --timeout 900 and --gate-rounds 2. `--context-tokens` is the endpoint's context
@@ -91,7 +93,7 @@
 # [defaults.workers.native]
 # when = { label = "native" }
 # command = ["factory-native-worker", "--model", "qwen3:30b", "--cwd", "{cwd}", "--max-turns", "48", "--timeout", "2700", "--gate-rounds", "2", "--context-tokens", "55296", "{prompt}"]
-# probe = ["factory-native-worker", "--probe", "--model", "qwen3:30b"]
+# probe = ["factory-native-worker", "--probe", "--model", "qwen3:30b", "--cwd", "{root}"]
 # env = { FACTORY_LLM_URL = "http://127.0.0.1:11434/v1/chat/completions" }
 # version = "native-1"
 # transcript = "omp-session"
@@ -99,7 +101,7 @@
 # [defaults.workers.native-codex]
 # when = { label = "native-codex" }
 # command = ["factory-native-worker", "--codex", "--model", "openai-codex/gpt-6.2-sol", "--cwd", "{cwd}", "--max-turns", "48", "--timeout", "2700", "--gate-rounds", "2", "{prompt}"]
-# probe = ["factory-native-worker", "--probe", "--codex", "--model", "openai-codex/gpt-6.2-sol"]
+# probe = ["factory-native-worker", "--probe", "--codex", "--model", "openai-codex/gpt-6.2-sol", "--cwd", "{root}"]
 # version = "native-1"
 # transcript = "omp-session"
 # usage = { match = { type = "native-usage" }, model = "model", prompt_tokens = "prompt_tokens", completion_tokens = "completion_tokens", cached_tokens = "cached_tokens" }

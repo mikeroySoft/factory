@@ -806,15 +806,18 @@ def _codex_turn(args: argparse.Namespace, history: list[dict],
 
 
 def _probe(args: argparse.Namespace) -> int:
-    """`[workers.<name>].probe`: exit status 0 when the endpoint, or the Codex login, answers."""
+    """`[workers.<name>].probe`: exit status 0 when the endpoint, or the Codex login, answers
+    and, given `--cwd`, a sandboxed command runs in that checkout."""
     try:
+        if args.cwd:
+            native_sandbox.argv(args.cwd)
         if args.codex:
             _codex_headers()
         else:
             models = _chat_url().removesuffix("/chat/completions") + "/models"
             with urlopen(models, timeout=10) as response:
                 json.load(response)
-    except PROVIDER_ERRORS as exc:
+    except (*PROVIDER_ERRORS, native_sandbox.Unavailable) as exc:
         print(f"native worker probe: {exc}", file=sys.stderr)
         return 1
     return 0

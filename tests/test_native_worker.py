@@ -716,6 +716,10 @@ class ChatWorkerTest(WorkerTest):
             down = self.launch("--probe", "--model", "test-model", port=closed.getsockname()[1])
         self.assertEqual(down.returncode, 1)
         self.assertRegex(down.stderr, r"^native worker probe: .*refused.*\n$")
+        broken = self.launch("--probe", "--model", "test-model", "--cwd", str(self.repo),
+                             sandbox="unavailable")
+        self.assertEqual((broken.returncode, broken.stderr),
+                         (1, "native worker probe: no sandbox here\n"))
         self.assertFalse((self.repo / ".factory" / f"result-{N}.json").exists())
 
     def test_prompt_must_name_the_ticket(self):
