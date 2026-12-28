@@ -30,11 +30,13 @@ SECTION = re.compile(r"(?m)^## (.+) (?:failure|failing tests|proof|test evidence
 INSTRUCTIONS = """\
 You are working on a Factory ticket in a git worktree. These rules replace what the ticket \
 text says about `git commit`, running the gate and writing the handoff:
-- Change files only with `write_file` and `edit`. Files changed by shell commands are reverted.
+- Change files only with `write_file`, `edit` and `delete_file`. Files changed by shell commands \
+are reverted.
 - The shell has no network and cannot write to git.
 - Commit with `commit`. On a bug ticket, commit the reproducing test first, then the fix in a \
 separate commit.
 - Do not run the gate or write the handoff; the harness does both.
+- `check` runs a single repository check quickly; `finish` runs the whole gate.
 - Call `finish` when done: it runs the gate and returns failures for you to fix. Call `blocked` \
 when the ticket cannot be done as scoped."""
 REMINDER = ("Call `finish` when the work is done, or `blocked` when the ticket cannot be done "
@@ -65,7 +67,12 @@ TOOLS = [
     _tool("write_file", "Create or replace a UTF-8 file in the worktree.", "path", "content"),
     _tool("edit", "Replace `old`, which must occur exactly once in the file, with `new`.",
           "path", "old", "new"),
-    _tool("commit", "Commit the files changed with write_file and edit.", "message"),
+    _tool("delete_file", "Delete a file in the worktree. A rename is `write_file` of the new "
+          "path, then `delete_file` of the old one.", "path"),
+    _tool("commit", "Commit the files changed with write_file, edit and delete_file.", "message"),
+    _tool("check", "Run one of the repository's gate checks by `name` (its lint or test check, "
+          "for example) on the files as they are now, committed or not. Returns its status and, "
+          "when it fails, its output. An unknown name lists the names.", "name"),
     _tool("finish", "Declare the work done. The harness commits, runs the gate and returns its "
           'failures to fix. `unverified`: what is still unverified, "" for nothing. '
           '`repro_test`: the reproducing test\'s ID on a bug ticket, otherwise "".',
@@ -160,7 +167,8 @@ class Harness:
     def __init__(self, args: argparse.Namespace, number: int, title: str) -> None:
         self.args, self.number, self.title = args, number, title
         self.root = Path.cwd()
-        self.written: dict[str, bytes] = {}  # Worktree path -> bytes a file tool last wrote.
+        # Worktree path -> bytes a file tool last wrote; None when a file tool deleted it.
+        self.written: dict[str, bytes | None] = {}
         self.reverted: list[str] = []  # Not yet reported to the model.
         self.commits: list[str] = []
         self.runs: list[dict] = []
@@ -168,6 +176,7 @@ class Harness:
         self.summary = self.unverified = self.repro = self.fork = ""
         self.sandbox: list[str] = []
         self.protected = self.add_only = ()
+        self.checks: list[str] = []  # The attempt gate's configured checks.
         self.signoff = False
 
     def setup(self) -> None:
@@ -177,6 +186,7 @@ class Harness:
         except (native_sandbox.Unavailable, config.ConfigError) as exc:
             raise Stop("environment_failure", str(exc)) from None
         self.signoff = cfg.signoff
+        self.checks = [check.name for check in cfg.checks if check.when == "attempt"]
         base = f"origin/{cfg.main}"  # The gate's default --base; its globs come from that ref.
         # Unreadable base config: no globs here, and the gate refuses it.
         with suppress(ValueError, AttributeError):
@@ -186,15 +196,19 @@ class Harness:
             self.add_only = gate.get("add_only_paths", ())
         self.fork = _git("merge-base", base, "HEAD").stdout.decode().strip() or base
 
-    def write(self, path: Path, rel: str, content: str) -> str:
-        data = content.encode()
+    def guard(self, rel: str) -> bool:
+        """Refuse a path the file tools may not change; whether an add_only_paths glob has it."""
         parts = rel.lower().split("/")
         if ".git" in parts or parts == [".factory-prompt.md"] or (
                 parts[0] == ".factory" and not rel.startswith(".factory/plans/")):
-            raise ValueError(f"{rel} belongs to git or the harness and cannot be written")
+            raise ValueError(f"{rel} belongs to git or the harness and cannot be changed")
         if any(fnmatch.fnmatchcase(rel, glob) for glob in self.protected):
             raise ValueError(f"{rel} matches a protected_paths glob and cannot be changed")
-        if any(fnmatch.fnmatchcase(rel, glob) for glob in self.add_only):
+        return any(fnmatch.fnmatchcase(rel, glob) for glob in self.add_only)
+
+    def write(self, path: Path, rel: str, content: str) -> str:
+        data = content.encode()
+        if self.guard(rel):
             base = _git("show", f"{self.fork}:{rel}")
             lines = iter(data.splitlines(keepends=True))
             if base.returncode == 0 and not all(
@@ -203,9 +217,20 @@ class Harness:
                                  "existing lines cannot be removed or changed")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-        if parts[0] != ".factory":
+        if not rel.startswith(".factory/"):
             self.written[rel] = data
         return "written"
+
+    def delete(self, path: Path, rel: str) -> str:
+        if self.guard(rel) and _git("cat-file", "-e", f"{self.fork}:{rel}").returncode == 0:
+            raise ValueError(f"{rel} matches an add_only_paths glob and exists on the base "
+                             "branch: it cannot be deleted")
+        if not path.is_file():
+            raise ValueError(f"{rel} is not an existing file")
+        path.unlink()
+        if not rel.startswith(".factory/"):
+            self.written[rel] = None
+        return "deleted"
 
     def reconcile(self) -> None:
         """Undo every change the file tools did not make."""
@@ -218,12 +243,16 @@ class Harness:
         self.reverted += status
         for path, data in self.written.items():
             target = self.root / path
-            if not target.is_symlink() and target.is_file() and target.read_bytes() == data:
+            if data is None:
+                # A directory there holds other paths, each reconciled under its own name.
+                if not target.is_symlink() and not target.is_file():
+                    continue
+            elif not target.is_symlink() and target.is_file() and target.read_bytes() == data:
                 continue
             self.reverted.append(path)
             _remove(target)
             # Ignored paths escape `git status`: never write through a symlink planted there.
-            if target.parent.resolve() == target.parent:
+            if data is not None and target.parent.resolve() == target.parent:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
 
@@ -244,33 +273,52 @@ class Harness:
     def leftovers(self) -> None:
         self.commit(f"agent/{self.number}: {self.title}")
 
-    def gate(self, run: int, runs: int) -> tuple[int, str]:
-        report = Path(f".factory/gate-report-{self.number}.md")
+    def run_gate(self, what: str, name: str, *options: str) -> tuple[int, str]:
+        """`factory gate` as the dispatcher starts it: its exit status and `.factory/<name>`.
+
+        OSError when it could not start or wrote no report."""
+        report = Path(".factory") / name
         report.parent.mkdir(exist_ok=True)
         report.unlink(missing_ok=True)
         cmd = [sys.executable, "-P", "-E", "-m", "factory", "gate", "--report", str(report)]
-        if self.repro:
-            cmd += ["--bug", "--repro-test", self.repro]
-        print(f"native worker: gate run {run} of {runs}", flush=True)
         paused = signal.alarm(0)  # --timeout bounds the model; the gate has its own timeouts.
         try:
-            with subprocess.Popen(cmd, stdin=subprocess.DEVNULL) as proc:
+            with subprocess.Popen([*cmd, *options], stdin=subprocess.DEVNULL) as proc:
                 try:
                     while proc.poll() is None:
                         with suppress(subprocess.TimeoutExpired):
                             proc.wait(GATE_PROGRESS)
                             break
-                        print("native worker: gate still running", flush=True)
+                        print(f"native worker: {what} still running", flush=True)
                 finally:
                     proc.terminate()  # A stopped worker must not leave its gate behind.
         except OSError as exc:
-            raise Stop("environment_failure", f"gate could not start: {exc}") from None
+            raise OSError(f"gate could not start: {exc}") from None
         finally:
             signal.alarm(paused)
         if not report.is_file():
-            raise Stop("environment_failure",
-                       f"gate exited {proc.returncode} without writing {report}")
+            raise OSError(f"gate exited {proc.returncode} without writing {report}")
         return proc.returncode, report.read_text(encoding="utf-8", errors="replace")
+
+    def gate(self, run: int, runs: int) -> tuple[int, str]:
+        print(f"native worker: gate run {run} of {runs}", flush=True)
+        try:
+            return self.run_gate("gate", f"gate-report-{self.number}.md",
+                                 *(["--bug", "--repro-test", self.repro] if self.repro else []))
+        except OSError as exc:
+            raise Stop("environment_failure", str(exc)) from None
+
+    def check(self, name: str) -> str:
+        """One configured check, run by the gate with every other check skipped."""
+        if name not in self.checks:
+            raise ValueError(f"unknown check `{name}`; the configured checks are: "
+                             + (", ".join(self.checks) or "none"))
+        self.reconcile()
+        others = ["conflict-markers", "mutation-equivalents", "leak-scan",
+                  *(other for other in self.checks if other != name)]
+        _, report = self.run_gate(f"check {name}", f"check-{self.number}.md",
+                                  "--skip", ",".join(others))
+        return f"check {name} (every other check skipped)\n{_failures(report)[1]}"
 
     def finish(self, summary: str, unverified: str, repro: str) -> str:
         repro = repro.strip()
@@ -305,6 +353,8 @@ class Harness:
             if not done:
                 raise ValueError("nothing to commit")
             return done
+        if name == "check":
+            return self.check(args["name"])
         if name == "finish":
             return self.finish(args["summary"], args["unverified"], args["repro_test"])
         if name == "blocked":
@@ -317,6 +367,8 @@ class Harness:
             return _read(path, args["start"], args["end"])
         if name == "write_file":
             return self.write(path, rel, args["content"])
+        if name == "delete_file":
+            return self.delete(path, rel)
         if name == "edit":
             text = path.read_bytes().decode()
             count = text.count(args["old"])

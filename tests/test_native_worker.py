@@ -18,7 +18,8 @@ from tests.venv_helpers import create_venv
 
 ROOT = Path(__file__).resolve().parents[1]
 N, TITLE = 7, "Fix the value"
-TOOL_NAMES = {"shell", "read_file", "write_file", "edit", "commit", "finish", "blocked"}
+TOOL_NAMES = {"shell", "read_file", "write_file", "edit", "delete_file", "commit", "check",
+              "finish", "blocked"}
 TEST_ID = "tests.test_regression.RegressionTest.test_value"
 EXISTING = (
     "import unittest\n\n"
@@ -67,7 +68,7 @@ def setUpModule() -> None:
     (site / "factory").symlink_to(ROOT / "factory")
 
 
-def call(name: str, **args: str) -> dict:
+def call(name: str, /, **args: str) -> dict:
     return {"id": f"call-{next(CALL_IDS)}", "type": "function",
             "function": {"name": name, "arguments": json.dumps(args)}}
 
@@ -146,11 +147,12 @@ class WorkerTest(unittest.TestCase):
         return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
                               capture_output=True, text=True).stdout.strip()
 
-    def config(self, globs: str) -> None:
+    def config(self, globs: str, checks: str = "") -> None:
         (self.repo / ".factory.toml").write_text(
             '[repo]\nslug = "local/native"\n[leak_scan]\npattern = ""\n[gate]\n' + globs
             + '[[gate.check]]\nname = "test"\nrun = '
             + json.dumps([sys.executable, "-m", "unittest", "discover", "-s", "tests"]) + "\n"
+            + checks
         )
 
     def turn(self, *calls: dict) -> None:
@@ -211,8 +213,9 @@ class ChatWorkerTest(WorkerTest):
         self.assertEqual(user, {"role": "user",
                                 "content": (self.repo / ".factory-prompt.md").read_text()})
         self.assertEqual(system["role"], "system")
-        for phrase in ("`write_file` and `edit`", "reverted", "no network", "`commit`",
-                       "Do not run the gate or write the handoff", "`finish`", "`blocked`"):
+        for phrase in ("`write_file`, `edit` and `delete_file`", "reverted", "no network",
+                       "`commit`", "Do not run the gate or write the handoff", "`check`",
+                       "`finish`", "`blocked`"):
             self.assertIn(phrase, system["content"])
         self.assertEqual({tool["function"]["name"] for tool in body["tools"]}, TOOL_NAMES)
         self.assertEqual(self.requests[1][2]["messages"][2]["tool_calls"], calls)
@@ -321,6 +324,68 @@ class ChatWorkerTest(WorkerTest):
         self.assertEqual((self.repo / ".factory/plans/current/plan.md").read_text(), "plan\n")
         self.assertEqual(self.git("show", "--format=", "--name-only", "HEAD").splitlines(),
                          ["tests/test_existing.py", "tests/test_new.py"])
+
+    def test_delete_file(self):
+        self.turn(
+            call("delete_file", path="README.md"),
+            call("shell", command="echo back > README.md"),
+            call("delete_file", path="locked/file"),
+            call("delete_file", path="tests/test_existing.py"),
+            call("write_file", path="tests/test_new.py", content="# new\n"),
+            call("commit", message="Drop the readme"),
+            call("delete_file", path="tests/test_new.py"),
+            call("delete_file", path="missing.txt"),
+            call("delete_file", path=".git/HEAD"),
+        )
+        self.turn(call("blocked", detail="stop here"))
+        self.outcome(self.worker(), "scope_conflict")
+        (deleted, _, protected, add_only, _, committed, created, missing,
+         git_dir) = self.tool_results(1)
+        self.assertEqual((deleted, created), ("deleted", "deleted"))
+        self.assertRegex(protected, "^tool error: locked/file .*protected_paths")
+        self.assertRegex(add_only, "^tool error: tests/test_existing.py .*add_only_paths")
+        self.assertRegex(missing, "^tool error: missing.txt ")
+        self.assertRegex(git_dir, "^tool error: .git/HEAD ")
+        # The file the shell put back is removed again, and the model is told.
+        self.assertTrue(committed.endswith(": README.md"), committed)
+        self.assertEqual(self.subjects(), ["Drop the readme", f"agent/{N}: {TITLE}"])
+        self.assertEqual(self.git("show", "--format=", "--name-status", "HEAD~1"),
+                         "D\tREADME.md\nA\ttests/test_new.py")
+        self.assertEqual(self.git("diff", "--name-status", "origin/main", "HEAD"), "D\tREADME.md")
+        self.assertEqual(self.git("status", "--porcelain"), "?? .factory-prompt.md\n?? .factory/")
+
+    def test_check_runs_one_configured_check(self):
+        script = ("import pathlib, sys; sys.exit('lint: BAD in value.py' "
+                  "if 'BAD' in pathlib.Path('value.py').read_text() else 0)")
+        lint = json.dumps([sys.executable, "-c", script])
+        self.config(GLOBS, f'[[gate.check]]\nname = "lint"\nrun = {lint}\n')
+        self.git("commit", "-qam", "add a lint check")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.turn(
+            call("shell", command="echo BAD >> value.py"),
+            call("check", name="lint"),
+            call("write_file", path="tests/test_regression.py", content=REGRESSION),
+            call("write_file", path="value.py", content="BAD = 1\n" + FIXED),
+            call("check", name="lint"),
+            call("check", name="ruff"),
+            call("edit", path="value.py", old="BAD = 1\n", new=""),
+        )
+        self.turn(finish("Fixed value()"))
+        # No feedback rounds: a failed `check` must not use up the one gate run.
+        result = self.worker("--gate-rounds", "0")
+        data = self.outcome(result, "completed")
+        self.assertEqual(data["gate"], [{"run": 1, "passed": True, "failed": []}])
+        _, clean, _, _, failing, unknown, _ = self.tool_results(1)
+        # Only tool-made changes are checked: the shell's edit is reverted first.
+        self.assertIn("- lint: PASS", clean)
+        self.assertTrue(clean.endswith(": value.py"), clean)
+        # The uncommitted tool-written file is what the check sees; `test` did not run.
+        for expected in ("- lint: FAIL", "## lint failure", "lint: BAD in value.py", "- test: SKIP"):
+            self.assertIn(expected, failing)
+        self.assertEqual(unknown,
+                         "tool error: unknown check `ruff`; the configured checks are: test, lint")
+        self.assertIn("native worker: check lint still running", result.stdout)
+        self.assertEqual(self.subjects(), [f"agent/{N}: {TITLE}"])
 
     def test_ranged_read_numbers_lines_and_its_text_edits(self):
         lines = [f"line {number}\n" for number in range(1, 5001)]
