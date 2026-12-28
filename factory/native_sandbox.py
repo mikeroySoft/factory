@@ -1,11 +1,17 @@
 """Sandbox for the native worker's shell: no network, clean environment, read-only git."""
 
+import atexit
 import functools
+import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 BWRAP = "/usr/bin/bwrap"
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 
 class Unavailable(Exception):
@@ -26,9 +32,49 @@ def _bwrap(worktree: str, git_dirs: list[str]) -> list[str]:
     ]
 
 
+def _sandbox_exec(worktree: str, git_dirs: list[str]) -> list[str]:
+    private = os.path.realpath(tempfile.mkdtemp(prefix="factory-native-"))
+    atexit.register(shutil.rmtree, private, ignore_errors=True)
+    home, temp = private + "/home", private + "/tmp"
+    os.mkdir(home)
+    os.mkdir(temp)
+    # The /usr/bin developer shims (git, make) need a cache in the shared temp directory;
+    # the tools they stand for do not.
+    tools = subprocess.run(["/usr/bin/xcode-select", "-p"], check=True, capture_output=True,
+                           text=True, timeout=30).stdout.strip() + "/usr/bin"
+
+    def rule(action: str, kind: str, *paths: str) -> str:
+        return f"({action} {' '.join(f'({kind} {json.dumps(p, ensure_ascii=False)})' for p in paths)})"
+
+    visible = (worktree, *git_dirs, private)
+    # git and getcwd stat every directory above the paths they use.
+    above = dict.fromkeys(str(parent) for path in visible for parent in Path(path).parents)
+    # Later rules win. ponytail: (allow default) leaves Mach services reachable, and the
+    # Apple Events, LaunchServices and launchd denials are untested; a (deny default)
+    # allowlist if the shell must withstand a hostile command.
+    profile = "\n".join((
+        "(version 1)", "(allow default)", "(deny network*)",
+        "(deny appleevent-send) (deny lsopen) (deny job-creation)",
+        "(deny signal) (allow signal (target same-sandbox))",
+        "(deny file-write*)",
+        rule("allow file-write*", "subpath", worktree, private),
+        '(allow file-write* (regex #"^/dev/(null|zero|tty|dtracehelper|stdout|stderr|fd/[0-9]+)$"))',
+        rule("deny file-write*", "subpath", *git_dirs),
+        rule("deny file-read*", "subpath", "/Users", "/Volumes", "/private/tmp",
+             "/private/var/tmp", "/private/var/folders"),
+        rule("allow file-read*", "subpath", *visible),
+        rule("allow file-read-metadata", "literal", *above),
+    ))
+    return [
+        SANDBOX_EXEC, "-p", profile, "/usr/bin/env", "-i",
+        f"PATH=/opt/homebrew/bin:{tools}:/usr/bin:/bin:/usr/sbin:/sbin", f"HOME={home}",
+        "LANG=C.UTF-8", f"TMPDIR={temp}", "/bin/sh", "-c", 'cd "$0" && exec "$@"', worktree,
+    ]
+
+
 @functools.cache
 def _prefix(worktree: Path) -> tuple[str, ...]:
-    build = {"linux": _bwrap}.get(sys.platform)
+    build = {"linux": _bwrap, "darwin": _sandbox_exec}.get(sys.platform)
     if not build:
         raise Unavailable(f"no sandbox mechanism for {sys.platform}")
     try:
@@ -37,7 +83,8 @@ def _prefix(worktree: Path) -> tuple[str, ...]:
              "--absolute-git-dir", "--git-common-dir"],
             check=True, capture_output=True, text=True, timeout=30,
         ).stdout.splitlines()
-        prefix = build(str(worktree), list(dict.fromkeys([str(worktree / ".git"), *git_dirs])))
+        git_dirs = [str(worktree / ".git"), *map(os.path.realpath, git_dirs)]
+        prefix = build(str(worktree), list(dict.fromkeys(git_dirs)))
         subprocess.run([*prefix, "/bin/sh", "-c", "true"], stdin=subprocess.DEVNULL,
                        check=True, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:

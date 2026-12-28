@@ -1,6 +1,7 @@
 """The native worker's sandbox, exercised with the real mechanism on real git repositories."""
 
 import os
+import pwd
 import socket
 import subprocess
 import tempfile
@@ -71,7 +72,7 @@ class SandboxTest(Repositories):
         def check(worktree: Path) -> None:
             before = self.git_state()
             done = self.run_in(worktree, "pwd && echo change >> tracked.txt && echo new > new.txt")
-            self.assertEqual((done.returncode, done.stdout), (0, f"{worktree}\n"), done.stderr)
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (0, f"{worktree}\n", ""))
             self.assertEqual((worktree / "tracked.txt").read_text(), "original\nchange\n")
             self.assertEqual((worktree / "new.txt").read_text(), "new\n")
             for command, expected in (
@@ -80,7 +81,7 @@ class SandboxTest(Repositories):
                 ("git diff", "+change\n"),
             ):
                 done = self.run_in(worktree, command)
-                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
                 self.assertTrue(done.stdout.endswith(expected), done.stdout)
             for command in (
                 "git commit -q -a -m sandboxed",
@@ -91,6 +92,7 @@ class SandboxTest(Repositories):
                 'echo poke > "$(git rev-parse --git-common-dir)/poke"',
                 "rm -rf .git",
                 "mv .git moved-git",
+                'ln "$(git rev-parse --absolute-git-dir)/HEAD" hard && echo poke >> hard',
             ):
                 done = self.run_in(worktree, command)
                 self.assertNotEqual(done.returncode, 0, command)
@@ -118,7 +120,19 @@ class SandboxTest(Repositories):
 
             self.each_layout(check)
 
-    def test_files_outside_the_worktree_are_not_readable(self) -> None:
+    def test_outside_processes_cannot_be_signalled(self) -> None:
+        with subprocess.Popen(["sleep", "60"]) as outside:
+            try:
+                def check(worktree: Path) -> None:
+                    done = self.run_in(worktree, f"sleep 60 & kill $! && kill -9 {outside.pid}")
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIsNone(outside.poll())
+
+                self.each_layout(check)
+            finally:
+                outside.kill()
+
+    def test_files_outside_the_worktree_are_neither_readable_nor_writable(self) -> None:
         home_secret = Path.home() / "native-sandbox-secret.txt"
         home_secret.write_text("home-secret\n")
         self.addCleanup(home_secret.unlink)
@@ -127,9 +141,17 @@ class SandboxTest(Repositories):
 
         def check(worktree: Path) -> None:
             for path in outside[:3 if worktree == self.linked else 2]:
+                before = path.read_bytes()
                 done = self.run_in(worktree, f'cat "{path}"')
                 self.assertNotEqual(done.returncode, 0, path)
                 self.assertEqual(done.stdout, "", path)
+                # bwrap may accept the write into its private root; the host must not see it.
+                self.run_in(worktree, f'echo poke >> "{path}"; echo poke > "{path.parent}/made"')
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse((path.parent / "made").exists())
+            # The real home shows at most the directories that lead to the worktree.
+            done = self.run_in(worktree, f'ls -A "{pwd.getpwuid(os.getuid()).pw_dir}"')
+            self.assertLessEqual(set(done.stdout.split()), set(worktree.parts))
 
         self.each_layout(check)
 
@@ -161,7 +183,8 @@ class SandboxTest(Repositories):
 
 class UnavailableTest(Repositories):
     def test_missing_mechanism_raises_unavailable(self) -> None:
-        with patch.object(native_sandbox, "BWRAP", str(self.other / "missing")), \
+        missing = str(self.other / "missing")
+        with patch.multiple(native_sandbox, BWRAP=missing, SANDBOX_EXEC=missing), \
                 self.assertRaises(native_sandbox.Unavailable) as raised:
             native_sandbox.argv(self.clone)
         self.assertIn("missing", str(raised.exception))
