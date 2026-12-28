@@ -1,10 +1,12 @@
 """The dispatcher runs the native worker through an ordinary label-selected profile.
 
-Real `dispatch.worker_round`, worker subprocess, sandbox, git worktree and gate; only the
-model endpoint and the ticket prompt's source (GitHub) are fake."""
+Real worker subprocess, sandbox, git worktree and gate; only the model endpoint and GitHub
+are fake. `NativeDispatchTest` drives one `dispatch.worker_round`; `NativeTicketTest` runs
+`factory dispatch --ticket` as a subprocess, the whole ticket loop, against a stub `gh`."""
 
 import json
 import os
+import subprocess
 import sys
 import time
 import tomllib
@@ -13,24 +15,28 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, lifecycle, native_sandbox
+from tests import test_dispatch_lifecycle as cli
 from tests import test_native_worker as native
 
 N = native.N
 setUpModule = native.setUpModule
+BLOCKED = json.dumps({"disposition": "scope_conflict", "detail": "not mine to decide"})
 
 
 class NativeDispatchTest(unittest.TestCase):
     git, turn = native.WorkerTest.git, native.WorkerTest.turn
     config = native.WorkerTest.config
 
-    def setUp(self) -> None:
+    def profile(self, gate_rounds: str = "2") -> None:
+        """The worker fixture with the template's `native` profile in the host config and
+        `factory-native-worker` on `self.path`."""
         native.WorkerTest.setUp(self)
         try:
             native_sandbox.argv(self.repo)
         except native_sandbox.Unavailable as exc:
             self.skipTest(str(exc))
         # The profile as the template documents it, in the host config, with only this
-        # host's model and endpoint substituted.
+        # host's model and endpoint (and, for the ticket loop, the gate rounds) substituted.
         template = (native.ROOT / "factory" / "templates" / "factory.toml").read_text()
         block = template[template.index("# [defaults.workers.native]"):
                          template.index("# [defaults.workers.native-codex]")]
@@ -39,9 +45,11 @@ class NativeDispatchTest(unittest.TestCase):
         self.version = documented["version"]
         command = documented["command"]
         self.assertEqual(command[0], "factory-native-worker")
+        self.assertEqual(command[command.index("--gate-rounds") + 1], "2")
         url = f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions"
         text = (text.replace(command[command.index("--model") + 1], "test-model")
-                .replace(documented["env"]["FACTORY_LLM_URL"], url))
+                .replace(documented["env"]["FACTORY_LLM_URL"], url)
+                .replace('"--gate-rounds", "2"', f'"--gate-rounds", "{gate_rounds}"'))
         host = self.root / "xdg" / "factory" / "config.toml"
         host.parent.mkdir(parents=True)
         host.write_text(f"[defaults.workers]\ndefault = {json.dumps([sys.executable, '-c', 'pass'])}\n"
@@ -52,12 +60,16 @@ class NativeDispatchTest(unittest.TestCase):
         script.write_text(f"#!{native.PYTHON}\n"
                           "import sys; from factory.native_worker import main; sys.exit(main())\n")
         script.chmod(0o755)
+        self.path = f"{script.parent}{os.pathsep}{os.environ['PATH']}"
+
+    def setUp(self) -> None:
+        self.profile()
         self.wt = self.repo / ".factory" / f"wt-{N}"
         self.git("worktree", "add", "-q", str(self.wt), "-b", f"agent/{N}")
         self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / "xdg"),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-            "PATH": f"{script.parent}{os.pathsep}{os.environ['PATH']}", "no_proxy": "127.0.0.1",
+            "PATH": self.path, "no_proxy": "127.0.0.1",
             # The fixture repository ignores nothing: the gate's test run must leave it clean.
             "PYTHONDONTWRITEBYTECODE": "1",
         }))
@@ -123,17 +135,149 @@ class NativeDispatchTest(unittest.TestCase):
         self.assertEqual(attempt["handoff"]["status"], "complete")
         self.assertTrue(dispatch._handoff_done(self.wt / ".factory" / f"handoff-{N}.md"))
 
-    def test_blocked_is_an_ordinary_attempt_that_the_gate_passes(self):
-        # Current behaviour, pinned for the open question of what `blocked` should cost: exit 1
-        # with no commit is neither a launch failure nor a failed round. The dispatcher gates
-        # the unchanged branch, which passes, so `process_ticket` goes on to its `no_change`
-        # escalation (nothing over main, handoff present) without spending another attempt.
-        self.turn(native.call("blocked", detail="needs a schema decision"))
-        head, attempt = self.round()
-        self.assertEqual(head, self.git("rev-parse", "origin/main"))
+    def fake_round(self, command: list[str], seconds: float = 120) -> tuple[str, dict]:
+        """One round whose `native` profile runs `command`: the report and the attempt row."""
+        dispatch.cfg.workers["native"] = command
+        dispatch.cfg.worker_transcript.pop("native", None)  # no `--session-dir` added to `command`
+        _, report, _, _ = dispatch.worker_round(
+            N, self.wt, {"native"}, native.TITLE, "", 1, time.monotonic() + seconds,
+        )
+        (attempt,) = self.events("attempt")
+        return report, attempt
+
+    def test_a_result_printed_by_a_worker_the_deadline_stopped_decides_nothing(self):
+        # The native worker prints its result when it is terminated too. Only a worker that
+        # stopped by itself is believed: this one is the ordinary budget stop, not `blocked`.
+        line = self.root / "line"
+        line.write_text(BLOCKED + "\n")
+        script = f"trap 'cat {line}; exit 1' TERM; echo working; sleep 60 & wait"
+        with mock.patch.object(dispatch, "WATCH_POLL", 0.1):
+            report, attempt = self.fake_round(["sh", "-c", script], seconds=1)
+        self.assertEqual((attempt["worker_exit"], attempt["timeout"]), (1, "budget_min"))
+        self.assertEqual(report, "budget exceeded before gate")
+
+    def test_only_a_known_disposition_on_the_last_line_is_a_result(self):
+        # Any other worker that exits 1, whatever it printed on the way, is an ordinary attempt.
+        script = f"print({BLOCKED!r}); print('{{\"disposition\": \"gave_up\"}}'); raise SystemExit(1)"
+        _, attempt = self.fake_round([sys.executable, "-c", script])
         self.gate.assert_called_once()
         self.assertEqual((attempt["worker_exit"], attempt["gate"]), (1, "PASS"))
-        self.assertFalse(attempt["finished"])
-        handoff = self.wt / ".factory" / f"handoff-{N}.md"
-        self.assertIn("needs a schema decision", handoff.read_text())
-        self.assertFalse(dispatch._handoff_done(handoff))
+
+
+class NativeTicketTest(unittest.TestCase):
+    git, turn = native.WorkerTest.git, native.WorkerTest.turn
+    config = native.WorkerTest.config
+
+    def setUp(self) -> None:
+        # No feedback round: a failed worker gate ends that launch as `verification_failed`.
+        NativeDispatchTest.profile(self, gate_rounds="0")
+        (self.repo / ".factory-prompt.md").unlink()  # a root with changes is not dispatched
+        subprocess.run(["git", "init", "-q", "--bare", str(self.root / "origin.git")], check=True)
+        self.git("remote", "add", "origin", str(self.root / "origin.git"))
+        self.git("push", "-q", "origin", "main")
+        tools = self.root / "bin"  # beside `factory-native-worker`
+        self.calls, self.state = self.root / "gh-calls.log", self.root / "state.json"
+        self.calls.touch()
+        self.state.write_text("{}")
+        labels = '"labels": [{"name": "ready-for-agent"}'
+        self.assertIn(labels, cli.GH)
+        (tools / "gh-stub").write_text(
+            cli.GH.replace("local/smoke", "local/native").replace(labels, labels + ', {"name": "native"}'))
+        (tools / "gh").write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            f"open({str(self.calls)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            f"os.execv({str(tools / 'gh-stub')!r}, ['gh', *sys.argv[1:]])\n"
+        )
+        for tool in tools.iterdir():
+            tool.chmod(0o755)
+        self.env = {
+            **os.environ, "PATH": self.path, "no_proxy": "127.0.0.1",
+            "PYTHONPATH": str(native.ROOT),  # the stub imports `tests.gh_helpers`
+            "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / "xdg"),
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "PYTHONDONTWRITEBYTECODE": "1", "SMOKE_STATE": str(self.state),
+        }
+        self.env.pop(lifecycle.CONTEXT_ENV, None)
+
+    def dispatch(self, expected: int) -> None:
+        result = subprocess.run(
+            [str(native.PYTHON), "-m", "factory", "dispatch", "--ticket", str(N)], cwd=self.repo,
+            env=self.env, capture_output=True, text=True, timeout=180, check=False,
+        )
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def events(self, name: str) -> list[dict]:
+        return [row for row in lifecycle.read_events(self.repo / ".factory" / "events.jsonl")
+                if row.get("event") == name]
+
+    def assert_unpublished(self) -> None:
+        self.assertEqual(self.git("ls-remote", "origin", f"agent/{N}"), "")
+        self.assertNotIn("pr create", self.calls.read_text())
+
+    def assert_blocked(self, turns: int) -> None:
+        """Escalated once with the worker's reason: no gate, no second launch, nothing published."""
+        self.dispatch(0)
+        [attempt] = self.events("attempt")
+        self.assertEqual((attempt["attempt"], attempt["worker_exit"], attempt["gate"]), (1, 1, None))
+        self.assertNotIn("gate", {row["stage"] for row in self.events("lifecycle")})
+        self.assertEqual(len(self.requests), turns)
+        [escalation] = self.events("escalate")
+        self.assertEqual(escalation["code"], "scope_conflict")
+        self.assertIn("worker blocked: needs a schema decision", escalation["reason"])
+        calls = self.calls.read_text()
+        self.assertIn("Factory dispatcher escalating: worker blocked: needs a schema decision", calls)
+        self.assertIn(f"--add-label {config.LABEL_HUMAN}", calls)
+        self.assert_unpublished()
+
+    def test_blocked_escalates_at_once_without_a_gate_run(self):
+        self.turn(native.call("blocked", detail="needs a\nschema decision"))
+        self.assert_blocked(turns=1)
+        self.assertEqual(self.git("rev-parse", f"agent/{N}"), self.git("rev-parse", "origin/main"))
+
+    def test_blocked_after_a_commit_publishes_nothing(self):
+        self.turn(native.call("write_file", path="value.py", content=native.FIXED),
+                  native.call("commit", message="Fix value"))
+        self.turn(native.call("blocked", detail="needs a schema decision"))
+        self.assert_blocked(turns=2)
+        # The commit stays on the kept worktree's branch for the human who takes the ticket.
+        self.assertEqual(self.git("log", "--format=%s", f"origin/main..agent/{N}"), "Fix value")
+
+    def test_endpoint_failure_mid_run_hands_the_claim_back_and_keeps_the_commit(self):
+        self.turn(native.call("write_file", path="value.py", content=native.FIXED),
+                  native.call("commit", message="Fix value"))
+        self.dispatch(1)  # no second reply: the endpoint answers 503
+        [infra] = self.events("worker-infra")
+        self.assertEqual((infra["worker"], infra["attempt"], infra["worker_exit"], infra["reason"]),
+                         ("native", 1, 1, "provider_failure"))
+        self.assertIn("503", infra["detail"])
+        self.assertEqual((self.events("attempt"), self.events("escalate")), ([], []))
+        self.assertNotIn("gate", {row["stage"] for row in self.events("lifecycle")})
+        [health] = self.events("worker-health")  # a label-selected profile has no fallback
+        self.assertEqual((health["worker"], health["available"], health["fallback"], health["source"]),
+                         ("native", False, None, "launch"))
+        calls = self.calls.read_text().splitlines()
+        self.assertIn(f"issue edit {N} --repo local/native --remove-assignee @me", calls)
+        self.assertFalse([call for call in calls if config.LABEL_HUMAN in call or "issue comment" in call])
+        # The commit is kept, unpublished, on the ticket's branch in a clean worktree, which is
+        # what the next claim requires to continue from it.
+        self.assert_unpublished()
+        self.assertEqual(self.git("log", "--format=%s", f"origin/main..agent/{N}"), "Fix value")
+        wt = self.repo / ".factory" / f"wt-{N}"
+        self.assertEqual(subprocess.run(
+            ["git", "-C", str(wt), "status", "--porcelain", "--", ".", ":(exclude).factory-prompt.md",
+             ":(exclude).factory"], check=True, capture_output=True, text=True).stdout, "")
+        kept = self.git("rev-parse", f"agent/{N}")
+        self.turn(native.call("blocked", detail="stop here"))  # the next launch starts from it
+        self.dispatch(0)
+        self.assertEqual([row["head"] for row in self.events("attempt")], [kept])
+
+    def test_verification_failed_is_still_gated_and_retried(self):
+        self.turn(native.call("write_file", path="tests/test_regression.py", content=native.REGRESSION),
+                  native.finish("Added the regression test", unverified="value() is still wrong"))
+        self.dispatch(1)  # the second launch gets no reply (503), which ends the run here
+        self.assertIn('"disposition": "verification_failed"',
+                      (self.repo / ".factory" / "logs" / f"{N}-attempt-1.log").read_text())
+        self.assertEqual([(row["attempt"], row["worker_exit"], row["gate"]) for row in self.events("attempt")],
+                         [(1, 1, "FAIL")])
+        self.assertEqual([row["attempt"] for row in self.events("worker-infra")], [2])
+        self.assertEqual(self.events("escalate"), [])

@@ -46,8 +46,10 @@ REPEAT_DAYS = 7  # ...inside this trailing window to count as a factory defect
 # overall runtime; `gate_failed` reports a ticket's project gate; `ci_failed` reports a
 # PR's own failed checks; `pr_feedback` reports feedback on that PR; an already-fixed
 # ticket may produce `no_change`; `review_revise` means review still requests changes
-# after bounded review rounds, a manager FIX, or a merge-stage refresh/rebase.
-OUTCOME_CODES = {"budget", "gate_failed", "ci_failed", "pr_feedback", "no_change", "review_revise"}
+# after bounded review rounds, a manager FIX, or a merge-stage refresh/rebase;
+# `scope_conflict` is a native worker's `blocked`: the ticket needs a human decision.
+OUTCOME_CODES = {"budget", "gate_failed", "ci_failed", "pr_feedback", "no_change", "review_revise",
+                 "scope_conflict"}
 OBSERVED = "## Observed by"
 COMMENT_PREFIX = "factory watch: observed in `"
 MAX_OPEN = 200  # newest open `bug` issues of the engine repo searched for a fingerprint
