@@ -7,7 +7,9 @@ import json
 import os
 import sys
 import time
+import tomllib
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, lifecycle, native_sandbox
@@ -27,22 +29,35 @@ class NativeDispatchTest(unittest.TestCase):
             native_sandbox.argv(self.repo)
         except native_sandbox.Unavailable as exc:
             self.skipTest(str(exc))
+        # The profile as the template documents it, in the host config, with only this
+        # host's model and endpoint substituted.
+        template = (native.ROOT / "factory" / "templates" / "factory.toml").read_text()
+        block = template[template.index("# [defaults.workers.native]"):
+                         template.index("# [defaults.workers.native-codex]")]
+        text = "".join(line[2:] + "\n" for line in block.splitlines())
+        documented = tomllib.loads(text)["defaults"]["workers"]["native"]
+        self.version = documented["version"]
+        command = documented["command"]
+        self.assertEqual(command[0], "factory-native-worker")
         url = f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions"
-        command = [str(native.PYTHON), "-m", "factory.native_worker", "--model", "test-model",
-                   "--cwd", "{cwd}", "{prompt}"]
-        with (self.repo / ".factory.toml").open("a") as toml:
-            toml.write(
-                f"[workers]\ndefault = {json.dumps([sys.executable, '-c', 'pass'])}\n"
-                f'[workers.native]\nwhen = {{ label = "native" }}\ncommand = {json.dumps(command)}\n'
-                f'env = {{ FACTORY_LLM_URL = "{url}", no_proxy = "127.0.0.1" }}\n'
-            )
-        self.git("commit", "-qam", "workers")
-        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        text = (text.replace(command[command.index("--model") + 1], "test-model")
+                .replace(documented["env"]["FACTORY_LLM_URL"], url))
+        host = self.root / "xdg" / "factory" / "config.toml"
+        host.parent.mkdir(parents=True)
+        host.write_text(f"[defaults.workers]\ndefault = {json.dumps([sys.executable, '-c', 'pass'])}\n"
+                        + text)
+        # The installed entry point (`factory.native_worker:main`), without installing.
+        script = self.root / "bin" / "factory-native-worker"
+        script.parent.mkdir()
+        script.write_text(f"#!{native.PYTHON}\n"
+                          "import sys; from factory.native_worker import main; sys.exit(main())\n")
+        script.chmod(0o755)
         self.wt = self.repo / ".factory" / f"wt-{N}"
         self.git("worktree", "add", "-q", str(self.wt), "-b", f"agent/{N}")
         self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / "xdg"),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "PATH": f"{script.parent}{os.pathsep}{os.environ['PATH']}", "no_proxy": "127.0.0.1",
             # The fixture repository ignores nothing: the gate's test run must leave it clean.
             "PYTHONDONTWRITEBYTECODE": "1",
         }))
@@ -65,7 +80,8 @@ class NativeDispatchTest(unittest.TestCase):
         )
         (attempt,) = self.events("attempt")
         self.assertEqual(head, attempt["head"], logfile.read_text())
-        self.assertEqual((attempt["worker"], attempt["worker_model"]), ("native", "test-model"))
+        self.assertEqual((attempt["worker"], attempt["worker_model"], attempt["worker_version"]),
+                         ("native", "test-model", self.version))
         self.assertEqual(self.events("worker-infra") + self.events("worker-health"), [])
         self.assertTrue(ok, report)
         return head, attempt
@@ -76,10 +92,25 @@ class NativeDispatchTest(unittest.TestCase):
     def test_labelled_ticket_is_worked_gated_and_read_as_finished(self):
         self.assertEqual(dispatch.cfg.worker_key({"native", "bug"}), "native")
         self.assertEqual(dispatch.cfg.worker_key({"bug"}), "default")
-        self.turn(native.call("write_file", path="value.py", content=native.FIXED),
-                  native.call("commit", message="Fix value"))
-        self.turn(native.finish("value() now returns True"))
+        self.replies += [
+            {"tool_calls": [native.call("write_file", path="value.py", content=native.FIXED),
+                            native.call("commit", message="Fix value")],
+             "usage": {"prompt_tokens": 100, "completion_tokens": 20,
+                       "prompt_tokens_details": {"cached_tokens": 60}}},
+            {"tool_calls": [native.finish("value() now returns True")],
+             "usage": {"prompt_tokens": 150, "completion_tokens": 5}},
+        ]
         head, attempt = self.round()
+        counts = {"model": "test-model", "prompt_tokens": 250, "completion_tokens": 25,
+                  "cached_tokens": 60}
+        (usage,) = self.events("llm-usage")
+        self.assertEqual(usage, usage | counts | {
+            "ticket": N, "stage": "worker", "attempt": 1, "worker": "native",
+            "worker_model": "test-model", "worker_version": self.version})
+        self.assertEqual(self.events("worker-model-mismatch"), [])
+        session = Path(attempt["transcript"])
+        self.assertEqual(session.parent, dispatch.FACTORY / "transcripts" / str(N))
+        self.assertEqual(dispatch.transcript_usage(session), counts)
         self.assertEqual(self.git("rev-parse", f"agent/{N}"), head)
         self.assertEqual(self.git("log", "--format=%s", f"origin/main..agent/{N}"), "Fix value")
         self.assertEqual(self.git("show", f"agent/{N}:value.py") + "\n", native.FIXED)
