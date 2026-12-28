@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The native worker (`native` ticket label) owns its workflow steps. The model's shell runs in a sandbox with no network, a clean environment and read-only git, and files it changes are reverted; a host without a working sandbox stops with `environment_failure` rather than running unsandboxed. The worker commits the files written through its tools, refuses writes to protected paths and non-additive edits to add-only paths, runs the gate and returns failures to the model for up to `--gate-rounds` rounds (default 2), then writes `.factory/result-<n>.json` and the handoff and exits 0 only when its gate passed. Dispatch, gate and review are unchanged (#1301, #1312).
+
 - A confirmed owner resume can reopen dispatch on the owning host for a held draft PR after a completed claim expires. The existing branch and worktree are kept, and the hold still blocks approval. The manager leaves live claims alone, even when CI fails or review feedback arrives (#1269).
 
 - Oversized open journal histories no longer cause rotation on every append or exit. Open execution evidence is retained, exits remain readable across archives, and journal lock waits or held operations exceeding five minutes raise a stderr alarm. Non-dry-run dispatch passes, including `--land-only`, reconcile stale open executions at startup when the evidence proves they were interrupted (#1254).
