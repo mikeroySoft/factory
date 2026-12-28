@@ -64,8 +64,9 @@
 # Opt in alongside your existing default worker. Only tickets labeled `native`
 # select this profile. Use a trusted tool-calling endpoint. The model's shell runs in
 # a sandbox (bwrap on Linux, sandbox-exec on macOS): no network, a clean environment,
-# read-only git, and only the worktree writable. There is no unsandboxed fallback: a host without a working
-# sandbox stops the worker with `environment_failure` before any model request.
+# read-only git, and only the worktree writable. There is no unsandboxed fallback: a
+# host without a working sandbox stops the worker with `environment_failure` before
+# any model request.
 # The worker, not the model, commits, reverts files the shell changed, runs the gate
 # and writes `.factory/handoff-<n>.md` and `.factory/result-<n>.json`.
 # [workers.native]
