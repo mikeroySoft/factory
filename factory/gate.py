@@ -1571,8 +1571,9 @@ def execute(args: argparse.Namespace, execution) -> int:
         if proved(check):
             fn = lambda: run_proved(check)
         elif (duration is not None and args.tier == "pr" and not args.blocking_mutation
-              and "--blocking" not in cmd and args.check_timeout is None
-              and check.proof == config.MUTATION_PROOF):
+              and args.check_timeout is None and check.proof == config.MUTATION_PROOF
+              # The runner's argparse accepts every nonempty prefix of "blocking".
+              and not any(arg.startswith("--b") and "--blocking".startswith(arg) for arg in cmd)):
             fn = lambda: run([*cmd, "--duration", str(duration)], timeout=duration)
         else:
             fn = lambda: run(cmd)

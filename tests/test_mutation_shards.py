@@ -421,6 +421,78 @@ class MutationShardRunnerTest(unittest.TestCase):
                         with contextlib.suppress(ChildProcessError):
                             os.waitpid(pid, 0)
 
+    def test_early_stop_reaps_orphan_with_new_session_and_replaced_environment(self):
+        import signal
+
+        from tests.test_mutation_baseline_group import subreaper
+
+        child = (
+            "import fcntl, os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "signal.alarm(10)\n"
+            "with open('orphan.lock', 'w') as lock:\n"
+            "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+            "    while os.getppid() == int(sys.argv[1]):\n"
+            "        time.sleep(0.01)\n"
+            "    Path('orphan.tmp').write_text(str(os.getpid()))\n"
+            "    Path('orphan.tmp').rename('orphan.pid')\n"
+            "    signal.pause()\n"
+        )
+        parent = (
+            "import os, subprocess, sys\n"
+            f"subprocess.Popen([sys.executable, '-c', {child!r}, str(os.getpid())], "
+            "start_new_session=True, env={}, stdout=subprocess.DEVNULL, "
+            "stderr=subprocess.DEVNULL)\n"
+        )
+        self.module("test_risk_slow", [(
+            "import subprocess, sys\n"
+            f"subprocess.run([sys.executable, '-c', {parent!r}], check=True, env={{}})\n"
+            "signal.pause()"
+        )])
+        self.module("test_risk_kill", [(
+            "import time\n"
+            "deadline = time.monotonic() + 4\n"
+            "while not Path('orphan.pid').exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            "if not Path('orphan.pid').exists():\n"
+            "    os._exit(3)\n"
+            "self.fail('caught mutant after its peer descendant was orphaned')"
+        )])
+        pidfile = self.root / "orphan.pid"
+        with self.environment(2), subreaper():
+            outcome = self.classify(self.command())
+            self.assertTrue(pidfile.exists(), "detached child did not reach the lock")
+            pid = int(pidfile.read_text())
+            try:
+                self.assertEqual(outcome, test_mutation_proof.TestOutcome.KILLED)
+                with (self.root / "orphan.lock").open() as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.fail("orphaned new-session descendant was still live at runner return")
+            finally:
+                with (self.root / "orphan.lock").open() as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(pid, signal.SIGKILL)
+                if sys.platform == "linux":
+                    with contextlib.suppress(ChildProcessError):
+                        os.waitpid(pid, 0)
+
+    def test_sigterm_to_coordinator_before_deadline_cannot_certify_survival(self):
+        self.module("test_risk_interrupted", [(
+            "Path('interrupted.started').touch()\n"
+            "os.kill(os.getppid(), signal.SIGTERM)\n"
+            "signal.pause()"
+        )])
+        self.module("test_z_queued", ["Path('queued.ran').touch()"])
+        with self.environment(1):
+            outcome = self.classify(self.command())
+        self.assertTrue((self.root / "interrupted.started").exists())
+        self.assertFalse((self.root / "queued.ran").exists())
+        self.assertEqual(outcome, test_mutation_proof.TestOutcome.INCOMPETENT)
+
     def test_class_setup_error_is_a_definitive_failure_not_incomplete(self):
         self.module("test_setup", ["self.assertTrue(True)"])
         path = self.root / "tests/test_setup.py"

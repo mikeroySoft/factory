@@ -92,6 +92,17 @@ class HostMutationDurationTest(real_config.RealConfigCallerTest):
         self.assertEqual(self.children[0].args, list(check["run"]))
         self.assertEqual(self.children[0].timeouts, [3600])
 
+    def test_abbreviated_blocking_command_keeps_the_normal_budget(self) -> None:
+        fixture = tomlkit.parse(real_config.CANDIDATE)
+        check = next(row for row in fixture["gate"]["check"] if row["name"] == "mutation")
+        check["run"].append("--block")
+        text = tomlkit.dumps(fixture)
+        self.build(main_config=text, worktree_config=text)
+        self.configure(tier="Medium")
+        self.assertEqual(self.invoke([real_config.NO_PROOF_PASS])["verdict"], "APPROVE")
+        self.assertEqual(self.children[0].args, list(check["run"]))
+        self.assertEqual(self.children[0].timeouts, [3600])
+
     def test_invalid_host_durations_are_refused(self) -> None:
         self.prepare()
         host_path = config.host_config_path()
