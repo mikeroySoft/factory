@@ -394,6 +394,56 @@ class MutationShardRunnerTest(unittest.TestCase):
         self.assertTrue((self.root / "test.finished").exists())
         self.assertEqual(outcome, test_mutation_proof.TestOutcome.SURVIVED)
 
+    def replay_darwin_exits(self, peers):
+        command = shlex.split(self.command())
+        launcher = command.index("-c") + 1
+        # Replay PIDs reaped between enumeration and lookup, then resume real snapshots.
+        command[launcher] = f"""
+import ctypes
+import os
+peers = iter({peers!r})
+cdll = ctypes.CDLL
+list_pids = cdll(None, use_errno=True).proc_listallpids
+list_pids.argtypes = (ctypes.c_void_p, ctypes.c_int)
+def snapshots(buf, size):
+    if buf is not None and (peer := next(peers, None)) is not None:
+        buf[0], buf[1] = os.getpid(), peer
+        return 2
+    return list_pids(buf, size)
+def load(*args, **kwargs):
+    lib = cdll(*args, **kwargs)
+    lib.proc_listallpids = snapshots
+    return lib
+ctypes.CDLL = load
+""" + command[launcher]
+        return shlex.join(command)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin responsibility scan")
+    def test_repeated_unrelated_exits_make_darwin_cleanup_bounded_and_fail_closed(self):
+        self.module("test_pass", ["Path('test.finished').touch()"])
+        with contextlib.ExitStack() as stack:
+            peers = [stack.enter_context(subprocess.Popen(["/usr/bin/true"])) for _ in range(12)]
+            for peer in peers:
+                self.assertEqual(peer.wait(), 0)
+        for exits, expected in (
+            (1, test_mutation_proof.TestOutcome.SURVIVED),
+            (12, test_mutation_proof.TestOutcome.INCOMPETENT),
+        ):
+            with self.subTest(exits=exits):
+                marker = self.root / "test.finished"
+                marker.unlink(missing_ok=True)
+                outcome = self.classify(self.replay_darwin_exits([p.pid for p in peers[:exits]]))
+                self.assertTrue(marker.exists())
+                self.assertEqual(outcome, expected)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin responsibility scan")
+    def test_darwin_rescans_for_an_orphan_after_a_snapshot_member_vanishes(self):
+        with subprocess.Popen(["/usr/bin/true"]) as peer:
+            self.assertEqual(peer.wait(), 0)
+        command = self.replay_darwin_exits([peer.pid])
+        with mock.patch.object(self, "command", return_value=command):
+            self.test_early_stop_reaps_orphan_with_new_session_and_replaced_environment()
+
     def test_early_stop_waits_for_new_session_descendant_to_exit(self):
         import signal
 

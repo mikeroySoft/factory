@@ -73,6 +73,7 @@ WORKERS = os.cpu_count() or 1
 SHARDS_ENV = "FACTORY_MUTATION_TEST_SHARDS"
 SHARD_CONTROL_ENV = "_FACTORY_MUTATION_SHARD_CONTROL"
 DARWIN_REEXEC = "darwin:"
+DARWIN_EMPTY_SCAN_LIMIT = 8
 SHARD_RUNNING, SHARD_DONE, SHARD_BROKEN, SHARD_TIMEOUT = b"R", b"D", b"3", b"T"
 INCOMPLETE = 3  # Test child: missing, interrupted or invalid shard evidence; never a kill.
 # Measured Ultron module seconds; unknown modules use their static test-case count.
@@ -565,7 +566,8 @@ def darwin_shard_scope(control: str) -> Callable[[int], bool | None]:
         libc.posix_spawnattr_destroy(attrs)
 
 
-def darwin_shard_processes(belongs: Callable[[int], bool | None]) -> dict[int, bool]:
+def darwin_shard_processes(belongs: Callable[[int], bool | None]) -> dict[int, bool] | None:
+    """Return live members, an empty verified scope, or None for an inconclusive scan."""
     import ctypes as c
 
     # Concurrent /bin/ps helpers appeared in each other's snapshots and exited
@@ -583,6 +585,7 @@ def darwin_shard_processes(belongs: Callable[[int], bool | None]) -> dict[int, b
     short_bsd_info, stopped, zombie = 13, 4, 5
     root = os.getpid()
     seen_zombies = set()
+    empty_scans = 0
     while True:
         count = list_pids(pids, c.sizeof(pids))
         if count <= 0:
@@ -591,7 +594,7 @@ def darwin_shard_processes(belongs: Callable[[int], bool | None]) -> dict[int, b
             pids = (c.c_int * (count + 64))()
             continue
         processes = {}
-        vanished = False
+        vanished = member_exited = False
         for index in range(count):
             pid = pids[index]
             if pid <= 0 or pid == root:
@@ -605,24 +608,34 @@ def darwin_shard_processes(belongs: Callable[[int], bool | None]) -> dict[int, b
                 if error != errno.ESRCH:
                     raise OSError(error, "cannot inspect mutation shard process state")
                 vanished = True
+                member_exited |= member is True
             elif info[3] == zombie:
-                # A newly dead process may have forked since the snapshot; a
-                # persistent zombie can't fork and must not keep the scan alive.
-                vanished |= pid not in seen_zombies
-                seen_zombies.add(pid)
+                # A persistent zombie can't fork and needn't trigger another scan.
+                if pid not in seen_zombies:
+                    vanished = True
+                    member_exited |= member is True
+                    seen_zombies.add(pid)
             elif member:
                 processes[pid] = info[3] == stopped
             else:
                 vanished = True
-        # A process that vanished since the snapshot could have left a new child.
         if processes or not vanished:
             return processes
+        # A vanished PID may have forked after the snapshot. Always rescan after
+        # a confirmed member exits, but unidentified exits alone cannot keep
+        # cleanup alive indefinitely or establish that the scope is empty.
+        empty_scans = 0 if member_exited else empty_scans + 1
+        if empty_scans == DARWIN_EMPTY_SCAN_LIMIT:
+            return None
 
 
-def stop_darwin_shard_descendants(belongs: Callable[[int], bool | None]) -> None:
+def stop_darwin_shard_descendants(belongs: Callable[[int], bool | None]) -> bool:
     import select
 
-    while processes := darwin_shard_processes(belongs):
+    while True:
+        processes = darwin_shard_processes(belongs)
+        if not processes:
+            return processes is not None
         running = [pid for pid, stopped in processes.items() if not stopped]
         if running:
             # Freeze this generation before scanning again for newly forked children.
@@ -740,8 +753,10 @@ def run_mutant_shards(shards: list[list[str]], directory: Path, control: int,
                 time.sleep(0.01)
     finally:
         try:
-            if darwin_member is not None:
-                stop_darwin_shard_descendants(darwin_member)
+            if darwin_member is not None and not stop_darwin_shard_descendants(darwin_member):
+                print("incomplete test shards: could not verify Darwin descendants exited",
+                      file=sys.stderr)
+                record(INCOMPLETE)
         finally:
             for proc, *_ in active.values():
                 if proc.returncode is None:
