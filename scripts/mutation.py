@@ -74,6 +74,8 @@ SHARDS_ENV = "FACTORY_MUTATION_TEST_SHARDS"
 SHARD_CONTROL_ENV = "_FACTORY_MUTATION_SHARD_CONTROL"
 DARWIN_REEXEC = "darwin:"
 DARWIN_EMPTY_SCAN_LIMIT = 8
+DARWIN_CLEANUP_GRACE = 2.0
+SHARD_CLEANUP_GRACE = 5.0  # Includes the coordinator's Darwin scan and direct child reaping.
 SHARD_RUNNING, SHARD_DONE, SHARD_BROKEN, SHARD_TIMEOUT = b"R", b"D", b"3", b"T"
 INCOMPLETE = 3  # Test child: missing, interrupted or invalid shard evidence; never a kill.
 # Measured Ultron module seconds; unknown modules use their static test-case count.
@@ -519,7 +521,7 @@ def reap_linux_shard_descendants() -> None:
             time.sleep(0.01)
 
 
-def darwin_shard_scope(control: str) -> Callable[[int], bool | None]:
+def darwin_shard_scope(control: str) -> int:
     """Use Darwin's kernel-inherited responsibility ID, not PPID, PGID, or env."""
     import ctypes as c
 
@@ -534,13 +536,7 @@ def darwin_shard_scope(control: str) -> Callable[[int], bool | None]:
     root = os.getpid()
     missing = c.c_uint64(-1).value
     if responsible_pid(root) == root and 0 < (scope := responsible_id(root)) < missing:
-        def belongs(pid: int) -> bool | None:
-            identity = responsible_id(pid)
-            if identity == missing and c.get_errno() == errno.ESRCH:
-                return None
-            return identity == scope
-
-        return belongs
+        return scope
     if control.startswith(DARWIN_REEXEC):
         raise OSError("mutation coordinator did not acquire its own responsibility ID")
 
@@ -566,7 +562,24 @@ def darwin_shard_scope(control: str) -> Callable[[int], bool | None]:
         libc.posix_spawnattr_destroy(attrs)
 
 
-def darwin_shard_processes(belongs: Callable[[int], bool | None]) -> dict[int, bool] | None:
+def darwin_shard_member(scope: int) -> Callable[[int], bool | None]:
+    import ctypes as c
+
+    responsible_id = c.CDLL(None, use_errno=True).responsibility_get_uniqueid_responsible_for_pid
+    responsible_id.restype = c.c_uint64
+    missing = c.c_uint64(-1).value
+
+    def belongs(pid: int) -> bool | None:
+        identity = responsible_id(pid)
+        if identity == missing and c.get_errno() == errno.ESRCH:
+            return None
+        return identity == scope
+
+    return belongs
+
+
+def darwin_shard_processes(belongs: Callable[[int], bool | None],
+                          deadline: float) -> dict[int, bool] | None:
     """Return live members, an empty verified scope, or None for an inconclusive scan."""
     import ctypes as c
 
@@ -586,7 +599,7 @@ def darwin_shard_processes(belongs: Callable[[int], bool | None]) -> dict[int, b
     root = os.getpid()
     seen_zombies = set()
     empty_scans = 0
-    while True:
+    while time.monotonic() < deadline:
         count = list_pids(pids, c.sizeof(pids))
         if count <= 0:
             raise OSError(c.get_errno(), "cannot enumerate mutation shard processes")
@@ -621,47 +634,63 @@ def darwin_shard_processes(belongs: Callable[[int], bool | None]) -> dict[int, b
                 vanished = True
         if processes or not vanished:
             return processes
-        # A vanished PID may have forked after the snapshot. Always rescan after
-        # a confirmed member exits, but unidentified exits alone cannot keep
-        # cleanup alive indefinitely or establish that the scope is empty.
+        # A vanished PID may have forked after the snapshot. Confirmed exits
+        # reset the ambiguity counter, but never extend the cleanup deadline.
         empty_scans = 0 if member_exited else empty_scans + 1
         if empty_scans == DARWIN_EMPTY_SCAN_LIMIT:
-            return None
+            break
+    return None
 
 
 def stop_darwin_shard_descendants(belongs: Callable[[int], bool | None]) -> bool:
     import select
 
-    while True:
-        processes = darwin_shard_processes(belongs)
-        if not processes:
-            return processes is not None
-        running = [pid for pid, stopped in processes.items() if not stopped]
-        if running:
-            # Freeze this generation before scanning again for newly forked children.
-            for pid in running:
-                if belongs(pid):
-                    signal_process(pid, signal.SIGSTOP)
-            continue
-        with closing(select.kqueue()) as queue:
-            waiting = set()
-            for pid in processes:
-                if not belongs(pid):
-                    continue
-                try:
-                    queue.control([select.kevent(pid, filter=select.KQ_FILTER_PROC,
-                                                 flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-                                                 fflags=select.KQ_NOTE_EXIT)], 0)
-                except ProcessLookupError:
-                    continue
-                waiting.add(pid)
+    deadline = time.monotonic() + DARWIN_CLEANUP_GRACE
+    pending_kill = set()
+    try:
+        while time.monotonic() < deadline:
+            processes = darwin_shard_processes(belongs, deadline)
+            if not processes:
+                return processes is not None
+            pending_kill.update(processes)
+            running = [pid for pid, stopped in processes.items() if not stopped]
+            if running:
+                # Freeze this generation before scanning again for newly forked children.
+                for pid in running:
+                    if belongs(pid):
+                        signal_process(pid, signal.SIGSTOP)
+                continue
+            with closing(select.kqueue()) as queue:
+                waiting = set()
+                for pid in processes:
+                    if not belongs(pid):
+                        continue
+                    try:
+                        queue.control([select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                                                     flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                                     fflags=select.KQ_NOTE_EXIT)], 0)
+                    except ProcessLookupError:
+                        continue
+                    waiting.add(pid)
+                    signal_process(pid, signal.SIGKILL)
+                    pending_kill.discard(pid)
+                while waiting:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    waiting.difference_update(
+                        event.ident for event in queue.control([], len(waiting), remaining)
+                    )
+        return False
+    finally:
+        # An inconclusive rescan must not leave processes we froze stopped.
+        for pid in pending_kill:
+            if belongs(pid):
                 signal_process(pid, signal.SIGKILL)
-            while waiting:
-                waiting.difference_update(event.ident for event in queue.control([], len(waiting)))
 
 
 def run_mutant_shards(shards: list[list[str]], directory: Path, control: int,
-                      darwin_member: Callable[[int], bool | None] | None) -> int:
+                      darwin_scope: int | None) -> int:
     """Observe process exits before cancelling; never wait for inherited output FDs."""
     linux = sys.platform == "linux"
     if linux:
@@ -683,7 +712,10 @@ def run_mutant_shards(shards: list[list[str]], directory: Path, control: int,
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGUSR1, request_stop)  # reserved for the parent's test timeout
-    os.pwrite(control, SHARD_RUNNING, 0)  # the parent may now request orderly timeout cleanup
+    # The parent can request orderly cleanup now, or recover the Darwin scope
+    # for a last sweep even if the coordinator later has to be killed.
+    scope_bytes = darwin_scope.to_bytes(8, "little") if darwin_scope is not None else b""
+    os.pwrite(control, SHARD_RUNNING + scope_bytes, 0)
     pending = [iter(enumerate(names)) for names in shards]
     active = {}
     command = shlex.split(test_command(Path.cwd()))[:-2]
@@ -753,7 +785,8 @@ def run_mutant_shards(shards: list[list[str]], directory: Path, control: int,
                 time.sleep(0.01)
     finally:
         try:
-            if darwin_member is not None and not stop_darwin_shard_descendants(darwin_member):
+            if (darwin_scope is not None
+                    and not stop_darwin_shard_descendants(darwin_shard_member(darwin_scope))):
                 print("incomplete test shards: could not verify Darwin descendants exited",
                       file=sys.stderr)
                 record(INCOMPLETE)
@@ -779,12 +812,12 @@ def run_tests(module: str) -> int:
     related = set()
     try:
         control = os.environ.pop(SHARD_CONTROL_ENV, None)
-        darwin_member = None
+        darwin_scope = None
         if control is not None:
             if os.getpid() != os.getpgrp():
                 return INCOMPLETE
             if sys.platform == "darwin":
-                darwin_member = darwin_shard_scope(control)
+                darwin_scope = darwin_shard_scope(control)
         for line in Path("AGENTS.md").read_text().splitlines():
             if f"`{module}`" in line:
                 related.update(re.findall(r"`tests/(\w+)\.py`", line))
@@ -800,7 +833,7 @@ def run_tests(module: str) -> int:
             fd, directory = control.removeprefix(DARWIN_REEXEC).split(":", 1)
             fd = int(fd)
             os.set_inheritable(fd, False)
-            return run_mutant_shards(shards, Path(directory), fd, darwin_member)
+            return run_mutant_shards(shards, Path(directory), fd, darwin_scope)
 
         with tempfile.TemporaryDirectory(prefix="factory-test-shards-") as tmp:
             directory = Path(tmp)
@@ -988,6 +1021,24 @@ def stale_equivalents(reviewed: dict[tuple, dict], disproven: set[tuple]) -> boo
     return bool(stale)
 
 
+def abort_mutant_shards(proc: subprocess.Popen, control: int) -> None:
+    try:
+        if sys.platform == "darwin":
+            scope = os.pread(control, 8, 1)
+            if len(scope) == 8:
+                # Keep the responsibility owner alive during the sweep: Darwin
+                # can reassign its descendants' responsibility when it dies.
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGSTOP)
+                belongs = darwin_shard_member(int.from_bytes(scope, "little"))
+                stop_darwin_shard_descendants(lambda pid: False if pid == proc.pid else belongs(pid))
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=SHARD_CLEANUP_GRACE)
+
+
 def mutant_tests(command: str, timeout: float, *, shards: int | None = None):
     """Cosmic Ray's test boundary, retaining signal deaths as incomplete evidence."""
     from cosmic_ray.work_item import TestOutcome
@@ -1000,10 +1051,11 @@ def mutant_tests(command: str, timeout: float, *, shards: int | None = None):
                 tempfile.TemporaryFile(dir=directory) as shard_control:
             fd = shard_control.fileno()
             env[SHARD_CONTROL_ENV] = f"{fd}:{directory}"
-            with subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, start_new_session=True,
-                                  pass_fds=(fd,)) as proc:
-                timed_out = False
+            proc = subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, start_new_session=True,
+                                    pass_fds=(fd,))
+            timed_out = collected = False
+            try:
                 try:
                     stdout, _ = proc.communicate(timeout=timeout)
                 except subprocess.TimeoutExpired:
@@ -1013,7 +1065,18 @@ def mutant_tests(command: str, timeout: float, *, shards: int | None = None):
                     else:
                         with suppress(ProcessLookupError):
                             os.killpg(proc.pid, signal.SIGKILL)
-                    stdout, _ = proc.communicate()
+                    try:
+                        stdout, _ = proc.communicate(timeout=SHARD_CLEANUP_GRACE)
+                    except subprocess.TimeoutExpired:
+                        return TestOutcome.INCOMPETENT, "incomplete test shards: timeout cleanup stalled"
+                collected = True
+            finally:
+                # A Popen context manager waits unconditionally on exit.
+                try:
+                    if not collected:
+                        abort_mutant_shards(proc, fd)
+                finally:
+                    proc.stdout.close()
             receipt = os.pread(fd, 1, 0)
             incomplete = receipt in (SHARD_RUNNING, SHARD_BROKEN)
             if timed_out and not incomplete:
