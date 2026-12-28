@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 BWRAP = "/usr/bin/bwrap"
@@ -84,6 +85,11 @@ def _prefix(worktree: Path) -> tuple[str, ...]:
             check=True, capture_output=True, text=True, timeout=30,
         ).stdout.splitlines()
         git_dirs = [str(worktree / ".git"), *map(os.path.realpath, git_dirs)]
+        # A `git clone --shared` checkout (Factory's replays) reads objects from another store.
+        objects = Path(git_dirs[-1], "objects")
+        with suppress(OSError):
+            git_dirs += [os.path.realpath(objects / line) for line in
+                         (objects / "info" / "alternates").read_text().splitlines() if line]
         prefix = build(str(worktree), list(dict.fromkeys(git_dirs)))
         subprocess.run([*prefix, "/bin/sh", "-c", "true"], stdin=subprocess.DEVNULL,
                        check=True, capture_output=True, text=True, timeout=30)

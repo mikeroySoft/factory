@@ -103,6 +103,17 @@ class SandboxTest(Repositories):
 
         self.each_layout(check)
 
+    def test_shared_clone_reads_its_borrowed_objects(self) -> None:
+        # Factory's replays work in `git clone --shared` checkouts.
+        shared = self.clone.parent / "shared"
+        self.git("clone", "-q", "--shared", str(self.clone), str(shared))
+        done = self.run_in(shared, "git log --format=%s && git status --porcelain")
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "initial\n", ""))
+        before = self.git_state()
+        done = self.run_in(shared, f"echo poke > {self.clone}/.git/objects/poke")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.git_state(), before)
+
     def test_loopback_connection_fails(self) -> None:
         with socket.create_server(("127.0.0.1", 0)) as listener:
             listener.settimeout(5)
