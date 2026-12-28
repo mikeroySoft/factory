@@ -798,10 +798,14 @@ worker's `scope_conflict` (the model called `blocked`) is the opposite case, a
 ticket outcome: its attempt is journaled without a gate run and the ticket
 escalates at once with the worker's reason and code `scope_conflict`, with no
 further attempt and no push or PR even when it committed. The worker's other
-results are ordinary attempts. Factory takes the result only from the last line
-of that launch's worker log, and only when the worker exited 1 by itself: one
-that a timeout stopped, or a `.factory/result-<n>.json` in the worktree, decides
-nothing. Availability changes, and a launch failure on a profile already down
+results are ordinary attempts. A manager FIX round reports a blocked worker the
+same way, as `scope_conflict` with the worker's reason, not as `gate_failed`.
+Factory takes the result only from a profile whose command runs
+`factory-native-worker` (or `python -m factory.native_worker`), only from the
+last line of that launch's worker log (within its last 64 KiB), and only when the
+worker exited 1 by itself: any other worker's output, a worker that a timeout
+stopped, or a `.factory/result-<n>.json` in the worktree, decides nothing.
+Availability changes, and a launch failure on a profile already down
 for another reason,
 are journaled once each as `worker-health` rows with `worker`,
 `available`, `reason`, `fallback`, `source` (`probe` or `launch`) and `check`

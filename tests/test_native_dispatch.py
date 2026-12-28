@@ -145,6 +145,15 @@ class NativeDispatchTest(unittest.TestCase):
         (attempt,) = self.events("attempt")
         return report, attempt
 
+    def stand_in(self, script: str) -> list[str]:
+        """A command the dispatcher takes for the native worker by its name, running `script`.
+        Launched by its own path: the real worker on PATH, in `bin`, is left as it is."""
+        worker = self.root / "stand-in" / "factory-native-worker"
+        worker.parent.mkdir(exist_ok=True)
+        worker.write_text(f"#!/bin/sh\n{script}\n")
+        worker.chmod(0o755)
+        return [str(worker)]
+
     def test_a_result_printed_by_a_worker_the_deadline_stopped_decides_nothing(self):
         # The native worker prints its result when it is terminated too. Only a worker that
         # stopped by itself is believed: this one is the ordinary budget stop, not `blocked`.
@@ -152,16 +161,37 @@ class NativeDispatchTest(unittest.TestCase):
         line.write_text(BLOCKED + "\n")
         script = f"trap 'cat {line}; exit 1' TERM; echo working; sleep 60 & wait"
         with mock.patch.object(dispatch, "WATCH_POLL", 0.1):
-            report, attempt = self.fake_round(["sh", "-c", script], seconds=1)
+            report, attempt = self.fake_round(self.stand_in(script), seconds=1)
         self.assertEqual((attempt["worker_exit"], attempt["timeout"]), (1, "budget_min"))
         self.assertEqual(report, "budget exceeded before gate")
 
-    def test_only_a_known_disposition_on_the_last_line_is_a_result(self):
-        # Any other worker that exits 1, whatever it printed on the way, is an ordinary attempt.
-        script = f"print({BLOCKED!r}); print('{{\"disposition\": \"gave_up\"}}'); raise SystemExit(1)"
-        _, attempt = self.fake_round([sys.executable, "-c", script])
-        self.gate.assert_called_once()
-        self.assertEqual((attempt["worker_exit"], attempt["gate"]), (1, "PASS"))
+    def test_only_a_known_disposition_on_a_bounded_last_line_is_a_result(self):
+        # Neither an earlier line, nor an unknown disposition, nor a last line longer than the
+        # 64 KiB the dispatcher reads: each is an ordinary attempt, gated as before.
+        output = self.root / "output"
+        long = json.dumps({"disposition": "scope_conflict", "detail": "x" * 70_000})
+        for name, text in (("earlier line", BLOCKED + '\n{"disposition": "gave_up"}\n'),
+                           ("long line", long + "\n")):
+            with self.subTest(name):
+                dispatch.EVENTS.unlink(missing_ok=True)
+                self.gate.reset_mock()
+                output.write_text(text)
+                _, attempt = self.fake_round(self.stand_in(f"cat {output}; exit 1"))
+                self.gate.assert_called_once()
+                self.assertEqual((attempt["worker_exit"], attempt["gate"]), (1, "PASS"))
+
+    def test_a_result_line_from_another_worker_decides_nothing(self):
+        # Only the native worker's own result is believed. Any other command that prints one
+        # last and exits 1 is an ordinary attempt: gated, and never an infrastructure outcome.
+        for disposition in ("scope_conflict", "provider_failure"):
+            with self.subTest(disposition):
+                dispatch.EVENTS.unlink(missing_ok=True)
+                self.gate.reset_mock()
+                line = json.dumps({"disposition": disposition, "detail": "not the native worker"})
+                _, attempt = self.fake_round(["sh", "-c", f"echo '{line}'; exit 1"])
+                self.gate.assert_called_once()
+                self.assertEqual((attempt["worker_exit"], attempt["gate"]), (1, "PASS"))
+                self.assertEqual(self.events("worker-infra"), [])
 
 
 class NativeTicketTest(unittest.TestCase):
@@ -237,7 +267,8 @@ class NativeTicketTest(unittest.TestCase):
     def test_blocked_after_a_commit_publishes_nothing(self):
         self.turn(native.call("write_file", path="value.py", content=native.FIXED),
                   native.call("commit", message="Fix value"))
-        self.turn(native.call("blocked", detail="needs a schema decision"))
+        # A long reason is cut to its start, where the worker says what it needs.
+        self.turn(native.call("blocked", detail="needs a schema decision" + ", and more" * 300))
         self.assert_blocked(turns=2)
         # The commit stays on the kept worktree's branch for the human who takes the ticket.
         self.assertEqual(self.git("log", "--format=%s", f"origin/main..agent/{N}"), "Fix value")
