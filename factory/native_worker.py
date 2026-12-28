@@ -132,12 +132,30 @@ def _git(*args: str) -> subprocess.CompletedProcess:
                           capture_output=True, check=False)
 
 
+def _deliverable(path: str) -> bool:
+    return path != ".factory-prompt.md" and not path.startswith(".factory/")
+
+
 def _status() -> dict[str, str]:
     """Deliverable paths that differ from HEAD, with their two-letter status."""
     out = _git("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all").stdout
     entries = (os.fsdecode(entry) for entry in out.split(b"\0") if entry)
-    return {entry[3:]: entry[:2] for entry in entries
-            if entry[3:] != ".factory-prompt.md" and not entry[3:].startswith(".factory/")}
+    return {entry[3:]: entry[:2] for entry in entries if _deliverable(entry[3:])}
+
+
+def _ignored() -> set[str]:
+    """Untracked files that ignore rules keep out of `git status`."""
+    listed = [{os.fsdecode(path) for path in _git("ls-files", "--others", "-z", *rules)
+               .stdout.split(b"\0") if path} for rules in ((), ("--exclude-standard",))]
+    return {path for path in listed[0] - listed[1] if _deliverable(path)}
+
+
+def _factory_dir() -> Path:
+    target = Path(".factory")
+    if target.is_symlink():  # The shell may have pointed it outside the worktree.
+        target.unlink()
+    target.mkdir(exist_ok=True)
+    return target
 
 
 def _remove(target: Path) -> None:
@@ -207,6 +225,7 @@ class Harness:
         self.protected = self.add_only = ()
         self.checks: list[str] = []  # The attempt gate's configured checks.
         self.signoff = False
+        self.kept: set[str] | None = None  # Ignored files the shell did not make; set by setup.
         self.usage = dict.fromkeys(
             ("prompt_tokens", "completion_tokens", "cached_tokens", "responses"), 0)
         self.session = None  # The open session file, with --session-dir.
@@ -226,6 +245,7 @@ class Harness:
         except (native_sandbox.Unavailable, config.ConfigError, OSError) as exc:
             raise Stop("environment_failure", str(exc)) from None
         self.signoff = cfg.signoff
+        self.kept = _ignored()
         self.checks = [check.name for check in cfg.checks if check.when == "attempt"]
         base = f"origin/{cfg.main}"  # The gate's default --base; its globs come from that ref.
         # Unreadable base config: no globs here, and the gate refuses it.
@@ -285,8 +305,14 @@ class Harness:
 
     def reconcile(self) -> None:
         """Undo every change the file tools did not make."""
+        if self.kept is None:  # Stopped during setup: nothing ran, so nothing is undone.
+            return
         status = {path: state for path, state in _status().items() if path not in self.written}
-        for path in (path for path, state in status.items() if state == "??"):
+        # The shell can edit ignore rules, so they do not decide what it may leave behind.
+        # ponytail: a changed file that was already ignored (a venv, a cache) is not noticed;
+        # hash them if the gate must not run what the shell put there.
+        hidden = _ignored() - self.kept - self.written.keys()
+        for path in [*hidden, *(path for path, state in status.items() if state == "??")]:
             _remove(self.root / path)
         tracked = [path for path, state in status.items() if state != "??"]
         if tracked:
@@ -298,8 +324,11 @@ class Harness:
                 # A directory there holds other paths, each reconciled under its own name.
                 if not target.is_symlink() and not target.is_file():
                     continue
-            elif not target.is_symlink() and target.is_file() and target.read_bytes() == data:
-                continue
+            else:
+                with suppress(OSError):  # Unreadable is changed: the shell can chmod.
+                    if (not target.is_symlink() and target.is_file()
+                            and target.read_bytes() == data):
+                        continue
             self.reverted.append(path)
             _remove(target)
             # Ignored paths escape `git status`: never write through a symlink planted there.
@@ -328,8 +357,7 @@ class Harness:
         """`factory gate` as the dispatcher starts it: its exit status and `.factory/<name>`.
 
         OSError when it could not start or wrote no report."""
-        report = Path(".factory") / name
-        report.parent.mkdir(exist_ok=True)
+        report = _factory_dir() / name
         report.unlink(missing_ok=True)
         cmd = [sys.executable, "-P", "-E", "-m", "factory", "gate", "--report", str(report)]
         paused = signal.alarm(0)  # --timeout bounds the model; the gate has its own timeouts.
@@ -347,6 +375,7 @@ class Harness:
             raise OSError(f"gate could not start: {exc}") from None
         finally:
             signal.alarm(paused)
+            self.kept = _ignored()  # What the checks left (a venv, caches) stays.
         if not report.is_file():
             raise OSError(f"gate exited {proc.returncode} without writing {report}")
         return proc.returncode, report.read_text(encoding="utf-8", errors="replace")
@@ -547,10 +576,10 @@ class Harness:
             "## Disposition", why, "",
             "## Unverified", unverified or "none", "",
         ])
-        Path(".factory").mkdir(exist_ok=True)
+        factory_dir = _factory_dir()
         for name, text in ((f"result-{self.number}.json", result + "\n"),
                            (f"handoff-{self.number}.md", handoff)):
-            target = Path(".factory") / name
+            target = factory_dir / name
             target.unlink(missing_ok=True)  # The shell may have left a symlink here.
             target.write_text(text, encoding="utf-8")
         print(result, flush=True)

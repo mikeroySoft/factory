@@ -548,6 +548,32 @@ class ChatWorkerTest(WorkerTest):
                 self.assertEqual(self.subjects(), [f"agent/{N}: {TITLE}"])
                 self.assertEqual(self.git("show", "HEAD:value.py"), FIXED.strip())
 
+    def test_shell_cannot_hide_its_files_or_block_the_revert(self):
+        # Ignored before the run (a venv, a cache): not the shell's, so it stays.
+        (self.repo / ".git" / "info" / "exclude").write_text("cache/\n")
+        (self.repo / "cache").mkdir()
+        (self.repo / "cache" / "kept").write_text("kept\n")
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.turn(
+            call("write_file", path="value.py", content=FIXED),
+            call("shell", command=(
+                "printf '*\\n' > tests/.gitignore; echo hidden > tests/test_hidden.py; "
+                "echo conftest.py >> .gitignore; echo hidden > conftest.py; echo new > cache/new; "
+                f"chmod 000 value.py; rm -rf .factory; ln -s {outside} .factory")),
+            call("commit", message="Fix the value"),
+        )
+        self.turn(finish("Fixed value()"))
+        result = self.worker()
+        data = json.loads((self.repo / ".factory" / f"result-{N}.json").read_text())
+        self.assertEqual((data["disposition"], data["gate"]),
+                         ("completed", [{"run": 1, "passed": True, "failed": []}]), result.stdout)
+        self.assertEqual(self.git("show", "HEAD:value.py"), FIXED.strip())
+        self.assertEqual(self.git("status", "--porcelain", "--ignored"),
+                         "?? .factory-prompt.md\n?? .factory/\n!! cache/")
+        self.assertEqual(sorted(path.name for path in (self.repo / "cache").iterdir()), ["kept"])
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_failures_before_and_at_the_endpoint(self):
         result = self.worker(sandbox="unavailable")
         data = self.outcome(result, "environment_failure")
