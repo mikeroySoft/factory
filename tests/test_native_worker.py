@@ -1,4 +1,7 @@
+"""The native worker against fake endpoints, real git repositories and the real gate."""
+
 import base64
+import itertools
 import json
 import os
 import subprocess
@@ -9,108 +12,112 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from factory import dispatch, native_sandbox
+from tests.venv_helpers import create_venv
 
-class NativeWorkerTest(unittest.TestCase):
-    def test_chat_completions(self):
-        def call(name, **args):
-            return {"id": f"call-{name}", "type": "function",
-                    "function": {"name": name, "arguments": json.dumps(args)}}
+ROOT = Path(__file__).resolve().parents[1]
+N, TITLE = 7, "Fix the value"
+TOOL_NAMES = {"shell", "read_file", "write_file", "edit", "commit", "finish", "blocked"}
+TEST_ID = "tests.test_regression.RegressionTest.test_value"
+EXISTING = (
+    "import unittest\n\n"
+    "class ExistingTest(unittest.TestCase):\n"
+    "    def test_existing(self):\n"
+    "        self.assertTrue(True)\n"
+)
+REGRESSION = (
+    "import unittest\n\n"
+    "from value import value\n\n"
+    "class RegressionTest(unittest.TestCase):\n"
+    "    def test_value(self):\n"
+    "        self.assertTrue(value())\n"
+)
+FIXED = "def value():\n    return True\n"
+GLOBS = 'protected_paths = ["locked/**"]\nadd_only_paths = ["tests/**"]\n'
+CALL_IDS = itertools.count()
+# Fake transports only: Codex requests go to the local endpoint, and the shell runs without
+# a sandbox unless the test asks for the real one.
+LAUNCH = """
+import sys
+from http.client import HTTPConnection
+from factory import native_sandbox, native_worker
 
-        calls = [call("write_file", path="out/file", content="one"),
-                 call("shell", command="printf two >> out/file; printf done; exit 7"),
-                 call("read_file", path="out/file")]
-        replies = iter([
-            {"tool_calls": calls}, {"content": "finished"},
-            {"tool_calls": [call("shell", command="true")]},
-            {"tool_calls": [call("shell", command="sleep 30")]},
-        ])
-        requests = []
-
-        class Endpoint(BaseHTTPRequestHandler):
-            def do_POST(self):
-                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-                reply = next(replies, None)
-                if reply is None:
-                    self.send_error(503)
-                    return
-                self.send_response(200)
-                self.end_headers()
-                message = {"role": "assistant", **reply}
-                self.wfile.write(json.dumps({"choices": [{"message": message}]}).encode())
-
-            def log_message(self, *args):
-                pass
-
-        server = self.enterContext(HTTPServer(("127.0.0.1", 0), Endpoint))
-        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
-        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (work / "prompt").write_text("edit the file")
-
-        def run(*options):
-            return subprocess.run(
-                [sys.executable, "-m", "factory.native_worker", "--model", "test-model",
-                 "--cwd", str(work), *options, "prompt"],
-                cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
-                timeout=8, check=False,
-                env={**os.environ, "FACTORY_LLM_URL": url, "no_proxy": "127.0.0.1"},
-            )
-
-        result = run()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "finished")
-        self.assertEqual((work / "out/file").read_text(), "onetwo")
-        self.assertEqual(requests[0]["model"], "test-model")
-        self.assertEqual(requests[0]["messages"], [{"role": "user", "content": "edit the file"}])
-        self.assertEqual({t["function"]["name"] for t in requests[0]["tools"]},
-                         {"read_file", "write_file", "shell"})
-        messages = requests[1]["messages"]
-        self.assertEqual(messages[1]["tool_calls"], calls)
-        self.assertEqual(messages[2:], [
-            {"role": "tool", "tool_call_id": "call-write_file", "content": "written"},
-            {"role": "tool", "tool_call_id": "call-shell", "content": "exit 7\ndone"},
-            {"role": "tool", "tool_call_id": "call-read_file", "content": "onetwo"},
-        ])
-        for options, error in [(("--max-turns", "1"), "turn limit"),
-                               (("--timeout", "1"), "wall-clock limit"), ((), "503")]:
-            with self.subTest(error=error):
-                result = run(*options)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(error, result.stderr)
+port, sandbox = int(sys.argv.pop(1)), sys.argv.pop(1)
+def connect(host, timeout):
+    assert host == 'chatgpt.com'
+    return HTTPConnection('127.0.0.1', port, timeout=timeout)
+def unavailable(worktree):
+    raise native_sandbox.Unavailable('no sandbox here')
+native_worker.HTTPSConnection = connect
+native_worker.GATE_PROGRESS = 0.05
+if sandbox != 'real':
+    native_sandbox.argv = unavailable if sandbox == 'unavailable' else lambda worktree: []
+sys.exit(native_worker.main())
+"""
 
 
-class CodexWorkerTest(unittest.TestCase):
-    def setUp(self):
-        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (self.work / "prompt").write_text("edit the file")
-        claims = {"https://api.openai.com/auth": {"chatgpt_account_id": "test-account"}}
-        payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
-        self.token = f"fixture.{payload}.signature"
-        self.helper = self.work / "omp"
-        self.helper.write_text(
-            '#!/bin/sh\n[ "$*" = "token openai-codex" ] || exit 2\n'
-            f"echo {self.token}\n"
-        )
-        self.helper.chmod(0o700)
-        self.requests = []
-        self.replies = []
+def setUpModule() -> None:
+    # The worker starts the gate as `<its python> -P -E -m factory gate`, as the dispatcher
+    # does: only an installed package is importable there.
+    global PYTHON
+    environment = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory())) / "venv"
+    PYTHON = create_venv(environment)
+    site = next((environment / "lib").glob("python*/site-packages"))
+    (site / "factory").symlink_to(ROOT / "factory")
+
+
+def call(name: str, **args: str) -> dict:
+    return {"id": f"call-{next(CALL_IDS)}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+def finish(summary: str, unverified: str = "", repro_test: str = "") -> dict:
+    return call("finish", summary=summary, unverified=unverified, repro_test=repro_test)
+
+
+class WorkerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.config(GLOBS)
+        for path, text in (("value.py", "def value():\n    return False\n"),
+                           ("tests/test_existing.py", EXISTING), ("locked/file", "locked\n"),
+                           ("README.md", "readme\n")):
+            (self.repo / path).parent.mkdir(exist_ok=True)
+            (self.repo / path).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        # What the dispatcher leaves in a worktree; neither is the worker's to commit or remove.
+        (self.repo / ".factory-prompt.md").write_text(f"# Issue #{N}: {TITLE}\n\nvalue() is wrong.\n")
+        (self.repo / ".factory").mkdir()
+        (self.repo / ".factory" / f"brief-{N}.md").write_text("brief\n")
+        self.secret = self.root / "secret"
+        self.secret.write_text("outside-the-worktree\n")
+        self.requests, self.replies = [], []
         requests, replies = self.requests, self.replies
 
         class Endpoint(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, self.headers, body))
-                reply = replies.pop(0) if replies else 500
+                reply = replies.pop(0) if replies else 503
                 if isinstance(reply, int):
                     self.send_error(reply)
                     return
                 self.send_response(200)
+                if isinstance(reply, dict):  # Chat Completions
+                    self.end_headers()
+                    message = {"role": "assistant", **reply}
+                    self.wfile.write(json.dumps({"choices": [{"message": message}]}).encode())
+                    return
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                for event in reply:
+                for event in reply:  # Codex Responses stream
                     self.wfile.write(f": keepalive\r\ndata: {json.dumps(event)}\r\n\r\n".encode())
 
             def log_message(self, *args):
@@ -122,29 +129,294 @@ class CodexWorkerTest(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
 
-    def worker(self):
-        # Redirect only the test process's HTTPS transport. No credential-bearing URL override.
-        launch = """
-import sys
-from http.client import HTTPConnection
-from factory import native_worker
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
 
-port = int(sys.argv.pop(1))
-def connect(host, timeout):
-    assert host == 'chatgpt.com'
-    return HTTPConnection('127.0.0.1', port, timeout=timeout)
-native_worker.HTTPSConnection = connect
-sys.exit(native_worker.main())
-"""
-        result = subprocess.run(
-            [sys.executable, "-S", "-c", launch, str(self.server.server_port),
-             "--codex", "--model", "openai-codex/gpt-6.2-sol", "--cwd", str(self.work), "prompt"],
-            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
-            env={**os.environ, "HOME": str(self.work), "PATH": str(self.work),
-                 "FACTORY_LLM_URL": "http://example.invalid/"},
-            timeout=8, check=False,
+    def config(self, globs: str) -> None:
+        (self.repo / ".factory.toml").write_text(
+            '[repo]\nslug = "local/native"\n[leak_scan]\npattern = ""\n[gate]\n' + globs
+            + '[[gate.check]]\nname = "test"\nrun = '
+            + json.dumps([sys.executable, "-m", "unittest", "discover", "-s", "tests"]) + "\n"
         )
-        self.assertNotIn(self.token, result.stdout + result.stderr)
+
+    def turn(self, *calls: dict) -> None:
+        self.replies.append({"tool_calls": list(calls)})
+
+    def worker(self, *options: str, model: str = "test-model", sandbox: str = "none",
+               prompt: str = ".factory-prompt.md") -> subprocess.CompletedProcess:
+        port = self.server.server_port
+        return subprocess.run(
+            [str(PYTHON), "-c", LAUNCH, str(port), sandbox, "--model", model,
+             "--cwd", str(self.repo), *options, prompt],
+            cwd=self.root, capture_output=True, text=True, timeout=60, check=False,
+            env={**os.environ, "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / "xdg"),
+                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                 "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}", "no_proxy": "127.0.0.1",
+                 "FACTORY_LLM_URL": f"http://127.0.0.1:{port}/v1/chat/completions"},
+        )
+
+    def outcome(self, result: subprocess.CompletedProcess, disposition: str) -> dict:
+        """The result file, which must be the log's last line and agree with the exit status."""
+        data = json.loads((self.repo / ".factory" / f"result-{N}.json").read_text())
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1]), data)
+        self.assertEqual(data["disposition"], disposition, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0 if disposition == "completed" else 1)
+        self.assertEqual(data["head"], self.git("rev-parse", "HEAD"))
+        self.assertEqual((self.repo / ".factory" / f"brief-{N}.md").read_text(), "brief\n")
+        self.assertTrue((self.repo / ".factory-prompt.md").exists())
+        return data
+
+    def handoff(self) -> Path:
+        return self.repo / ".factory" / f"handoff-{N}.md"
+
+    def tool_results(self, request: int) -> list[str]:
+        return [message["content"] for message in self.requests[request][2]["messages"]
+                if message["role"] == "tool"]
+
+    def subjects(self) -> list[str]:
+        return self.git("log", "--reverse", "--format=%s", "origin/main..HEAD").splitlines()
+
+
+class ChatWorkerTest(WorkerTest):
+    def test_request_and_tool_results(self):
+        calls = [call("write_file", path="out/file", content="one"),
+                 call("shell", command="printf two >> out/file; printf done; exit 7"),
+                 call("read_file", path="out/file")]
+        self.turn(*calls)
+        self.turn(call("blocked", detail="the rest is out of scope"))
+        result = self.worker()
+        data = self.outcome(result, "scope_conflict")
+        self.assertEqual(data["detail"], "the rest is out of scope")
+        _, _, body = self.requests[0]
+        self.assertEqual(body["model"], "test-model")
+        system, user = body["messages"]
+        self.assertEqual(user, {"role": "user",
+                                "content": (self.repo / ".factory-prompt.md").read_text()})
+        self.assertEqual(system["role"], "system")
+        for phrase in ("`write_file` and `edit`", "reverted", "no network", "`commit`",
+                       "Do not run the gate or write the handoff", "`finish`", "`blocked`"):
+            self.assertIn(phrase, system["content"])
+        self.assertEqual({tool["function"]["name"] for tool in body["tools"]}, TOOL_NAMES)
+        self.assertEqual(self.requests[1][2]["messages"][2]["tool_calls"], calls)
+        self.assertEqual(self.tool_results(1), ["written", "exit 7\ndone", "onetwo"])
+        # Stopping keeps what the file tool wrote, not what the shell made of it.
+        self.assertEqual(self.subjects(), [f"agent/{N}: {TITLE}"])
+        self.assertEqual(self.git("show", "HEAD:out/file"), "one")
+        self.assertEqual((self.repo / "out/file").read_text(), "one")
+        self.assertFalse(dispatch._handoff_done(self.handoff()))
+
+    def test_commit_takes_only_tool_written_files(self):
+        self.turn(
+            call("write_file", path="new.txt", content="tool\n"),
+            call("write_file", path="value.py", content=FIXED),
+            call("shell", command="echo junk >> tests/test_existing.py; echo x > stray.txt; "
+                                  "echo shell >> new.txt; rm README.md"),
+            call("commit", message="Fix the value"),
+            call("commit", message="Nothing left"),
+        )
+        self.turn(call("blocked", detail="stop here"))
+        self.outcome(self.worker(), "scope_conflict")
+        _, _, _, committed, empty = self.tool_results(1)
+        summary, reverted = committed.split("\nreverted (not changed by write_file or edit): ")
+        self.assertEqual(summary, self.git("log", "-1", "--format=%h %s"))
+        self.assertEqual(set(reverted.split(", ")),
+                         {"tests/test_existing.py", "stray.txt", "new.txt", "README.md"})
+        self.assertEqual(empty, "tool error: nothing to commit")
+        self.assertEqual(self.subjects(), ["Fix the value"])
+        shown = self.git("show", "--format=%b", "--name-only", "HEAD")
+        self.assertIn("Signed-off-by: Test <test@example.invalid>", shown)
+        self.assertEqual(set(shown.splitlines()[-2:]), {"new.txt", "value.py"})
+        self.assertEqual(self.git("show", "HEAD:new.txt"), "tool")
+        self.assertEqual(self.git("status", "--porcelain"), "?? .factory-prompt.md\n?? .factory/")
+
+    def test_gate_failure_is_fed_back_until_the_gate_passes(self):
+        self.turn(call("write_file", path="tests/test_regression.py", content=REGRESSION),
+                  finish("Added the regression test"))
+        self.turn(call("write_file", path="value.py", content=FIXED), finish("Fixed value()"))
+        result = self.worker("--gate-rounds", "1")
+        data = self.outcome(result, "completed")
+        self.assertEqual(data["gate"], [{"run": 1, "passed": False, "failed": ["test"]},
+                                        {"run": 2, "passed": True, "failed": []}])
+        self.assertEqual((data["turns"], data["remaining_work"]), (2, ""))
+        feedback = self.tool_results(1)[1]
+        self.assertTrue(feedback.startswith("gate failed (run 1 of 2)\n"), feedback)
+        for expected in ("- conflict-markers: PASS", "- test: FAIL", "## test failing tests",
+                         "## test failure", "AssertionError: False is not true"):
+            self.assertIn(expected, feedback)
+        self.assertNotIn("Host toolchain", feedback)
+        # The dispatcher's watchdog needs a live log while the harness waits on the gate.
+        self.assertIn("native worker: gate still running", result.stdout)
+        self.assertEqual(self.subjects(), [f"agent/{N}: {TITLE}"] * 2)
+        handoff = self.handoff().read_text()
+        self.assertTrue(dispatch._handoff_done(self.handoff()), handoff)
+        self.assertIn("> Fixed value()", handoff)
+        self.assertIn("- run 1: FAIL (test)\n- run 2: PASS", handoff)
+        for line in self.git("log", "--format=%h %s", "origin/main..HEAD").splitlines():
+            self.assertIn(f"- {line}", handoff)
+
+    def test_exhausted_rounds_fail_verification(self):
+        self.turn(call("write_file", path="tests/test_regression.py", content=REGRESSION),
+                  finish("Added the regression test", unverified="value() is still wrong"))
+        data = self.outcome(self.worker("--gate-rounds", "0"), "verification_failed")
+        self.assertEqual(data["gate"], [{"run": 1, "passed": False, "failed": ["test"]}])
+        self.assertEqual(data["remaining_work"], "value() is still wrong")
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.git("show", "HEAD:tests/test_regression.py"), REGRESSION.strip())
+        self.assertFalse(dispatch._handoff_done(self.handoff()))
+        self.assertIn("## Unverified\nverification_failed\n", self.handoff().read_text())
+
+    def test_gate_time_does_not_count_against_the_timeout(self):
+        slow = "import time, unittest\n\nclass Slow(unittest.TestCase):\n" \
+               "    def test_slow(self):\n        time.sleep(3)\n"
+        self.turn(call("write_file", path="tests/test_slow.py", content=slow), finish("Slow test"))
+        self.outcome(self.worker("--timeout", "2"), "completed")
+
+    def test_guarded_writes(self):
+        # The globs are the base ref's: dropping them on the branch does not lift them.
+        self.config("")
+        self.git("commit", "-qam", "drop the globs")
+        self.turn(
+            call("write_file", path="locked/file", content="changed\n"),
+            call("write_file", path="tests/test_existing.py",
+                 content=EXISTING.replace("True", "False")),
+            call("write_file", path="tests/test_existing.py", content=EXISTING + "\n# more\n"),
+            call("write_file", path="tests/test_new.py", content="# new\n"),
+            call("write_file", path=".git/hooks/pre-commit", content="#!/bin/sh\n"),
+            call("write_file", path=f".factory/handoff-{N}.md", content="## Unverified\nnone\n"),
+            call("write_file", path=".factory/plans/current/plan.md", content="plan\n"),
+            call("write_file", path="../outside", content="escaped\n"),
+        )
+        self.turn(call("blocked", detail="stop here"))
+        self.outcome(self.worker(), "scope_conflict")
+        protected, add_only, appended, created, git_dir, handoff, plan, outside = self.tool_results(1)
+        self.assertRegex(protected, "^tool error: locked/file .*protected_paths")
+        self.assertRegex(add_only, "^tool error: tests/test_existing.py .*add_only_paths")
+        self.assertEqual([appended, created, plan], ["written"] * 3)
+        self.assertRegex(git_dir, "^tool error: .git/hooks/pre-commit ")
+        self.assertRegex(handoff, f"^tool error: .factory/handoff-{N}.md ")
+        self.assertEqual(outside, "tool error: path outside worktree")
+        self.assertEqual((self.repo / "locked/file").read_text(), "locked\n")
+        self.assertFalse((self.repo / ".git/hooks/pre-commit").exists())
+        self.assertFalse((self.root / "outside").exists())
+        self.assertFalse(dispatch._handoff_done(self.handoff()))
+        self.assertEqual((self.repo / ".factory/plans/current/plan.md").read_text(), "plan\n")
+        self.assertEqual(self.git("show", "--format=", "--name-only", "HEAD").splitlines(),
+                         ["tests/test_existing.py", "tests/test_new.py"])
+
+    def test_edit_needs_exactly_one_match(self):
+        self.turn(
+            call("edit", path="value.py", old="missing", new="x"),
+            call("write_file", path="twice.txt", content="a a\n"),
+            call("edit", path="twice.txt", old="a", new="b"),
+            call("edit", path="value.py", old="False", new="True"),
+        )
+        self.turn(call("blocked", detail="stop here"))
+        self.outcome(self.worker(), "scope_conflict")
+        none, _, two, one = self.tool_results(1)
+        self.assertIn("occurs 0 times", none)
+        self.assertIn("occurs 2 times", two)
+        self.assertEqual(one, "written")
+        self.assertEqual(self.git("show", "HEAD:twice.txt"), "a a")
+        self.assertEqual((self.repo / "value.py").read_text(), FIXED)
+
+    def test_bare_reply_is_reminded_once_then_taken_as_finish(self):
+        self.turn(call("write_file", path="value.py", content=FIXED))
+        self.replies += [{"content": "I think that is all."}, {"content": "Fixed value()."}]
+        data = self.outcome(self.worker(), "completed")
+        self.assertEqual(data["turns"], 3)
+        self.assertEqual(len(self.requests), 3)
+        assistant, reminder = self.requests[2][2]["messages"][-2:]
+        self.assertEqual(assistant["content"], "I think that is all.")
+        self.assertEqual(reminder["role"], "user")
+        self.assertIn("`finish`", reminder["content"])
+        self.assertIn("`blocked`", reminder["content"])
+        self.assertIn("> Fixed value().", self.handoff().read_text())
+        self.assertEqual(self.git("show", "HEAD:value.py"), FIXED.strip())
+
+    def test_limits_stop_with_written_files_committed(self):
+        for options, command, detail in ((("--max-turns", "1"), "true", "turn limit"),
+                                         (("--timeout", "1"), "sleep 30", "wall-clock limit")):
+            with self.subTest(detail=detail):
+                self.git("reset", "-q", "--hard", "origin/main")
+                self.replies[:] = [{"tool_calls": [
+                    call("write_file", path="value.py", content=FIXED),
+                    call("shell", command=command)]}]
+                result = self.worker(*options)
+                data = self.outcome(result, "budget_exhausted")
+                self.assertIn(detail, data["detail"])
+                self.assertIn(detail, result.stderr)
+                self.assertEqual(self.subjects(), [f"agent/{N}: {TITLE}"])
+                self.assertEqual(self.git("show", "HEAD:value.py"), FIXED.strip())
+
+    def test_failures_before_and_at_the_endpoint(self):
+        result = self.worker(sandbox="unavailable")
+        data = self.outcome(result, "environment_failure")
+        self.assertEqual(data["detail"], "no sandbox here")
+        self.assertEqual(self.requests, [])
+        self.assertFalse(dispatch._handoff_done(self.handoff()))
+        result = self.worker()  # no scripted reply: the endpoint answers 503
+        self.assertIn("503", self.outcome(result, "provider_failure")["detail"])
+        self.assertIn("503", result.stderr)
+
+    def test_prompt_must_name_the_ticket(self):
+        (self.root / "prompt").write_text("edit the file\n")
+        result = self.worker(prompt=str(self.root / "prompt"))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("# Issue #<n>: <title>", result.stderr)
+        self.assertEqual(self.requests, [])
+
+    def test_bug_ticket_in_the_real_sandbox(self):
+        try:
+            native_sandbox.argv(self.repo)
+        except native_sandbox.Unavailable as exc:
+            self.skipTest(str(exc))
+        self.turn(call("write_file", path="tests/test_regression.py", content=REGRESSION),
+                  call("commit", message="Reproduce the bug"))
+        self.turn(
+            call("write_file", path="value.py", content=FIXED),
+            call("shell", command="cat value.py; cat ../secret; echo cat=$?; echo x > stray.txt; "
+                                  "git status --short; git commit -qam shell; echo commit=$?"),
+            call("commit", message="Fix the value"),
+        )
+        self.turn(finish("Fixed value()", unverified="Not run on macOS.", repro_test=TEST_ID))
+        data = self.outcome(self.worker(sandbox="real"), "completed")
+        _, shell, committed = self.tool_results(2)[-3:]
+        self.assertIn(FIXED, shell)
+        self.assertIn("?? stray.txt", shell)
+        self.assertNotIn(self.secret.read_text(), shell)
+        self.assertNotIn("cat=0", shell)
+        self.assertNotIn("commit=0", shell)
+        self.assertTrue(committed.endswith(": stray.txt"), committed)
+        self.assertEqual(self.subjects(), ["Reproduce the bug", "Fix the value"])
+        self.assertEqual(data["gate"], [{"run": 1, "passed": True, "failed": []}])
+        self.assertEqual(data["remaining_work"], "Not run on macOS.")
+        handoff = self.handoff().read_text()
+        self.assertEqual(dispatch._ticket_line(handoff, "Repro test"), TEST_ID)
+        self.assertFalse(dispatch._handoff_done(self.handoff()), handoff)
+        report = (self.repo / ".factory" / f"gate-report-{N}.md").read_text()
+        self.assertIn("- bug-repro-head: PASS", report)
+
+
+class CodexWorkerTest(WorkerTest):
+    def setUp(self):
+        super().setUp()
+        claims = {"https://api.openai.com/auth": {"chatgpt_account_id": "test-account"}}
+        payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+        self.token = f"fixture.{payload}.signature"
+        self.helper = self.root / "omp"  # first on the worker's PATH
+        self.helper.write_text(
+            '#!/bin/sh\n[ "$*" = "token openai-codex" ] || exit 2\n'
+            f"echo {self.token}\n"
+        )
+        self.helper.chmod(0o700)
+
+    def codex(self, disposition: str) -> subprocess.CompletedProcess:
+        result = self.worker("--codex", model="openai-codex/gpt-6.2-sol")
+        self.outcome(result, disposition)
+        written = "".join(path.read_text() for path in (self.repo / ".factory").iterdir()
+                          if path.is_file())
+        self.assertNotIn(self.token, result.stdout + result.stderr + written)
         return result
 
     def test_stream_and_continue_with_tool_results(self):
@@ -157,6 +429,8 @@ sys.exit(native_worker.main())
         ]
         answer = {"type": "message", "role": "assistant",
                   "content": [{"type": "output_text", "text": "all done"}]}
+        blocked = {"type": "function_call", "call_id": "c", "name": "blocked",
+                   "arguments": json.dumps({"detail": "stop here"})}
         self.replies.extend([
             [{"type": "response.function_call_arguments.delta", "delta": '{"path":'},
              *({"type": "response.output_item.done", "item": item} for item in items),
@@ -164,11 +438,12 @@ sys.exit(native_worker.main())
             [{"type": "response.output_text.delta", "delta": "all "},
              {"type": "response.output_text.delta", "delta": "done"},
              {"type": "response.completed", "response": {"output": [answer]}}],
+            [{"type": "response.completed", "response": {"output": [blocked]}}],
         ])
-        result = self.worker()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "all done\n")
-        self.assertEqual((self.work / "result").read_text(), "saved")
+        result = self.codex("scope_conflict")
+        self.assertTrue(result.stdout.startswith("all done\n"), result.stdout)
+        self.assertEqual((self.repo / "result").read_text(), "saved")
+        prompt = (self.repo / ".factory-prompt.md").read_text()
         for path, headers, body in self.requests:
             self.assertEqual(path, "/backend-api/codex/responses")
             self.assertEqual(headers["Authorization"], f"Bearer {self.token}")
@@ -176,12 +451,19 @@ sys.exit(native_worker.main())
             self.assertEqual(body["model"], "gpt-6.2-sol")
             self.assertTrue(body["stream"])
             self.assertFalse(body["store"])
-            self.assertEqual({t["name"] for t in body["tools"]}, {"shell", "read_file", "write_file"})
-        self.assertEqual(self.requests[1][2]["input"], [
-            {"role": "user", "content": "edit the file"}, *items,
+            self.assertEqual({tool["name"] for tool in body["tools"]}, TOOL_NAMES)
+            self.assertIn("Do not run the gate or write the handoff", body["instructions"])
+        after_tools = [
+            {"role": "user", "content": prompt}, *items,
             {"type": "function_call_output", "call_id": "a", "output": "written"},
             {"type": "function_call_output", "call_id": "b", "output": "saved"},
-        ])
+        ]
+        self.assertEqual(self.requests[1][2]["input"], after_tools)
+        # A bare answer is reminded on this route too, with the answer kept in the history.
+        reminder = self.requests[2][2]["input"][len(after_tools):]
+        self.assertEqual(reminder[0], answer)
+        self.assertEqual(reminder[1]["role"], "user")
+        self.assertIn("`finish`", reminder[1]["content"])
 
     def test_unfinished_stream_never_executes_tools(self):
         call = {"type": "function_call", "call_id": "a", "name": "write_file",
@@ -190,18 +472,16 @@ sys.exit(native_worker.main())
                        [{"type": "error"}]):
             with self.subTest(ending=ending):
                 self.replies.append([{"type": "response.output_item.done", "item": call}, *ending])
-                result = self.worker()
-                self.assertNotEqual(result.returncode, 0)
+                result = self.codex("provider_failure")
                 self.assertIn("Codex stream", result.stderr)
-                self.assertFalse((self.work / "result").exists())
+                self.assertFalse((self.repo / "result").exists())
 
     def test_auth_failure_does_not_leak_or_fall_back(self):
         self.replies.append(401)
-        result = self.worker()
-        self.assertNotEqual(result.returncode, 0)
+        result = self.codex("provider_failure")
         self.assertIn("authentication failed", result.stderr)
         self.helper.write_text(f"#!/bin/sh\necho {self.token} >&2\nexit 1\n")
-        result = self.worker()
-        self.assertNotEqual(result.returncode, 0)
+        result = self.codex("provider_failure")
         self.assertIn("authentication failed", result.stderr)
+        self.assertRegex(result.stdout.splitlines()[-1], dispatch.WORKER_AUTH_FAILURE)
         self.assertEqual(len(self.requests), 1)

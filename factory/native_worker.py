@@ -1,20 +1,47 @@
-"""Factory worker for trusted Chat Completions endpoints or a Codex subscription."""
+"""Factory worker for trusted Chat Completions endpoints or a Codex subscription.
+
+The harness owns the workflow steps: the model's shell is sandboxed and its file changes are
+reverted, and the harness commits, runs the gate and writes the result and handoff."""
 
 import argparse
 import base64
+import fnmatch
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
+import tomllib
 from contextlib import closing, suppress
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from factory.config import DEFAULT_LLM_URL
+from factory import config, native_sandbox
 
 OUTPUT_LIMIT = 32_768
+# The dispatcher's watchdog (`exit_grace`) stops a worker whose log stays quiet after a commit.
+GATE_PROGRESS = 30
+PROVIDER_ERRORS = (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError)
+SECTION = re.compile(r"(?m)^## (.+) (?:failure|failing tests|proof|test evidence|output)$")
+INSTRUCTIONS = """\
+You are working on a Factory ticket in a git worktree. These rules replace what the ticket \
+text says about `git commit`, running the gate and writing the handoff:
+- Change files only with `write_file` and `edit`. Files changed by shell commands are reverted.
+- The shell has no network and cannot write to git.
+- Commit with `commit`. On a bug ticket, commit the reproducing test first, then the fix in a \
+separate commit.
+- Do not run the gate or write the handoff; the harness does both.
+- Call `finish` when done: it runs the gate and returns failures for you to fix. Call `blocked` \
+when the ticket cannot be done as scoped."""
+REMINDER = ("Call `finish` when the work is done, or `blocked` when the ticket cannot be done "
+            "as scoped.")
+
+
+class Stop(Exception):
+    """Ends the run; args are (disposition, detail)."""
 
 
 def _tool(name: str, description: str, *fields: str) -> dict:
@@ -28,15 +55,24 @@ def _tool(name: str, description: str, *fields: str) -> dict:
 
 
 TOOLS = [
-    _tool("shell", "Run a shell command in the worktree. Returns exit code and output.", "command"),
+    _tool("shell", "Run a shell command in the worktree, sandboxed: no network, read-only git, "
+          "and files it changes are reverted. Returns exit code and output.", "command"),
     _tool("read_file", "Read a UTF-8 file in the worktree.", "path"),
     _tool("write_file", "Create or replace a UTF-8 file in the worktree.", "path", "content"),
+    _tool("edit", "Replace `old`, which must occur exactly once in the file, with `new`.",
+          "path", "old", "new"),
+    _tool("commit", "Commit the files changed with write_file and edit.", "message"),
+    _tool("finish", "Declare the work done. The harness commits, runs the gate and returns its "
+          'failures to fix. `unverified`: what is still unverified, "" for nothing. '
+          '`repro_test`: the reproducing test\'s ID on a bug ticket, otherwise "".',
+          "summary", "unverified", "repro_test"),
+    _tool("blocked", "Stop: the ticket cannot be done as scoped. `detail`: why.", "detail"),
 ]
 
 
-def _shell(command: str) -> str:
+def _shell(argv: list[str]) -> str:
     with subprocess.Popen(
-        command, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, process_group=0,
     ) as proc:
         try:
@@ -51,39 +87,296 @@ def _shell(command: str) -> str:
     return f"exit {code}\n{output.decode('utf-8', errors='replace')}"
 
 
-def _execute(function: dict) -> str:
-    name = function["name"]
-    args = json.loads(function["arguments"])
-    if not isinstance(args, dict) or not all(isinstance(v, str) for v in args.values()):
-        raise ValueError("expected string arguments")
-    if name == "shell":
-        return _shell(args["command"])
-    path = Path(args["path"]).resolve()
-    if not path.is_relative_to(Path.cwd()):
-        raise ValueError("path outside worktree")
-    if name == "read_file":
-        with path.open(encoding="utf-8") as stream:
-            return stream.read(OUTPUT_LIMIT + 1)
-    if name == "write_file":
-        content = args["content"]
+def _git(*args: str) -> subprocess.CompletedProcess:
+    # Paths are file names, never patterns: `a*` must not also select `ab`.
+    return subprocess.run(["git", "--literal-pathspecs", *args], stdin=subprocess.DEVNULL,
+                          capture_output=True, check=False)
+
+
+def _status() -> dict[str, str]:
+    """Deliverable paths that differ from HEAD, with their two-letter status."""
+    out = _git("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all").stdout
+    entries = (os.fsdecode(entry) for entry in out.split(b"\0") if entry)
+    return {entry[3:]: entry[:2] for entry in entries
+            if entry[3:] != ".factory-prompt.md" and not entry[3:].startswith(".factory/")}
+
+
+def _remove(target: Path) -> None:
+    if target.is_dir() and not target.is_symlink():
+        shutil.rmtree(target)
+    else:
+        target.unlink(missing_ok=True)
+
+
+def _quote(text: str) -> str:
+    # Model text is quoted so it cannot add a `Repro test:` line or an `## Unverified` heading.
+    return "\n".join(f"> {line}" for line in text.splitlines())
+
+
+def _failures(report: str) -> tuple[list[str], str]:
+    """A gate report's failed check names, and its status list plus those checks' sections."""
+    first = SECTION.search(report)
+    head = report[:first.start()] if first else report
+    statuses = re.findall(r"(?m)^- (.+?): (\S.*)$", head)
+    failed = [name for name, status in statuses if status.startswith("FAIL")]
+    parts, keep = [f"- {name}: {status}" for name, status in statuses], False
+    for part in re.split(r"(?m)^(?=## )", report[len(head):]):
+        heading = SECTION.match(part)
+        keep = heading[1] in failed if heading else keep  # Check output may hold `## ` lines.
+        if keep:
+            parts.append(part.rstrip())
+    return failed, "\n".join(parts)
+
+
+class Harness:
+    def __init__(self, args: argparse.Namespace, number: int, title: str) -> None:
+        self.args, self.number, self.title = args, number, title
+        self.root = Path.cwd()
+        self.written: dict[str, bytes] = {}  # Worktree path -> bytes a file tool last wrote.
+        self.reverted: list[str] = []  # Not yet reported to the model.
+        self.commits: list[str] = []
+        self.runs: list[dict] = []
+        self.turns = self.bare = 0
+        self.summary = self.unverified = self.repro = self.fork = ""
+        self.sandbox: list[str] = []
+        self.protected = self.add_only = ()
+        self.signoff = False
+
+    def setup(self) -> None:
+        try:
+            self.sandbox = native_sandbox.argv(self.root)
+            cfg = config.load()
+        except (native_sandbox.Unavailable, config.ConfigError) as exc:
+            raise Stop("environment_failure", str(exc)) from None
+        self.signoff = cfg.signoff
+        base = f"origin/{cfg.main}"  # The gate's default --base; its globs come from that ref.
+        # Unreadable base config: no globs here, and the gate refuses it.
+        with suppress(ValueError, AttributeError):
+            source = _git("show", f"{base}:{config.CONFIG_NAME}").stdout.decode()
+            gate = tomllib.loads(source).get("gate", {})
+            self.protected = gate.get("protected_paths", ())
+            self.add_only = gate.get("add_only_paths", ())
+        self.fork = _git("merge-base", base, "HEAD").stdout.decode().strip() or base
+
+    def write(self, path: Path, rel: str, content: str) -> str:
+        data = content.encode()
+        parts = rel.lower().split("/")
+        if ".git" in parts or parts == [".factory-prompt.md"] or (
+                parts[0] == ".factory" and not rel.startswith(".factory/plans/")):
+            raise ValueError(f"{rel} belongs to git or the harness and cannot be written")
+        if any(fnmatch.fnmatchcase(rel, glob) for glob in self.protected):
+            raise ValueError(f"{rel} matches a protected_paths glob and cannot be changed")
+        if any(fnmatch.fnmatchcase(rel, glob) for glob in self.add_only):
+            base = _git("show", f"{self.fork}:{rel}")
+            lines = iter(data.splitlines(keepends=True))
+            if base.returncode == 0 and not all(
+                    line in lines for line in base.stdout.splitlines(keepends=True)):
+                raise ValueError(f"{rel} matches an add_only_paths glob: lines may be added, "
+                                 "existing lines cannot be removed or changed")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        path.write_bytes(data)
+        if parts[0] != ".factory":
+            self.written[rel] = data
         return "written"
-    raise ValueError(f"unknown tool: {name}")
+
+    def reconcile(self) -> None:
+        """Undo every change the file tools did not make."""
+        status = {path: state for path, state in _status().items() if path not in self.written}
+        for path in (path for path, state in status.items() if state == "??"):
+            _remove(self.root / path)
+        tracked = [path for path, state in status.items() if state != "??"]
+        if tracked:
+            _git("checkout", "HEAD", "--", *tracked)
+        self.reverted += status
+        for path, data in self.written.items():
+            target = self.root / path
+            if not target.is_symlink() and target.is_file() and target.read_bytes() == data:
+                continue
+            self.reverted.append(path)
+            _remove(target)
+            # Ignored paths escape `git status`: never write through a symlink planted there.
+            if target.parent.resolve() == target.parent:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+
+    def commit(self, message: str) -> str:
+        """Reconcile, then commit the tool-written paths that differ from HEAD."""
+        self.reconcile()
+        paths = [path for path in _status() if path in self.written]
+        if not paths:
+            return ""
+        _git("add", "--", *paths)
+        done = _git("commit", "-q", *(["-s"] if self.signoff else []), "-m", message)
+        if done.returncode:
+            output = (done.stdout + done.stderr).decode(errors="replace").strip()
+            raise ValueError(f"git commit failed: {output}")
+        self.commits.append(_git("log", "-1", "--format=%h %s").stdout.decode().strip())
+        return self.commits[-1]
+
+    def leftovers(self) -> None:
+        self.commit(f"agent/{self.number}: {self.title}")
+
+    def gate(self, run: int, runs: int) -> tuple[int, str]:
+        report = Path(f".factory/gate-report-{self.number}.md")
+        report.parent.mkdir(exist_ok=True)
+        report.unlink(missing_ok=True)
+        cmd = [sys.executable, "-P", "-E", "-m", "factory", "gate", "--report", str(report)]
+        if self.repro:
+            cmd += ["--bug", "--repro-test", self.repro]
+        print(f"native worker: gate run {run} of {runs}", flush=True)
+        paused = signal.alarm(0)  # --timeout bounds the model; the gate has its own timeouts.
+        try:
+            with subprocess.Popen(cmd, stdin=subprocess.DEVNULL) as proc:
+                try:
+                    while proc.poll() is None:
+                        with suppress(subprocess.TimeoutExpired):
+                            proc.wait(GATE_PROGRESS)
+                            break
+                        print("native worker: gate still running", flush=True)
+                finally:
+                    proc.terminate()  # A stopped worker must not leave its gate behind.
+        except OSError as exc:
+            raise Stop("environment_failure", f"gate could not start: {exc}") from None
+        finally:
+            signal.alarm(paused)
+        if not report.is_file():
+            raise Stop("environment_failure",
+                       f"gate exited {proc.returncode} without writing {report}")
+        return proc.returncode, report.read_text(encoding="utf-8", errors="replace")
+
+    def finish(self, summary: str, unverified: str, repro: str) -> str:
+        repro = repro.strip()
+        if "\n" in repro or repro.startswith("-"):
+            raise ValueError("repro_test must be one test ID")
+        self.summary, self.unverified, self.repro = summary.strip(), unverified.strip(), repro
+        self.leftovers()
+        run, runs = len(self.runs) + 1, self.args.gate_rounds + 1
+        code, report = self.gate(run, runs)
+        failed, feedback = _failures(report)
+        self.runs.append({"run": run, "passed": code == 0, "failed": failed})
+        if code == 0:
+            raise Stop("completed", f"gate passed (run {run} of {runs})")
+        if run == runs:
+            raise Stop("verification_failed",
+                       f"gate failed (run {run} of {runs}): {', '.join(failed)}")
+        return f"gate failed (run {run} of {runs})\n{feedback}"
+
+    def execute(self, function: dict) -> str:
+        name = function["name"]
+        args = json.loads(function["arguments"])
+        if not isinstance(args, dict) or not all(isinstance(v, str) for v in args.values()):
+            raise ValueError("expected string arguments")
+        if name == "shell":
+            return _shell([*self.sandbox, "/bin/sh", "-c", args["command"]])
+        if name == "commit":
+            done = self.commit(args["message"])
+            if not done:
+                raise ValueError("nothing to commit")
+            return done
+        if name == "finish":
+            return self.finish(args["summary"], args["unverified"], args["repro_test"])
+        if name == "blocked":
+            raise Stop("scope_conflict", args["detail"])
+        path = Path(args["path"]).resolve()
+        if not path.is_relative_to(self.root):
+            raise ValueError("path outside worktree")
+        rel = path.relative_to(self.root).as_posix()
+        if name == "read_file":
+            with path.open(encoding="utf-8") as stream:
+                return stream.read(OUTPUT_LIMIT + 1)
+        if name == "write_file":
+            return self.write(path, rel, args["content"])
+        if name == "edit":
+            text = path.read_bytes().decode()
+            count = text.count(args["old"])
+            if count != 1:
+                raise ValueError(f"`old` occurs {count} times in {rel}; it must occur once")
+            return self.write(path, rel, text.replace(args["old"], args["new"]))
+        raise ValueError(f"unknown tool: {name}")
+
+    def result(self, function: dict) -> str:
+        try:
+            result = self.execute(function)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            result = f"tool error: {exc}"
+        if len(result) > OUTPUT_LIMIT:
+            result = result[:OUTPUT_LIMIT] + "\n[truncated]"
+        if self.reverted:
+            result += "\nreverted (not changed by write_file or edit): " + ", ".join(self.reverted)
+            self.reverted = []
+        return result
+
+    def loop(self, prompt: str) -> None:
+        self.setup()
+        user = {"role": "user", "content": prompt}
+        history = [user] if self.args.codex else [{"role": "system", "content": INSTRUCTIONS}, user]
+        headers = None
+        for _ in range(self.args.max_turns):
+            try:
+                if self.args.codex:
+                    headers = headers or _codex_headers()
+                    text, calls = _codex_turn(self.args, history, headers)
+                else:
+                    text, calls = _chat_turn(self.args, history)
+            except PROVIDER_ERRORS as exc:
+                raise Stop("provider_failure", str(exc)) from None
+            self.turns += 1
+            for function, reply, key in calls:
+                history.append({**reply, key: self.result(function)})
+            if not calls:
+                self.bare += 1
+                finish = {"name": "finish", "arguments": json.dumps(
+                    {"summary": text, "unverified": "", "repro_test": ""})}
+                history.append({"role": "user", "content":
+                                REMINDER if self.bare == 1 else self.result(finish)})
+        raise Stop("budget_exhausted", "turn limit reached")
+
+    def close(self, disposition: str, detail: str) -> int:
+        """Write the result and handoff; the exit status."""
+        signal.alarm(0)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # Stopping has begun: finish writing.
+        try:
+            if disposition == "completed":
+                self.reconcile()
+            else:
+                self.leftovers()
+        except (OSError, ValueError) as exc:
+            detail += f"; {exc}"
+        if disposition != "completed":
+            print(f"native worker: {disposition}: {detail}", file=sys.stderr)
+        result = json.dumps({
+            "disposition": disposition, "detail": detail,
+            "head": _git("rev-parse", "--verify", "-q", "HEAD").stdout.decode().strip(),
+            "gate": self.runs, "turns": self.turns, "remaining_work": self.unverified,
+        })
+        why = "\n".join(filter(None, [disposition, _quote(detail)]))
+        unverified = _quote(self.unverified)
+        if disposition != "completed":
+            unverified = "\n".join(filter(None, [why, unverified]))
+        handoff = "\n".join([
+            f"# Handoff for #{self.number}: {self.title}", "",
+            *([f"Repro test: {self.repro}", ""] if self.repro else []),
+            _quote(self.summary) or "(no summary)", "",
+            "## Commits", *([f"- {line}" for line in self.commits] or ["none"]), "",
+            "## Gate",
+            *([f"- run {run['run']}: " + ("PASS" if run["passed"]
+                                         else f"FAIL ({', '.join(run['failed'])})")
+               for run in self.runs] or ["not run"]), "",
+            "## Disposition", why, "",
+            "## Unverified", unverified or "none", "",
+        ])
+        Path(".factory").mkdir(exist_ok=True)
+        for name, text in ((f"result-{self.number}.json", result + "\n"),
+                           (f"handoff-{self.number}.md", handoff)):
+            target = Path(".factory") / name
+            target.unlink(missing_ok=True)  # The shell may have left a symlink here.
+            target.write_text(text, encoding="utf-8")
+        print(result, flush=True)
+        return int(disposition != "completed")
 
 
-def _result(function: dict) -> str:
-    try:
-        result = _execute(function)
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        return f"tool error: {exc}"
-    if len(result) > OUTPUT_LIMIT:
-        return result[:OUTPUT_LIMIT] + "\n[truncated]"
-    return result
-
-
-def _chat_turn(args: argparse.Namespace, messages: list[dict]) -> bool:
-    url = os.environ.get("FACTORY_LLM_URL", DEFAULT_LLM_URL)
+def _chat_turn(args: argparse.Namespace, messages: list[dict]) -> tuple[str, list]:
+    url = os.environ.get("FACTORY_LLM_URL", config.DEFAULT_LLM_URL)
     data = json.dumps({"model": args.model, "messages": messages, "tools": TOOLS}).encode()
     request = Request(url, data=data, headers={"Content-Type": "application/json"})
     with urlopen(request, timeout=args.timeout) as response:
@@ -100,14 +393,14 @@ def _chat_turn(args: argparse.Namespace, messages: list[dict]) -> bool:
         if reason == "tool_calls" or not isinstance(content, str) or not content.strip():
             raise ValueError("endpoint returned no answer or tool calls")
         print(content)
-        return True
+        messages.append(message)
+        return content, []
     if not isinstance(calls, list):
         raise TypeError("expected a list of tool calls")
+    replies = [(call["function"], {"role": "tool", "tool_call_id": call["id"]}, "content")
+               for call in calls]
     messages.append(message)
-    for call in calls:
-        messages.append({"role": "tool", "tool_call_id": call["id"],
-                         "content": _result(call["function"])})
-    return False
+    return "", replies
 
 
 def _codex_headers() -> dict[str, str]:
@@ -148,7 +441,7 @@ def _events(stream):
             yield json.loads(payload)
 
 
-def _codex_output(stream) -> list[dict]:
+def _codex_output(stream) -> tuple[str, list[dict]]:
     items = []
     streamed = False
     for event in _events(stream):
@@ -167,23 +460,22 @@ def _codex_output(stream) -> list[dict]:
             # Some streams deliver full items only in output_item.done. Never run
             # provisional tool arguments or replay both copies of the same call.
             output = response.get("output") or items
+            text = "".join(part["text"] for item in output if item["type"] == "message"
+                           for part in item["content"] if part["type"] == "output_text")
             if streamed:
                 print()
-            else:
-                text = "".join(part["text"] for item in output if item["type"] == "message"
-                               for part in item["content"] if part["type"] == "output_text")
-                if text.strip():
-                    print(text)
-                elif not any(item["type"] == "function_call" for item in output):
-                    raise ValueError("Codex returned no answer or tool calls")
-            return output
+            elif text.strip():
+                print(text)
+            elif not any(item["type"] == "function_call" for item in output):
+                raise ValueError("Codex returned no answer or tool calls")
+            return text, output
     raise ValueError("Codex stream ended before completion")
 
 
-def _codex_turn(args: argparse.Namespace, history: list[dict], headers: dict) -> bool:
+def _codex_turn(args: argparse.Namespace, history: list[dict], headers: dict) -> tuple[str, list]:
     body = {
         "model": args.model.removeprefix("openai-codex/"),
-        "instructions": "Work on the Factory ticket in the supplied worktree using the provided tools.",
+        "instructions": INSTRUCTIONS,
         "input": history, "stream": True, "store": False,
         "include": ["reasoning.encrypted_content"],
         "tools": [{"type": "function", **tool["function"]} for tool in TOOLS],
@@ -196,35 +488,19 @@ def _codex_turn(args: argparse.Namespace, history: list[dict], headers: dict) ->
                 raise ValueError("Codex authentication failed (401); run `omp login openai-codex`")
             if response.status != 200:
                 raise ValueError(f"Codex HTTP {response.status}")
-            output = _codex_output(response)
+            text, output = _codex_output(response)
     calls = [item for item in output if item["type"] == "function_call"]
-    if not calls:
-        return True
     ids = [call["call_id"] for call in calls]
     if not all(isinstance(key, str) and key for key in ids) or len(set(ids)) != len(ids):
         raise ValueError("Codex returned invalid or duplicate call IDs")
     history.extend(output)
-    for call in calls:
-        history.append({"type": "function_call_output", "call_id": call["call_id"],
-                        "output": _result(call)})
-    return False
-
-
-def _run(args: argparse.Namespace) -> None:
-    os.chdir(args.cwd)
-    messages = [{"role": "user", "content": args.prompt.read_text(encoding="utf-8")}]
-    headers = _codex_headers() if args.codex else None
-    for _ in range(args.max_turns):
-        done = (_codex_turn(args, messages, headers) if headers is not None
-                else _chat_turn(args, messages))
-        if done:
-            return
-    raise SystemExit("native worker: turn limit reached")
+    return text, [(call, {"type": "function_call_output", "call_id": call["call_id"]}, "output")
+                  for call in calls]
 
 
 def _stop(signum: int, frame) -> None:
-    raise SystemExit("native worker: wall-clock limit reached" if signum == signal.SIGALRM
-                     else "native worker: terminated")
+    raise Stop("budget_exhausted", "wall-clock limit reached" if signum == signal.SIGALRM
+               else "terminated")
 
 
 def main() -> int:
@@ -234,22 +510,31 @@ def main() -> int:
                         help="use the Codex Responses API with OMP's subscription login")
     parser.add_argument("--cwd", required=True, type=Path)
     parser.add_argument("--max-turns", type=int, default=32)
-    parser.add_argument("--timeout", type=int, default=900, help="wall-clock limit in seconds")
+    parser.add_argument("--timeout", type=int, default=900,
+                        help="seconds of model working time; gate runs do not count")
+    parser.add_argument("--gate-rounds", type=int, default=2,
+                        help="feedback rounds after a failed gate")
     parser.add_argument("prompt", type=Path)
     args = parser.parse_args()
-    if args.max_turns < 1 or args.timeout < 1:
-        parser.error("--max-turns and --timeout must be positive")
+    if args.max_turns < 1 or args.timeout < 1 or args.gate_rounds < 0:
+        parser.error("--max-turns and --timeout must be positive, --gate-rounds not negative")
+    try:
+        os.chdir(args.cwd)
+        prompt = args.prompt.read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    ticket = re.match(r"# Issue #(\d+): (.*)", prompt)
+    if not ticket:
+        parser.error("the prompt must start with `# Issue #<n>: <title>`")
+    harness = Harness(args, int(ticket[1]), ticket[2].strip())
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGALRM, _stop)
-    signal.alarm(args.timeout)  # One deadline across HTTP reads, file operations and commands.
+    # One deadline across HTTP reads, file operations and commands; paused while the gate runs.
+    signal.alarm(args.timeout)
     try:
-        _run(args)
-    except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError) as exc:
-        print(f"native worker: {exc}", file=sys.stderr)
-        return 1
-    finally:
-        signal.alarm(0)
-    return 0
+        harness.loop(prompt)
+    except Stop as stop:
+        return harness.close(*stop.args)
 
 
 if __name__ == "__main__":
