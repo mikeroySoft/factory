@@ -1,0 +1,54 @@
+# Native worker against OMP: one paired comparison (#1305)
+
+Decided with the owner on 2026-12-28. It runs once; `REPORT.md` is its result.
+
+## Protocol
+
+- **Tickets.** Open issues of `mikeroySoft/factory`, oldest first. Never candidates: the numbers in `exclusions.txt` (1295 among them), pull requests, and, checked when a candidate is fetched, any `wayfinder:*` label, an open linked pull request, an assignee, a Factory claim comment, `ready-for-human` or `factory-approved`. A separate classifier codes each remaining candidate against the 15 tests in `criteria.md`, one at a time, from a packet holding only that instruction and the issue's title, body, comments and labels. The first 8 `ELIGIBLE_ROUTINE` are the selection; fewer than 6 eligible: stop and tell the owner. A verdict is never changed and a ticket never replaced.
+- **Freeze.** `selection.json` holds the tickets, their issue snapshots and the base commit (`main` on GitHub at freeze time).
+- **Arms.** Both on `openai-codex/gpt-6.2-sol`. `omp` is `omp -p`; `native` is the template's `native-codex` profile (48 turns, 2700 s of model work, 2 gate rounds).
+- **Trial.** `learn.replay_ticket`, unchanged: the snapshot's text at the base commit in an isolated clone, the arm's worker profile, the dispatcher's gate and the configured reviewer, no GitHub credential, pushes blocked. Same prompt, gate, reviewer, `max_attempts`, `review_rounds` and wall-clock budget (`budget_min`) for both arms.
+- **Order.** Each ticket once per arm, serial: ticket 1 omp then native, ticket 2 native then omp, and so on. 16 trials.
+- **Clock.** `seconds` runs from before the clone to the last review or gate: worker attempts, gates, reviews and revision rounds. Tokens are prompt plus completion of workers and reviewer.
+- **Failures.** A finished trial counts as it ended, timeouts and rejected changes included, and is never run again. A replay that raises records nothing and runs again on the next start. A recorded trial that failed for a host reason (login, sandbox: `environment_failure` or the exits in the report's `Worker runs` column) is plumbing: delete its line from `trials.jsonl`, run again, and say so next to the report.
+- **Pass.** Quality parity (native reviewer-approved on at least as many tickets as omp) and efficiency (native's summed seconds, or summed tokens, at least 15% lower). Missing trials make the verdict `INCOMPLETE`. Every number is reported per ticket either way; the decision stays with the owner.
+
+## Commands
+
+From a checkout of this branch inside the repository whose main root is replayed:
+
+```sh
+cd experiments/native-comparison
+python3 select_tickets.py selftest          # offline
+python3 select_tickets.py order walk        # lists open issues
+python3 select_tickets.py next walk         # prints "<packet> <verdict file>", QUOTA_MET or EXHAUSTED
+python3 select_tickets.py freeze walk       # writes selection.json; refuses below 6 eligible
+git -C "$(git rev-parse --path-format=absolute --git-common-dir)/.." fetch origin
+uv run --frozen --no-managed-python python run.py --dry-run   # order, profiles, commands, refusals
+uv run --frozen --no-managed-python python run.py --only 2    # read both rows before going on
+uv run --frozen --no-managed-python python run.py             # appends trials.jsonl; start again to resume
+python3 report.py > REPORT.md
+```
+
+The classifier is a separate agent whose whole prompt is "Read the packet at `<packet>` and do what it says." The packet tells it to write one code to the verdict file and to run `next` for the following packet, so one agent can walk to the end; `next` never fetches past a pending verdict.
+
+`uv run` is needed, not plain `python3`: the gate starts as `<python> -P -E -m factory gate` and `factory-native-worker` is called by name, so the interpreter and `PATH` must hold this checkout's install. `--budget-min N` overrides the per-trial budget for every trial started with it.
+
+## Host config
+
+`run.py` loads `host/factory/config.toml` (or `--host-config <dir>/factory/config.toml`) by pointing `XDG_CONFIG_HOME` at it while the configuration loads; the host's own config is not read for workers or reviewer. `replay_ticket` picks the profile from the case's labels, so each trial carries its arm's profile name as its only label.
+
+```toml
+[defaults.workers.default]  # arm omp
+command = ["omp", "-p", "--model", "openai-codex/gpt-6.2-sol", "--cwd", "{cwd}", "@{prompt}"]
+
+[defaults.workers.native-codex]  # arm native
+when = { label = "native-codex" }
+command = ["factory-native-worker", "--codex", "--model", "openai-codex/gpt-6.2-sol", "--cwd", "{cwd}", "--max-turns", "48", "--timeout", "2700", "--gate-rounds", "2", "{prompt}"]
+version = "native-1"
+transcript = "omp-session"
+usage = { match = { type = "native-usage" }, model = "model", prompt_tokens = "prompt_tokens", completion_tokens = "completion_tokens", cached_tokens = "cached_tokens" }
+
+[defaults.review]
+command = ["omp", "-p", "--no-session", "--model", "anthropic/claude-opus-5-5", "{prompt}"]
+```
