@@ -340,6 +340,87 @@ class MutationShardRunnerTest(unittest.TestCase):
             self.assertEqual(self.classify(self.command()), test_mutation_proof.TestOutcome.INCOMPETENT)
         self.assertTrue((self.root / "after-crash.ran").exists())
 
+    def test_crashed_shard_with_open_output_cannot_be_counted_as_killed(self):
+        self.module("test_risk_crash", [(
+            "import time\n"
+            "parent = os.getpid()\n"
+            "if os.fork() == 0:\n"
+            "    signal.alarm(10)\n"
+            "    while os.getppid() == parent:\n"
+            "        time.sleep(0.01)\n"
+            "    Path('crash.observed').touch()\n"
+            "    signal.pause()\n"
+            "    os._exit(0)\n"
+            "os.kill(parent, signal.SIGKILL)"
+        )])
+        self.module("test_risk_kill", [(
+            "import time\n"
+            "deadline = time.monotonic() + 4\n"
+            "while not Path('crash.observed').exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            "if not Path('crash.observed').exists():\n"
+            "    os._exit(3)\n"
+            "self.fail('caught mutant after peer process exited')"
+        )])
+        with self.environment(2):
+            result = self.classify(self.command())
+        self.assertTrue((self.root / "crash.observed").exists())
+        self.assertEqual(result, test_mutation_proof.TestOutcome.INCOMPETENT)
+
+    def test_early_stop_waits_for_new_session_descendant_to_exit(self):
+        import signal
+
+        from tests.test_mutation_baseline_group import subreaper
+
+        self.module("test_risk_slow", [(
+            "import fcntl\n"
+            "if os.fork() == 0:\n"
+            "    os.setsid()\n"
+            "    with open(os.devnull, 'wb') as sink:\n"
+            "        os.dup2(sink.fileno(), 1)\n"
+            "        os.dup2(sink.fileno(), 2)\n"
+            "    signal.alarm(10)\n"
+            "    with open('detached.lock', 'w') as lock:\n"
+            "        fcntl.flock(lock, fcntl.LOCK_EX)\n"
+            "        Path('detached.tmp').write_text(str(os.getpid()))\n"
+            "        Path('detached.tmp').rename('detached.pid')\n"
+            "        signal.pause()\n"
+            "    os._exit(0)\n"
+            "signal.pause()"
+        )])
+        self.module("test_risk_kill", [(
+            "import time\n"
+            "deadline = time.monotonic() + 4\n"
+            "while not Path('detached.pid').exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            "if not Path('detached.pid').exists():\n"
+            "    os._exit(3)\n"
+            "self.fail('caught mutant with a detached peer descendant')"
+        )])
+        pidfile = self.root / "detached.pid"
+        with self.environment(2), subreaper():
+            try:
+                outcome = self.classify(self.command())
+                self.assertTrue(pidfile.exists())
+                self.assertEqual(outcome, test_mutation_proof.TestOutcome.KILLED)
+                with (self.root / "detached.lock").open() as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        self.fail("new-session descendant was still live at runner return")
+            finally:
+                if pidfile.exists():
+                    pid = int(pidfile.read_text())
+                    with (self.root / "detached.lock").open() as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(pid, signal.SIGKILL)
+                    if sys.platform == "linux":
+                        with contextlib.suppress(ChildProcessError):
+                            os.waitpid(pid, 0)
+
     def test_class_setup_error_is_a_definitive_failure_not_incomplete(self):
         self.module("test_setup", ["self.assertTrue(True)"])
         path = self.root / "tests/test_setup.py"

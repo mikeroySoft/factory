@@ -1571,7 +1571,8 @@ def execute(args: argparse.Namespace, execution) -> int:
         if proved(check):
             fn = lambda: run_proved(check)
         elif (duration is not None and args.tier == "pr" and not args.blocking_mutation
-              and args.check_timeout is None and check.proof == config.MUTATION_PROOF):
+              and "--blocking" not in cmd and args.check_timeout is None
+              and check.proof == config.MUTATION_PROOF):
             fn = lambda: run([*cmd, "--duration", str(duration)], timeout=duration)
         else:
             fn = lambda: run(cmd)

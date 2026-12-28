@@ -60,10 +60,9 @@ import tomllib
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, suppress
 from functools import partial
 from pathlib import Path, PurePosixPath
-from threading import Lock
 
 CAP = 200
 BASE = "origin/main"  # without a gate-named base (report-only and unopted runs)
@@ -71,7 +70,9 @@ SEED = 197
 RESERVE = 60  # seconds kept for cleanup after the one deadline
 WORKERS = os.cpu_count() or 1
 SHARDS_ENV = "FACTORY_MUTATION_TEST_SHARDS"
-SHARD_KILL_ENV = "_FACTORY_MUTATION_SHARD_KILL"
+SHARD_CONTROL_ENV = "_FACTORY_MUTATION_SHARD_CONTROL"
+SHARD_SCOPE_ENV = "_FACTORY_MUTATION_SHARD_SCOPE"
+SHARD_RUNNING, SHARD_DONE, SHARD_BROKEN = b"R", b"D", b"3"
 INCOMPLETE = 3  # Test child: missing, interrupted or invalid shard evidence; never a kill.
 # Measured Ultron module seconds; unknown modules use their static test-case count.
 MODULE_SECONDS = {
@@ -496,11 +497,199 @@ def shard_result(module: str, path: Path, returncode: int) -> int:
         return INCOMPLETE
 
 
+def signal_process(pid: int, sig: int) -> None:
+    with suppress(ProcessLookupError):
+        os.kill(pid, sig)
+
+
+def reap_linux_shard_descendants() -> None:
+    # This coordinator is the subreaper. Killing an adopted child can expose
+    # more adopted children, including processes that changed session.
+    children = Path("/proc/thread-self/children")
+    while True:
+        try:
+            reaped, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if not reaped:
+            for pid in children.read_text().split():
+                signal_process(int(pid), signal.SIGKILL)
+            time.sleep(0.01)
+
+
+def darwin_shard_tree(scope: str) -> dict[int, bytes]:
+    # The tree finds descendants even with a replaced environment. The group
+    # and inherited scope also find orphans reparented before this walk.
+    with subprocess.Popen(
+        ["/bin/ps", "-AwwE", "-o", "pid=,ppid=,pgid=,state=,command="],
+        stdout=subprocess.PIPE,
+    ) as listing:
+        output, _ = listing.communicate()
+        if listing.returncode:
+            raise OSError("cannot enumerate mutation shard processes")
+    root = os.getpid()
+    marker = f"{SHARD_SCOPE_ENV}={scope}".encode()
+    children = collections.defaultdict(list)
+    members = {root}
+    states = {}
+    for row in output.splitlines():
+        pid, parent, group, state, args = row.split(None, 4)
+        pid = int(pid)
+        if pid == listing.pid:
+            continue
+        children[int(parent)].append(pid)
+        states[pid] = state[:1]
+        if int(group) == root or marker in args.split():
+            members.add(pid)
+    if root not in states:
+        raise OSError("mutation coordinator missing from process listing")
+    pending = list(members)
+    while pending:
+        for pid in children[pending.pop()]:
+            if pid not in members:
+                pending.append(pid)
+                members.add(pid)
+    members.remove(root)
+    return {pid: states[pid] for pid in members if states[pid] != b"Z"}
+
+
+def stop_darwin_shard_descendants(scope: str) -> None:
+    import select
+
+    while tree := darwin_shard_tree(scope):
+        running = [pid for pid, state in tree.items() if state != b"T"]
+        if running:
+            # Freeze the tree before killing parents so newly forked children
+            # can be found without losing their ancestry.
+            for pid in running:
+                signal_process(pid, signal.SIGSTOP)
+            continue
+        with closing(select.kqueue()) as queue:
+            waiting = set()
+            for pid in tree:
+                try:
+                    queue.control([select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                                                 flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                                 fflags=select.KQ_NOTE_EXIT)], 0)
+                except ProcessLookupError:
+                    continue
+                waiting.add(pid)
+            for pid in waiting:
+                signal_process(pid, signal.SIGKILL)
+            while waiting:
+                waiting.difference_update(event.ident for event in queue.control([], len(waiting)))
+
+
+def run_mutant_shards(shards: list[list[str]], directory: Path, control: int) -> int:
+    """Observe process exits before cancelling; never wait for inherited output FDs."""
+    linux = sys.platform == "linux"
+    if linux:
+        import ctypes
+
+        # PR_SET_CHILD_SUBREAPER is local to this disposable coordinator.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, 1, 0, 0, 0):
+            raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
+
+    timed_out = failed = incomplete = False
+
+    def request_stop(_signal, _frame):
+        nonlocal timed_out
+        timed_out = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    os.pwrite(control, SHARD_RUNNING, 0)  # the parent may now request orderly timeout cleanup
+    pending = [iter(enumerate(names)) for names in shards]
+    active = {}
+    command = shlex.split(test_command(Path.cwd()))[:-2]
+    env = dict(os.environ, **{SHARD_SCOPE_ENV: directory.name}) if not linux else None
+
+    def record(verdict):
+        nonlocal failed, incomplete
+        failed |= verdict == 1
+        if verdict == INCOMPLETE and not incomplete:
+            incomplete = True
+            os.pwrite(control, SHARD_BROKEN, 0)
+
+    def launch(index):
+        for position, name in pending[index]:
+            if timed_out:
+                return
+            result = directory / f"{index}-{position}.json"
+            log = result.with_suffix(".log")
+            try:
+                with log.open("wb") as stream:
+                    proc = subprocess.Popen(
+                        [*command, "--test-shard", name, "--shard-result", str(result)],
+                        stdout=stream, stderr=subprocess.STDOUT, env=env,
+                    )
+            except OSError:
+                record(INCOMPLETE)
+            else:
+                active[index] = proc, name, result, log
+                return
+
+    def collect(proc, name, result, log):
+        verdict = shard_result(name, result, proc.returncode)
+        try:
+            output = log.read_text()
+            log.unlink()
+            if verdict:
+                print(output, end="", file=sys.stderr)
+        except (OSError, UnicodeError):
+            verdict = INCOMPLETE
+        record(verdict)
+
+    try:
+        for index in range(len(shards)):
+            launch(index)
+        while active:
+            finished = []
+            for index, job in active.items():
+                if job[0].poll() is not None:
+                    collect(*job)
+                    finished.append(index)
+            for index in finished:
+                del active[index]
+            if failed or timed_out:
+                # Resolve exits that raced this poll before sending any SIGKILL.
+                # A stopped shard is still live; an exited one gets its own verdict.
+                for proc, *_ in active.values():
+                    signal_process(proc.pid, signal.SIGSTOP)
+                for job in active.values():
+                    proc = job[0]
+                    _, status = os.waitpid(proc.pid, os.WUNTRACED)
+                    if not os.WIFSTOPPED(status):
+                        proc.returncode = os.waitstatus_to_exitcode(status)
+                        collect(*job)
+                break
+            for index in finished:
+                launch(index)
+            if not finished:
+                time.sleep(0.01)
+    finally:
+        try:
+            if sys.platform == "darwin":
+                stop_darwin_shard_descendants(directory.name)
+        finally:
+            for proc, *_ in active.values():
+                if proc.returncode is None:
+                    signal_process(proc.pid, signal.SIGKILL)
+            for proc, *_ in active.values():
+                proc.wait()
+            if linux:
+                reap_linux_shard_descendants()
+    if incomplete:
+        return INCOMPLETE
+    os.pwrite(control, SHARD_DONE, 0)
+    return int(failed)
+
+
 def run_tests(module: str) -> int:
     """Run all assigned modules unless a mutant has a verified failure."""
     related = set()
     try:
-        cancellation = os.environ.pop(SHARD_KILL_ENV, None)
+        control = os.environ.pop(SHARD_CONTROL_ENV, None)
         for line in Path("AGENTS.md").read_text().splitlines():
             if f"`{module}`" in line:
                 related.update(re.findall(r"`tests/(\w+)\.py`", line))
@@ -512,24 +701,18 @@ def run_tests(module: str) -> int:
             print("incomplete test shards: module coverage mismatch", file=sys.stderr)
             return INCOMPLETE
 
-        if cancellation is None:
-            kill_fd = None
-            scratch = tempfile.TemporaryDirectory(prefix="factory-test-shards-")
-        else:
+        if control is not None:
             if os.getpid() != os.getpgrp():
                 return INCOMPLETE
-            fd, directory = cancellation.split(":", 1)
-            kill_fd = int(fd)
-            os.set_inheritable(kill_fd, False)
-            scratch = nullcontext(directory)  # owned and cleaned up by mutant_tests
+            fd, directory = control.split(":", 1)
+            fd = int(fd)
+            os.set_inheritable(fd, False)
+            return run_mutant_shards(shards, Path(directory), fd)
 
-        with scratch as tmp:
+        with tempfile.TemporaryDirectory(prefix="factory-test-shards-") as tmp:
             directory = Path(tmp)
-            verdict_lock = Lock()
-            incomplete = False
 
             def run_shard(item):
-                nonlocal incomplete
                 index, names = item
                 results = []
                 for position, name in enumerate(names):
@@ -544,16 +727,6 @@ def run_tests(module: str) -> int:
                             print(proc.stdout, end="", file=sys.stderr)
                     except (OSError, subprocess.SubprocessError, UnicodeError):
                         verdict = INCOMPLETE
-                    if kill_fd is not None and verdict:
-                        with verdict_lock:
-                            if verdict == INCOMPLETE:
-                                incomplete = True
-                            elif not incomplete:
-                                # Keep every module in the same group for both timeout
-                                # and early-stop cleanup, including test grandchildren.
-                                sys.stderr.flush()
-                                os.write(kill_fd, b"1")
-                                os.killpg(os.getpid(), signal.SIGKILL)
                     results.append(verdict)
                 return INCOMPLETE if INCOMPLETE in results else int(any(results))
 
@@ -731,25 +904,28 @@ def mutant_tests(command: str, timeout: float, *, shards: int | None = None):
         env[SHARDS_ENV] = str(shards)
     try:
         with tempfile.TemporaryDirectory(prefix="factory-test-shards-") as directory, \
-                tempfile.TemporaryFile(dir=directory) as kill_receipt:
-            fd = kill_receipt.fileno()
-            env[SHARD_KILL_ENV] = f"{fd}:{directory}"
+                tempfile.TemporaryFile(dir=directory) as shard_control:
+            fd = shard_control.fileno()
+            env[SHARD_CONTROL_ENV] = f"{fd}:{directory}"
             with subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, start_new_session=True,
                                   pass_fds=(fd,)) as proc:
+                timed_out = False
                 try:
                     stdout, _ = proc.communicate(timeout=timeout)
                 except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except (AttributeError, OSError):
-                        proc.kill()
-                    proc.communicate()
-                    return TestOutcome.KILLED, "timeout"
-            # Only the harness can distinguish an intentional group kill from a crash.
-            if proc.returncode == -signal.SIGKILL and os.pread(fd, 1, 0) == b"1":
-                return TestOutcome.KILLED, stdout.decode("utf-8")
-            if proc.returncode < 0 or proc.returncode in (INCOMPLETE, 137, 143):
+                    timed_out = True
+                    if os.pread(fd, 1, 0):
+                        proc.terminate()  # coordinator owns the tree, including escaped children
+                    else:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    stdout, _ = proc.communicate()
+            receipt = os.pread(fd, 1, 0)
+            incomplete = receipt in (SHARD_RUNNING, SHARD_BROKEN)
+            if timed_out and not incomplete:
+                return TestOutcome.KILLED, "timeout"
+            if incomplete or proc.returncode < 0 or proc.returncode in (INCOMPLETE, 137, 143):
                 return (TestOutcome.INCOMPETENT,
                         f"test process terminated with return code {proc.returncode}\n"
                         + stdout.decode("utf-8"))
