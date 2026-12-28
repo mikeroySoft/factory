@@ -565,25 +565,55 @@ def darwin_shard_scope(control: str) -> Callable[[int], bool | None]:
         libc.posix_spawnattr_destroy(attrs)
 
 
-def darwin_shard_processes(belongs: Callable[[int], bool | None]) -> dict[int, bytes]:
+def darwin_shard_processes(belongs: Callable[[int], bool | None]) -> dict[int, bool]:
+    import ctypes as c
+
+    # Concurrent /bin/ps helpers appeared in each other's snapshots and exited
+    # before the responsibility lookup, so empty shard scopes could rescan forever.
+    libc = c.CDLL(None, use_errno=True)
+    list_pids = libc.proc_listallpids
+    list_pids.argtypes = (c.c_void_p, c.c_int)
+    pid_info = libc.proc_pidinfo
+    pid_info.argtypes = (c.c_int, c.c_int, c.c_uint64, c.c_void_p, c.c_int)
+    capacity = list_pids(None, 0)
+    if capacity <= 0:
+        raise OSError(c.get_errno(), "cannot size mutation shard process snapshot")
+    pids = (c.c_int * capacity)()
+    info = (c.c_uint32 * 16)()  # proc_bsdshortinfo; the fourth word is process state.
+    short_bsd_info, stopped, zombie = 13, 4, 5
     root = os.getpid()
+    seen_zombies = set()
     while True:
-        with subprocess.Popen(["/bin/ps", "-ax", "-o", "pid=,state="],
-                              stdout=subprocess.PIPE) as listing:
-            output, _ = listing.communicate()
-            if listing.returncode:
-                raise OSError("cannot enumerate mutation shard processes")
+        count = list_pids(pids, c.sizeof(pids))
+        if count <= 0:
+            raise OSError(c.get_errno(), "cannot enumerate mutation shard processes")
+        if count == len(pids):
+            pids = (c.c_int * (count + 64))()
+            continue
         processes = {}
         vanished = False
-        for row in output.splitlines():
-            raw_pid, state = row.split()
-            pid = int(raw_pid)
-            if pid in (root, listing.pid) or state.startswith(b"Z"):
+        for index in range(count):
+            pid = pids[index]
+            if pid <= 0 or pid == root:
                 continue
             member = belongs(pid)
-            vanished |= member is None
-            if member:
-                processes[pid] = state[:1]
+            if member is False:
+                continue
+            size = pid_info(pid, short_bsd_info, 1, info, c.sizeof(info))  # include zombies
+            if size != c.sizeof(info):
+                error = c.get_errno()
+                if error != errno.ESRCH:
+                    raise OSError(error, "cannot inspect mutation shard process state")
+                vanished = True
+            elif info[3] == zombie:
+                # A newly dead process may have forked since the snapshot; a
+                # persistent zombie can't fork and must not keep the scan alive.
+                vanished |= pid not in seen_zombies
+                seen_zombies.add(pid)
+            elif member:
+                processes[pid] = info[3] == stopped
+            else:
+                vanished = True
         # A process that vanished since the snapshot could have left a new child.
         if processes or not vanished:
             return processes
@@ -593,7 +623,7 @@ def stop_darwin_shard_descendants(belongs: Callable[[int], bool | None]) -> None
     import select
 
     while processes := darwin_shard_processes(belongs):
-        running = [pid for pid, state in processes.items() if state != b"T"]
+        running = [pid for pid, stopped in processes.items() if not stopped]
         if running:
             # Freeze this generation before scanning again for newly forked children.
             for pid in running:

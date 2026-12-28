@@ -367,6 +367,33 @@ class MutationShardRunnerTest(unittest.TestCase):
         self.assertTrue((self.root / "crash.observed").exists())
         self.assertEqual(result, test_mutation_proof.TestOutcome.INCOMPETENT)
 
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin responsibility scan")
+    def test_exited_peer_snapshots_do_not_make_a_finished_mutant_incomplete(self):
+        self.module("test_pass", ["Path('test.finished').touch()"])
+        command = shlex.split(self.command())
+        launcher = command.index("-c") + 1
+        with subprocess.Popen(["/usr/bin/true"]) as peer:
+            os.waitid(os.P_PID, peer.pid, os.WEXITED | os.WNOWAIT)
+            # Recreate a peer captured live by ps but already dead by the lookup.
+            # Stop replay after two snapshots so a regression fails without hanging.
+            command[launcher] = (
+                "import subprocess\n"
+                "from unittest.mock import MagicMock\n"
+                "popen = subprocess.Popen\n"
+                "scan = MagicMock(pid=-1, returncode=0)\n"
+                "scan.__enter__.return_value = scan\n"
+                f"scan.communicate.return_value = ({f'{peer.pid} R'.encode()!r}, None)\n"
+                "snapshots = iter((scan, scan))\n"
+                "def launch(args, **kwargs):\n"
+                "    if args[0] != '/bin/ps': return popen(args, **kwargs)\n"
+                "    return next(snapshots)\n"
+                "subprocess.Popen = launch\n"
+                + command[launcher]
+            )
+            outcome = self.classify(shlex.join(command))
+        self.assertTrue((self.root / "test.finished").exists())
+        self.assertEqual(outcome, test_mutation_proof.TestOutcome.SURVIVED)
+
     def test_early_stop_waits_for_new_session_descendant_to_exit(self):
         import signal
 
