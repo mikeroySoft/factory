@@ -85,6 +85,12 @@ def finish(summary: str, unverified: str = "", repro_test: str = "") -> dict:
     return call("finish", summary=summary, unverified=unverified, repro_test=repro_test)
 
 
+def item(call_id: str, name: str, **args: str) -> dict:
+    """A Codex Responses tool call."""
+    return {"type": "function_call", "call_id": call_id, "name": name,
+            "arguments": json.dumps(args)}
+
+
 class WorkerTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -221,6 +227,13 @@ class WorkerTest(unittest.TestCase):
 
     def subjects(self) -> list[str]:
         return self.git("log", "--reverse", "--format=%s", "origin/main..HEAD").splitlines()
+
+    def session(self, role: str) -> list[str]:
+        """The text of each `role` message in the run's one session file."""
+        (path,) = (self.root / "sessions").iterdir()
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        return [row["message"]["content"][0]["text"] for row in rows
+                if row["type"] == "message" and row["message"]["role"] == role]
 
 
 class ChatWorkerTest(WorkerTest):
@@ -495,13 +508,107 @@ class ChatWorkerTest(WorkerTest):
         self.assertEqual(first, {
             "factory": factory.__version__, "route": "chat", "model": "test-model",
             "endpoint": f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions",
-            "tools": first["tools"], "limits": {"max_turns": 5, "timeout": 900, "gate_rounds": 2},
+            "tools": first["tools"], "limits": {"max_turns": 5, "timeout": 900, "gate_rounds": 2,
+                                                "context_tokens": None},
             "instructions_sha256": hashlib.sha256(instructions).hexdigest(),
             "prompt_sha256": hashlib.sha256(sent).hexdigest(),
         })
         self.assertEqual(set(first["tools"]), TOOL_NAMES)
         self.assertEqual(second, {**first, "prompt_sha256": hashlib.sha256(
             sent + b"And its callers.\n").hexdigest()})
+
+    def test_results_of_one_turn_are_cut_to_the_room_left(self):
+        content = "".join(f"line {number}\n" for number in range(1, 2001))
+        self.replies += [
+            {"tool_calls": [call("write_file", path="long.txt", content=content),
+                            read("long.txt"), read("value.py")],
+             "usage": {"prompt_tokens": 600, "completion_tokens": 100}},
+            {"tool_calls": [call("blocked", detail="stop here")]},
+        ]
+        result = self.worker("--context-tokens", "1000", "--session-dir", str(self.root / "sessions"))
+        self.outcome(result, "scope_conflict")
+        written, cut, later = self.session("toolResult")
+        # Only what the model is shown is cut: the file was written whole.
+        self.assertEqual(written, "written")
+        self.assertEqual(self.git("show", "HEAD:long.txt"), content.strip())
+        # 1000 tokens, less 700 in use and 100 for the next reply, at 3 characters a token.
+        self.assertLessEqual(len(written) + len(cut), 600)
+        shown, _, notice = cut.rpartition("\n")
+        self.assertTrue(shown.startswith("1\tline 1\n2\tline 2\n"), shown[:40])
+        self.assertRegex(notice, r"^\[cut to fit the context window: .*line range \(`read_file`\)"
+                                 r".*narrower command\]$")
+        # With no room left a further result is the notice alone.
+        self.assertEqual(later, "\n" + notice)
+        # The turn filled the window past the restart point, so its results were not sent on.
+        self.assertEqual(self.tool_results(1), [])
+
+    def test_context_restart_rebuilds_the_conversation_from_observed_state(self):
+        script = ("import pathlib, sys; sys.exit('lint: BAD in value.py' "
+                  "if 'BAD' in pathlib.Path('value.py').read_text() else 0)")
+        lint = json.dumps([sys.executable, "-c", script])
+        self.config(GLOBS, f'[[gate.check]]\nname = "lint"\nrun = {lint}\n')
+        self.git("commit", "-qam", "add a lint check")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.replies += [
+            {"content": "PLAN-WORDS", "usage": {"prompt_tokens": 1000, "completion_tokens": 100},
+             "tool_calls": [
+                 call("write_file", path="tests/test_regression.py", content=REGRESSION),
+                 call("commit", message="Reproduce the bug"),
+                 finish("SUMMARY-WORDS", unverified="UNVERIFIED-WORDS"),
+                 call("write_file", path="value.py", content="BAD = 1\n" + FIXED),
+                 call("check", name="lint")]},
+            {"content": "MORE-WORDS", "usage": {"prompt_tokens": 8100, "completion_tokens": 50},
+             "tool_calls": [read("value.py")]},
+            {"usage": {"prompt_tokens": 1500, "completion_tokens": 50},
+             "tool_calls": [call("edit", path="value.py", old="BAD = 1\n", new=""),
+                            finish("Fixed value()")]},
+        ]
+        result = self.worker("--context-tokens", "10000",
+                             "--session-dir", str(self.root / "sessions"))
+        data = self.outcome(result, "completed")
+        # Not a new attempt: the turn count and the gate runs carry on, and so do the commits.
+        self.assertEqual((data["restarts"], data["turns"]), (1, 3))
+        self.assertEqual(data["gate"], [{"run": 1, "passed": False, "failed": ["test"]},
+                                        {"run": 2, "passed": True, "failed": []}])
+        self.assertEqual(self.subjects(), ["Reproduce the bug", f"agent/{N}: {TITLE}"])
+        self.assertEqual(self.git("show", "HEAD:value.py"), FIXED.strip())
+        self.assertRegex(result.stdout,
+                         r"(?m)^native worker: context restart 1 \(81\d\d of 10000 tokens\)$")
+        # The request after the restart: the instructions, the ticket and the state block.
+        system, user = self.requests[2][2]["messages"]
+        self.assertEqual(system, self.requests[0][2]["messages"][0])
+        prompt = (self.repo / ".factory-prompt.md").read_text()
+        self.assertTrue(user["content"].startswith(prompt))
+        state = user["content"][len(prompt):].strip()
+        for expected in ("dropped at the context limit",
+                         self.git("log", "-1", "--format=%h %s", "HEAD~1"),
+                         "not yet committed: value.py", "\t0\ttests/test_regression.py",
+                         "Gate runs used: 1 of 3", "- lint: FAIL", "lint: BAD in value.py"):
+            self.assertIn(expected, state)
+        for said in ("PLAN-WORDS", "MORE-WORDS", "SUMMARY-WORDS", "UNVERIFIED-WORDS"):
+            self.assertNotIn(said, user["content"])
+        # A reader of the session sees where the conversation was rebuilt.
+        self.assertEqual(self.session("user"), [prompt, state])
+
+    def test_prompt_past_the_restart_point_stops_after_one_request(self):
+        self.replies.append({"tool_calls": [read("value.py")],
+                             "usage": {"prompt_tokens": 790, "completion_tokens": 20}})
+        data = self.outcome(self.worker("--context-tokens", "1000"), "budget_exhausted")
+        self.assertIn("810 of 1000 tokens", data["detail"])
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(data["identity"]["limits"]["context_tokens"], 1000)
+
+    def test_without_a_context_size_reported_usage_changes_nothing(self):
+        content = "x" * 20_000 + "\n"
+        self.replies += [
+            {"tool_calls": [call("write_file", path="long.txt", content=content),
+                            read("long.txt"), read("long.txt")],
+             "usage": {"prompt_tokens": 10**9, "completion_tokens": 1}},
+            {"tool_calls": [call("blocked", detail="stop here")]},
+        ]
+        data = self.outcome(self.worker(), "scope_conflict")
+        self.assertEqual(self.tool_results(1), ["written", "1\t" + content, "1\t" + content])
+        self.assertEqual(data["restarts"], 0)
 
     def test_edit_needs_exactly_one_match(self):
         self.turn(
@@ -701,10 +808,29 @@ class CodexWorkerTest(WorkerTest):
         self.assertEqual(reminder[1]["role"], "user")
         self.assertIn("`finish`", reminder[1]["content"])
 
+    def test_context_restart_resets_the_history(self):
+        reasoning = {"type": "reasoning", "encrypted_content": "opaque-reasoning", "summary": []}
+
+        def reply(used: int, *output: dict) -> list[dict]:
+            return [{"type": "response.completed", "response": {
+                "output": list(output), "usage": {"input_tokens": used, "output_tokens": 10}}}]
+
+        self.replies += [
+            reply(100, reasoning, item("a", "write_file", path="value.py", content=FIXED)),
+            reply(850, reasoning, item("b", "read_file", path="value.py", start="", end="")),
+            reply(120, item("c", "finish", summary="Fixed value()", unverified="", repro_test="")),
+        ]
+        result = self.codex("completed", "--context-tokens", "1000")
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1])["restarts"], 1)
+        # No earlier item is resent, the encrypted reasoning least of all.
+        (user,) = self.requests[2][2]["input"]
+        self.assertEqual(user["role"], "user")
+        self.assertTrue(user["content"].startswith((self.repo / ".factory-prompt.md").read_text()))
+        self.assertIn("not yet committed: value.py", user["content"])
+        self.assertNotIn("opaque-reasoning", json.dumps(self.requests[2][2]))
+        self.assertEqual(self.git("show", "HEAD:value.py"), FIXED.strip())
+
     def test_usage_and_session_are_what_the_dispatcher_and_score_read(self):
-        def item(call_id: str, name: str, **args: str) -> dict:
-            return {"type": "function_call", "call_id": call_id, "name": name,
-                    "arguments": json.dumps(args)}
         reasoning = {"type": "reasoning", "encrypted_content": "opaque-reasoning", "summary": []}
         done = item("b", "finish", summary="Fixed value()", unverified="", repro_test="")
         self.replies += [

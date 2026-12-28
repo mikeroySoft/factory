@@ -45,6 +45,11 @@ separate commit.
 when the ticket cannot be done as scoped."""
 REMINDER = ("Call `finish` when the work is done, or `blocked` when the ticket cannot be done "
             "as scoped.")
+CUT = ("\n[cut to fit the context window: ask again with a line range (`read_file`) or a "
+       "narrower command]")
+DROPPED = ("The earlier conversation was dropped at the context limit. Nothing read or run "
+           "before is available: read a file again before changing it. What the harness "
+           "observed:")
 
 
 class Stop(Exception):
@@ -219,7 +224,8 @@ class Harness:
         self.reverted: list[str] = []  # Not yet reported to the model.
         self.commits: list[str] = []
         self.runs: list[dict] = []
-        self.turns = self.bare = 0
+        self.turns = self.bare = self.restarts = 0
+        self.failure = ""  # What the latest `check` or gate run returned, when it failed.
         self.summary = self.unverified = self.repro = self.fork = ""
         self.sandbox: list[str] = []
         self.protected = self.add_only = ()
@@ -398,7 +404,10 @@ class Harness:
                   *(other for other in self.checks if other != name)]
         _, report = self.run_gate(f"check {name}", f"check-{self.number}.md",
                                   "--skip", ",".join(others))
-        return f"check {name} (every other check skipped)\n{_failures(report)[1]}"
+        failed, feedback = _failures(report)
+        result = f"check {name} (every other check skipped)\n{feedback}"
+        self.failure = result if failed else ""
+        return result
 
     def finish(self, summary: str, unverified: str, repro: str) -> str:
         repro = repro.strip()
@@ -419,7 +428,8 @@ class Harness:
         if run == runs:
             raise Stop("verification_failed",
                        f"gate failed (run {run} of {runs}): {', '.join(failed)}")
-        return f"gate failed (run {run} of {runs})\n{feedback}"
+        self.failure = f"gate failed (run {run} of {runs})\n{feedback}"
+        return self.failure
 
     def execute(self, function: dict) -> str:
         name = function["name"]
@@ -457,8 +467,10 @@ class Harness:
             return self.write(path, rel, text.replace(args["old"], args["new"]))
         raise ValueError(f"unknown tool: {name}")
 
-    def result(self, function: dict) -> tuple[str, bool]:
-        """What a tool call returns to the model, and whether that is a tool error."""
+    def result(self, function: dict, room: int = sys.maxsize) -> tuple[str, bool]:
+        """What a tool call returns to the model, and whether that is a tool error.
+
+        `room`: the characters the context window has left for it."""
         started, error = time.monotonic(), False
         try:
             result = self.execute(function)
@@ -472,7 +484,33 @@ class Harness:
         if self.reverted:
             result += "\nreverted (not changed by write_file or edit): " + ", ".join(self.reverted)
             self.reverted = []
+        if len(result) > room:  # The call ran in full; only what the model sees is cut.
+            result = result[:max(room - len(CUT), 0)] + CUT
         return result, error
+
+    def state(self) -> str:
+        """What a restarted conversation is told: observed state, nothing the model said."""
+        with suppress(OSError):  # The shell's changes are not the branch's.
+            self.reconcile()
+
+        def listed(*args: str) -> str:
+            return _git(*args).stdout.decode(errors="replace").rstrip() or "none"
+
+        # ponytail: only the failure text is capped. A branch with hundreds of commits or
+        # changed files makes a long block; the no-room stop ends that run.
+        cap = min(6000, self.args.context_tokens // 10 * 3)
+        return "\n".join([
+            DROPPED,
+            "Commits on this branch:",
+            listed("log", "--reverse", "--format=%h %s", f"{self.fork}..HEAD"),
+            "Files changed with write_file, edit or delete_file and not yet committed: "
+            + (", ".join(path for path in _status() if path in self.written) or "none"),
+            "Lines added, lines removed and path of each file changed since the branch started:",
+            listed("diff", "--numstat", self.fork),
+            f"Gate runs used: {len(self.runs)} of {self.args.gate_rounds + 1}.",
+            *(["The latest check or gate run failed:", self.failure[:cap]
+               + ("\n[cut]" if len(self.failure) > cap else "")] if self.failure else []),
+        ])
 
     def response(self, text: str, calls: list, model: str, usage: dict | None) -> None:
         """Count one model response's usage; log it for `[workers.<name>].usage` and the session."""
@@ -499,10 +537,16 @@ class Harness:
 
     def loop(self) -> None:
         self.setup()
-        user = {"role": "user", "content": self.prompt}
-        history = [user] if self.args.codex else [{"role": "system", "content": INSTRUCTIONS}, user]
+
+        def start(prompt: str) -> list[dict]:
+            user = {"role": "user", "content": prompt}
+            return [user] if self.args.codex else [{"role": "system", "content": INSTRUCTIONS}, user]
+
+        history = start(self.prompt)
         self.message("user", content=_text(self.prompt))
         headers = None
+        window = self.args.context_tokens
+        fresh = True  # The next response is the first of its conversation.
         for _ in range(self.args.max_turns):
             try:
                 if self.args.codex:
@@ -514,8 +558,20 @@ class Harness:
                 raise Stop("provider_failure", str(exc)) from None
             self.turns += 1
             self.response(text, calls, model, usage)
+            # The context in use is what the endpoint just counted; without a count (or a
+            # window) nothing is bounded this turn.
+            used = usage["prompt_tokens"] + usage["completion_tokens"] if window and usage else None
+            if used is not None and fresh and used > window * 4 // 5:
+                raise Stop("budget_exhausted", "no room in the context window: the prompt and "
+                           f"state with the first reply need {used} of {window} tokens")
+            fresh = False
+            # Measured on the target endpoint: 3.3 to 3.7 characters per token. A tenth of
+            # the window is kept for the model's next reply.
+            room = sys.maxsize if used is None else (window - used - window // 10) * 3
+            sent = 0
             for call_id, function in calls:
-                result, error = self.result(function)
+                result, error = self.result(function, room - sent)
+                sent += len(result)
                 history.append(
                     {"type": "function_call_output", "call_id": call_id, "output": result}
                     if self.args.codex
@@ -526,9 +582,19 @@ class Harness:
                 self.bare += 1
                 finish = {"name": "finish", "arguments": json.dumps(
                     {"summary": text, "unverified": "", "repro_test": ""})}
-                reminder = REMINDER if self.bare == 1 else self.result(finish)[0]
+                reminder = REMINDER if self.bare == 1 else self.result(finish, room)[0]
+                sent = len(reminder)
                 history.append({"role": "user", "content": reminder})
                 self.message("user", content=_text(reminder))
+            if used is not None and used + sent // 3 > window * 4 // 5:
+                # Not a new attempt: turns, gate runs, the deadline and written files carry on.
+                self.restarts += 1
+                print(f"native worker: context restart {self.restarts} "
+                      f"({used + sent // 3} of {window} tokens)", flush=True)
+                state = self.state()
+                history = start(f"{self.prompt}\n\n{state}")
+                self.message("user", content=_text(state))
+                fresh = True
         raise Stop("budget_exhausted", "turn limit reached")
 
     def close(self, disposition: str, detail: str) -> int:
@@ -547,15 +613,16 @@ class Harness:
         result = json.dumps({
             "disposition": disposition, "detail": detail,
             "head": _git("rev-parse", "--verify", "-q", "HEAD").stdout.decode().strip(),
-            "gate": self.runs, "turns": self.turns, "remaining_work": self.unverified,
-            "usage": self.usage,
+            "gate": self.runs, "turns": self.turns, "restarts": self.restarts,
+            "remaining_work": self.unverified, "usage": self.usage,
             "identity": {
                 "factory": __version__, "route": "codex" if self.args.codex else "chat",
                 "model": self.args.model,
                 "endpoint": "chatgpt.com" if self.args.codex else _chat_url(),
                 "tools": [tool["function"]["name"] for tool in TOOLS],
                 "limits": {"max_turns": self.args.max_turns, "timeout": self.args.timeout,
-                           "gate_rounds": self.args.gate_rounds},
+                           "gate_rounds": self.args.gate_rounds,
+                           "context_tokens": self.args.context_tokens},
                 "instructions_sha256": sha256(INSTRUCTIONS.encode()).hexdigest(),
                 "prompt_sha256": sha256(self.prompt.encode()).hexdigest(),
             },
@@ -751,14 +818,19 @@ def main() -> int:
                         help="seconds of model working time; gate runs do not count")
     parser.add_argument("--gate-rounds", type=int, default=2,
                         help="feedback rounds after a failed gate")
+    parser.add_argument("--context-tokens", type=int,
+                        help="the endpoint's context size: tool results are cut to the room "
+                             "left and the conversation restarts at 80%% of it")
     parser.add_argument("prompt", type=Path, nargs="?")
     args = parser.parse_args()
     if args.probe:
         return _probe(args)
     if not args.cwd or not args.prompt:
         parser.error("--cwd and the prompt file are required")
-    if args.max_turns < 1 or args.timeout < 1 or args.gate_rounds < 0:
-        parser.error("--max-turns and --timeout must be positive, --gate-rounds not negative")
+    if (args.max_turns < 1 or args.timeout < 1 or args.gate_rounds < 0
+            or args.context_tokens is not None and args.context_tokens < 1):
+        parser.error("--max-turns, --timeout and --context-tokens must be positive, "
+                     "--gate-rounds not negative")
     if args.session_dir:  # Relative to where the worker was started, not to the worktree.
         args.session_dir = args.session_dir.resolve()
     try:
