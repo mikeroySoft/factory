@@ -140,6 +140,8 @@ class WorkerTest(unittest.TestCase):
                     answer = {"model": body["model"], "choices": [{"message": message}]}
                     if "usage" in message:
                         answer["usage"] = message.pop("usage")
+                    if "finish_reason" in message:
+                        answer["choices"][0]["finish_reason"] = message.pop("finish_reason")
                     self.wfile.write(json.dumps(answer).encode())
                     return
                 self.send_header("Content-Type", "text/event-stream")
@@ -599,6 +601,19 @@ class ChatWorkerTest(WorkerTest):
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(data["identity"]["limits"]["context_tokens"], 1000)
 
+    def test_reply_cut_at_the_output_limit_is_reported_to_the_model(self):
+        # A local endpoint caps a reply (4096 tokens by default on the one tried live).
+        self.replies.append({"content": "", "finish_reason": "length",
+                             "usage": {"prompt_tokens": 100, "completion_tokens": 200}})
+        self.turn(call("blocked", detail="stop here"))
+        data = self.outcome(self.worker("--context-tokens", "1000"), "scope_conflict")
+        self.assertEqual((data["turns"], data["usage"]["completion_tokens"]), (2, 200))
+        first, second = (request[2] for request in self.requests)
+        self.assertEqual(first["max_tokens"], 200)  # the fifth that requests leave free
+        self.assertEqual([message["role"] for message in second["messages"]],
+                         ["system", "user", "user"])
+        self.assertIn("cut off at the output limit", second["messages"][-1]["content"])
+
     def test_without_a_context_size_reported_usage_changes_nothing(self):
         content = "x" * 20_000 + "\n"
         self.replies += [
@@ -797,6 +812,8 @@ class CodexWorkerTest(WorkerTest):
             self.assertFalse(body["store"])
             self.assertEqual({tool["name"] for tool in body["tools"]}, TOOL_NAMES)
             self.assertIn("Do not run the gate or write the handoff", body["instructions"])
+        # One key for the run, or the provider's prompt cache misses between turns.
+        self.assertEqual(len({body["prompt_cache_key"] for _, _, body in self.requests}), 1)
         after_tools = [
             {"role": "user", "content": prompt}, *items,
             {"type": "function_call_output", "call_id": "a", "output": "written"},

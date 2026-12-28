@@ -45,6 +45,10 @@ separate commit.
 when the ticket cannot be done as scoped."""
 REMINDER = ("Call `finish` when the work is done, or `blocked` when the ticket cannot be done "
             "as scoped.")
+RUN = str(uuid.uuid4())  # One process is one run; requests sharing it reuse the prompt cache.
+LONG = ("Your reply was cut off at the output limit, so nothing in it was used. Reply again "
+        "with smaller tool calls: change an existing file with `edit` instead of rewriting it "
+        "with `write_file`, and keep any text short.")
 CUT = ("\n[cut to fit the context window: ask again with a line range (`read_file`) or a "
        "narrower command]")
 DROPPED = ("The earlier conversation was dropped at the context limit. Nothing read or run "
@@ -557,6 +561,12 @@ class Harness:
             except PROVIDER_ERRORS as exc:
                 raise Stop("provider_failure", str(exc)) from None
             self.turns += 1
+            if calls is None:  # Cut at the output limit: say so instead of ending the run.
+                print("native worker: reply cut at the output limit", flush=True)
+                self.response("", [], model, usage)
+                history.append({"role": "user", "content": LONG})
+                self.message("user", content=_text(LONG))
+                continue
             self.response(text, calls, model, usage)
             # The context in use is what the endpoint just counted; without a count (or a
             # window) nothing is bounded this turn.
@@ -660,10 +670,17 @@ def _chat_url() -> str:
     return os.environ.get("FACTORY_LLM_URL", config.DEFAULT_LLM_URL)
 
 
-def _chat_turn(args: argparse.Namespace, messages: list[dict]) -> tuple[str, list, str, dict | None]:
-    """One response: its text, tool calls as (ID, function), the model it names, its usage."""
-    data = json.dumps({"model": args.model, "messages": messages, "tools": TOOLS}).encode()
-    request = Request(_chat_url(), data=data, headers={"Content-Type": "application/json"})
+def _chat_turn(
+    args: argparse.Namespace, messages: list[dict],
+) -> tuple[str, list | None, str, dict | None]:
+    """One response: its text, tool calls as (ID, function), the model it names, its usage.
+
+    The calls are None when the reply was cut at the output limit."""
+    body = {"model": args.model, "messages": messages, "tools": TOOLS}
+    if args.context_tokens:  # The reply may use the fifth of the window that requests leave.
+        body["max_tokens"] = args.context_tokens - args.context_tokens * 4 // 5
+    request = Request(_chat_url(), data=json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json"})
     with urlopen(request, timeout=args.timeout) as response:
         body = json.load(response)
     choice = body["choices"][0]
@@ -673,6 +690,8 @@ def _chat_turn(args: argparse.Namespace, messages: list[dict]) -> tuple[str, lis
     if not isinstance(message, dict) or message.get("role") != "assistant":
         raise ValueError("expected assistant message")
     reason = choice.get("finish_reason")
+    if reason == "length":
+        return "", None, *reported
     if reason not in (None, "stop", "tool_calls"):
         raise ValueError(f"incomplete response: {reason}")
     calls = message.get("tool_calls")
@@ -765,7 +784,7 @@ def _codex_turn(args: argparse.Namespace, history: list[dict],
     body = {
         "model": args.model.removeprefix("openai-codex/"),
         "instructions": INSTRUCTIONS,
-        "input": history, "stream": True, "store": False,
+        "input": history, "stream": True, "store": False, "prompt_cache_key": RUN,
         "include": ["reasoning.encrypted_content"],
         "tools": [{"type": "function", **tool["function"]} for tool in TOOLS],
     }
