@@ -443,6 +443,16 @@ def run_test_module(module: str, result_path: str) -> int:
                 if not isinstance(test, unittest.TestCase):
                     self.fixture_skipped += fixtures.pop(test.id(), 0)
 
+            def _exc_info_to_string(self, err, test):
+                # The test's exception is already caught here, so its verdict stands even
+                # when formatting it raises (CPython 3.15 reads chained exceptions' `name`).
+                try:
+                    return super()._exc_info_to_string(err, test)
+                except Exception as exc:  # noqa: BLE001 - exception attributes can raise anything.
+                    kind, _, tb = err
+                    return (f"{''.join(traceback.format_tb(tb))}{kind.__name__}: "
+                            f"traceback formatting raised {type(exc).__name__}\n")
+
         expected = suite.countTestCases()
         result = unittest.TextTestRunner(
             failfast=True, verbosity=0, resultclass=ModuleResult,
