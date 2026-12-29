@@ -1233,11 +1233,16 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    still fails, the escalation explicitly rules out repeated manager `AUTHORIZE`.
    The add-only override does not authorize `[gate].protected_paths`. On `bug`
    tickets the attempt gate also compares every existing Python test function,
-   Rust `#[test]` function (including tests inside `src/*.rs`), and SwiftPM XCTest
-   and Swift Testing function in a package's SwiftPM test targets with the base.
-   Deleting or changing one, including adding skip/ignore/disabled attributes,
-   fails as `protected-tests`; other languages retain the configured path-based
-   add-only policy. `factory-add-only-override` bypasses
+   Rust `#[test]` function (including tests inside `src/*.rs`), and Swift test
+   in tracked source under a SwiftPM package with the base. Swift protection
+   scans source without running SwiftPM or consulting check commands. It
+   protects `@Test` functions, their `@Suite` traits (including across files),
+   and XCTest-shaped methods even when inheritance can't be resolved. It also
+   rejects changes to `Package.swift` or `Package@swift-*.swift` in a package
+   with existing tests, since a manifest change can exclude an unchanged test.
+   Deleting or changing a protected test, including adding skip/ignore/disabled
+   attributes, fails as `protected-tests`; other languages retain the configured
+   path-based add-only policy. `factory-add-only-override` bypasses
    that function check as well, so manager authorization also works on bug
    tickets. It still requires every pre-existing assertion in modified add-only
    Python test files to remain present in the same test function (including
@@ -1271,31 +1276,33 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    (XCTest `test…` methods and Swift Testing `@Test` functions, including
    parameterized tests and `@Suite` members). Swift IDs use `Suite.function`
    (or `function` for top-level tests), with a package-qualified alias such as
-   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. Test protection
-   combines test sources from all applicable checks. For a direct `swift test`
-   command (including a path-qualified `swift`), `env` assignments, or a
-   `gate-env <package>` wrapper, the gate keeps the configured executable and
-   uses the same launcher and package path for `swift package describe`.
-   Test-only options do not affect discovery; the gate replaces the filter
-   when it runs the repro. Without a matching check it uses
-   `swift test --package-path`. SwiftPM supplies target and compiled module
-   names, including for custom target paths. Without SwiftPM, the gate can
-   resolve literal default-layout declarations (`Tests/<TargetName>/…`).
-   Unresolved or conflicting ownership fails the gate.
+   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. An XCTest
+   repro needs a unique `Suite.method` name within its package.
 
-   Declare opaque checks in SwiftPM repositories rather than relying on the
-   gate to infer what a script or shell command does. Set `swift_package` to
-   the repository-relative path (`"."` for the root) and `swift_describe` to an argv
-   array that returns `swift package describe --type json` for the same
-   package and environment. The gate appends the repro filter and reporting
-   options to `run` verbatim; the wrapper must forward them. For opaque checks
-   that do not run SwiftPM tests, set `swift_package = false`. Keep
-   `.factory.toml` and the declared wrappers in `protected_paths`.
+   Set `swift_package` on each SwiftPM test check the gate should use for
+   reproduction. It is the repository-relative package directory (`"."` for
+   the root), not a target or manifest path. For example:
 
-   If multiple checks own the repro, the gate selects one that actually runs
-   it at HEAD and uses that same check at the test commit. An observed failure
-   at HEAD cannot be hidden by a later check. A skipped test or a command that
-   succeeds without running the selected test does not count as a pass.
+   ```toml
+   [[gate.check]]
+   name = "benitokit-tests"
+   run = ["scripts/gate-env.sh", "packages/BenitoKit", "swift", "test"]
+   swift_package = "packages/BenitoKit"
+   ```
+
+   The gate passes `run` verbatim and appends the repro filter and reporting
+   options, which any wrapper must forward to `swift test` for that package.
+   It does not remove existing options, so avoid filters or reporting options
+   that conflict. Omit `swift_package` on unrelated checks. If no check declares
+   the package, the gate uses `swift test --package-path <package>`. Keep
+   `.factory.toml` and any wrappers in `protected_paths`.
+
+   For Swift, the gate tries checks in declaration order at HEAD. A launcher
+   failure or no evidence of the selected test lets the next check try; a
+   recorded test failure stops selection. Only a check that records the test
+   passing and exits successfully is rerun at the test-introduction commit,
+   where the test must fail or the Swift build must fail to compile. A skipped
+   test, zero matches, or zero executed parameter cases do not establish a pass.
    A `No repro test: <reason>` line in the ticket body or an
    authenticated triage account's `Triage:` comment records the nonempty reason
    and skips only this fail-before/pass-after check. Other commenters and worker

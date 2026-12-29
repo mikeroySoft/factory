@@ -156,13 +156,14 @@ functions, including parameterized functions and `@Suite` members.
 The handoff's `Repro test:` names the test, such as
 `HomeMedicineCardTests.hiddenAfter24h` or
 `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`.
-Swift repros reuse a configured check that owns and runs the declared function,
-with a `--filter` for that function. If more than one check owns it, the gate
-selects by execution at HEAD, then uses the same check at the test commit.
-Opaque check commands must declare their SwiftPM package and discovery command,
-or declare that they do not run SwiftPM tests. All supported languages require
-red at the test-introduction commit and green at HEAD; existing-test function
-protection also covers Swift. See [the gate contract](../README.md).
+SwiftPM test checks declare `swift_package = "packages/BenitoKit"` (or `"."`
+for a root package) to opt in to repro execution. The gate appends the
+filter and reporting options to `run` without rewriting it. Unrelated
+checks need no declaration. Swift selects by execution at HEAD and uses
+only the selected check at the test commit. The gate requires red at the
+test-introduction commit and green at HEAD. Swift existing-test protection
+scans tracked source and guards manifest changes independently of the
+configured checks and SwiftPM. See [the gate contract](../README.md).
 
 ## Owner requeues
 

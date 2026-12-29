@@ -19,7 +19,6 @@ import tomllib
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
-from typing import Literal
 from urllib.parse import urlsplit
 
 from factory import lifecycle
@@ -150,6 +149,7 @@ class Check:
     so two worktrees never run them at once. `when = "pr"` checks skip the
     attempt gate and run once per PR head, before review; `when = "release"`
     checks run only from `factory gate --tier release` (CI, on a `v*` tag).
+    Set `swift_package` for SwiftPM checks that accept appended repro options.
     """
 
     name: str
@@ -157,8 +157,7 @@ class Check:
     exclusive: bool = False
     when: str = "attempt"
     proof: str | None = None
-    swift_package: Path | Literal[False] | None = None
-    swift_describe: tuple[str, ...] = ()
+    swift_package: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -999,24 +998,16 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
         if proof is not None and (proof != MUTATION_PROOF or when != "pr"):
             raise ConfigError(f'{path}: gate.check[{i}].proof ({c.get("name")!r}) must be '
                               f'"{MUTATION_PROOF}" on a when = "pr" check, got {proof!r}')
-        swift_package, swift_describe = c.get("swift_package"), c.get("swift_describe")
-        where = f'{path}: gate.check[{i}] ({c.get("name")!r})'
-        if swift_package is False:
-            if swift_describe is not None:
-                raise ConfigError(f"{where}: a non-Swift check cannot set swift_describe")
-        elif swift_package is not None or swift_describe is not None:
+        swift_package = c.get("swift_package")
+        if swift_package is not None:
+            where = f'{path}: gate.check[{i}] ({c.get("name")!r})'
             if (not isinstance(swift_package, str) or not swift_package.strip()
-                    or "\0" in swift_package):
+                    or "\0" in swift_package or Path(swift_package).is_absolute()
+                    or ".." in Path(swift_package).parts):
                 raise ConfigError(f"{where}: swift_package must be a repository-relative path")
             swift_package = Path(swift_package)
-            if swift_package.is_absolute() or ".." in swift_package.parts:
-                raise ConfigError(f"{where}: swift_package must be a repository-relative path")
-            if (not isinstance(swift_describe, list) or not swift_describe
-                    or any(not isinstance(arg, str) or "\0" in arg for arg in swift_describe)
-                    or not swift_describe[0].strip()):
-                raise ConfigError(f"{where}: swift_describe must be a nonempty argv array")
         cfg.checks.append(Check(c["name"], list(c["run"]), bool(c.get("exclusive", False)),
-                                when, proof, swift_package, tuple(swift_describe or ())))
+                                when, proof, swift_package))
     names = [c.name for c in cfg.checks]
     if len(set(names)) != len(names) or {"conflict-markers", "leak-scan", "protected-paths"} & set(names):
         raise ConfigError(f"{path}: gate check names must be unique and not conflict-markers/leak-scan/protected-paths")

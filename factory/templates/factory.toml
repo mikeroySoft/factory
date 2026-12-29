@@ -165,13 +165,12 @@ exclusive = false
 # name = "lint"
 # run = ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
 #
-# Opaque SwiftPM checks declare their package and matching discovery command:
+# SwiftPM repro checks declare their repository-relative package ("." for root).
+# Wrappers must forward the appended filter and reporting options to swift test.
 # [[gate.check]]
 # name = "swift-tests"
 # run = ["scripts/test-kit.sh"]
 # swift_package = "packages/Kit"
-# swift_describe = ["scripts/describe-kit.sh"] # outputs swift package describe --type json
-# Use swift_package = false instead for opaque non-SwiftPM checks.
 
 # [[gate.check]]
 # name = "e2e"
