@@ -15,7 +15,7 @@ from unittest import mock
 from factory import gate
 from scripts import mutation
 from tests import test_mutation_proof
-from tests.test_mutation_proof import SPEC, TestOutcome, baseline_popen, outcome
+from tests.test_mutation_proof import SPEC, TestOutcome, baseline_popen, outcome, runner_clock
 
 CAP_ENV = "FACTORY_MUTATION_MAX_WORKERS"
 # Keep the existing timeout-kill matrix at the normal allowance; squeeze only the regression.
@@ -73,7 +73,7 @@ class MutationWorkersTest(unittest.TestCase):
                 }), \
                 mock.patch.object(runner, "sample", return_value=(mutants, count)), \
                 mock.patch.object(runner, "gate_timeout", return_value=61), \
-                mock.patch.object(runner.time, "monotonic", side_effect=lambda: now[0]), \
+                runner_clock(lambda: now[0], runner=runner), \
                 mock.patch.object(runner.subprocess, "run", side_effect=process), \
                 baseline_popen(process), \
                 mock.patch.object(runner.shutil, "copytree"), \

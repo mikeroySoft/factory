@@ -21,7 +21,7 @@ from unittest import mock
 
 from scripts import mutation
 from tests import test_mutation_proof
-from tests.test_mutation_proof import baseline_popen
+from tests.test_mutation_proof import baseline_popen, runner_clock
 
 ROOT = Path(__file__).resolve().parent.parent
 REAL_RUN = subprocess.run
@@ -1058,7 +1058,7 @@ with open('recovery.lock') as lock:
                         mock.patch.dict(sys.modules, modules), \
                         mock.patch.object(mutation, "WORKERS", 20), \
                         mock.patch.object(mutation, "gate_timeout", return_value=3600), \
-                        mock.patch.object(mutation.time, "monotonic", side_effect=lambda now=now: now[0]), \
+                        runner_clock(lambda now=now: now[0]), \
                         mock.patch.object(mutation, "changed_lines",
                                           return_value={"factory/example.py": {1}}), \
                         mock.patch.object(mutation, "sample", return_value=(specs, len(specs))), \
