@@ -72,7 +72,7 @@ class DispatchJournalReadsTest(unittest.TestCase):
                                       "candidates": [], "source": "explicit"}, "pr_url": None}
 
                 with mock.patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}), \
-                     mock.patch.multiple(dispatch, cfg=cfg, FACTORY=root, EVENTS=journal, create=True), \
+                     mock.patch.multiple(dispatch, cfg=cfg, REPO=cfg.repo, FACTORY=root, EVENTS=journal, create=True), \
                      mock.patch.object(dispatch, "gh_json", return_value=[{"number": n} for n in tickets]), \
                      mock.patch.object(dispatch, "initiative_kind", return_value=False), \
                      mock.patch.object(dispatch, "run") as run, \

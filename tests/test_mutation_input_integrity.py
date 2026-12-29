@@ -45,6 +45,7 @@ import factory
 from factory import config, dispatch, gate, lifecycle, mutation_scope
 from scripts import mutation
 from tests import test_mutation_caller_witness as witness
+from tests.test_mutation_proof import baseline_popen
 from tests.test_mutation_scope import REAL_RUN, build_repo, git
 
 REAL_COPYTREE = shutil.copytree
@@ -178,9 +179,10 @@ def producer_boundaries(log: dict, *, root: Path, head: str, baseline=None, corr
                "cosmic_ray.work_db": cosmic.work_db, "cosmic_ray.mutating": cosmic.mutating,
                "cosmic_ray.work_item": cosmic.work_item}
     with mock.patch.dict(sys.modules, modules), \
+            mock.patch.dict(os.environ, {mutation.SHARDS_ENV: "1"}), \
             mock.patch.object(mutation, "WORKERS", workers), \
             mock.patch.object(mutation.shutil, "copytree", copytree), \
-            mock.patch.object(mutation.subprocess, "run", process):
+            mock.patch.object(mutation.subprocess, "run", process), baseline_popen(process):
         yield log
 
 

@@ -19,6 +19,7 @@ from unittest import mock
 
 from scripts import mutation
 from tests.mutation_cli_helpers import run_mutation_cli
+from tests.test_mutation_proof import baseline_popen
 
 
 class TestOutcome(Enum):
@@ -64,7 +65,8 @@ class MutationEquivalentsTest(unittest.TestCase):
                     mock.patch.object(mutation, "sample", return_value=([spec] if sampled else [], hot)), \
                     mock.patch.object(mutation, "WORKERS", 1), \
                     mock.patch.object(mutation.shutil, "copytree"), \
-                    mock.patch.object(mutation.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "")), \
+                    mock.patch.object(mutation.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "")) as process, \
+                    baseline_popen(process), \
                     mock.patch.object(mutation, "gate_timeout", return_value=61), timer, \
                     contextlib.redirect_stdout(report):
                 status = mutation.main([

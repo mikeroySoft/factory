@@ -9,10 +9,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from test_plan import BODY, issue
-
 from factory import binding, config, lifecycle, plan
 from factory.evidence import EvidenceError
+from tests.test_plan import BODY, issue
 
 
 class PlanDriftTest(unittest.TestCase):

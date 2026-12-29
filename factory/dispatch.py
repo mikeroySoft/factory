@@ -35,6 +35,7 @@ import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
+from enum import IntEnum, auto
 from functools import cache
 from pathlib import Path
 from urllib.parse import quote
@@ -312,6 +313,32 @@ def _gh_read(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def gh_json(args: list[str], env: dict[str, str] | None = None) -> object:
     return json.loads(_gh_read(["gh", *args], env=env).stdout)
+
+
+def gh_json_retry(args: list[str], dry_run: bool = False) -> object:
+    """Retry only the landing listing and watch filing-state read, at most twice."""
+    for attempt in range(2):
+        try:
+            return gh_json(args)
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr or ""
+            status = re.search(r"\bHTTP\s+(\d{3})\b", detail, re.IGNORECASE)
+            transient = (
+                500 <= int(status[1]) < 600 if status else
+                re.search(r"error connecting|dial tcp|connection (?:refused|reset)",
+                          detail, re.IGNORECASE) is not None
+            )
+            if not transient:
+                raise
+            delay = 2 ** attempt
+            reason = stderr_tail(detail)
+            command = shlex.join(["gh", *args])
+            log(f"{command}: retrying in {delay}s: {reason}")
+            if not dry_run:
+                record("github-read-retry", command=command, attempt=attempt + 1,
+                       delay=delay, reason=reason)
+            time.sleep(delay)
+    return gh_json(args)
 
 
 _ISSUE_LIST_SESSION = contextvars.ContextVar("issue_list_session", default=None)
@@ -667,46 +694,102 @@ def host_claim_login() -> str:
     return gh_json(["api", "user"])["login"].casefold()
 
 
-def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[list[dict], str]:
-    """Read authenticated claims and transition context, including released claims."""
-    pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/comments"])
-    if require_shared_login and (problem := host_setup_problem(
-        cfg.host_name, host_claim_login(), [], [comment for page in pages for comment in page],
-    )):
-        raise HostSetupError(problem)
+def _shared_requeue_rows(n: int, endpoint: str) -> list[dict]:
+    try:
+        pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/{endpoint}"])
+    except RecursionError as exc:
+        raise ValueError(f"invalid shared requeue {endpoint}") from exc
+    return shared_requeue_rows(pages, endpoint)
+
+
+def shared_requeue_rows(pages: object, endpoint: str) -> list[dict]:
+    if not isinstance(pages, list) or any(
+        not isinstance(page, list) or any(not isinstance(row, dict) for row in page)
+        for page in pages
+    ):
+        raise ValueError(f"invalid shared requeue {endpoint}")
+    rows = [row for page in pages for row in page]
+    if endpoint == "comments":
+        for row in rows:
+            body, user = row.get("body"), row.get("user")
+            if (body is not None and not isinstance(body, str)
+                    or user is not None and (
+                        not isinstance(user, dict) or not isinstance(user.get("login", ""), str)
+                    )):
+                raise ValueError("invalid issue comment")
+    return rows
+
+
+_CLAIM_PREFIXES = ("Factory claim:", "Factory requeue:", "Factory dispatcher escalating:")
+
+
+def parse_host_claims(comments: list[dict], login: str) -> tuple[list[dict], str]:
+    """Parse authenticated claims and nonce releases from ordered provider comments."""
     claims = []
     requeues = {}
     context = ""
-    for page in pages:
-        for comment in page:
-            if (comment.get("user") or {}).get("login", "").casefold() != host_claim_login():
+    login = login.casefold()
+    for comment in comments:
+        first = (comment.get("body") or "").partition("\n")[0]
+        if not first.startswith(_CLAIM_PREFIXES):
+            continue
+        if (comment.get("user") or {}).get("login", "").casefold() != login:
+            continue
+        escalated = first.startswith("Factory dispatcher escalating:")
+        if escalated:
+            rest = comment["body"].partition("\n")[2]
+            first = rest.partition("\n")[0]
+        if match := re.fullmatch(r"Factory requeue: nonce=(\S+)", first):
+            context = comment["body"] if escalated else comment["body"].partition("\n")[2]
+            requeues[match[1]] = context
+            continue
+        match = re.fullmatch(r"Factory claim: host=(\S+) nonce=(\S+) at=(\S+)", first)
+        if match is None:
+            continue
+        host, nonce, at = match.groups()
+        try:
+            heartbeat = datetime.fromisoformat(at)
+            created = datetime.fromisoformat(comment["created_at"])
+            if heartbeat.utcoffset() is None or created.utcoffset() is None:
                 continue
-            first = (comment.get("body") or "").split("\n", 1)[0]
-            escalated = first.startswith("Factory dispatcher escalating:")
-            if escalated:
-                first = comment["body"].split("\n", 2)[1] if "\n" in comment["body"] else ""
-            if match := re.fullmatch(r"Factory requeue: nonce=(\S+)", first):
-                context = comment["body"] if escalated else comment["body"].partition("\n")[2]
-                requeues[match[1]] = context
-                continue
-            match = re.fullmatch(r"Factory claim: host=(\S+) nonce=(\S+) at=(\S+)", first)
-            if match is None:
-                continue
-            host, nonce, at = match.groups()
-            try:
-                heartbeat = datetime.fromisoformat(at)
-                created = datetime.fromisoformat(comment["created_at"])
-                if heartbeat.utcoffset() is None or created.utcoffset() is None:
-                    continue
-            except (ValueError, KeyError):
-                continue
-            claims.append({**comment, "host": host, "nonce": nonce, "at": at,
-                           "heartbeat": heartbeat, "created": created})
+        except (ValueError, KeyError):
+            continue
+        if not isinstance(cid := comment.get("id"), int) or isinstance(cid, bool):
+            raise ValueError("invalid claim comment ID")  # noqa: TRY004 - invalid provider data
+        claims.append({**comment, "host": host, "nonce": nonce, "at": at,
+                       "heartbeat": heartbeat, "created": created})
     for claim in claims:
         if claim["nonce"] in requeues:
             claim["requeue"] = requeues[claim["nonce"]]
     claims.sort(key=lambda row: (row["created"], row["id"]))
+    return claims, context
+
+
+def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[list[dict], str]:
+    """Read authenticated claims and transition context, including released claims."""
+    comments = _shared_requeue_rows(n, "comments")
+    login = host_claim_login() if require_shared_login or any(
+        (row.get("body") or "").startswith(_CLAIM_PREFIXES) for row in comments
+    ) else ""
+    if require_shared_login and (problem := host_setup_problem(cfg.host_name, login, [], comments)):
+        raise HostSetupError(problem)
+    claims, context = parse_host_claims(comments, login)
     elected = elected_host_claim(claims)
+    if (elected and elected["host"] == cfg.host_name and not live_host_claims(claims)
+            and any((row.get("body") or "").startswith(generation.SHARED_PREFIX) for row in comments)
+            and interrupted_host_claim(n, claims) is None):
+        try:
+            shared = generation.shared_requeue(comments, _shared_requeue_rows(n, "timeline"), REPO, n)
+            # The first receipt must follow the election and name its immutable nonce.
+            ids = [comment.get("id") for comment in comments]
+            if (shared and shared["intent"] == "resume" and shared.get("election") == elected["nonce"]
+                    and shared["comment_id"] in ids[ids.index(elected["id"]):][1:]
+                    and not any(row.get("event") == "generation" and row.get("ticket") == n
+                                and row.get("decision") == shared["decision"]
+                                for row in lifecycle.read_events(EVENTS))):
+                elected["owner_requeue"] = shared
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+            elected["owner_requeue_error"] = str(exc)
     return claims, elected.get("requeue", "") if elected else context
 
 
@@ -722,14 +805,20 @@ def live_host_claims(claims: list[dict]) -> list[dict]:
 
 
 def elected_host_claim(claims: list[dict]) -> dict | None:
+    return elect_host_claim(claims, cfg.claim_ttl_seconds) if claims else None
+
+
+def elect_host_claim(claims: list[dict], ttl_seconds: float) -> dict | None:
     """Recover election ownership after expiry, ignoring overlapping losing comments."""
-    if live := live_host_claims(claims):
-        return live[0]
+    now = datetime.now(UTC)
+    for claim in claims:
+        if (now - claim["heartbeat"]).total_seconds() < ttl_seconds:
+            return claim
     elected = None
     for claim in claims:
         if elected is None or (
             claim["created"] - elected["heartbeat"]
-        ).total_seconds() >= cfg.claim_ttl_seconds:
+        ).total_seconds() >= ttl_seconds:
             elected = claim
     return elected
 
@@ -763,6 +852,11 @@ def interrupted_host_claim(n: int, claims: list[dict]) -> dict | None:
     return elected
 
 
+def _open_ticket_prs(n: int) -> list[dict]:
+    return gh_json(["pr", "list", "--repo", REPO, "--state", "open",
+                    "--head", f"agent/{n}", "--json", "number"])
+
+
 def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
     if live := live_host_claims(claims):
         return f"host claim ({live[0]['host']})"
@@ -774,12 +868,15 @@ def host_claim_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
     if claims:
         if any(row["login"].casefold() != host_claim_login() for row in issue.get("assignees", [])):
             return "assigned"
-        # Only a later election can supersede the expired owner's transition.
-        if "requeue" not in elected_host_claim(claims) and gh_json(
-            ["pr", "list", "--repo", REPO, "--state", "open",
-             "--head", f"agent/{n}", "--json", "number"]
-        ) and interrupted_host_claim(n, claims) is None:
-            return "open PR"
+        elected = elected_host_claim(claims)
+        if "requeue" not in elected and _open_ticket_prs(n) and interrupted_host_claim(n, claims) is None:
+            if not elected.get("owner_requeue"):
+                return "open PR"
+            # A still-present foreign route is not stale for owner-authorized recovery.
+            foreign = {label["name"][5:] for label in issue.get("labels", [])
+                       if label["name"].startswith("host:")} - {cfg.host_name}
+            if foreign:
+                return f"host label ({', '.join(sorted(foreign))})"
     return None
 
 
@@ -802,8 +899,11 @@ def delete_host_claim(n: int, claim: dict) -> None:
 
 
 def release_stale_claims(n: int, issue: dict, claims: list[dict], *, replacement: int | None = None) -> dict:
-    if replacement is None and interrupted_host_claim(n, claims) is not None:
-        # Keep the elected nonce for escalation, including when @me was already removed.
+    if replacement is None and (
+        interrupted_host_claim(n, claims) is not None
+        or (elected_host_claim(claims) or {}).get("owner_requeue")
+    ):
+        # Keep the election until admission can escalate or acquire its replacement.
         return issue
     claims = [row for row in claims if row["id"] != replacement]
     live_ids = {row["id"] for row in live_host_claims(claims)}
@@ -956,17 +1056,27 @@ def frontier() -> list[dict]:
         n = issue["number"]
         if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
             issue["held"] = "initiative record"
-        elif cfg.host_name and (held := host_claim_hold(n, issue, claims := host_claims(n))):
-            issue["held"] = held
-        elif issue["assignees"] and not (cfg.host_name and claims):
-            issue["held"] = "assigned"
         else:
-            # Only candidates surviving metadata admission need blockers and Plan bindings.
-            issue["body"] = selection_body(issue)
-            if blockers := open_blockers(n, issue.get("body", "")):
-                issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
-            else:
+            if _ISSUE_LIST_SESSION.get() is not None:
+                # Discovery is pass-wide; both assignment holds must use live assignees.
+                issue.update(gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"]))
+            try:
+                claims = host_claims(n) if cfg.host_name else []
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+                issue["held"] = f"host claims unavailable: {exc}"
+                log(f"#{n}: skipped ({issue['held']})")
                 continue
+            if cfg.host_name and (held := host_claim_hold(n, issue, claims)):
+                issue["held"] = held
+            elif issue["assignees"] and not (cfg.host_name and claims):
+                issue["held"] = "assigned"
+            else:
+                # Only candidates surviving metadata admission need blockers and Plan bindings.
+                issue["body"] = selection_body(issue)
+                if blockers := open_blockers(n, issue.get("body", "")):
+                    issue["held"] = f"blocked by {', '.join(f'#{b}' for b in blockers)}"
+                else:
+                    continue
         log(f"#{n}: skipped ({issue['held']})")
     return issues
 
@@ -4147,38 +4257,46 @@ def manager_approval(events: list[dict], n: int, head: str) -> bool:
     )
 
 
-def approve_pr(n: int, head: str) -> bool:
+class ApprovalOutcome(IntEnum):
+    DRIFT = 0
+    APPROVED = 1
+    HELD = auto()
+    WAITING_MANAGER = auto()
+
+
+def approve_pr(n: int, head: str) -> ApprovalOutcome:
     """Label and record approval only for matching gate, review, and remote head evidence.
 
-    With `manager.review = "all"` the label additionally waits for a manager APPROVE
-    bound to `head`; until the PR frontier obtains one this returns True without
-    labelling (nothing is wrong, so callers must not escalate). A held PR likewise
-    returns True without approval. A refreshed head needs a fresh decision.
+    Held PRs and heads awaiting `manager.review = "all"` return distinct policy-wait
+    outcomes without approval or escalation. A refreshed head needs a fresh decision.
     """
     events = lifecycle.read_events(EVENTS)
     if not _head_evidence_matches(events, n, head):
-        return False
+        return ApprovalOutcome.DRIFT
     if cfg.manager and cfg.manager_review == "all" and not manager_approval(events, n, head):
         log(f"#{n}: gate and review passed at {head[:12]}; waiting for manager approval (manager.review = all)")
-        return True
-    fields = "number,state,headRefOid,baseRefName,reviewDecision,files,labels"
+        return ApprovalOutcome.WAITING_MANAGER
+    fields = "number,state,headRefOid,baseRefName,reviewDecision,files,labels,isDraft"
     pr = gh_json(["pr", "view", f"agent/{n}", "--repo", REPO, "--json", fields])
     if any(label["name"] == "factory-held" for label in pr.get("labels", [])):
         log(f"#{n}: approval skipped (factory-held)")
-        return True
+        return ApprovalOutcome.HELD
+    if pr.get("isDraft"):
+        log(f"#{n}: approval skipped (draft)")
+        return ApprovalOutcome.HELD
     changed_paths = [
         item["path"] for item in pr.get("files", [])
         if isinstance(item, dict) and isinstance(item.get("path"), str)
     ]
     if not _head_evidence_matches(events, n, head, changed_paths=changed_paths):
-        return False
+        return ApprovalOutcome.DRIFT
     if (
         pr.get("state") != "OPEN"
         or pr.get("headRefOid") != head
         or pr.get("baseRefName") != cfg.main
         or pr.get("reviewDecision") == "CHANGES_REQUESTED"
     ):
-        return False
+        return ApprovalOutcome.DRIFT
     changed = run(
         [
             "gh",
@@ -4193,11 +4311,12 @@ def approve_pr(n: int, head: str) -> bool:
         check=False,
     )
     if changed.returncode:
-        return False
+        return ApprovalOutcome.DRIFT
     fresh = gh_json(["pr", "view", str(pr["number"]), "--repo", REPO, "--json", fields])
     held = any(label["name"] == "factory-held" for label in fresh.get("labels", []))
+    draft = fresh.get("isDraft")
     if (
-        held
+        held or draft
         or fresh.get("state") != "OPEN"
         or fresh.get("headRefOid") != head
         or fresh.get("baseRefName") != cfg.main
@@ -4210,10 +4329,11 @@ def approve_pr(n: int, head: str) -> bool:
         )
         if withdrawn.returncode:
             log(f"#{n}: approval withdrawal failed; {FACTORY_APPROVED} may remain")
-            return False
-        if held:
-            log(f"#{n}: approval withdrawn (factory-held)")
-        return held
+            return ApprovalOutcome.DRIFT
+        if held or draft:
+            log(f"#{n}: approval withdrawn ({'factory-held' if held else 'draft'})")
+            return ApprovalOutcome.HELD
+        return ApprovalOutcome.DRIFT
     if not manager_approval(events, n, head):
         from factory import trace
 
@@ -4247,7 +4367,7 @@ def approve_pr(n: int, head: str) -> bool:
         gate_head=head, review_head=head,
     )
     retain_handoff(n, head)
-    return True
+    return ApprovalOutcome.APPROVED
 
 
 def signoff() -> str:
@@ -4501,20 +4621,11 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
     opened = generation.owner_requeue(lifecycle.read_events(EVENTS), n)
     if any(label.startswith("host:") for label in labels):
         try:
-            def shared_rows(endpoint: str) -> list[dict]:
-                pages = gh_json(["api", "--paginate", "--slurp", f"repos/{REPO}/issues/{n}/{endpoint}"])
-                if not isinstance(pages, list) or any(
-                    not isinstance(page, list) or any(not isinstance(row, dict) for row in page)
-                    for page in pages
-                ):
-                    raise ValueError(f"invalid shared requeue {endpoint}")
-                return [row for page in pages for row in page]
-
-            comments = shared_rows("comments")
+            comments = _shared_requeue_rows(n, "comments")
             shared = None
             if any((row.get("body") or "").startswith(generation.SHARED_PREFIX) for row in comments):
-                shared = generation.shared_requeue(comments, shared_rows("timeline"), REPO, n)
-            if shared:
+                shared = generation.shared_requeue(comments, _shared_requeue_rows(n, "timeline"), REPO, n)
+            if shared and "election" not in shared:
                 events = lifecycle.read_events(EVENTS)
                 if any(row.get("event") == "generation" and row.get("ticket") == n
                        and row.get("decision") == shared["decision"] for row in events):
@@ -4701,10 +4812,33 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         if carries_upstream
         else ("rebase", ["git", "rebase", f"origin/{cfg.main}"])
     )
-    if run(cmd, cwd=wt, check=False).returncode != 0:
-        unmerged = run(["git", "diff", "--name-only", "-z", "--diff-filter=U"], cwd=wt, check=False).stdout
-        conflicts = [path for path in unmerged.split("\0") if path]
+    refreshed = run(cmd, cwd=wt, check=False)
+    if refreshed.returncode != 0:
+        diff_cmd = ["git", "diff", "--name-only", "-z", "--diff-filter=U"]
+        unmerged = run(diff_cmd, cwd=wt, check=False)
+        conflicts = [path for path in unmerged.stdout.split("\0") if path]
+        diagnostic = ""
+        if unmerged.returncode or not conflicts:
+            # rerere.autoupdate can stage every conflict while rebase still exits nonzero.
+            # Staged paths also include clean changes, so they are not a conflict-list fallback.
+            status_cmd = ["git", "status", "--untracked-files=no"]
+            status = run(status_cmd, cwd=wt, check=False)
+            diagnostic = "## Refresh failure diagnostics (before abort)\n\n" + "\n\n".join(
+                f"### `{shlex.join(argv)}` (exit {result.returncode})\n\n"
+                + stderr_tail(result.stdout + "\n" + result.stderr).replace("\0", "\\0")
+                for argv, result in ((cmd, refreshed), (diff_cmd, unmerged), (status_cmd, status))
+            )
         run(["git", verb, "--abort"], cwd=wt, check=False)
+        if diagnostic:
+            why = (
+                f"could not list unmerged paths (git diff exit {unmerged.returncode})"
+                if unmerged.returncode else "no unmerged paths reported (git diff exit 0)"
+            )
+            withdraw(
+                f"{verb} onto moved main failed: {why}; worktree {wt}",
+                "refresh_conflict", extra=diagnostic,
+            )
+            return False
         # Routine worker work (#295): the ticket goes back to the frontier on the same worktree and
         # branch, bounded by `review_rounds` conflict rounds. A human gets it only for a protected
         # path without authority, rounds used up, or a ticket that is no longer open.
@@ -4940,10 +5074,16 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             "pr_checks_failed" if pr_failed else "review_revise",
         )
         return False
-    if not approve_pr(n, head):
-        withdraw("approval evidence, head, or human review state changed before refreshed approval", "approval_drift")
-        return False
-    log(f"#{n}: PR #{pr} {verb}d onto current main, re-gated, and re-approved at {head[:12]}")
+    match approve_pr(n, head):
+        case ApprovalOutcome.DRIFT:
+            withdraw("approval evidence, head, or human review state changed before refreshed approval", "approval_drift")
+            return False
+        case ApprovalOutcome.HELD:
+            log(f"#{n}: held (approval skipped, factory-held) at {head[:12]}")
+        case ApprovalOutcome.WAITING_MANAGER:
+            log(f"#{n}: waiting (manager approval) at {head[:12]}")
+        case ApprovalOutcome.APPROVED:
+            log(f"#{n}: PR #{pr} {verb}d onto current main, re-gated, and re-approved at {head[:12]}")
     return True
 
 
@@ -5017,7 +5157,7 @@ def land_pass(dry_run: bool) -> None:
 
 def merge_pass_locked(dry_run: bool) -> None:
     """Ticket PR merge stage; `factory learn` PRs in the same listing go to `learn.promote_pass` first."""
-    prs = gh_json(
+    prs = gh_json_retry(
         [
             "pr",
             "list",
@@ -5029,7 +5169,8 @@ def merge_pass_locked(dry_run: bool) -> None:
             "1000",
             "--json",
             "number,headRefName,headRefOid,baseRefName,isDraft,labels,reviewDecision",
-        ]
+        ],
+        dry_run=dry_run,
     )
     if len(prs) > 999:
         log("WARN merge: open PR listing reached --limit 1000; older PRs may be omitted")
@@ -5044,7 +5185,10 @@ def merge_pass_locked(dry_run: bool) -> None:
     candidates = []
     for pr in prs:
         m = re.fullmatch(r"agent/(\d+)", pr["headRefName"])
-        if not m or pr["isDraft"]:
+        if (
+            not m or pr["isDraft"]
+            or any(label["name"] == "factory-held" for label in pr["labels"])
+        ):
             continue
         if pr.get("baseRefName") != cfg.main:
             log(f"PR #{pr['number']}: targets {pr.get('baseRefName')!r}, not {cfg.main!r}; not merging")
@@ -5057,7 +5201,12 @@ def merge_pass_locked(dry_run: bool) -> None:
         candidates.append((pr["number"], int(m.group(1)), pr.get("headRefOid")))
     for pr_num, n, listed_head in sorted(candidates):
         if cfg.host_name is not None:
-            elected = elected_host_claim(host_claims(n))
+            try:
+                claims = host_claims(n)
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+                log(f"PR #{pr_num}: skipped (host claims unavailable: {exc})")
+                continue
+            elected = elected_host_claim(claims)
             if elected is not None and elected["host"] != cfg.host_name:
                 log(f"PR #{pr_num}: skipped, elected claim belongs to host {elected['host']}")
                 continue
@@ -5166,6 +5315,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                 or fresh.get("headRefName") != f"agent/{n}"
                 or fresh.get("baseRefName") != cfg.main
                 or fresh.get("isDraft")
+                or "factory-held" in labels
                 or FACTORY_APPROVED not in labels
                 or fresh.get("reviewDecision") == "CHANGES_REQUESTED"
             ):
@@ -5352,6 +5502,7 @@ def merge_pass_locked(dry_run: bool) -> None:
                 or final.get("headRefOid") != head
                 or final.get("baseRefName") != cfg.main
                 or final.get("isDraft")
+                or "factory-held" in final_labels
                 or FACTORY_APPROVED not in final_labels
                 or final.get("reviewDecision") == "CHANGES_REQUESTED"
             ):
@@ -5789,12 +5940,9 @@ def process_ticket(
                 try:
                     claims, shared_context = host_claim_state(n, require_shared_login=True)
                 except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
-                    if any(label["name"].startswith("host:") for label in fresh["labels"]):
-                        escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume",
-                                 None, code="dispatcher_error", release_claim=False)
-                        return
-                    raise
-                fresh = release_stale_claims(n, fresh, claims)
+                    log(f"#{n}: skipped (host claims unavailable: {exc})")
+                    execution.outcome, execution.reason = "not_admitted", "host_claims_unavailable"
+                    return
             if not forced and (
                 fresh["state"].upper() != "OPEN"
                 # Authenticated claims arbitrate a shared bot assignment below;
@@ -5806,14 +5954,18 @@ def process_ticket(
                 execution.outcome = "not_admitted"
                 execution.reason = "state_changed"
                 return
+            if cfg.host_name:
+                if held := host_claim_hold(n, fresh, claims):
+                    log(f"#{n}: skipped ({held})")
+                    execution.outcome, execution.reason = "not_admitted", "host_claim_held"
+                    return
+                fresh = release_stale_claims(n, fresh, claims)
             if cfg.host_name and (interrupted := interrupted_host_claim(n, claims)):
                 # Admission reads can race a heartbeat or another host's replacement.
                 current = host_claims(n)
                 owner = interrupted_host_claim(n, current)
                 if (owner is not None and owner["nonce"] == interrupted["nonce"]
-                        and host_claim_hold(n, fresh, current) is None
-                        and gh_json(["pr", "list", "--repo", REPO, "--state", "open",
-                                     "--head", f"agent/{n}", "--json", "number"])):
+                        and host_claim_hold(n, fresh, current) is None and _open_ticket_prs(n)):
                     evidence = "local history unavailable"
                     if (wt / ".git").exists():
                         head = run(["git", "rev-parse", "HEAD"], cwd=wt, check=False).stdout.strip()
@@ -5832,7 +5984,9 @@ def process_ticket(
                     )
                     return
             labels = {label["name"] for label in fresh["labels"]}
-            if not observe_owner_requeue(n, fresh):
+            owner_requeue = (elected_host_claim(claims) or {}).get("owner_requeue")
+            recovering_open_pr = bool(owner_requeue and _open_ticket_prs(n))
+            if owner_requeue is None and not observe_owner_requeue(n, fresh):
                 return
             profile = cfg.worker_key(labels)
             launch = fallback_worker(profile)
@@ -5867,6 +6021,21 @@ def process_ticket(
                        issue={key: fresh.get(key) for key in ("title", "body", "comments")})
 
             if cfg.host_name:
+                if owner_requeue:
+                    # The worker/plan probes can outlive the shared evidence we selected.
+                    try:
+                        claims = host_claims(n)
+                    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+                        log(f"#{n}: skipped (host claims unavailable: {exc})")
+                        execution.outcome, execution.reason = "not_admitted", "host_claims_unavailable"
+                        return
+                    elected = elected_host_claim(claims) or {}
+                    if elected.get("owner_requeue") != owner_requeue:
+                        log(f"#{n}: skipped (owner requeue changed before claim)")
+                        execution.outcome, execution.reason = "not_admitted", "claim_changed"
+                        return
+                    fresh = gh_json(["issue", "view", str(n), "--repo", REPO,
+                                     "--json", "state,labels,assignees,title,body,comments"])
                 host_claim = acquire_host_claim(n, fresh, claims, forced=forced)
                 if host_claim is None:
                     execution.outcome, execution.reason = "not_admitted", "claim_lost"
@@ -5884,6 +6053,11 @@ def process_ticket(
                 execution.wait("claim_failed", mode="retry_next_pass")
                 return
             claimed = True
+            if owner_requeue:
+                events = lifecycle.read_events(EVENTS)
+                record("generation", ticket=n, cause="owner_requeue", source="requeue_agent",
+                       generation=generation.current(events, n).number + 1, intent="resume",
+                       decision=owner_requeue["decision"], actor=owner_requeue["actor"])
             if host_claim is not None:
                 fresh = release_stale_claims(n, fresh, claims, replacement=host_claim.comment["id"])
             record_claim_decision(n, True, admission_id)
@@ -6116,11 +6290,19 @@ def process_ticket(
                          code="pr_checks_failed")
             elif verdict != "APPROVE":
                 escalate(n, f"REVISE verdict after {cfg.review_rounds} review round(s)", logfile, code="review_revise")
-            elif approve_pr(n, gate_head):
-                log(f"#{n}: done (approved at {gate_head[:12]})")
+            elif recovering_open_pr:
+                log(f"#{n}: recovered PR reviewed at {gate_head[:12]}; approval left unchanged")
             else:
-                escalate(n, "approval evidence, head, or human review state changed before approval", logfile,
-                         code="approval_drift")
+                match approve_pr(n, gate_head):
+                    case ApprovalOutcome.APPROVED:
+                        log(f"#{n}: done (approved at {gate_head[:12]})")
+                    case ApprovalOutcome.HELD:
+                        log(f"#{n}: held (approval skipped, factory-held) at {gate_head[:12]}")
+                    case ApprovalOutcome.WAITING_MANAGER:
+                        log(f"#{n}: waiting (manager approval) at {gate_head[:12]}")
+                    case ApprovalOutcome.DRIFT:
+                        escalate(n, "approval evidence, head, or human review state changed before approval", logfile,
+                                 code="approval_drift")
         except HostSetupError as exc:
             log(f"#{n}: refused ({exc})")
             execution.outcome, execution.reason = "not_admitted", "host_setup"
@@ -6468,6 +6650,10 @@ def main(argv: list[str]) -> int:
     installed, target = config.engine_commit(), config.engine_target()
     stale = bool(installed and target and installed != target)
     yield_for_update = stale and cfg.engine_yield_for_update
+
+    if not args.dry_run:
+        # Reconcile before entering any dispatcher scope or holding a journal flock.
+        lifecycle.observe(EVENTS)
 
     # Lazy: an idle pass (nothing claimed, merged, waited on or failed) journals no lifecycle rows.
     with nullcontext() if args.dry_run else lifecycle.scope(

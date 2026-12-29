@@ -4,9 +4,9 @@
 its completion record; `factory/gate.py` (the reader) recomputes it with this same code
 and refuses any record whose scope differs. The rule is the runner's historical diff:
 
-    git diff --unified=0 --no-renames --diff-filter=AM <base>...HEAD -- 'factory/*.py'
+    git diff --unified=0 --no-renames --diff-filter=AM <base>...HEAD -- 'factory/*.py' 'scripts/*.py'
 
-i.e. destination lines added or modified in added/modified `factory/*.py` files, with
+i.e. destination lines added or modified in added/modified `factory/*.py` and `scripts/*.py` files, with
 renames split into delete + add. Both refs are resolved to commits first and the diff
 runs between `git merge-base <base> <head>` and `<head>` (what `A...B` means to git
 diff), so the record names commits, never labels. A file whose hunks only delete lines
@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 RULE = "factory-py-am-u0-v1"
-PATHSPEC = "factory/*.py"
+PATHSPEC = ("factory/*.py", "scripts/*.py")
 DEFAULT_BASE = "origin/main"
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _INDEX = re.compile(r"index [0-9a-f]+\.\.([0-9a-f]+)(?: \d+)?")
@@ -97,7 +97,7 @@ def diff_command(*revs: str) -> list[str]:
     """The rule's one `git diff` invocation over `revs` (`A...B`, or `<merge-base> <head>`)."""
     return ["git", "diff", "--unified=0", "--no-renames", "--diff-filter=AM", "--full-index",
             "--no-color", "--text", "--no-textconv", "--no-ext-diff",
-            "--src-prefix=a/", "--dst-prefix=b/", *revs, "--", PATHSPEC]
+            "--src-prefix=a/", "--dst-prefix=b/", *revs, "--", *PATHSPEC]
 
 
 def parse(diff: str) -> tuple[tuple[str, str | None, tuple[int, ...]], ...]:

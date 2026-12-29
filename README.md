@@ -85,6 +85,12 @@ never opens a new release PR. It does not run ticket admission, worker probes,
 review intake, manager or learning, and cannot be combined with `--ticket`.
 No landing approval, exact-head CI, freshness or host ownership requirement changes.
 
+Landing and automatic merges refuse draft PRs and PRs carrying `factory-held`,
+including ticket, lessons/CURATE, and release PRs. Labels and draft state are
+re-read before merging; lessons PRs are checked before adding `factory-approved`.
+GitHub has no atomic label-conditioned merge, so a hold applied after the final
+read can still race the merge.
+
 `doctor` checks the configured dashboard bind address and port; `install --dashboard`
 refuses a foreign or unidentified holder before writing units. Each factory needs
 its own `[repo."owner/name".dashboard] port` in the host config. The preflight cannot
@@ -869,12 +875,16 @@ events one projected, bounded page at a time, so either host can requeue, large 
 payloads do not block preparation, and later manager failures do not hide the pin.
 Unpinned tickets stay unpinned; unavailable history refuses preparation.
 
-Host-pinned requeues publish a `Factory requeue decision:` comment before changing
-labels. The bound host reads all shared comments and the issue timeline to match the
-decision to its author's `ready-for-agent` transition, even without a local escalation
-record. Each decision opens at most one local generation; later label transitions do
-not replay it. Unreadable or malformed shared intent escalates before a worker starts,
-rather than falling back to resume.
+Host-pinned requeues, requeues that leave another account assigned, and resumes
+bound to a host claim publish a `Factory requeue decision:` comment before changing
+labels. The bound host matches the decision to its author's `ready-for-agent`
+transition in the issue timeline. Each decision opens at most one local generation;
+later label transitions do not replay it. Unreadable or malformed shared intent
+never authorizes open-PR recovery. A completed, lapsed election can release an open
+PR only on its owning host, with a confirmed `resume` naming that election. This
+keeps the existing branch and checkout and leaves the PR's draft, hold and approval
+unchanged. For ordinary host-pinned admission, unreadable shared intent escalates
+before launch if claim ownership has already been verified.
 
 `requeue_agent` takes an optional `intent`. With `resume` (the default, and what a
 plain relabel means), the branch, worktree and refresh context are kept. Before
@@ -1229,7 +1239,15 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    fails as `protected-tests`; other languages retain the configured path-based
    add-only policy. `factory-add-only-override` bypasses
    that function check as well, so manager authorization also works on bug
-   tickets. The `factory-protected-override` label bypasses both path and
+   tickets. It still requires every pre-existing assertion in modified add-only
+   Python test files to remain present in the same test function (including
+   duplicate occurrences, mock `assert*` calls, and pytest assertion helpers).
+   Non-test helper assertions are protected too. Renaming or deleting tests,
+   adding skip/xfail markers, changing enclosing conditions or loops, wrapping
+   assertions in conditional/loop/exception handlers, or adding early exits
+   before them fails `protected-paths`. New assertions, formatting, reordering,
+   and wrapping in `with` blocks are allowed.
+   The `factory-protected-override` label bypasses both path and
    function protection; a ticket line `factory-protected-override: <reason>`
    bypasses only function protection on bug tickets. An `upstream sync:`
    ticket's worker otherwise gets no override; only upstream-authored content
@@ -1356,12 +1374,12 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    failure leaves an already-`ready-for-human` ticket on its existing escalation
    instead of posting another escalation comment or consuming another manager
    round.
-   `APPROVE` skips PRs carrying `factory-held`, draft or not, without adding
-   `factory-approved` or recording approval. After a hold is removed, approval
-   still requires the exact remote commit that passed the gate and review.
-   A hold observed in the post-label check withdraws the label without recording
-   approval. Successful label operations and gate/review commits are recorded
-   in `.factory/events.jsonl`.
+   `APPROVE` skips drafts and PRs carrying `factory-held`, without adding
+   `factory-approved` or recording approval. After a PR is made ready and any
+   hold is removed, approval still requires the exact remote commit that passed
+   the gate and review. A draft or hold observed in the post-label check withdraws
+   the label without recording approval. Successful label operations and
+   gate/review commits are recorded in `.factory/events.jsonl`.
    The optional `[review].policy` path defaults to `REVIEW.md`. Factory reads it
    from the base ref, never the worker head, so add that path to
    `[gate].protected_paths`. The policy can define bug/security/spec passes,
@@ -1417,29 +1435,45 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Non-actionable High disagreements retain the bounded disagreement path.
    `[review].second_command` is a host-only override of the code default.
    Non-mutation PR-check failures use the ordinary gate-failure loop, not the
-   disagreement path. Mutation runs related tests first and stops after the first
-   failure; a surviving mutant still has to pass every discovered test. Every
+   disagreement path. Mutation schedules risk and related test modules first in
+   balanced parallel shards, stopping at the first failure within each module.
+   Every module runs in its own process; a verdict requires a definitive result
+   from every module. Missing, interrupted or invalid shard results exit 3
+   (tool-broken evidence), never a kill or survival.
+   A surviving mutant still has to pass every discovered test. Every
    changed-line mutant runs; deterministic unchanged-line fill brings smaller
    samples up to 200. The report and completion record carry the full changed-line
    total; a complete proof must have run at least that many mutants.
    The gate timeout minus 60 seconds covers preparation, baseline, and mutants
    together. After baseline completes, each mutant gets
-   `min(max(60, 3 * baseline), remaining / 4)` seconds, with `remaining` fixed at
-   baseline completion. Per-mutant timeouts count as killed; their count and each
-   mutant's file, line and operator appear in the report and completion record.
-   A per-mutant cap below baseline duration leaves the run incomplete and cannot
-   disprove reviewed equivalents. Workers continue with remaining mutants after such cuts.
+   `min(max(60, 3 * baseline), max(baseline, remaining / 4))` seconds, with
+   `remaining` fixed at baseline completion. No mutant starts unless the remaining
+   deadline budget can cover the measured baseline; otherwise the run explains the
+   insufficient baseline budget and exits nonzero with incomplete proof, even in
+   report-only mode. This also applies when verification or earlier mutants consume
+   the affordable window. Configured budgets and deadlines are unchanged.
+   Per-mutant timeouts count as killed; their count and each mutant's file, line and
+   operator appear in the report and completion record.
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
-   after the absolute deadline are also incomplete, not survivors or blocking failures;
-   a baseline that never passes within the deadline and tool failures still fail.
+   after the absolute deadline are incomplete, not survivors. Apart from the
+   insufficient-baseline-budget exception above, they do not cause a nonzero exit;
+   blocking proof still rejects every incomplete record. A baseline that never
+   passes within the deadline and tool failures still fail.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
-   Mutation workers default to `os.cpu_count() or 1`, bounded by the sampled mutant
-   count (at least one worker). Set the runtime environment variable
+   Baseline and every mutant use the same test-shard count, defaulting to
+   `os.cpu_count() or 1`. Outer mutation workers are bounded by CPU count divided
+   by that shard count and the sampled mutant count (at least one worker).
+   Set the runtime environment variable
    `FACTORY_MUTATION_MAX_WORKERS=8` to lower concurrency without changing repository
    configuration. Caps above CPU count do not raise it; empty or invalid values
-   fall back to CPU count, and integer values below 1 clamp to 1. The report prints
+   fall back to the CPU-share bound, and integer values below 1 clamp to 1. The report prints
    the effective worker count, CPU default, any supplied cap, and mutant-count bound.
+   Test-module shards use measured Ultron durations for known slow modules and
+   test-case counts otherwise. `FACTORY_MUTATION_TEST_SHARDS` can lower the shared
+   shard count, allowing more outer workers within the same CPU budget (invalid
+   values use the default, values below 1 clamp to 1).
+   The reported baseline duration is the sharded wall time; deadlines are unchanged.
    Baseline and mutant subprocesses disable bytecode writes, preventing cached
    baseline code from masking same-size mutations in reused scratch copies.
    On `proof = "mutation-v1"` checks, the gate recomputes committed scope from raw
@@ -1524,6 +1558,13 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    head, target branch, label, and veto are then re-read immediately before
    `gh pr merge --match-head-commit <sha>`. Missing,
    unbound, legacy, or stale approval evidence never merges.
+   Landing's open-PR list and watch's existing-filing `state,closedAt,body`
+   lookup retry HTTP 5xx and connection failures twice, after 1s and 2s.
+   Each retry records `github-read-retry` with `command`, `attempt` (1 or 2),
+   `delay` in seconds, and the redacted stderr `reason`; dry runs only log.
+   Other HTTP errors and invalid JSON are not retried. Exhausted failures
+   still raise and retain the pass's existing lifecycle failure evidence.
+   Budgets, command timeouts, and other GitHub reads are unchanged.
    With `[eval] schedule = true`, a PR changing worker configuration/routing,
    standing prompts, lessons, or skills also needs an `eval-summary` `keep`
    verdict bound to that exact head; a missing or `revert` claim waits without
@@ -1544,7 +1585,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    conflict escalates as `refresh_conflict`, with the conflicting files in the
    packet, when it touches `gate.protected_paths` without
    `factory-protected-override`, when `review_rounds` conflict requeues are
-   already used up, or when the ticket is not open.
+   already used up, or when the ticket is not open. An empty or failed unmerged-path
+   query also escalates as `refresh_conflict`, retaining refresh and query exit codes,
+   output and pre-abort Git status rather than issuing an unnamed-conflict brief.
+   This includes remembered resolutions auto-staged by Git's `rerere.autoupdate`.
    Conflicts in `add_only_paths` go to the worker; the gate's add-only check
    judges the resolution (`factory-add-only-override` or manager `AUTHORIZE`
    to rewrite existing lines).
@@ -1880,7 +1924,10 @@ comment; human removals and later edits still hold automatic management.
 
 Expired claims are admitted through the frontier only when no other hold exists.
 A human assignee remains a hold. An open `agent/<ticket>` PR also remains a hold
-for foreign claims or completed attempts. When the elected own-host claim expires
+for foreign claims or completed attempts, except when the owning host sees a newer
+confirmed owner `resume` decision for the completed election. This keeps the existing
+branch and worktree and does not lift a PR hold or grant approval. The manager does
+not process a PR while its ticket claim is live. When the elected own-host claim expires
 without completion or escalation, the next pass instead escalates to `ready-for-human`
 under the ticket lock and posts a nonce-bearing `Factory requeue` comment.
 Missing local attempt evidence is recoverable, including a kill before `claimed`
@@ -2374,8 +2421,30 @@ segment into the oldest kept segment and removes the excess segments. Thus
 (segments oldest first, then the live file) and dedupe, attempt counts and
 spend survive rotation. All commands that load repository configuration,
 including worker commands in worktrees, use its journal settings. Tail-only
-readers (runtime status, briefing, evidence) read the live file alone. An
-execution is one entered scope, not a ticket's entire history. A dispatcher
+readers (runtime status, briefing, evidence) read the live file alone.
+
+Open-only overflow never creates an empty segment or shifts existing archives.
+After a rotation, `events.jsonl.rotation` records the retained live byte count
+and inode under the same flock. When the retained histories exceed half of
+`max_mb`, appends and exits wait for half of `max_mb` in additional growth
+before triggering another rotation. Otherwise, rotation starts when the live
+file exceeds `max_mb`.
+This checkpoint is a scan budget, not execution or recovery evidence.
+Open execution evidence can exceed the configured byte limit; it is never
+discarded to satisfy that limit. Zero exits in the live file alone does not
+mean exits were never emitted: closed histories are in the gzip segments.
+Non-dry-run dispatcher startup (including `--land-only`) reconciles executions
+proven interrupted by process and lock evidence before entering its lazy scope.
+Startup reconciliation can archive newly closed histories, including prior
+boots, in at most one rotation per pass. It follows the same growth budget
+unless the rows for executions reconciled in that pass reach half of `max_mb`.
+Reconciliation does not release locks, kill processes or claim tickets. An idle
+pass adds no dispatcher lifecycle rows, and dry runs do not reconcile the journal.
+Journal operations warn on stderr after five minutes waiting for the journal
+flock or holding it without completing the operation, independently of the
+journal. The alarm includes PID and path; it never releases locks or kills work.
+
+An execution is one entered scope, not a ticket's entire history. A dispatcher
 pass, an independent triage run with no tickets, every worker attempt, and
 each later PR revisit have their own identities. Parent/child scopes may
 overlap; never collapse them into the newest ticket event.

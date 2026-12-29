@@ -314,6 +314,9 @@ class LightweightListsTest(unittest.TestCase):
                 fields = args[args.index("--json") + 1].split(",")
                 return [{k: v for k, v in row.items() if k in fields} for row in rows
                         if label is None or label in {item["name"] for item in row["labels"]}]
+            if args[args.index("--json") + 1] == "assignees":
+                row = next(row for row in rows if row["number"] == int(args[2]))
+                return {"assignees": row["assignees"]}
             self.assertEqual(args[:3], ["issue", "view", "3"])
             return {"body": "unbound", "updatedAt": "v1"}
 

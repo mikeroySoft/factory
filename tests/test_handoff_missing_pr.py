@@ -49,7 +49,7 @@ class MissingPrHandoff(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0, f'https://github.com/acme/widgets/issues/{args[3]}#issuecomment-{len(comments)}\n')
 
             from factory import plan
-            with patch.multiple(dispatch, cfg=cfg, EVENTS=events, FACTORY=root, create=True), \
+            with patch.multiple(dispatch, cfg=cfg, REPO=cfg.repo, EVENTS=events, FACTORY=root, create=True), \
                  patch.object(dispatch, 'gh_json', side_effect=gh), \
                  patch.object(dispatch, 'initiative_kind', return_value=False), \
                  patch.object(dispatch, 'run', side_effect=run), \
