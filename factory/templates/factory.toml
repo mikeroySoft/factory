@@ -165,7 +165,7 @@ exclusive = false
 # name = "lint"
 # run = ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
 #
-# SwiftPM repro checks declare their repository-relative package ("." for root).
+# SwiftPM repro requires a check declaring its repository-relative package ("." for root).
 # Wrappers must forward the appended filter and reporting options to swift test.
 # [[gate.check]]
 # name = "swift-tests"

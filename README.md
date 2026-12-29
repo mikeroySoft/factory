@@ -1276,8 +1276,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    (XCTest `test…` methods and Swift Testing `@Test` functions, including
    parameterized tests and `@Suite` members). Swift IDs use `Suite.function`
    (or `function` for top-level tests), with a package-qualified alias such as
-   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. An XCTest
-   repro needs a unique `Suite.method` name within its package.
+   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. XCTest results
+   do not identify the source file, so a repro needs a unique `Suite.method`
+   name across tracked SwiftPM sources at both revisions. A package-qualified
+   handoff ID does not disambiguate XCTest results.
 
    Set `swift_package` on each SwiftPM test check the gate should use for
    reproduction. It is the repository-relative package directory (`"."` for
@@ -1294,8 +1296,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    options, which any wrapper must forward to `swift test` for that package.
    It does not remove existing options, so avoid filters or reporting options
    that conflict. Omit `swift_package` on unrelated checks. If no check declares
-   the package, the gate uses `swift test --package-path <package>`. Keep
-   `.factory.toml` and any wrappers in `protected_paths`.
+   the repro's package, the gate fails and tells you which `swift_package`
+   setting to add; it never substitutes a default command. Keep `.factory.toml`
+   and any wrappers in `protected_paths`.
 
    For Swift, the gate tries checks in declaration order at HEAD. A launcher
    failure or no evidence of the selected test lets the next check try; a

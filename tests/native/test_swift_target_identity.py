@@ -31,7 +31,10 @@ def manifest(repo: Path, targets: str, path: str = "Package.swift") -> None:
           f'let package = Package(name: "Fixture", targets: [{targets}])\n')
 
 
-def configure(repo: Path, checks: str = '[[gate.check]]\nname = "swift"\nrun = ["swift", "test"]\n') -> None:
+def configure(
+    repo: Path,
+    checks: str = '[[gate.check]]\nname = "swift"\nrun = ["swift", "test"]\nswift_package = "."\n',
+) -> None:
     write(repo, ".factory.toml", checks)
     gate.configure(config.load(repo))
 
@@ -418,3 +421,88 @@ swift_package = "."
                              [("bug-repro-head", "FAIL")], checks)
             self.assertIn("did not pass in execution", checks[0][2])
             self.assertIn("exit 0", checks[0][2])
+
+    def test_outer_suite_traits_protect_an_extension_below_a_nested_manifest(self):
+        with repository() as (repo, _):
+            manifest(repo, '.testTarget(name: "OuterTests", path: "Quality", '
+                     'exclude: ["Nested/Package.swift", "Nested/Tests"])')
+            manifest(repo, '.testTarget(name: "InnerTests")', "Quality/Nested/Package.swift")
+            write(repo, "Quality/Nested/Tests/InnerTests/Inner.swift",
+                  "import Testing\n@Test func innerCase() {}\n")
+            primary = "Quality/Cards.swift"
+            extension = "Quality/Nested/Expiry.swift"
+            write(repo, primary, "import Testing\nstruct Cards {}\n")
+            write(repo, extension, "import Testing\n"
+                  "extension Cards { @Test func expiry() { #expect(24 > 0) } }\n")
+            snapshot(repo, "outer test target compiles an extension below a nested manifest")
+            base = git(repo, "rev-parse", "HEAD")
+
+            command = ["swift", "test", "--filter", "Cards/expiry"]
+            self.assertIn("Test expiry() passed", self.successful_output(command))
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+            write(repo, primary, 'import Testing\n@Suite(.disabled("retired")) struct Cards {}\n')
+            snapshot(repo, "disable the outer test through its cross-package suite header")
+
+            self.assertIn("Test expiry() skipped", self.successful_output(command))
+            self.assertEqual(gate.check_existing_tests(base),
+                             (False, f"{extension}:Cards.expiry: modified"))
+
+    def test_same_named_xctest_in_wrong_package_cannot_supply_repro_evidence(self):
+        with repository() as (repo, _):
+            for package in ("Intended", "Other"):
+                manifest(repo, f'.testTarget(name: "{package}Tests")', f"{package}/Package.swift")
+                write(repo, f"{package}/Tests/{package}Tests/Value.swift", "let fixtureValue = 0\n")
+            configure(repo, '[[gate.check]]\nname = "misdirected"\nswift_package = "Intended"\n'
+                      'run = ["swift", "test", "--package-path", "Other"]\n')
+            snapshot(repo, "base with two Swift packages")
+            base = git(repo, "rev-parse", "HEAD")
+
+            source = ("import XCTest\nfinal class Legacy: XCTestCase {\n"
+                      "    func testBoundary() { XCTAssertEqual(fixtureValue, 1) }\n}\n")
+            for package in ("Intended", "Other"):
+                write(repo, f"{package}/Tests/{package}Tests/Legacy.swift", source)
+            snapshot(repo, "add same-named XCTest cases in both packages")
+            write(repo, "Other/Tests/OtherTests/Value.swift", "let fixtureValue = 1\n")
+            snapshot(repo, "fix only the other package")
+
+            selector = ["--filter", "Legacy/testBoundary", "--verbose"]
+            self.assertRegex(self.successful_output([*gate.cfg.checks[0].run, *selector]),
+                             r"Test Case '.*OtherTests\.Legacy.*testBoundary.*' passed")
+            intended = gate.timed(["swift", "test", "--package-path", "Intended", *selector])
+            self.assertEqual(intended.returncode, 1, intended.stdout + intended.stderr)
+            self.assertRegex(intended.stdout + intended.stderr,
+                             r"Test Case '.*IntendedTests\.Legacy.*testBoundary.*' failed")
+            checks = gate.check_bug_reproduction(base, "Intended::Legacy.testBoundary", None)
+            self.assertEqual([(name, status) for name, status, _ in checks],
+                             [("bug-repro-before", "FAIL")], checks)
+            self.assertIn("ambiguous XCTest reproduction", checks[0][2])
+
+    def test_swift_repro_requires_a_check_declaring_its_package(self):
+        with repository() as (repo, _):
+            package = "packages/CardsKit"
+            manifest(repo, '.testTarget(name: "CardsTests")', f"{package}/Package.swift")
+            test_dir = f"{package}/Tests/CardsTests"
+            write(repo, f"{test_dir}/Other.swift", "import Testing\n@Test func otherCase() {}\n")
+            check = ('[[gate.check]]\nname = "cards-tests"\n'
+                     f'run = ["swift", "test", "--package-path", "{package}"]\n')
+            configure(repo, check)
+            snapshot(repo, "base with a native test check but no package declaration")
+            base = git(repo, "rev-parse", "HEAD")
+
+            write(repo, f"{test_dir}/Expiry.swift",
+                  "import Testing\nstruct Cards {\n"
+                  "    @Test(arguments: [25, 26]) func expiry(hours: Int) {\n"
+                  "        #expect(isExpired(hours))\n    }\n}\n")
+            snapshot(repo, "reproduction references the missing API")
+            write(repo, f"{test_dir}/ExpiryRule.swift",
+                  "func isExpired(_ hours: Int) -> Bool { hours > 24 }\n")
+            snapshot(repo, "fix the bug for both parameter cases")
+
+            test = f"{package}::Cards.expiry"
+            checks = gate.check_bug_reproduction(base, test, None)
+            self.assertEqual([(name, status) for name, status, _ in checks],
+                             [("bug-repro-head", "FAIL")], checks)
+            self.assertIn(f'swift_package = "{package}"', checks[0][2])
+
+            configure(repo, check + f'swift_package = "{package}"\n')
+            self.assertIn("cannot find 'isExpired' in scope", self.assert_reproduced(base, test))

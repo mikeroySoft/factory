@@ -205,28 +205,19 @@ class SwiftTargetFallbackTest(unittest.TestCase):
                         (False, f"{PACKAGE}/Custom/Expiry.swift:expires: modified"),
                     )
 
-    def test_undeclared_swift_check_does_not_override_actual_fallback_argv(self):
+    def test_undeclared_and_other_package_checks_do_not_run_swift_repro(self):
         with repository() as (repo, base):
-            fallback = repo / "bin" / "swift"
-            fallback.parent.mkdir()
-            fallback.write_text(
-                f"#!{sys.executable}\n"
-                "import os, sys\n"
-                f"assert sys.argv[1:4] == ['test', '--package-path', {PACKAGE!r}], sys.argv\n"
-                f"os.execv(sys.executable, [sys.executable, 'scripts/gate-env.py', "
-                f"*{WRAPPER_ARGS!r}, *sys.argv[4:]])\n"
-            )
-            fallback.chmod(0o755)
             introduce_repro(repo)
             gate.cfg.checks = [
-                config.Check(name="undeclared", run=["swift", "test", "--unexpected-option"]),
+                config.Check(name="undeclared", run=["swift", "test", "--package-path", PACKAGE]),
                 config.Check(name="wrong-package", run=["swift", "test", "--wrong-package"],
                              swift_package=Path("packages/Other")),
             ]
-            path = os.pathsep.join((str(fallback.parent), os.environ["PATH"]))
-            with mock.patch.dict(os.environ, {"PATH": path}):
+            with mock.patch.object(gate, "_run_swift_repro") as launch:
                 results = gate.check_bug_reproduction(base, REPRO, None)
-            self.assertEqual(verdicts(results), REPRO_PASS, results)
+            launch.assert_not_called()
+            self.assertEqual(verdicts(results), HEAD_FAIL, results)
+            self.assertIn(f'swift_package = "{PACKAGE}"', results[0][2])
 
 
 class SwiftBugGateTest(unittest.TestCase):
@@ -528,7 +519,7 @@ class SwiftBugGateTest(unittest.TestCase):
                     f"@Test func literal() {{ let example = {literal} }}\n"
                     "@Test func expires() { #expect(expired()) }\n"
                 )
-                records = gate._swift_tests(TEST_PATH, source, PACKAGE, {})
+                records = gate._swift_tests(TEST_PATH, source, (Path(PACKAGE),), {})
                 self.assertEqual(
                     [r["qualified"] for r in records.values()], ["literal", "expires"],
                 )
@@ -607,7 +598,7 @@ class SwiftBugGateTest(unittest.TestCase):
                 (False, f"{TEST_PATH}:Outer.Inner.boundary: modified"),
             )
 
-    def test_swift_runner_uses_declared_package_and_falls_back_for_undeclared_packages(self):
+    def test_swift_runner_uses_only_checks_declaring_the_package(self):
         with repository() as (repo, _):
             (repo / TEST_PATH).write_text("@Test func boundary() { #expect(true) }\n")
             (repo / "Package.swift").write_text("// swift-tools-version: 6.0\n")
@@ -631,14 +622,10 @@ class SwiftBugGateTest(unittest.TestCase):
             gate.cfg.checks = [undeclared, unrelated, declared, second]
             self.assertEqual(gate._swift_repro_checks(nested), [declared, second])
             self.assertTrue(declared.exclusive)
-            fallback, = gate._swift_repro_checks(root)
-            self.assertEqual(fallback.run, ["swift", "test", "--package-path", "."])
-            self.assertFalse(fallback.exclusive)
+            self.assertEqual(gate._swift_repro_checks(root), [])
 
             gate.cfg.checks = [undeclared, unrelated]
-            fallback, = gate._swift_repro_checks(nested)
-            self.assertEqual(fallback.run, ["swift", "test", "--package-path", PACKAGE])
-            self.assertFalse(fallback.exclusive)
+            self.assertEqual(gate._swift_repro_checks(nested), [])
             self.assertEqual(gate.check_existing_tests("HEAD"), (True, ""))
 
     def test_comments_and_literals_do_not_create_or_hide_declarations(self):
@@ -782,25 +769,28 @@ func pattern() -> Regex<Substring> { return /[{]/ }
 
     def test_duplicate_xctest_name_in_introduction_or_head_prevents_reproduction(self):
         for duplicate_at in ("introduction", "head"):
-            with self.subTest(duplicate_at=duplicate_at), repository() as (repo, base):
-                source = "class LegacyTests: XCTestCase { func testExpired() {} }\n"
-                (repo / TEST_PATH).write_text(source)
-                other = repo / PACKAGE / "Tests" / "OtherTests" / "Expiry.swift"
-                other.parent.mkdir(parents=True)
-                if duplicate_at == "introduction":
-                    other.write_text(source)
-                snapshot(repo, "introduce XCTest reproduction")
-                if duplicate_at == "introduction":
-                    other.unlink()
-                else:
-                    other.write_text(source)
-                snapshot(repo, "change duplicate XCTest name availability")
-                with mock.patch.object(gate, "_run_swift_repro") as launch:
-                    results = gate.check_bug_reproduction(base, "LegacyTests.testExpired", None)
-                launch.assert_not_called()
-                expected = BEFORE_FAIL if duplicate_at == "introduction" else HEAD_FAIL
-                self.assertEqual(verdicts(results), expected, results)
-                self.assertIn("ambiguous XCTest reproduction", results[0][2])
+            for package in (PACKAGE, "packages/Other"):
+                with self.subTest(duplicate_at=duplicate_at, package=package), repository() as (repo, base):
+                    source = "class LegacyTests: XCTestCase { func testExpired() {} }\n"
+                    (repo / TEST_PATH).write_text(source)
+                    other = repo / package / "Tests" / "OtherTests" / "Expiry.swift"
+                    other.parent.mkdir(parents=True)
+                    if package != PACKAGE:
+                        (repo / package / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+                    if duplicate_at == "introduction":
+                        other.write_text(source)
+                    snapshot(repo, "introduce XCTest reproduction")
+                    if duplicate_at == "introduction":
+                        other.unlink()
+                    else:
+                        other.write_text(source)
+                    snapshot(repo, "change duplicate XCTest name availability")
+                    with mock.patch.object(gate, "_run_swift_repro") as launch:
+                        results = gate.check_bug_reproduction(base, f"{PACKAGE}::LegacyTests.testExpired", None)
+                    launch.assert_not_called()
+                    expected = BEFORE_FAIL if duplicate_at == "introduction" else HEAD_FAIL
+                    self.assertEqual(verdicts(results), expected, results)
+                    self.assertIn("ambiguous XCTest reproduction", results[0][2])
 
     def test_manifest_changes_are_protected_if_the_package_has_existing_tests(self):
         for name, operation in (

@@ -1295,13 +1295,17 @@ class _SwiftSuite(NamedTuple):
     superclass: str
 
 
-_SwiftSuiteKey = tuple[str, str]
+_SwiftSuiteKey = tuple[Path, str]
 
 
 def _swift_tests(
-    path: str, source: str, package: str, suites: dict[_SwiftSuiteKey, list[_SwiftSuite]],
+    path: str, source: str, roots: tuple[Path, ...], suites: dict[_SwiftSuiteKey, list[_SwiftSuite]],
 ) -> dict[str, dict]:
     """Collect test-like declarations without assuming which targets compile the file."""
+    package = str(roots[0])
+    # Any enclosing package may compile this source. The outermost root groups
+    # all sources that could share one of those packages, without parsing manifests.
+    suite_root = roots[-1]
     tokens = _swift_tokens(source)
     pairs = _swift_delimiters(tokens)
     found, occurrences = {}, defaultdict(count)
@@ -1386,9 +1390,10 @@ def _swift_tests(
                                     "display": f"{path}:{qualified}",
                                     "path": path,
                                     "package": package,
+                                    "package_roots": roots,
                                     "qualified": qualified,
                                     "extended": extended,
-                                    "xctest_suite": None if testing else (package, parent),
+                                    "xctest_suite": None if testing else (suite_root, parent),
                                     "declaration_lines": (
                                         bisect_right(newlines, beginning) + 1,
                                         bisect_right(newlines, tokens[i].start) + 1,
@@ -1396,7 +1401,7 @@ def _swift_tests(
                                 }
                         case type_kind:
                             header = keyword.guards + enclosing + source[beginning:tokens[i].end]
-                            suite = package, qualified
+                            suite = suite_root, qualified
                             if type_kind == "extension":
                                 extended_type = suite
                             else:
@@ -1419,19 +1424,19 @@ def _swift_suite_headers(
     suite: _SwiftSuiteKey, suites: dict[_SwiftSuiteKey, list[_SwiftSuite]],
 ) -> Counter[tuple[str, str]]:
     """Keep all plausible base/extension headers without assigning them to targets."""
-    package, name = suite
+    root, name = suite
     pending, seen, headers = [name], set(), Counter()
     while pending:
         name = pending.pop()
         if name in seen:
             continue
         seen.add(name)
-        for path, header, base in suites.get((package, name), ()):
+        for path, header, base in suites.get((root, name), ()):
             headers[path, header] += 1
             if not base:
                 continue
             pending.append(base)
-            # A module-qualified base may be declared elsewhere in this package.
+            # A module-qualified base may be declared in an overlapping package.
             if "." in base:
                 pending.append(base.split(".", 1)[1])
             scope = name.rpartition(".")[0]
@@ -1471,10 +1476,7 @@ def _tests_at(ref: str) -> tuple[dict[str, dict], str]:
             if path.endswith(".py"):
                 tests = _python_tests(path, blob.stdout)
             elif roots:
-                tests = _swift_tests(path, blob.stdout, str(roots[0]), swift_suites)
-                for record in tests.values():
-                    record["package_roots"] = roots
-                swift_tests.update(tests)
+                swift_tests.update(_swift_tests(path, blob.stdout, roots, swift_suites))
                 continue
             else:
                 tests = _rust_tests(path, blob.stdout)
@@ -1557,8 +1559,7 @@ def _swift_selector(record: dict) -> str:
 
 def _swift_repro_checks(record: dict) -> list[config.Check]:
     package = Path(record["package"])
-    declared = [check for check in cfg.checks if check.swift_package == package]
-    return declared or [config.Check("swift test", ["swift", "test", "--package-path", str(package)])]
+    return [check for check in cfg.checks if check.swift_package == package]
 
 
 def _repro_command(test_id: str, record: dict) -> tuple[list[str], bool]:
@@ -1623,7 +1624,8 @@ def _xctest_outcome(output: str, record: dict) -> str | None:
     for match in _XCTEST_RESULT.finditer(output):
         suite, method, corelibs, outcome = match.groups()
         case = corelibs or f"{suite}.{method}"
-        # The runner may prefix the suite with its compiled module name.
+        # XCTest completion lines omit source paths and may omit the module.
+        # Both revisions must have a repository-wide unique candidate.
         if case == qualified or case.partition(".")[2] == qualified:
             if outcome == "failed":
                 return outcome
@@ -1701,7 +1703,7 @@ def _run_swift_repro(
 
 def _swift_xctest_collision(record: dict, records: dict[str, dict]) -> bool:
     return bool(record.get("xctest_suite")) and any(
-        other is not record and other.get("xctest_suite") == record["xctest_suite"]
+        other is not record and other.get("xctest_suite")
         and other["qualified"] == record["qualified"]
         for other in records.values()
     )
@@ -1717,7 +1719,8 @@ def _repro_head_record(test_id: str, test_key: str, test_record: dict) -> tuple[
     if not _same_test(test_record, record):
         return None, f"declared reproduction test changed at HEAD: `{test_id}`"
     if _swift_xctest_collision(record, head):
-        return None, f"ambiguous XCTest reproduction at HEAD: `{test_id}` needs a unique name in its package"
+        return None, (f"ambiguous XCTest reproduction at HEAD: `{test_id}` "
+                      "needs a repository-wide unique name")
     return record, ""
 
 
@@ -1735,8 +1738,13 @@ def _select_swift_repro(
     test_id: str, head_record: dict, execution,
 ) -> tuple[config.Check | None, str]:
     """Choose by execution at HEAD; a red revision may not compile in any framework."""
+    checks = _swift_repro_checks(head_record)
+    if not checks:
+        package = json.dumps(head_record["package"], ensure_ascii=False)
+        return None, (f"no Swift repro check declared for `{test_id}`: add "
+                      f"`swift_package = {package}` to its `[[gate.check]]` in {CONFIG_NAME}")
     failures = []
-    for check in _swift_repro_checks(head_record):
+    for check in checks:
         process, ran, outcome = _run_swift_repro(check, head_record, execution)
         if ran and process.returncode == 0 and outcome == "passed":
             return check, ""
@@ -1818,7 +1826,7 @@ def check_bug_reproduction(
     if test_record["language"] == "swift":
         if _swift_xctest_collision(test_record, with_test):
             detail = (f"ambiguous XCTest reproduction at the test commit: `{test_id}` "
-                      "needs a unique name in its package")
+                      "needs a repository-wide unique name")
             return [("bug-repro-before", "FAIL", detail)]
         return _check_swift_reproduction(test_id, test_key, test_record, test_commit, execution)
 
