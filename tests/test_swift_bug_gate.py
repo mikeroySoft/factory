@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -132,6 +133,52 @@ def repository():
                 yield repo, base
         finally:
             os.chdir(previous)
+
+
+class SwiftTargetFallbackTest(unittest.TestCase):
+    @contextmanager
+    def git_only(self, repo):
+        bin_dir = repo / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "git").symlink_to(shutil.which("git"))
+        with mock.patch.dict(os.environ, {"PATH": str(bin_dir)}):
+            yield
+
+    def test_declared_default_targets_resolve_without_swift(self):
+        with repository() as (repo, _):
+            (repo / PACKAGE / "Package.swift").write_text(
+                "// swift-tools-version: 6.0\nimport PackageDescription\n"
+                'let package = Package(name: "Kit", targets: [.testTarget(name: "9-Cards")])\n'
+            )
+            path = repo / PACKAGE / "Tests" / "9-Cards" / "Nested" / "Expiry.swift"
+            path.parent.mkdir(parents=True)
+            path.write_text("import Testing\n@Test func expires() { #expect(24 > 0) }\n")
+            snapshot(repo, "default test target")
+            with self.git_only(repo):
+                records, error = gate._tests_at("HEAD")
+                self.assertEqual(error, "")
+                record, = records.values()
+                command, _ = gate._repro_command("expires", record)
+                self.assertRegex("__Cards.expires()", command[-1])
+                self.assertNotRegex("_9_Cards.expires()", command[-1])
+
+    def test_unknown_custom_target_is_not_attributed_to_its_directory(self):
+        for targets in (
+            '[.testTarget(name: "CustomName", path: "Tests/KitTests")]',
+            '["CustomName"].map { .testTarget(name: $0, path: "Tests/KitTests") }',
+        ):
+            with self.subTest(targets=targets), repository() as (repo, _):
+                (repo / PACKAGE / "Package.swift").write_text(
+                    "// swift-tools-version: 6.0\nimport PackageDescription\n"
+                    f'let package = Package(name: "Kit", targets: {targets})\n'
+                )
+                (repo / TEST_PATH).write_text(SOURCE)
+                snapshot(repo, "custom test target")
+                base = git(repo, "rev-parse", "HEAD")
+                with self.git_only(repo):
+                    passed, detail = gate.check_existing_tests(base)
+                    self.assertFalse(passed)
+                    self.assertIn(f"cannot determine SwiftPM test targets for {PACKAGE}", detail)
 
 
 class SwiftBugGateTest(unittest.TestCase):

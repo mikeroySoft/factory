@@ -1234,7 +1234,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    The add-only override does not authorize `[gate].protected_paths`. On `bug`
    tickets the attempt gate also compares every existing Python test function,
    Rust `#[test]` function (including tests inside `src/*.rs`), and SwiftPM XCTest
-   and Swift Testing function under a package's `Tests/` directory with the base.
+   and Swift Testing function in a package's SwiftPM test targets with the base.
    Deleting or changing one, including adding skip/ignore/disabled attributes,
    fails as `protected-tests`; other languages retain the configured path-based
    add-only policy. `factory-add-only-override` bypasses
@@ -1274,6 +1274,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. The runner reuses
    the matching configured `swift test` check, preserving its wrapper/options
    and adding a SwiftPM `--filter`; without one it uses `swift test --package-path`.
+   SwiftPM supplies the target, compiled module, and source-file ownership,
+   including custom target paths. Without SwiftPM, discovery can use literal
+   default-layout declarations (`Tests/<TargetName>/…`); if ownership cannot
+   be determined, the gate fails rather than guessing from a directory name.
    A Swift repro must actually run and pass the selected test at HEAD; a skipped
    test or a successful command that ran no matching test does not count.
    A `No repro test: <reason>` line in the ticket body or an

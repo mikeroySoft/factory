@@ -150,8 +150,8 @@ flowchart TB
 
 ## Bug reproduction
 
-`bug-repro` supports Python (pytest/unittest), Rust, and SwiftPM tests under a
-package's `Tests/` directory: XCTest `test…` methods and Swift Testing `@Test`
+`bug-repro` supports Python (pytest/unittest), Rust, and SwiftPM test targets,
+including custom paths: XCTest `test…` methods and Swift Testing `@Test`
 functions, including parameterized functions and `@Suite` members.
 The handoff's `Repro test:` names the test, such as
 `HomeMedicineCardTests.hiddenAfter24h` or
