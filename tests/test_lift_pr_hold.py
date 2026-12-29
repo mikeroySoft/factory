@@ -35,6 +35,7 @@ class LiftPRHoldTest(unittest.TestCase):
         self.failed_adds = 0
         self.add_attempts = 0
         self.confirm_add = True
+        self.timeline_unavailable = False
 
     def transport(self, argv, **kwargs):
         if argv[:3] == ["gh", "pr", "view"]:
@@ -42,7 +43,22 @@ class LiftPRHoldTest(unittest.TestCase):
         if f"repos/{test_actions.SLUG}/issues/7/comments" in argv:
             return subprocess.CompletedProcess(argv, 0, json.dumps([self.comments]), "")
         if f"repos/{test_actions.SLUG}/issues/7/timeline" in argv:
-            return subprocess.CompletedProcess(argv, 0, json.dumps([self.timeline]), "")
+            if self.timeline_unavailable:
+                return subprocess.CompletedProcess(argv, 1, "", "timeline unavailable")
+            if "--jq" in argv:
+                page = int(next(arg for arg in argv if arg.startswith("page=")).split("=")[1])
+                size = int(next(arg for arg in argv if arg.startswith("per_page=")).split("=")[1])
+                rows = [
+                    {"event": row.get("event"), "id": row.get("id"),
+                     "label": row.get("label"), "actor": row.get("actor")}
+                    for row in self.timeline[(page - 1) * size:page * size]
+                ]
+            else:
+                rows = [self.timeline]
+            payload = json.dumps(rows)
+            if len(payload.encode()) > kwargs["cap"]:
+                return subprocess.CompletedProcess(argv, 1, "", "output exceeded cap")
+            return subprocess.CompletedProcess(argv, 0, payload, "")
         if argv[:2] == ["gh", "api"] and "user" in argv:
             return subprocess.CompletedProcess(argv, 0, self.actor + "\n", "")
         command = argv[:3]
@@ -206,6 +222,68 @@ class LiftPRHoldTest(unittest.TestCase):
         self.assertEqual(code, "precondition_failed")
         self.assertIn("@alice", message)
         self.assertTrue(self.pr["isDraft"])
+
+    def test_large_raw_timeline_can_confirm_resume_across_pages(self):
+        self.route()
+        self.timeline.extend(
+            {"event": "cross-referenced", "id": i, "source": {"body": "x" * decisions.READ_CAP}}
+            if i == 0 else {"event": "cross-referenced", "id": i}
+            for i in range(100)
+        )
+        preview = self.via_dashboard("lift_pr_hold", {"number": 19})
+        self.assertEqual(self.apply_dashboard(preview)["status"], "success")
+        self.assertFalse(self.pr["isDraft"])
+        self.assertNotIn({"name": "factory-held"}, self.pr["labels"])
+
+    def test_unreadable_timeline_refuses_prepare_before_mutation(self):
+        self.route()
+        self.timeline_unavailable = True
+        with self.assertRaises(decisions.DecisionError) as refused:
+            self.via_dashboard("lift_pr_hold", {"number": 19})
+        self.assertEqual(refused.exception.code, "provider_unavailable")
+        self.assertEqual(self.mutations, [])
+
+    def test_timeline_becoming_unreadable_refuses_apply_before_mutation(self):
+        self.route()
+        preview = self.via_dashboard("lift_pr_hold", {"number": 19})
+        self.timeline_unavailable = True
+        with self.assertRaises(decisions.DecisionError) as refused:
+            self.apply_dashboard(preview)
+        self.assertEqual(refused.exception.code, "provider_unavailable")
+        self.assertEqual(self.mutations, [])
+
+    def test_pr_only_proposal_cannot_skip_new_pending_resume(self):
+        self.route(live=True)
+        pr_only = self.via_dashboard("lift_pr_hold", {"number": 19})
+        self.interrupt_resume(2)
+        self.mutations.clear()
+        with self.assertRaises(decisions.DecisionError) as refused:
+            self.apply_dashboard(pr_only)
+        self.assertEqual(refused.exception.code, "stale_target")
+        self.assertEqual(self.mutations, [])
+
+    def test_recovery_preview_skips_changed_or_live_election(self):
+        self.interrupt_resume(2)
+        for nonce, at, reason in (
+            ("replacement", "2025-01-01T00:00:00Z", "does not match"),
+            ("elected", datetime.now(UTC).isoformat(), "live claim"),
+        ):
+            with self.subTest(reason=reason):
+                self.comments[0]["body"] = f"Factory claim: host=tank nonce={nonce} at={at}"
+                preview = self.via_dashboard("lift_pr_hold", {"number": 19})
+                changes = [change for effect in preview["effects"] for change in effect["changes"]]
+                self.assertTrue(any(change.startswith("Skip issue resume:") and reason in change
+                                    for change in changes), changes)
+
+    def test_recovery_election_change_after_prepare_refuses_before_mutation(self):
+        self.interrupt_resume(2)
+        preview = self.via_dashboard("lift_pr_hold", {"number": 19})
+        self.comments[0]["body"] = self.comments[0]["body"].replace("nonce=elected", "nonce=replacement")
+        self.mutations.clear()
+        with self.assertRaises(decisions.DecisionError) as refused:
+            self.apply_dashboard(preview)
+        self.assertEqual(refused.exception.code, "stale_target")
+        self.assertEqual(self.mutations, [])
 
     def test_unconfirmed_resume_does_not_lift_pr(self):
         self.confirm_add = False

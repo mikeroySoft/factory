@@ -3575,6 +3575,9 @@ label is still missing, prepare a new `lift_pr_hold` proposal as the actor who
 posted the pending resume. The new proposal restores the label to confirm the
 original decision rather than publishing another one. A different actor is
 refused; replaying the original proposal only returns its stored receipt.
+ Recovery requires the pending decision to match the current expired election.
+ A PR-only proposal cannot be applied while the issue lacks `ready-for-agent`
+ and still has a pending resume.
 
 For agent re-approval, prepare `{"action": "approve_pr", "args": {"number": 257,
 "ruling_id": "r3-0740"}}` with `factory_prepare_action` and the registered
