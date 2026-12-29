@@ -858,6 +858,126 @@ self.fail('caught mutant while the nested helper held its lock')
     def test_early_stop_is_incomplete_when_nested_cleanup_cannot_be_verified(self):
         self.assert_nested_mutant_cleanup(verify=False)
 
+    def interruptible_darwin_trial(self, *, finish=False, terminate=False):
+        helper = """
+import fcntl, json, os, signal, sys
+from pathlib import Path
+signal.alarm(20)
+with open('recovery.lock', 'w') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    nested = os.environ['_FACTORY_MUTATION_SHARD_CONTROL'].split(':', 1)[1]
+    jobs = [(path, int((Path(path) / 'coalition').read_text()))
+            for path in (nested, sys.argv[1])]
+    Path('recovery.tmp').write_text(json.dumps([os.getpid(), jobs]))
+    Path('recovery.tmp').rename('recovery.json')
+    if sys.argv[2] != '0':
+        os.kill(int(sys.argv[2]), signal.SIGTERM)
+    signal.pause()
+"""
+        caller = f"""
+import os, runpy, shlex, sys
+from types import SimpleNamespace
+sys.modules['cosmic_ray.work_item'] = SimpleNamespace(TestOutcome=SimpleNamespace(
+    KILLED='killed', SURVIVED='survived', INCOMPETENT='incomplete'))
+run = runpy.run_path({mutation.__file__!r})['mutant_tests']
+"""
+        nested = caller + f"""
+outer = os.environ['_FACTORY_MUTATION_SHARD_CONTROL'].split(':', 1)[1]
+run(shlex.join([sys.executable, '-c', {helper!r}, outer, sys.argv[1]]), 15)
+"""
+        outer = nested
+        if finish:
+            outer = f"""
+import subprocess, sys, time
+from pathlib import Path
+subprocess.Popen([sys.executable, '-c', {nested!r}, '0'], start_new_session=True)
+deadline = time.monotonic() + 4
+while not Path('recovery.json').exists():
+    if time.monotonic() >= deadline:
+        sys.exit(3)
+    time.sleep(0.01)
+"""
+        command = [sys.executable, "-c", caller + f"""
+outcome, _ = run(shlex.join([sys.executable, '-c', {outer!r},
+                            str(os.getpid()) if {terminate!r} else '0']), 15)
+print(outcome)
+"""]
+        return command, shlex.join([sys.executable, "-c", outer, "0"])
+
+    @contextlib.contextmanager
+    def abandoned_darwin_jobs(self):
+        pid, registrations = json.loads((self.root / "recovery.json").read_text())
+        jobs = [(mutation.darwin_job_target(Path(path)), mutation.darwin_scope_link(identity))
+                for path, identity in registrations]
+        try:
+            yield jobs
+        finally:
+            for target, link in jobs:
+                REAL_RUN(["/bin/launchctl", "bootout", target], capture_output=True, timeout=2)
+                link.unlink(missing_ok=True)
+            with (self.root / "recovery.lock").open() as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+
+    def assert_later_trial_recovers_jobs(self, jobs):
+        # The new command itself needs the lock: cleaning only after it runs is too late.
+        command = shlex.join([sys.executable, "-c", """
+import fcntl
+with open('recovery.lock') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+"""])
+        with contextlib.chdir(self.root):
+            self.assertEqual(self.classify(command), test_mutation_proof.TestOutcome.SURVIVED)
+        for target, link in jobs:
+            job = REAL_RUN(["/bin/launchctl", "print", target], capture_output=True, timeout=2)
+            self.assertNotEqual(job.returncode, 0, f"still registered: {target}")
+            self.assertFalse(link.is_symlink(), f"stale registration: {link}")
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin launchd recovery")
+    def test_later_trial_recovers_interrupted_scoring_jobs(self):
+        from factory.gate import timed
+
+        for terminate, expected in ((False, 124), (True, -signal.SIGTERM)):
+            with self.subTest(returncode=expected):
+                (self.root / "recovery.json").unlink(missing_ok=True)
+                command, _ = self.interruptible_darwin_trial(terminate=terminate)
+                result = timed(command, cwd=self.root, timeout=3)
+                self.assertEqual(result.returncode, expected, result.stdout)
+                self.assertNotIn("killed", result.stdout)
+                self.assertTrue((self.root / "recovery.json").exists(), "nested job did not start")
+                with self.abandoned_darwin_jobs() as jobs:
+                    self.assert_later_trial_recovers_jobs(jobs)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin launchd recovery")
+    def test_cleanup_deadline_retains_nested_registration_for_retry(self):
+        _, command = self.interruptible_darwin_trial(finish=True)
+
+        def lose_outer_bootout_response(args, **kwargs):
+            start = time.monotonic()
+            result = REAL_RUN(args, **kwargs)
+            if args[:2] == ["/bin/launchctl", "bootout"]:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                time.sleep(max(0, start + kwargs["timeout"] - time.monotonic()))
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return result
+
+        with contextlib.chdir(self.root), \
+                mock.patch.object(mutation, "SHARD_CLEANUP_GRACE", 1.0), \
+                mock.patch.object(mutation, "DARWIN_CLEANUP_GRACE", 0.25), \
+                mock.patch.object(mutation.subprocess, "run", side_effect=lose_outer_bootout_response):
+            outcome = self.classify(command)
+        self.assertTrue((self.root / "recovery.json").exists(), "nested job did not start")
+        with self.abandoned_darwin_jobs() as jobs:
+            self.assertEqual(outcome, test_mutation_proof.TestOutcome.INCOMPETENT)
+            target, link = jobs[0]
+            running = REAL_RUN(["/bin/launchctl", "print", target], capture_output=True, timeout=2)
+            self.assertTrue(running.returncode != 0 or link.is_symlink(),
+                            "an unverified nested job lost its registry entry")
+            self.assert_later_trial_recovers_jobs(jobs)
+
     def test_sigterm_to_coordinator_before_deadline_cannot_certify_survival(self):
         self.module("test_risk_interrupted", [(
             "Path('interrupted.started').touch()\n"
