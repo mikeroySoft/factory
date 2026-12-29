@@ -21,9 +21,11 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager
+from itertools import count, pairwise
 from pathlib import Path
+from typing import NamedTuple
 
 from factory import config, lifecycle, mutation_scope, runner
 from factory.config import CONFIG_NAME, Config
@@ -1131,16 +1133,36 @@ def _rust_tests(path: str, source: str) -> dict[str, dict]:
     return found
 
 
+_SWIFT_IDENTIFIER = r"`[^`]+`|[^\W\d]\w*"
 _SWIFT_TOKEN = re.compile(
     r'(?P<guard>^[ \t]*#(?P<guard_kind>if|elseif|else|endif)\b[^\n]*)|'
-    r'//[^\n]*|/\*|(?P<regex>\#+/(?:\\.|[^\\])*?/\#+|'
-    r'/(?![/*\s])(?:\\.|[^/\\\n])+/)|'
+    r'//[^\n]*|/\*|(?P<regex>\#+/(?:\\.|[^\\])*?/\#+)|'
     r'(?P<hashes>\#*)(?P<quote>"""|")|'
-    r'`[^`]+`|[^\W\d]\w*|[^\s]', re.DOTALL | re.MULTILINE,
+    rf'{_SWIFT_IDENTIFIER}|[^\s]', re.DOTALL | re.MULTILINE,
 )
+_SWIFT_NAME = re.compile(_SWIFT_IDENTIFIER)
+_SWIFT_BARE_REGEX = re.compile(r'/(?![/*\s])(?:\\.|[^/\\\n])+/')
+_SWIFT_REGEX_PREFIX = {
+    "(", "[", "{", ",", ":", ";", "=", "return", "throw", "yield", "case", "in",
+    "if", "guard", "while", "switch",
+}
 _SWIFT_COMMENT = re.compile(r"/\*|\*/")
-
 _SWIFT_STRING_START = re.compile(r'(\#*)("""|")')
+_SWIFT_CLOSING = {")": "(", "]": "[", "}": "{"}
+_SWIFT_OPENING = frozenset(_SWIFT_CLOSING.values())
+_SWIFT_DECLARATIONS = {"class", "struct", "enum", "actor", "extension", "func"}
+_SWIFT_MODIFIERS = {
+    "public", "private", "fileprivate", "internal", "open", "final", "static",
+    "nonisolated", "mutating", "override", "required", "convenience", "dynamic", "indirect",
+}
+
+
+class _SwiftToken(NamedTuple):
+    text: str
+    start: int
+    end: int
+    guards: str
+
 
 def _swift_string_end(source: str, cursor: int, quote: str, hashes: str) -> int:
     closing = quote + hashes
@@ -1170,12 +1192,12 @@ def _swift_string_end(source: str, cursor: int, quote: str, hashes: str) -> int:
     return cursor
 
 
-def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
-    """Scan Swift declarations, retaining attributes and enclosing type headers for protection."""
-    tokens, guards, guard_sources = [], [], []
-    cursor = 0
+def _swift_tokens(source: str) -> list[_SwiftToken]:
+    tokens, guards = [], []
+    cursor, regex_prefix = 0, True
     while match := _SWIFT_TOKEN.search(source, cursor):
         cursor = match.end()
+        text = match.group()
         if directive := match.group("guard"):
             kind = match.group("guard_kind")
             if kind == "if":
@@ -1185,96 +1207,126 @@ def _swift_tests(path: str, source: str, package: str) -> dict[str, dict]:
                     guards.pop()
                 else:
                     guards[-1] += directive + "\n"
-        elif match.group() == "/*":
+        elif text == "/*":
             depth = 1
-            while depth and (comment := _SWIFT_COMMENT.search(source, cursor)):
-                depth += 1 if comment.group() == "/*" else -1
+            for comment in _SWIFT_COMMENT.finditer(source, cursor):
                 cursor = comment.end()
+                match comment.group():
+                    case "/*":
+                        depth += 1
+                    case "*/":
+                        depth -= 1
+                        if not depth:
+                            break
+            else:
+                break
+        elif text.startswith("//"):
+            continue
         elif match.group("quote") is not None:
             cursor = _swift_string_end(source, cursor, match["quote"], match["hashes"])
-        elif not match.group().startswith("//") and match.group("regex") is None:
-            tokens.append((match.group().strip("`"), match.start(), match.end()))
-            guard_sources.append("".join(guards))
+            regex_prefix = False
+        elif match.group("regex") is not None:
+            regex_prefix = False
+        # A bare slash after an operand is division, not the start of a regex.
+        elif regex_prefix and text == "/" and (regex := _SWIFT_BARE_REGEX.match(source, match.start())):
+            cursor = regex.end()
+            regex_prefix = False
+        else:
+            tokens.append(_SwiftToken(text, match.start(), cursor, "".join(guards)))
+            regex_prefix = text in _SWIFT_REGEX_PREFIX
+    return tokens
+
+
+def _swift_delimiters(tokens: list[_SwiftToken]) -> dict[int, int]:
     pairs, stack = {}, []
-    for i, (token, _, _) in enumerate(tokens):
-        if token in {"(", "[", "{"}:
+    for i, token in enumerate(tokens):
+        if token.text in _SWIFT_OPENING:
             stack.append(i)
-        elif token in {")", "]", "}"} and stack:
-            start = stack.pop()
-            pairs[start] = i
+        elif stack and _SWIFT_CLOSING.get(token.text) == tokens[stack[-1]].text:
+            pairs[stack.pop()] = i
+    return pairs
 
-    found, occurrences = {}, {}
-    primary_headers, extension_records = {}, []
 
-    def visit(start: int, stop: int, parents=(), enclosing="", xctest=False) -> None:
-        i = start
-        declaration = start
+def _swift_tests(
+    path: str, source: str, package: str,
+    suite_headers: dict[tuple[str, str], list[str]] | None = None,
+) -> dict[str, dict]:
+    """Scan declarations and collect suite headers for extension tests in the same package."""
+    tokens = _swift_tokens(source)
+    pairs = _swift_delimiters(tokens)
+    found, occurrences = {}, defaultdict(count)
+
+    def siblings(start, stop):
+        while start < stop:
+            yield start
+            start = pairs.get(start, start) + 1
+
+    def dotted_name(i, items):
+        names = []
+        while i is not None and _SWIFT_NAME.fullmatch(tokens[i].text):
+            names.append(tokens[i].text.strip("`"))
+            i = next(items, None)
+            if i is None or tokens[i].text != ".":
+                break
+            i = next(items, None)
+        return ".".join(names), i
+
+    def visit(start, stop, parent, kind, enclosing, extended):
+        items = siblings(start, stop)
+        i = declaration = next(items, None)
         attributes = set()
-        while i < stop:
-            token = tokens[i][0]
-            if token == "@" and i + 1 < stop:
-                attributes.add(tokens[i + 1][0])
-                i += 2
-                while i + 1 < stop and tokens[i][0] == ".":
-                    attributes.add(tokens[i + 1][0])
-                    i += 2
-                if i < stop and tokens[i][0] == "(" and i in pairs:
-                    i = pairs[i] + 1
+        while i is not None:
+            keyword = tokens[i]
+            i = next(items, None)
+            if keyword.text == "@":
+                name, i = dotted_name(i, items)
+                attributes.add(name.rpartition(".")[2])
+                if i in pairs and tokens[i].text == "(":
+                    i = next(items, None)
                 continue
-            if token in {"public", "private", "fileprivate", "internal", "open", "final",
-                         "static", "nonisolated", "mutating", "override", "required",
-                         "convenience", "dynamic", "indirect"}:
-                i += 1
+            if keyword.text in _SWIFT_MODIFIERS:
                 continue
-            if token in {"class", "struct", "enum", "actor", "extension", "func"} and i + 1 < stop:
-                name = tokens[i + 1][0]
-                brace = i + 2
-                while brace < stop and tokens[brace][0] not in {"{", ";", "}"}:
-                    brace = pairs.get(brace, brace) + 1
-                end = pairs.get(brace)
-                if end is not None:
-                    beginning = tokens[declaration][1]
-                    header = source[beginning:tokens[brace][2]]
-                    qualified = ".".join((*parents, name))
-                    if token != "func":
-                        if token != "extension":
-                            primary_headers.setdefault(qualified, []).append(
-                                guard_sources[i] + header,
-                            )
-                        visit(
-                            brace + 1, end, (*parents, name), enclosing + header,
-                            token in {"class", "extension"},
-                        )
-                    elif "Test" in attributes or (xctest and name.startswith("test")):
-                        occurrence = occurrences.get(qualified, 0)
-                        occurrences[qualified] = occurrence + 1
-                        found[f"swift:{path}:{qualified}:{occurrence}"] = {
-                            "source": guard_sources[i] + enclosing + source[beginning:tokens[end][2]],
-                            "aliases": {qualified, f"{package}::{qualified}"},
-                            "language": "swift",
-                            "display": f"{path}:{qualified}",
-                            "path": path,
-                            "package": package,
-                            "qualified": qualified,
-                        }
-                        if parents:
-                            extension_records.append(
-                                (f"swift:{path}:{qualified}:{occurrence}", ".".join(parents)),
-                            )
-                    i = end + 1
-                    declaration = i
-                    attributes.clear()
-                    continue
-            i = pairs.get(i, i) + 1
+            if keyword.text in _SWIFT_DECLARATIONS:
+                name, i = dotted_name(i, items)
+                while i is not None and tokens[i].text not in {"{", ";", "}"}:
+                    i = next(items, None)
+                if name and i in pairs and tokens[i].text == "{":
+                    end = pairs[i]
+                    beginning = tokens[declaration].start
+                    qualified = f"{parent}.{name}" if parent else name
+                    match keyword.text:
+                        case "func":
+                            if "Test" in attributes or (
+                                kind in {"class", "extension"} and name.startswith("test")
+                            ):
+                                occurrence = next(occurrences[qualified])
+                                found[f"swift:{path}:{qualified}:{occurrence}"] = {
+                                    "source": keyword.guards + enclosing + source[
+                                        beginning:tokens[end].end
+                                    ],
+                                    "aliases": {qualified, f"{package}::{qualified}"},
+                                    "language": "swift",
+                                    "display": f"{path}:{qualified}",
+                                    "path": path,
+                                    "package": package,
+                                    "qualified": qualified,
+                                    "extended": extended,
+                                }
+                        case type_kind:
+                            header = keyword.guards + enclosing + source[beginning:tokens[i].end]
+                            suite = package, qualified
+                            if type_kind == "extension":
+                                extended_type = suite
+                            else:
+                                extended_type = extended
+                                if suite_headers is not None:
+                                    suite_headers[suite].append(header)
+                            visit(i + 1, end, qualified, type_kind, header, extended_type)
+                    i = next(items, None)
             declaration = i
             attributes.clear()
 
-    visit(0, len(tokens))
-    for key, parent in extension_records:
-        headers = primary_headers.get(parent, [])
-        for header in headers:
-            if header not in found[key]["source"]:
-                found[key]["source"] = header + found[key]["source"]
+    visit(0, len(tokens), "", "", "", None)
     return found
 
 
@@ -1283,8 +1335,10 @@ def _tests_at(ref: str) -> tuple[dict[str, dict], str]:
     if listing.returncode:
         return {}, listing.stdout + listing.stderr
     found = {}
-    paths = set(listing.stdout.split("\0"))
-    for path in listing.stdout.split("\0"):
+    suite_headers = defaultdict(list)
+    listing_paths = listing.stdout.split("\0")
+    paths = set(listing_paths)
+    for path in listing_paths:
         if not path.endswith((".py", ".rs", ".swift")):
             continue
         package = None
@@ -1302,12 +1356,18 @@ def _tests_at(ref: str) -> tuple[dict[str, dict], str]:
             if path.endswith(".py"):
                 tests = _python_tests(path, blob.stdout)
             elif path.endswith(".swift"):
-                tests = _swift_tests(path, blob.stdout, package)
+                tests = _swift_tests(path, blob.stdout, package, suite_headers)
             else:
                 tests = _rust_tests(path, blob.stdout)
         except SyntaxError:
             continue
         found.update(tests)
+    if suite_headers:
+        # The primary declaration and its extension may have arrived in either order.
+        headers_by_suite = {suite: "".join(headers) for suite, headers in suite_headers.items()}
+        for record in found.values():
+            if header := headers_by_suite.get(record.get("extended")):
+                record["source"] = header + record["source"]
     return found, ""
 
 
@@ -1348,42 +1408,73 @@ raise SystemExit(not result.wasSuccessful())
 """
 
 
+def _swift_repro_command(record: dict) -> tuple[list[str], bool]:
+    # Swift Testing separates nested suites and the function with slashes.
+    selector = rf"(?:^|[./]){re.escape(record['qualified'].replace('.', '/'))}(?:\(|$)"
+    package = Path(record["package"])
+    package_args = ["--package-path", str(package)]
+    filter_args = ["--filter", selector]
+    generic = None
+    for check in cfg.checks:
+        if "swift" not in check.run:
+            continue
+        swift = check.run.index("swift")
+        match check.run[swift:]:
+            case ["swift", "test", *options]:
+                pass
+            case _:
+                continue
+        wrapper = check.run[:swift]
+        # gate-env takes the package before the command; that argument can name
+        # another package even if its manifest is absent from this checkout.
+        wrapped_package = next((
+            Path(path) for launcher, path in pairwise(wrapper)
+            if Path(launcher).stem == "gate-env"
+        ), None)
+        if wrapped_package is None:
+            wrapped_package = next((
+                path for path in map(Path, wrapper)
+                if path == package or (path / "Package.swift").is_file()
+            ), None)
+        if wrapped_package is not None and wrapped_package != package:
+            continue
+
+        command = [*wrapper, "swift", "test"]
+        explicit = False
+        arguments = iter(options)
+        for arg in arguments:
+            flag, equals, value = arg.partition("=")
+            match flag:
+                case "--filter" | "--specifier":
+                    if not equals:
+                        next(arguments, None)
+                case "--package-path":
+                    path = value if equals else next(arguments, "")
+                    if not path or Path(path) != package:
+                        break
+                    explicit = True
+                    command.append(arg)
+                    if not equals:
+                        command.append(path)
+                case _:
+                    command.append(arg)
+        else:
+            exclusive = check.name in GPU_CHECKS
+            if explicit or wrapped_package is not None:
+                return command + filter_args, exclusive
+            if generic is None:
+                if package.parts:
+                    command.extend(package_args)
+                generic = command + filter_args, exclusive
+    if generic is not None:
+        return generic
+    return ["swift", "test", *package_args, *filter_args], False
+
+
 def _repro_command(test_id: str, record: dict) -> tuple[list[str], bool]:
     language = record["language"]
     if language == "swift":
-        # Swift Testing separates nested suites and the function with slashes.
-        selector = rf"(?:^|[./]){re.escape(record['qualified'].replace('.', '/'))}(?:\(|$)"
-        package = record["package"]
-        candidates = []
-        for check in cfg.checks:
-            if "swift" not in check.run:
-                continue
-            swift = check.run.index("swift")
-            if check.run[swift + 1:swift + 2] != ["test"]:
-                continue
-            command = []
-            arguments = iter(check.run)
-            for arg in arguments:
-                if arg in {"--filter", "--specifier"}:
-                    next(arguments, None)
-                elif not arg.startswith(("--filter=", "--specifier=")):
-                    command.append(arg)
-            explicit = next((
-                command[i + 1] if arg == "--package-path" and i + 1 < len(command)
-                else arg.split("=", 1)[1]
-                for i, arg in enumerate(command)
-                if arg == "--package-path" or arg.startswith("--package-path=")
-            ), None)
-            if explicit is not None and str(Path(explicit)) != package:
-                continue
-            wrapped = package in command[:swift]
-            if explicit is None and not wrapped and package != ".":
-                command += ["--package-path", package]
-            candidates.append((explicit is not None or wrapped, command, check))
-        if candidates:
-            _, command, check = max(candidates, key=lambda candidate: candidate[0])
-            return [*command, "--filter", selector], check.name in GPU_CHECKS
-        return ["swift", "test", "--package-path", package, "--filter", selector], False
+        return _swift_repro_command(record)
     for check in cfg.checks:
         if language == "python" and "pytest" in check.run:
             selector = next(alias for alias in record["aliases"] if "::" in alias)

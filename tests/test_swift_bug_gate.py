@@ -397,3 +397,148 @@ class SwiftBugGateTest(unittest.TestCase):
                 self.assertEqual(
                     [r["qualified"] for r in records.values()], ["literal", "expires"],
                 )
+
+    def test_division_does_not_hide_existing_xctests(self):
+        expression = "XCTAssertEqual(Double(seconds/60)/60, 1)"
+        source = (
+            "import XCTest\n"
+            "final class DurationTests: XCTestCase {\n"
+            f"    func testHours() {{ let seconds = 3600; {expression} }}\n"
+            "    func testDays() { XCTAssertEqual(24, 24) }\n"
+            "}\n"
+        )
+        for assertion in (expression, "XCTAssertEqual(24, 24)"):
+            with self.subTest(assertion=assertion), repository() as (repo, _):
+                path = repo / TEST_PATH
+                path.write_text(source)
+                snapshot(repo, "existing time arithmetic tests")
+                base = git(repo, "rev-parse", "HEAD")
+                path.write_text(source.replace(assertion, "XCTAssertTrue(true)"))
+                snapshot(repo, "weaken existing XCTest")
+                method = "testHours" if assertion == expression else "testDays"
+                self.assertEqual(
+                    gate.check_existing_tests(base),
+                    (False, f"{TEST_PATH}:DurationTests.{method}: modified"),
+                )
+
+    def test_primary_suite_traits_apply_across_files_but_not_packages(self):
+        with repository() as (repo, _):
+            other = repo / "packages" / "Other"
+            (other / "Tests" / "OtherTests").mkdir(parents=True)
+            (other / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+            extension = "extension Cards { @Test func expires() { #expect(expired()) } }\n"
+            (other / "Tests" / "OtherTests" / "Expiry.swift").write_text(
+                "@Suite struct Cards {}\n" + extension,
+            )
+            primary = (repo / TEST_PATH).with_name("ZCards.swift")
+            primary.write_text("@Suite struct Cards {}\n")
+            (repo / TEST_PATH).write_text(extension)
+            snapshot(repo, "existing extension tests in two packages")
+            base = git(repo, "rev-parse", "HEAD")
+            primary.write_text("@Suite struct Cards { func helper() {} }\n")
+            snapshot(repo, "add a helper without changing suite traits")
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+
+            primary.write_text("@Suite(.disabled()) struct Cards {}\n")
+            snapshot(repo, "disable only the Kit suite")
+            self.assertEqual(
+                gate.check_existing_tests(base),
+                (False, f"{TEST_PATH}:Cards.expires: modified"),
+            )
+
+    def test_nested_extension_handoff_resolves_and_keeps_primary_suite_traits(self):
+        with repository() as (repo, _):
+            primary = (repo / TEST_PATH).with_name("Nested.swift")
+            primary.write_text("@Suite struct Outer { @Suite struct Inner {} }\n")
+            (repo / TEST_PATH).write_text(
+                "extension Outer.Inner { @Testing.Test func boundary() { #expect(true) } }\n",
+            )
+            snapshot(repo, "existing nested suite extension")
+            base = git(repo, "rev-parse", "HEAD")
+            records, error = gate._tests_at(base)
+            self.assertEqual(error, "")
+            test_id = f"{PACKAGE}::Outer.Inner.boundary"
+            matches = [record for record in records.values()
+                       if gate._matches_test_id(test_id, record)]
+            self.assertEqual(len(matches), 1)
+            command, _ = gate._repro_command(test_id, matches[0])
+            self.assertRegex("KitTests.Outer/Inner/boundary()", command[-1])
+            self.assertNotRegex("KitTests.Outer/boundary()", command[-1])
+
+            primary.write_text("@Suite(.disabled()) struct Outer { @Suite struct Inner {} }\n")
+            snapshot(repo, "disable the enclosing suite")
+            self.assertEqual(
+                gate.check_existing_tests(base),
+                (False, f"{TEST_PATH}:Outer.Inner.boundary: modified"),
+            )
+
+    def test_swift_runner_rejects_other_packages_and_prefers_the_matching_check(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text("@Test func boundary() { #expect(true) }\n")
+            other = repo / "packages" / "Other"
+            other.mkdir()
+            (other / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+            (repo / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+            (repo / "Tests").mkdir()
+            (repo / "Tests" / "Root.swift").write_text("@Test func rootBoundary() {}\n")
+            snapshot(repo, "multiple Swift packages")
+            records, error = gate._tests_at("HEAD")
+            self.assertEqual(error, "")
+            by_name = {record["qualified"]: record for record in records.values()}
+            root, record = by_name["rootBoundary"], by_name["boundary"]
+
+            wrong = ["scripts/gate-env.sh", "packages/Other", "swift", "test"]
+            missing = ["scripts/gate-env.sh", "packages/Removed", "swift", "test"]
+            fallback = ["swift", "test", "--package-path", PACKAGE]
+            for commands, expected, exclusive in (
+                ([wrong], fallback, False),
+                ([missing], fallback, False),
+                ([["scripts/pkg-env", "packages/Other", "swift", "test"]], fallback, False),
+                ([["swift", "test", "--package-path=packages/Z"]], fallback, False),
+                ([["swift", "test", "--package-path=packages/A"]], fallback, False),
+                ([["swift", "test", "--package-path"]], fallback, False),
+                ([["cargo", "test"], ["swift", "build"], ["swift", "run"], wrong,
+                  ["swift", "test", "--parallel"],
+                  ["swift", "test", f"--package-path=./{PACKAGE}", "--specifier", "old",
+                   "--specifier=other"]],
+                 ["swift", "test", f"--package-path=./{PACKAGE}"], True),
+                ([["swift", "test", "--parallel"], gate.cfg.checks[0].run],
+                 gate.cfg.checks[0].run, True),
+            ):
+                with self.subTest(commands=commands):
+                    gate.cfg.checks = [
+                        config.Check(name=str(i), run=command)
+                        for i, command in enumerate(commands)
+                    ]
+                    gate.GPU_CHECKS = {gate.cfg.checks[-1].name}
+                    command, locked = gate._repro_command("boundary", record)
+                    self.assertEqual(command[:-2], expected)
+                    self.assertEqual(locked, exclusive)
+
+            gate.cfg.checks = [config.Check(name="other", run=wrong)]
+            command, locked = gate._repro_command("rootBoundary", root)
+            self.assertEqual(command[:-2], ["swift", "test", "--package-path", "."])
+            self.assertFalse(locked)
+
+    def test_comments_and_literals_do_not_create_or_hide_declarations(self):
+        source = r'''
+/* comment **/ @Test func first() { #expect(true) }
+/* outer /* nested */ @Test func notATest() {} */
+func testTopLevelHelper() {}
+@Testing.Test
+func second() {
+    let pattern = /[{]/
+    let value = 24/2/3
+    #expect(value > 0)
+}
+func pattern() -> Regex<Substring> { return /[{]/ }
+@Test func third() { #expect(true) }
+'''
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(source)
+            snapshot(repo, "existing tests alongside nested comments and operators")
+            records, error = gate._tests_at("HEAD")
+            self.assertEqual(error, "")
+            self.assertEqual(
+                [r["qualified"] for r in records.values()], ["first", "second", "third"],
+            )
