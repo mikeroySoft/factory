@@ -24,7 +24,7 @@ from factory import config, dispatch, gate, manage, onboard
 from scripts import mutation
 from tests import test_refresh_conflict as refresh_suite
 from tests.gh_helpers import owner_state_default
-from tests.test_mutation_proof import baseline_popen
+from tests.test_mutation_proof import baseline_popen, runner_clock
 
 HEAD = "a" * 40
 NEW_HEAD = "b" * 40
@@ -404,7 +404,7 @@ class ReviewPolicyTest(unittest.TestCase):
                 incomplete = io.StringIO()
                 clock = itertools.count(0, 10)
                 with mock.patch.object(mutation, "gate_timeout", return_value=1), \
-                        mock.patch.object(mutation.time, "monotonic", side_effect=lambda: next(clock)), \
+                        runner_clock(clock), \
                         contextlib.redirect_stdout(incomplete):
                     self.assertEqual(mutation.main(["--blocking"]), 1)
                 untested = SimpleNamespace(
