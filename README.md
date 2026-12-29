@@ -1272,12 +1272,15 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    parameterized tests and `@Suite` members). Swift IDs use `Suite.function`
    (or `function` for top-level tests), with a package-qualified alias such as
    `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. The runner reuses
-   the matching configured `swift test` check, preserving its wrapper/options
-   and adding a SwiftPM `--filter`; without one it uses `swift test --package-path`.
-   SwiftPM supplies the target, compiled module, and source-file ownership,
-   including custom target paths. Without SwiftPM, discovery can use literal
-   default-layout declarations (`Tests/<TargetName>/…`); if ownership cannot
-   be determined, the gate fails rather than guessing from a directory name.
+   a configured `swift test` check that owns the test, preserving its wrapper
+   and test options while replacing the filter; without a matching check it
+   uses `swift test --package-path`. Test protection combines source ownership
+   from every applicable Swift check. Discovery runs `swift package describe`
+   through each check's launcher and package path, without passing its test
+   options. SwiftPM supplies target and compiled module names, including for
+   custom target paths. Without SwiftPM, discovery can use literal default-layout
+   declarations (`Tests/<TargetName>/…`). If ownership cannot be determined or
+   launchers disagree on the target for a source file, the gate fails.
    A Swift repro must actually run and pass the selected test at HEAD; a skipped
    test or a successful command that ran no matching test does not count.
    A `No repro test: <reason>` line in the ticket body or an

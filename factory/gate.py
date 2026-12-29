@@ -1533,17 +1533,28 @@ def _swift_default_sources(
     return found if seen == targets.keys() else None
 
 
-def _swift_described_sources(ref: str, package: Path) -> dict[Path, _SwiftTarget] | None:
-    """Evaluate the manifest at this revision through the configured Swift launcher."""
-    command, _ = _swift_test_command(package)
-    swift = command.index("swift")
-    if swift == 0 and not shutil.which("swift"):
+class _SwiftCheck(NamedTuple):
+    launcher: tuple[str, ...]
+    package_args: tuple[str, ...]
+    test_args: tuple[str, ...] = ()
+    exclusive: bool = False
+
+    def describe(self) -> list[str]:
+        return [*self.launcher, "package", *self.package_args, "--manifest-cache", "local",
+                "describe", "--type", "json"]
+
+    def repro(self, selector: str) -> list[str]:
+        return [*self.launcher, "test", *self.package_args, *self.test_args, "--filter", selector]
+
+
+def _swift_described_sources(
+    ref: str, package: Path, check: _SwiftCheck,
+) -> dict[Path, _SwiftTarget] | None:
+    """Evaluate the manifest using the check's launcher and package, not its test options."""
+    if check.launcher == ("swift",) and not shutil.which("swift"):
         return None
     try:
-        result, ran = _run_at(ref, [
-            *command[:swift + 1], "package", "--manifest-cache", "local", *command[swift + 2:],
-            "describe", "--type", "json",
-        ])
+        result, ran = _run_at(ref, check.describe())
     except FileNotFoundError:
         return None
     if not ran or result.returncode:
@@ -1566,9 +1577,43 @@ def _swift_described_sources(ref: str, package: Path) -> dict[Path, _SwiftTarget
         return None
 
 
+def _swift_package_sources(
+    ref: str, package: Path, manifest: str, files: list[Path], versioned: bool,
+) -> tuple[dict[Path, tuple[_SwiftTarget, _SwiftCheck | None]], str]:
+    tokens = _swift_tokens(manifest)
+    if tokens or versioned:
+        owned = {}
+        described_any = incomplete = False
+        seen = set()
+        for check in _swift_checks(package):
+            context = check.launcher, check.package_args
+            if context in seen:
+                continue
+            seen.add(context)
+            described = _swift_described_sources(ref, package, check)
+            if described is None:
+                incomplete = True
+                continue
+            described_any = True
+            for path, target in described.items():
+                prior, _ = owned.setdefault(path, (target, check))
+                if prior != target:
+                    return {}, f"conflicting SwiftPM test targets for {path} in {package} at {ref}"
+        if not incomplete:
+            return owned, ""
+        if described_any or shutil.which("swift") or versioned:
+            return {}, (f"cannot determine SwiftPM test targets for {package} at {ref}; "
+                        "check every Swift launcher")
+
+    fallback = _swift_default_sources(manifest, tokens, package, files)
+    if fallback is None:
+        return {}, f"cannot determine SwiftPM test targets for {package} at {ref}; run with SwiftPM"
+    return {path: (target, None) for path, target in fallback.items()}, ""
+
+
 def _swift_sources_at(
     ref: str, paths: list[str],
-) -> tuple[dict[str, list[tuple[str, _SwiftTarget]]], str]:
+) -> tuple[dict[str, list[tuple[str, _SwiftTarget, _SwiftCheck | None]]], str]:
     packages = {
         Path(path).parent for path in paths if path == "Package.swift" or path.endswith("/Package.swift")
     }
@@ -1594,17 +1639,15 @@ def _swift_sources_at(
         manifest = timed(["git", "show", f"{ref}:{package / 'Package.swift'}"])
         if manifest.returncode:
             return {}, manifest.stdout + manifest.stderr
-        tokens = _swift_tokens(manifest.stdout)
-        owned = None
-        if tokens or package in versioned:
-            owned = _swift_described_sources(ref, package)
-        if owned is None and package not in versioned:
-            owned = _swift_default_sources(manifest.stdout, tokens, package, files)
-        if owned is None:
-            return {}, f"cannot determine SwiftPM test targets for {package} at {ref}; run with SwiftPM"
+        owned, error = _swift_package_sources(
+            ref, package, manifest.stdout, files, package in versioned,
+        )
+        if error:
+            return {}, error
         for path in files:
             if path in owned:
-                sources[str(path)].append((str(package), owned[path]))
+                target, check = owned[path]
+                sources[str(path)].append((str(package), target, check))
     return sources, ""
 
 
@@ -1628,8 +1671,10 @@ def _tests_at(ref: str) -> tuple[dict[str, dict], str]:
             if path.endswith(".py"):
                 tests = _python_tests(path, blob.stdout)
             elif path in swift_sources:
-                for package, target in swift_sources[path]:
+                for package, target, check in swift_sources[path]:
                     tests = _swift_tests(path, blob.stdout, package, swift_suites, target)
+                    for record in tests.values():
+                        record["swift_check"] = check
                     swift_tests.update(tests)
                     found.update(tests)
                 continue
@@ -1698,21 +1743,17 @@ def _swift_selector(record: dict) -> str:
     return rf"{prefix}{re.escape(name)}(?:\(|$)"
 
 
-def _swift_test_command(package: Path) -> tuple[list[str], bool]:
-    package_args = ["--package-path", str(package)]
-    generic = None
+def _swift_checks(package: Path) -> list[_SwiftCheck]:
+    """Parse all applicable checks, preferring package-scoped checks for repro."""
+    package_args = ("--package-path", str(package))
+    scoped, generic = [], []
     for check in cfg.checks:
-        if "swift" not in check.run:
+        swift = next((i for i, pair in enumerate(pairwise(check.run)) if pair == ("swift", "test")),
+                     None)
+        if swift is None:
             continue
-        swift = check.run.index("swift")
-        match check.run[swift:]:
-            case ["swift", "test", *options]:
-                pass
-            case _:
-                continue
         wrapper = check.run[:swift]
-        # gate-env takes the package before the command; that argument can name
-        # another package even if its manifest is absent from this checkout.
+        # gate-env's package operand is meaningful even if absent from this checkout.
         wrapped_package = next((
             Path(path) for launcher, path in pairwise(wrapper)
             if Path(launcher).stem == "gate-env"
@@ -1725,9 +1766,9 @@ def _swift_test_command(package: Path) -> tuple[list[str], bool]:
         if wrapped_package is not None and wrapped_package != package:
             continue
 
-        command = [*wrapper, "swift", "test"]
-        explicit = False
-        arguments = iter(options)
+        explicit = ()
+        test_args = []
+        arguments = iter(check.run[swift + 2:])
         for arg in arguments:
             flag, equals, value = arg.partition("=")
             match flag:
@@ -1742,28 +1783,20 @@ def _swift_test_command(package: Path) -> tuple[list[str], bool]:
                     path = value if equals else next(arguments, "")
                     if not path or Path(path) != package:
                         break
-                    explicit = True
-                    command.append(arg)
-                    if not equals:
-                        command.append(path)
+                    explicit = (arg,) if equals else (arg, path)
                 case _:
-                    command.append(arg)
+                    test_args.append(arg)
         else:
-            exclusive = check.name in GPU_CHECKS
-            if explicit or wrapped_package is not None:
-                return command, exclusive
-            if generic is None:
-                if package.parts:
-                    command.extend(package_args)
-                generic = command, exclusive
-    if generic is not None:
-        return generic
-    return ["swift", "test", *package_args], False
+            args = explicit or (package_args if wrapped_package is None and package.parts else ())
+            invocation = _SwiftCheck((*wrapper, "swift"), args, tuple(test_args),
+                                     check.name in GPU_CHECKS)
+            (scoped if explicit or wrapped_package is not None else generic).append(invocation)
+    return scoped + generic or [_SwiftCheck(("swift",), package_args)]
 
 
 def _swift_repro_command(record: dict) -> tuple[list[str], bool]:
-    command, exclusive = _swift_test_command(Path(record["package"]))
-    return [*command, "--filter", _swift_selector(record)], exclusive
+    check = record.get("swift_check") or _swift_checks(Path(record["package"]))[0]
+    return check.repro(_swift_selector(record)), check.exclusive
 
 
 def _repro_command(test_id: str, record: dict) -> tuple[list[str], bool]:
@@ -1985,8 +2018,9 @@ def check_bug_reproduction(
                 f"declared reproduction test changed at HEAD: `{test_id}`",
             )]
         if swift:
-            if head_record["module"] != test_record["module"]:
-                command = [*command[:-1], _swift_selector(head_record)]
+            command, head_exclusive = _swift_repro_command(head_record)
+            if head_exclusive and gpu_lock is None:
+                gpu_lock = _acquire_exclusive(execution)
             fixed, _, outcome = _run_swift_repro(command, head_record)
             if fixed.returncode == 0 and outcome != "passed":
                 return [*results, (

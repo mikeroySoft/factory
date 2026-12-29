@@ -122,3 +122,98 @@ let package = Package(name: "Fixture", targets: [
             self.assertEqual([(name, status) for name, status, _ in checks],
                              [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", "PASS")],
                              checks)
+
+    def test_test_only_options_do_not_break_package_discovery(self):
+        with repository() as (repo, _):
+            write(repo, "packages/Kit/Package.swift", """// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(name: "Fixture", targets: [
+    .testTarget(name: "NativeTests", path: "Quality/Checks")
+])
+""")
+            write(repo, "packages/Kit/Quality/Checks/Visible.swift",
+                  "import Testing\n@Test func visibleCase() {}\n")
+            write(repo, "scripts/gate-env.sh", 'cd "$1"\nshift\nexec "$@"\n')
+            write(repo, ".factory.toml", '[[gate.check]]\nname = "parallel"\n'
+                  'run = ["/bin/sh", "scripts/gate-env.sh", "packages/Kit",'
+                  ' "swift", "test", "--parallel", "--filter", "visibleCase"]\n')
+            gate.configure(config.load(repo))
+            snapshot(repo, "custom target with test-only options")
+            base = git(repo, "rev-parse", "HEAD")
+
+            tested = gate.timed(gate.cfg.checks[0].run)
+            self.assertEqual(tested.returncode, 0, tested.stdout)
+            self.assertIn("Test visibleCase() passed", tested.stdout)
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+
+    def test_test_ownership_includes_every_configured_check(self):
+        with repository() as (repo, _):
+            protected = "Tests/NativeTests/Protected.swift"
+            write(repo, "Package.swift", """// swift-tools-version: 6.0
+import PackageDescription
+import Foundation
+let includeProtected = ProcessInfo.processInfo.environment["INCLUDE_PROTECTED"] == "1"
+let package = Package(name: "Fixture", targets: [
+    .testTarget(name: "NativeTests", exclude: includeProtected ? [] : ["Protected.swift"])
+])
+""")
+            write(repo, ".factory.toml", """[[gate.check]]
+name = "default"
+run = ["env", "INCLUDE_PROTECTED=0", "swift", "test", "--package-path", "."]
+[[gate.check]]
+name = "extended"
+run = ["env", "INCLUDE_PROTECTED=1", "swift", "test", "--package-path=."]
+""")
+            gate.configure(config.load(repo))
+            write(repo, "Tests/NativeTests/Other.swift",
+                  "import Testing\n@Test func otherCase() {}\n")
+            write(repo, "Tests/NativeTests/Flag.swift", "let value = 0\n")
+            write(repo, protected, "import Testing\n")
+            snapshot(repo, "base with two Swift check environments")
+            base = git(repo, "rev-parse", "HEAD")
+            write(repo, protected,
+                  "import Testing\n@Test func protectedCase() { #expect(value == 1) }\n")
+            snapshot(repo, "add a test only compiled by the extended check")
+            write(repo, "Tests/NativeTests/Flag.swift", "let value = 1\n")
+            snapshot(repo, "fix bug")
+            fixed = git(repo, "rev-parse", "HEAD")
+
+            first, second = [gate.timed([*check.run, "list"]) for check in gate.cfg.checks]
+            self.assertEqual(first.returncode, 0, first.stdout)
+            self.assertIn("NativeTests.otherCase()", first.stdout)
+            self.assertNotIn("NativeTests.protectedCase()", first.stdout)
+            self.assertEqual(second.returncode, 0, second.stdout)
+            self.assertIn("NativeTests.protectedCase()", second.stdout)
+
+            checks = gate.check_bug_reproduction(base, "protectedCase", None)
+            write(repo, protected, "import Testing\n")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "delete protected test", protected)
+            self.assertEqual(gate.check_existing_tests(fixed),
+                             (False, f"{protected}:protectedCase: deleted"))
+            self.assertEqual([(name, status) for name, status, _ in checks],
+                             [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", "PASS")],
+                             checks)
+
+    def test_unresolved_check_does_not_inherit_another_checks_ownership(self):
+        with repository() as (repo, _):
+            manifest(repo, '.testTarget(name: "NativeTests")')
+            write(repo, "Tests/NativeTests/Visible.swift", "import Testing\n@Test func visible() {}\n")
+            write(repo, "scripts/gate-env.sh",
+                  'cd "$1"\nshift\n[ "$2" = test ] || exit 67\nexec "$@"\n')
+            write(repo, ".factory.toml", """[[gate.check]]
+name = "default"
+run = ["swift", "test", "--package-path", "."]
+[[gate.check]]
+name = "opaque"
+run = ["/bin/sh", "scripts/gate-env.sh", ".", "swift", "test"]
+""")
+            gate.configure(config.load(repo))
+            snapshot(repo, "one Swift check cannot describe its manifest")
+            base = git(repo, "rev-parse", "HEAD")
+
+            listed = gate.timed([*gate.cfg.checks[1].run, "list"])
+            self.assertEqual(listed.returncode, 0, listed.stdout)
+            self.assertIn("NativeTests.visible()", listed.stdout)
+            passed, detail = gate.check_existing_tests(base)
+            self.assertFalse(passed, detail)
+            self.assertIn("cannot determine SwiftPM test targets", detail)
