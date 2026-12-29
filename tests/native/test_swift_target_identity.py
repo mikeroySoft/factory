@@ -22,6 +22,37 @@ def manifest(repo: Path, targets: str) -> None:
 
 
 class SwiftTargetIdentityTest(unittest.TestCase):
+    def test_wrapper_selected_test_is_protected_from_deletion(self):
+        with repository() as (repo, _):
+            protected = "Tests/NativeTests/Protected.swift"
+            write(repo, "Package.swift", """// swift-tools-version: 6.0
+import PackageDescription
+import Foundation
+let includeProtected = ProcessInfo.processInfo.environment["INCLUDE_PROTECTED"] == "1"
+let package = Package(name: "Fixture", targets: [
+    .testTarget(name: "NativeTests", exclude: includeProtected ? [] : ["Protected.swift"])
+])
+""")
+            write(repo, "scripts/gate-env.sh",
+                  'export INCLUDE_PROTECTED=1\ncd "$1"\nshift\nexec "$@"\n')
+            write(repo, ".factory.toml", '[[gate.check]]\nname = "swift"\n'
+                  'run = ["/bin/sh", "scripts/gate-env.sh", ".", "swift", "test"]\n')
+            gate.configure(config.load(repo))
+            write(repo, "Tests/NativeTests/Other.swift",
+                  "import Testing\n@Test func otherCase() {}\n")
+            write(repo, protected, "import Testing\n@Test func protectedCase() {}\n")
+            snapshot(repo, "base with wrapper-selected test")
+            base = git(repo, "rev-parse", "HEAD")
+
+            listed = gate.timed([*gate.cfg.checks[0].run, "list"])
+            self.assertEqual(listed.returncode, 0, listed.stdout)
+            self.assertIn("NativeTests.protectedCase()", listed.stdout)
+            write(repo, protected, "import Testing\n")
+            snapshot(repo, "delete wrapper-selected test")
+
+            self.assertEqual(gate.check_existing_tests(base),
+                             (False, f"{protected}:protectedCase: deleted"))
+
     def test_custom_path_repro_runs_red_and_green(self):
         with repository() as (repo, _):
             manifest(repo, '.testTarget(name: "CustomName", path: "Tests/Beta")')

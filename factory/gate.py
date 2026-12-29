@@ -1534,11 +1534,18 @@ def _swift_default_sources(
 
 
 def _swift_described_sources(ref: str, package: Path) -> dict[Path, _SwiftTarget] | None:
-    """Describe the package at the inspected revision, not the caller's working tree."""
-    result, ran = _run_at(ref, [
-        "swift", "package", "--package-path", str(package), "--manifest-cache", "local",
-        "describe", "--type", "json",
-    ])
+    """Evaluate the manifest at this revision through the configured Swift launcher."""
+    command, _ = _swift_test_command(package)
+    swift = command.index("swift")
+    if swift == 0 and not shutil.which("swift"):
+        return None
+    try:
+        result, ran = _run_at(ref, [
+            *command[:swift + 1], "package", "--manifest-cache", "local", *command[swift + 2:],
+            "describe", "--type", "json",
+        ])
+    except FileNotFoundError:
+        return None
     if not ran or result.returncode:
         return None
     # SwiftPM warnings can precede the JSON on the combined output stream.
@@ -1583,14 +1590,13 @@ def _swift_sources_at(
                 candidates[parent].append(path)
 
     sources = defaultdict(list)
-    swift = shutil.which("swift") if candidates else None
     for package, files in candidates.items():
         manifest = timed(["git", "show", f"{ref}:{package / 'Package.swift'}"])
         if manifest.returncode:
             return {}, manifest.stdout + manifest.stderr
         tokens = _swift_tokens(manifest.stdout)
         owned = None
-        if swift and (tokens or package in versioned):
+        if tokens or package in versioned:
             owned = _swift_described_sources(ref, package)
         if owned is None and package not in versioned:
             owned = _swift_default_sources(manifest.stdout, tokens, package, files)
@@ -1692,11 +1698,8 @@ def _swift_selector(record: dict) -> str:
     return rf"{prefix}{re.escape(name)}(?:\(|$)"
 
 
-def _swift_repro_command(record: dict) -> tuple[list[str], bool]:
-    selector = _swift_selector(record)
-    package = Path(record["package"])
+def _swift_test_command(package: Path) -> tuple[list[str], bool]:
     package_args = ["--package-path", str(package)]
-    filter_args = ["--filter", selector]
     generic = None
     for check in cfg.checks:
         if "swift" not in check.run:
@@ -1748,14 +1751,19 @@ def _swift_repro_command(record: dict) -> tuple[list[str], bool]:
         else:
             exclusive = check.name in GPU_CHECKS
             if explicit or wrapped_package is not None:
-                return command + filter_args, exclusive
+                return command, exclusive
             if generic is None:
                 if package.parts:
                     command.extend(package_args)
-                generic = command + filter_args, exclusive
+                generic = command, exclusive
     if generic is not None:
         return generic
-    return ["swift", "test", *package_args, *filter_args], False
+    return ["swift", "test", *package_args], False
+
+
+def _swift_repro_command(record: dict) -> tuple[list[str], bool]:
+    command, exclusive = _swift_test_command(Path(record["package"]))
+    return [*command, "--filter", _swift_selector(record)], exclusive
 
 
 def _repro_command(test_id: str, record: dict) -> tuple[list[str], bool]:
