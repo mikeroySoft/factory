@@ -920,6 +920,12 @@ def _lift_pr_hold(
     return issue, resume
 
 
+def _resume_unlabel(cfg: Config, number: int) -> dict:
+    return _command_step("resume_unlabel", [
+        "gh", "issue", "edit", str(number), "--repo", cfg.repo, "--remove-label", LABEL_AGENT,
+    ])
+
+
 def prepare(
     cfg: Config, requests: object, *, caller: str = "dashboard", action: dict | None = None, guard=None,
 ) -> dict:
@@ -1016,9 +1022,7 @@ def prepare(
         if not request.get("resume_recovery"):
             release[:0] = [
                 _requeue_intent(cfg, number, actor, proposal_id, "resume", request["resume_election"]),
-                _command_step("resume_unlabel", [
-                    "gh", "issue", "edit", str(number), "--repo", cfg.repo, "--remove-label", LABEL_AGENT,
-                ]),
+                _resume_unlabel(cfg, number),
             ]
         steps[:0] = [{**step, "request": index} for step in release]
 
