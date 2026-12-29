@@ -14,6 +14,8 @@ FORBIDDEN = re.compile(rb"/(?:Users|home)/|/private/tmp/|/var/folders/")
 LEGACY_PATH_LINES = {
     "b1-build/case.py": "20716daf5633c57b0c0e3ea41d38494c296ef31e950f2e1a1164b8b3e6c72fa1",
     "b1-build/sandbox.py": "e36bd99b250aaa5977f51fd3ca17ddece7904832d66b48f1faae6910f3f22e1e",
+    # One selected issue's text quotes a host path; the snapshot is replayed verbatim.
+    "native-comparison/selection.json": "4474adae2a515e94b2eaf03b588aaa348ead47f6484ab4aa93a2996994d3fcad",
     "reviewer-calibration/cases/62-after/packet.md": "52419c794219240df7ae4e1fdd4b0df1f840e570c5b44cb40cbe29ec4d43f1dc",
     "reviewer-calibration/cases/62-after/sources/README.md": "73d6a21f04aaac233abaf68a937606bc822a573bb966a47ef247f414e5cbb07a",
     "reviewer-calibration/cases/62-after/sources/issue.md": "67925f47fd3e6573d3a5cb3220e79c554a0aa30f6cf9a77c6b2b8739f303de97",

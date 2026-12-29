@@ -787,11 +787,26 @@ without a timeout, makes no commit and leaves a clean worktree is an
 infrastructure outcome when it logs an authentication failure (`auth_failed`)
 or exits 127, the POSIX code a wrapper or launcher returns when the worker it
 runs is missing (`executable_missing`); so is a launch whose executable vanished
-after the pre-pass check. Factory records a `worker-infra` row, not an `attempt`,
-so it is not a strike, never reaches the gate and does not count toward
+after the pre-pass check, and so is a native worker that stops with
+`provider_failure` or `environment_failure` (the row's `reason`), whatever it
+committed first: its commits stay unpublished on the kept `agent/<n>` branch and
+the next launch continues from them. Factory records a `worker-infra` row, not an
+`attempt`, so it is not a strike, never reaches the gate and does not count toward
 `max_attempts`. It then marks the profile unavailable and relaunches the same
-attempt on the fallback. With no fallback the claim is given back. Availability
-changes, and a launch failure on a profile already down for another reason,
+attempt on the fallback. With no fallback the claim is given back. A native
+worker's `scope_conflict` (the model called `blocked`) is the opposite case, a
+ticket outcome: its attempt is journaled without a gate run and the ticket
+escalates at once with the worker's reason and code `scope_conflict`, with no
+further attempt and no push or PR even when it committed. The worker's other
+results are ordinary attempts. A manager FIX round reports a blocked worker the
+same way, as `scope_conflict` with the worker's reason, not as `gate_failed`.
+Factory takes the result only from a profile whose command runs
+`factory-native-worker` (or `python -m factory.native_worker`), only from the
+last line of that launch's worker log (within its last 64 KiB), and only when the
+worker exited 1 by itself: any other worker's output, a worker that a timeout
+stopped, or a `.factory/result-<n>.json` in the worktree, decides nothing.
+Availability changes, and a launch failure on a profile already down
+for another reason,
 are journaled once each as `worker-health` rows with `worker`,
 `available`, `reason`, `fallback`, `source` (`probe` or `launch`) and `check`
 (`probe`, `executable` or `launch`: the evidence; `executable` never proves a
@@ -1068,7 +1083,7 @@ JSON and dashboard ticket `human_touch` data, and as `manager failures` in the
 stats table. They do not add an escalation or consume another manager round.
 Every `escalate` row carries a `code` from `dispatch.ESCALATION_CODES` (the
 mechanical origin: `gate_failed`, `worker_stuck`, `budget`, `ci_failed`,
-`review_revise`, `reviewer_unavailable`, `approval_drift`, …) beside the prose
+`review_revise`, `reviewer_unavailable`, `approval_drift`, `scope_conflict`, …) beside the prose
 `reason`; the stats footer and `human_touch_metrics` report the trailing week
 `escalations_by_code`.
 
