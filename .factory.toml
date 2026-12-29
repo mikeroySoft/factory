@@ -11,6 +11,10 @@ add_only_paths = ["tests/**"]
 # about 1750 s there (r3-0620 solo runs, 2177 tests) versus about 600 s on Tank. Applies to every
 # check's per-run limit; a check that really hangs is still killed, and budget_min bounds the ticket.
 timeout = 3600
+# #1294: Ultron's 20 CPUs give 5 workers at 4 shards each. Budget 40 waves
+# for 200 mutants plus one for startup/baseline, at the observed 3540s / 7
+# per mutant, plus 60s cleanup: 41 * (3540 / 7) + 60 = 20794.3s.
+mutation_report_duration = 20800
 
 [[gate.check]]
 name = "test"

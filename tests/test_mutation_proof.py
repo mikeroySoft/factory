@@ -5,7 +5,8 @@ repository (origin/main = base commit, HEAD = head commit): the shared
 factory.mutation_scope rule runs real `git rev-parse`/`merge-base`/`diff` there and decides
 applicability. Only cosmic-ray (including sample()) and the baseline suite process are
 faked; draft3: the copy clone and copytree run for real so each prepared copy's tracked
-bytes are verified. No mutation trial or test suite runs.
+bytes are verified. A fake clock also isolates startup recovery from the host registry.
+No mutation trial or test suite runs.
 """
 from __future__ import annotations
 
@@ -56,6 +57,20 @@ SPEC = SimpleNamespace(module_path=Path("factory/example.py"), operator_name="Nu
 
 def hidden() -> bool:
     return mutation.PROOF_ENV in os.environ or mutation.PROOF_BASE_ENV in os.environ
+
+
+@contextlib.contextmanager
+def runner_clock(clock, *, runner=mutation):
+    """Keep real Darwin job recovery outside a fake runner clock."""
+    monotonic = clock if callable(clock) else mock.Mock(side_effect=clock)
+    with mock.patch.object(runner.time, "monotonic", monotonic), \
+            mock.patch.multiple(
+                runner,
+                DarwinShardScope=mock.DEFAULT,
+                darwin_job_parent=mock.Mock(return_value=(1, None)),
+                sweep_darwin_jobs=mock.Mock(return_value=True),
+            ):
+        yield
 
 
 @contextlib.contextmanager
@@ -138,8 +153,7 @@ def fake_runner(result, *, clock=None, baseline_returncode: int = 0, sampled=([S
         "cosmic_ray.mutating": SimpleNamespace(mutate_and_test=mutate_and_test),
         "cosmic_ray.work_item": SimpleNamespace(TestOutcome=TestOutcome),
     }
-    timer = (mock.patch.object(mutation.time, "monotonic", side_effect=clock) if clock
-             else contextlib.nullcontext())
+    timer = runner_clock(clock) if clock else contextlib.nullcontext()
     with mock.patch.dict(sys.modules, modules), timer, \
             mock.patch.object(mutation, "WORKERS", 1), \
             mock.patch.object(mutation, "gate_timeout", return_value=61 if clock else 1200), \

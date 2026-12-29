@@ -19,7 +19,7 @@ from unittest import mock
 
 from scripts import mutation
 from tests.mutation_cli_helpers import run_mutation_cli
-from tests.test_mutation_proof import baseline_popen
+from tests.test_mutation_proof import baseline_popen, runner_clock
 
 
 class TestOutcome(Enum):
@@ -59,7 +59,7 @@ class MutationEquivalentsTest(unittest.TestCase):
                 Path(self.entry["file"]).write_text(source)
             Path("factory/unchanged.py").write_text("value = 1\n")
             report = io.StringIO()
-            timer = mock.patch.object(mutation.time, "monotonic", side_effect=clock) if clock else contextlib.nullcontext()
+            timer = runner_clock(clock) if clock else contextlib.nullcontext()
             with mock.patch.dict(sys.modules, modules), \
                     mock.patch.object(mutation, "changed_lines", return_value={spec.module_path.as_posix(): {1}} if changed else {}), \
                     mock.patch.object(mutation, "sample", return_value=([spec] if sampled else [], hot)), \
