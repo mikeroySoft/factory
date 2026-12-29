@@ -61,7 +61,7 @@ import tomllib
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from functools import partial
 from pathlib import Path, PurePosixPath
 
@@ -587,8 +587,8 @@ class DarwinShardScope:
             if error not in (0, errno.ESRCH):
                 raise OSError(error, "cannot terminate Darwin coalition member")
 
-    def drain(self, scope: int) -> bool:
-        deadline = time.monotonic() + DARWIN_CLEANUP_GRACE
+    def drain(self, scope: int, deadline: float) -> bool:
+        deadline = min(deadline, time.monotonic() + DARWIN_CLEANUP_GRACE)
         while True:
             try:
                 remaining = self.task_count(scope)
@@ -912,6 +912,14 @@ def stale_equivalents(reviewed: dict[tuple, dict], disproven: set[tuple]) -> boo
     return bool(stale)
 
 
+def darwin_scope_link(coalition: int) -> Path:
+    # Use Darwin's per-user temp directory, not the shard's possibly replaced TMPDIR.
+    temporary = os.confstr(65537)  # _CS_DARWIN_USER_TEMP_DIR
+    if not temporary:
+        raise OSError("cannot locate the Darwin mutation scope registry")
+    return Path(temporary) / f".factory-mutation-coalition-{coalition}"
+
+
 def supervise_mutant(directory: Path) -> int:
     command, env, cwd, deadline, grace, parent_coalition = json.loads(
         (directory / "request.json").read_text()
@@ -932,6 +940,7 @@ def supervise_mutant(directory: Path) -> int:
         path = directory / "coalition"
         path.with_suffix(".tmp").write_text(str(scope))
         path.with_suffix(".tmp").replace(path)
+        darwin_scope_link(scope).symlink_to(directory)
 
     with tempfile.TemporaryFile(dir=directory) as control, (directory / "output").open("wb") as log:
         fd = control.fileno()
@@ -964,33 +973,66 @@ def supervise_mutant(directory: Path) -> int:
     return 0
 
 
+def darwin_job_target(directory: Path) -> str:
+    return f"gui/{os.getuid()}/factory.mutation.{directory.name}"
+
+
+def tidy_darwin_job(directory: Path, scope: DarwinShardScope, deadline: float,
+                    *, last_owner: bool) -> bool:
+    receipt = directory / "clean"
+    if receipt.exists() or not (directory / "job.plist").exists():
+        return True
+    unloaded = drained = False
+    if (remaining := deadline - time.monotonic()) > 0:
+        with suppress(OSError, subprocess.SubprocessError):
+            job = subprocess.run(["/bin/launchctl", "bootout", darwin_job_target(directory)],
+                                 check=False, timeout=remaining, stderr=subprocess.PIPE)
+            unloaded = job.returncode in (0, errno.ESRCH)  # Already booted out.
+    # A missing identity may mean bootstrap raced cancellation; absence of the
+    # launchd job alone cannot certify that no test processes were started.
+    identity = directory / "coalition"
+    coalition = int(identity.read_text()) if identity.exists() else None
+    if coalition is not None:
+        with suppress(OSError):
+            drained = scope.drain(coalition, deadline)
+
+    # Once this coalition is empty, it can no longer register children.
+    # Walk the entire tree even on failure, but share one cleanup deadline.
+    clean = unloaded and drained
+    for child in directory.glob("factory-test-shards-*"):
+        if not tidy_darwin_job(child, scope, deadline, last_owner=last_owner):
+            clean = False
+    # An ancestor may have to retry cleanup. Keep the registration available
+    # to any remaining members until then.
+    if coalition is not None and (drained or last_owner):
+        link = darwin_scope_link(coalition)
+        with suppress(FileNotFoundError):
+            if link.readlink() == directory:
+                link.unlink()
+    if clean:
+        receipt.touch()
+    return clean
+
+
 def run_darwin_supervisor(launch: list[str], directory: Path, deadline: float,
-                          scope: DarwinShardScope) -> bool:
+                          scope: DarwinShardScope, *, last_owner: bool) -> bool:
     # launchd assigns the resource coalition before the first instruction of
     # the supervisor. It is not a process group and survives even job exit.
-    label = f"factory.mutation.{directory.name}"
-    domain = f"gui/{os.getuid()}"
+    domain, label = darwin_job_target(directory).rsplit("/", 1)
     job = directory / "job.plist"
     job.write_bytes(plistlib.dumps({
         "Label": label, "ProgramArguments": launch, "RunAtLoad": True,
         "StandardErrorPath": str(directory / "supervisor.log"),
     }))
-    launchctl = "/bin/launchctl"
-    started = False
     try:
-        subprocess.run([launchctl, "bootstrap", domain, str(job)], check=True,
+        subprocess.run(["/bin/launchctl", "bootstrap", domain, str(job)], check=True,
                        timeout=SHARD_CLEANUP_GRACE, stderr=subprocess.PIPE)
-        started = True
         result = directory / "result.json"
         while not result.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
     finally:
-        try:
-            subprocess.run([launchctl, "bootout", f"{domain}/{label}"], check=started,
-                           timeout=SHARD_CLEANUP_GRACE, stderr=subprocess.PIPE)
-        finally:
-            identity = directory / "coalition"
-            clean = identity.exists() and scope.drain(int(identity.read_text()))
+        clean = tidy_darwin_job(directory, scope, time.monotonic()
+                               + SHARD_CLEANUP_GRACE + DARWIN_CLEANUP_GRACE, last_owner=last_owner)
     return clean
 
 
@@ -1002,12 +1044,25 @@ def mutant_tests(command: str, timeout: float, *, shards: int | None = None):
     if shards is not None:
         env[SHARDS_ENV] = str(shards)
     try:
-        with tempfile.TemporaryDirectory(prefix="factory-test-shards-") as temporary:
-            directory = Path(temporary).resolve()
+        with ExitStack() as scratch:
             scope = DarwinShardScope() if sys.platform == "darwin" else None
-            parent_coalition = scope.coalition(os.getpid()) if scope is not None else None
-            if scope is not None and not parent_coalition:
-                raise OSError("cannot identify the caller's Darwin coalition")
+            parent_coalition = None
+            owner = None
+            if scope is not None:
+                parent_coalition = scope.coalition(os.getpid())
+                if not parent_coalition:
+                    raise OSError("cannot identify the caller's Darwin coalition")
+                with suppress(FileNotFoundError):
+                    owner = darwin_scope_link(parent_coalition).readlink()
+            if owner is None:
+                temporary = scratch.enter_context(
+                    tempfile.TemporaryDirectory(prefix="factory-test-shards-"))
+            else:
+                # Register before bootstrap and leave evidence for the ancestor,
+                # even if this caller is killed before it can boot the job out.
+                temporary = tempfile.mkdtemp(prefix=f"factory-test-shards-{parent_coalition}-",
+                                             dir=owner)
+            directory = Path(temporary).resolve()
             deadline = time.monotonic() + timeout
             (directory / "request.json").write_text(json.dumps([
                 shlex.split(command), env, os.getcwd(), deadline, SHARD_CLEANUP_GRACE,
@@ -1017,7 +1072,7 @@ def mutant_tests(command: str, timeout: float, *, shards: int | None = None):
                       "--supervise-mutant", str(directory)]
             if scope is not None:
                 clean = run_darwin_supervisor(launch, directory, deadline + SHARD_CLEANUP_GRACE,
-                                              scope)
+                                              scope, last_owner=owner is None)
             elif sys.platform == "linux":
                 with (directory / "supervisor.log").open("wb") as log:
                     proc = subprocess.Popen(launch, stdout=log, stderr=subprocess.STDOUT)

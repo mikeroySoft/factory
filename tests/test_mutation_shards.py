@@ -396,29 +396,28 @@ class MutationShardRunnerTest(unittest.TestCase):
         self.assertTrue((self.root / "test.finished").exists())
         self.assertEqual(outcome, test_mutation_proof.TestOutcome.SURVIVED)
 
+    @contextlib.contextmanager
     def replay_darwin_exits(self, peers):
-        command = shlex.split(self.command())
-        launcher = command.index("-c") + 1
-        # Replay PIDs reaped between enumeration and lookup, then resume real snapshots.
-        command[launcher] = f"""
-import ctypes
-import os
-peers = iter({peers!r})
-cdll = ctypes.CDLL
-list_pids = cdll(None, use_errno=True).proc_listallpids
-list_pids.argtypes = (ctypes.c_void_p, ctypes.c_int)
-def snapshots(buf, size):
-    if buf is not None and (peer := next(peers, None)) is not None:
-        buf[0], buf[1] = os.getpid(), peer
-        return 2
-    return list_pids(buf, size)
-def load(*args, **kwargs):
-    lib = cdll(*args, **kwargs)
-    lib.proc_listallpids = snapshots
-    return lib
-ctypes.CDLL = load
-""" + command[launcher]
-        return shlex.join(command)
+        # Replay reaped PIDs in the scoring parent's census, then resume real snapshots.
+        peers = iter(peers)
+        replayed = []
+        real_init = mutation.DarwinShardScope.__init__
+
+        def initialize(scope):
+            real_init(scope)
+            list_pids = scope.lib.proc_listpids
+
+            def snapshots(kind, typeinfo, buf, size):
+                if buf is not None and (peer := next(peers, None)) is not None:
+                    buf[0], buf[1] = os.getpid(), peer
+                    replayed.append(peer)
+                    return 2 * scope.c.sizeof(scope.c.c_int)
+                return list_pids(kind, typeinfo, buf, size)
+
+            scope.lib.proc_listpids = snapshots
+
+        with mock.patch.object(mutation.DarwinShardScope, "__init__", initialize):
+            yield replayed
 
     @unittest.skipUnless(sys.platform == "darwin", "Darwin coalition ownership")
     def test_repeated_unrelated_exits_make_darwin_cleanup_bounded_and_fail_closed(self):
@@ -427,6 +426,7 @@ ctypes.CDLL = load
             peers = [stack.enter_context(subprocess.Popen(["/usr/bin/true"])) for _ in range(12)]
             for peer in peers:
                 self.assertEqual(peer.wait(), 0)
+        task_count = mutation.DarwinShardScope.task_count
         for exits, expected in (
             (1, test_mutation_proof.TestOutcome.SURVIVED),
             (12, test_mutation_proof.TestOutcome.INCOMPETENT),
@@ -436,11 +436,18 @@ ctypes.CDLL = load
                 marker.unlink(missing_ok=True)
                 # A PID census no longer certifies cleanup. Make the coalition
                 # evidence unavailable in the inconclusive case.
-                count = (mock.patch.object(mutation.DarwinShardScope, "task_count",
-                                           side_effect=OSError("coalition table unavailable"))
-                         if exits > 1 else contextlib.nullcontext())
-                with count:
-                    outcome = self.classify(self.replay_darwin_exits([p.pid for p in peers[:exits]]))
+                pids = [p.pid for p in peers[:exits]]
+                with self.replay_darwin_exits(pids) as replayed:
+                    def count(scope, identity, expected_exits=exits):
+                        if len(replayed) < expected_exits:
+                            return 1
+                        if expected_exits > 1:
+                            raise OSError("coalition table unavailable")
+                        return task_count(scope, identity)
+
+                    with mock.patch.object(mutation.DarwinShardScope, "task_count", count):
+                        outcome = self.classify(self.command())
+                self.assertEqual(replayed, pids)
                 self.assertTrue(marker.exists())
                 self.assertEqual(outcome, expected)
 
@@ -448,8 +455,9 @@ ctypes.CDLL = load
     def test_darwin_rescans_for_an_orphan_after_a_snapshot_member_vanishes(self):
         with subprocess.Popen(["/usr/bin/true"]) as peer:
             self.assertEqual(peer.wait(), 0)
-        with mock.patch.object(self, "command", return_value=self.replay_darwin_exits([peer.pid])):
+        with self.replay_darwin_exits([peer.pid]) as replayed:
             self.test_early_stop_reaps_orphan_with_new_session_and_replaced_environment()
+        self.assertEqual(replayed, [peer.pid])
 
     @unittest.skipUnless(sys.platform == "darwin", "Darwin coalition ownership")
     def test_eight_ambiguous_pids_do_not_hide_a_detached_orphan(self):
@@ -458,9 +466,9 @@ ctypes.CDLL = load
             with subprocess.Popen(["/usr/bin/true"]) as peer:
                 self.assertEqual(peer.wait(), 0)
                 peers.append(peer.pid)
-        command = self.replay_darwin_exits(peers)
-        with mock.patch.object(self, "command", return_value=command):
+        with self.replay_darwin_exits(peers) as replayed:
             self.test_early_stop_reaps_orphan_with_new_session_and_replaced_environment()
+        self.assertEqual(replayed, peers)
 
     def command_with_cleanup_probe(self, probe):
         command = shlex.split(self.command())
@@ -768,6 +776,87 @@ self.assertTrue(Path('frozen.pid').exists())
                 if sys.platform == "linux":
                     with contextlib.suppress(ChildProcessError):
                         os.waitpid(pid, 0)
+
+    def assert_nested_mutant_cleanup(self, *, verify):
+        helper = """
+import fcntl, json, os, signal
+from pathlib import Path
+signal.alarm(10)
+with open('nested.lock', 'w') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    directory = os.environ['_FACTORY_MUTATION_SHARD_CONTROL'].split(':', 1)[1]
+    Path('nested.tmp').write_text(json.dumps([os.getpid(), directory]))
+    Path('nested.tmp').rename('nested.json')
+    signal.pause()
+"""
+        self.module("test_risk_nested", [f"""
+import runpy, shlex, sys, tempfile
+from types import SimpleNamespace
+tempfile.tempdir = os.getcwd()
+os.environ.clear()
+sys.modules['cosmic_ray.work_item'] = SimpleNamespace(TestOutcome=SimpleNamespace(
+    KILLED='killed', SURVIVED='survived', INCOMPETENT='incomplete'))
+run = runpy.run_path({mutation.__file__!r})['mutant_tests']
+run(shlex.join([sys.executable, '-c', {helper!r}]), 10)
+os._exit(3)
+"""])
+        self.module("test_risk_kill", ["""
+import time
+deadline = time.monotonic() + 4
+while not Path('nested.json').exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+if not Path('nested.json').exists():
+    os._exit(3)
+self.fail('caught mutant while the nested helper held its lock')
+"""])
+        marker = self.root / "nested.json"
+        unavailable = False
+        task_count = mutation.DarwinShardScope.task_count
+
+        def count(scope, identity):
+            nonlocal unavailable
+            if not verify and marker.exists():
+                _, directory = json.loads(marker.read_text())
+                if (Path(directory) / "coalition").read_text() == str(identity):
+                    unavailable = True
+                    raise OSError("cannot verify the nested coalition count")
+            return task_count(scope, identity)
+
+        with self.environment(2), mock.patch.object(mutation.DarwinShardScope, "task_count", count):
+            outcome = self.classify(self.command())
+        self.assertTrue(marker.exists(), "nested helper did not acquire its lock")
+        pid, directory = json.loads(marker.read_text())
+        target = f"gui/{os.getuid()}/factory.mutation.{Path(directory).name}"
+        try:
+            if not verify:
+                self.assertTrue(unavailable, "the parent did not check the nested coalition count")
+                self.assertEqual(outcome, test_mutation_proof.TestOutcome.INCOMPETENT)
+                return
+            self.assertEqual(outcome, test_mutation_proof.TestOutcome.KILLED)
+            with (self.root / "nested.lock").open() as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.fail("nested helper still held its lock after the mutant was scored")
+            if sys.platform == "darwin":
+                job = REAL_RUN(["/bin/launchctl", "print", target], capture_output=True, timeout=2)
+                self.assertNotEqual(job.returncode, 0, "nested launchd job was left registered")
+        finally:
+            if sys.platform == "darwin":
+                REAL_RUN(["/bin/launchctl", "bootout", target], capture_output=True, timeout=2)
+            with (self.root / "nested.lock").open() as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+
+    def test_early_stop_reaps_a_nested_mutants_lock_before_scoring(self):
+        self.assert_nested_mutant_cleanup(verify=True)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin coalition ownership")
+    def test_early_stop_is_incomplete_when_nested_cleanup_cannot_be_verified(self):
+        self.assert_nested_mutant_cleanup(verify=False)
 
     def test_sigterm_to_coordinator_before_deadline_cannot_certify_survival(self):
         self.module("test_risk_interrupted", [(
