@@ -2328,6 +2328,29 @@ def _launch_failure(wt: Path, logfile: Path, offset: int, launch_head: str, code
     return "auth_failed", stderr_tail(line.strip())[-200:]
 
 
+def _worker_result(command: list[str], logfile: Path, offset: int) -> tuple[str, str] | None:
+    """The stop a native worker reported as the last line of this launch's log, when the
+    dispatcher acts on it: `scope_conflict` (the model called `blocked`), or a
+    `provider_failure` or `environment_failure`, which are the host's like a failed login.
+    `command` is the profile's, without the host wrapper: no other worker's output is a result.
+    Read from the dispatcher's own log: the model's shell can write `.factory/result-<n>.json`.
+    Only the last 64 KiB is read; a longer last line does not parse and is no result."""
+    if Path(command[0]).name != "factory-native-worker" and "factory.native_worker" not in command:
+        return None
+    with logfile.open("rb") as stream:
+        stream.seek(max(offset, logfile.stat().st_size - 64 * 1024))
+        last = stream.read().decode(errors="replace").rstrip("\n").rpartition("\n")[2]
+    try:
+        row = json.loads(last)
+    except ValueError:
+        return None
+    if not isinstance(row, dict) or row.get("disposition") not in (
+        "scope_conflict", "provider_failure", "environment_failure",
+    ):
+        return None
+    return row["disposition"], stderr_tail(" ".join(str(row.get("detail")).split())[:300])
+
+
 class WorktreeRefused(RuntimeError):
     """A reused ticket worktree cannot safely continue from the fetched branch."""
 
@@ -2685,6 +2708,7 @@ ESCALATION_CODES = frozenset({
     "refresh_empty", "gh_failed", "review_intake", "manager_failed",
     "manager_exhausted", "manager_human", "pr_feedback", "pr_stale",
     "lease_refused", "dispatcher_error", "no_change", "risk_disagreement", "missing_worker_provenance",
+    "scope_conflict",
 })
 
 
@@ -5630,7 +5654,11 @@ def worker_round(
             if fallback_worker(profile) is None:
                 raise
             continue
-        failure = None if code == 0 or fired else _launch_failure(wt, logfile, offset, launch_head, code)
+        # A worker's own result counts only when it stopped by itself: a killed one printed nothing we trust.
+        result = _worker_result(spec.argv[spec.wrap:], logfile, offset) if code == 1 and not fired else None
+        blocked = result is not None and result[0] == "scope_conflict"
+        failure = None if code == 0 or fired or blocked else (
+            result or _launch_failure(wt, logfile, offset, launch_head, code))
         if failure is None:
             break
         cause, detail = failure
@@ -5681,14 +5709,15 @@ def worker_round(
         ":(exclude).factory-prompt.md", ":(exclude).factory",
     ]
     before_status = run(status_cmd, cwd=wt).stdout.strip()
-    if fired == "idle_timeout":
+    if fired == "idle_timeout" or blocked:
         # Stuck mid-work: a failed attempt for the normal retry path; the gate never ran.
+        # Blocked: the worker's own stop, which `process_ticket` escalates without a retry.
         record(
             "attempt", ticket=n, attempt=attempt, worker_exit=code, gate=None,
             log=str(logfile), transcript=transcript, head=head, handoff=handoff,
             **identity, **timeout,
         )
-        return False, (
+        return False, f"worker blocked: {result[1]}" if blocked else (
             f"worker stuck: idle_timeout fired ({cfg.idle_timeout:g} min without worker "
             "log output or worktree change); worker killed before the gate"
         ), logfile, head
@@ -6110,6 +6139,9 @@ def process_ticket(
                 )
                 if ok:
                     break
+                if report.startswith("worker blocked"):
+                    escalate(n, f"{report}; worktree kept at {wt}", logfile, code="scope_conflict")
+                    return
                 if guidance := _protected_gate_guidance(report, labels):
                     tests = "- protected-tests: FAIL" in report or "- protected-paths: FAIL (add-only" in report
                     reason = (
@@ -6233,6 +6265,9 @@ def process_ticket(
                     body=fresh.get("body") or "",
                     comments=fresh.get("comments"),
                 )
+                if report.startswith("worker blocked"):
+                    escalate(n, f"{report}; worktree kept at {wt}", logfile, code="scope_conflict")
+                    return
                 if guidance := _protected_gate_guidance(report, labels):
                     tests = "- protected-tests: FAIL" in report or "- protected-paths: FAIL (add-only" in report
                     reason = (

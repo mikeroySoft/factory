@@ -787,11 +787,26 @@ without a timeout, makes no commit and leaves a clean worktree is an
 infrastructure outcome when it logs an authentication failure (`auth_failed`)
 or exits 127, the POSIX code a wrapper or launcher returns when the worker it
 runs is missing (`executable_missing`); so is a launch whose executable vanished
-after the pre-pass check. Factory records a `worker-infra` row, not an `attempt`,
-so it is not a strike, never reaches the gate and does not count toward
+after the pre-pass check, and so is a native worker that stops with
+`provider_failure` or `environment_failure` (the row's `reason`), whatever it
+committed first: its commits stay unpublished on the kept `agent/<n>` branch and
+the next launch continues from them. Factory records a `worker-infra` row, not an
+`attempt`, so it is not a strike, never reaches the gate and does not count toward
 `max_attempts`. It then marks the profile unavailable and relaunches the same
-attempt on the fallback. With no fallback the claim is given back. Availability
-changes, and a launch failure on a profile already down for another reason,
+attempt on the fallback. With no fallback the claim is given back. A native
+worker's `scope_conflict` (the model called `blocked`) is the opposite case, a
+ticket outcome: its attempt is journaled without a gate run and the ticket
+escalates at once with the worker's reason and code `scope_conflict`, with no
+further attempt and no push or PR even when it committed. The worker's other
+results are ordinary attempts. A manager FIX round reports a blocked worker the
+same way, as `scope_conflict` with the worker's reason, not as `gate_failed`.
+Factory takes the result only from a profile whose command runs
+`factory-native-worker` (or `python -m factory.native_worker`), only from the
+last line of that launch's worker log (within its last 64 KiB), and only when the
+worker exited 1 by itself: any other worker's output, a worker that a timeout
+stopped, or a `.factory/result-<n>.json` in the worktree, decides nothing.
+Availability changes, and a launch failure on a profile already down
+for another reason,
 are journaled once each as `worker-health` rows with `worker`,
 `available`, `reason`, `fallback`, `source` (`probe` or `launch`) and `check`
 (`probe`, `executable` or `launch`: the evidence; `executable` never proves a
@@ -1068,7 +1083,7 @@ JSON and dashboard ticket `human_touch` data, and as `manager failures` in the
 stats table. They do not add an escalation or consume another manager round.
 Every `escalate` row carries a `code` from `dispatch.ESCALATION_CODES` (the
 mechanical origin: `gate_failed`, `worker_stuck`, `budget`, `ci_failed`,
-`review_revise`, `reviewer_unavailable`, `approval_drift`, …) beside the prose
+`review_revise`, `reviewer_unavailable`, `approval_drift`, `scope_conflict`, …) beside the prose
 `reason`; the stats footer and `human_touch_metrics` report the trailing week
 `escalations_by_code`.
 
@@ -1469,21 +1484,24 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Non-mutation PR-check failures use the ordinary gate-failure loop, not the
    disagreement path. Mutation schedules risk and related test modules first in
    balanced parallel shards, stopping at the first failure within each module.
-   Every module runs in its own process; a verdict requires a definitive result
-   from every module. Missing, interrupted or invalid shard results exit 3
-   (tool-broken evidence), never a kill or survival.
-   A surviving mutant still has to pass every discovered test. Every
-   changed-line mutant runs; deterministic unchanged-line fill brings smaller
+   Every module runs in its own process. A verified mutant failure stops the
+   remaining shards. The baseline runs every module even on failure, and a
+   surviving mutant must pass every module. Missing, interrupted or invalid
+   results observed before cancellation exit 3 (tool-broken evidence), not a kill
+   or survival.
+   Every changed-line mutant runs; deterministic unchanged-line fill brings smaller
    samples up to 200. The report and completion record carry the full changed-line
    total; a complete proof must have run at least that many mutants.
    The gate timeout minus 60 seconds covers preparation, baseline, and mutants
-   together. After baseline completes, each mutant gets
+   together. `[gate].mutation_report_duration` optionally sets a separate total
+   for the report-only `mutation-v1` PR check; it does not change other checks
+   or the High-tier mutation budget. After baseline completes, each mutant gets
    `min(max(60, 3 * baseline), max(baseline, remaining / 4))` seconds, with
    `remaining` fixed at baseline completion. No mutant starts unless the remaining
    deadline budget can cover the measured baseline; otherwise the run explains the
    insufficient baseline budget and exits nonzero with incomplete proof, even in
    report-only mode. This also applies when verification or earlier mutants consume
-   the affordable window. Configured budgets and deadlines are unchanged.
+   the affordable window.
    Per-mutant timeouts count as killed; their count and each mutant's file, line and
    operator appear in the report and completion record.
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
@@ -1494,18 +1512,19 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
    Baseline and every mutant use the same test-shard count, defaulting to
-   `os.cpu_count() or 1`. Outer mutation workers are bounded by CPU count divided
-   by that shard count and the sampled mutant count (at least one worker).
+   four shards (or fewer on hosts with fewer CPUs). Outer mutation workers are
+   bounded by CPU count divided by that shard count and the sampled mutant
+   count (at least one worker).
    Set the runtime environment variable
    `FACTORY_MUTATION_MAX_WORKERS=8` to lower concurrency without changing repository
    configuration. Caps above CPU count do not raise it; empty or invalid values
    fall back to the CPU-share bound, and integer values below 1 clamp to 1. The report prints
    the effective worker count, CPU default, any supplied cap, and mutant-count bound.
    Test-module shards use measured Ultron durations for known slow modules and
-   test-case counts otherwise. `FACTORY_MUTATION_TEST_SHARDS` can lower the shared
-   shard count, allowing more outer workers within the same CPU budget (invalid
-   values use the default, values below 1 clamp to 1).
-   The reported baseline duration is the sharded wall time; deadlines are unchanged.
+   test-case counts otherwise. `FACTORY_MUTATION_TEST_SHARDS` can change the shared
+   shard count within the CPU budget (invalid values use the default; integers
+   clamp to the range from one to the CPU count).
+   The reported baseline duration is the sharded wall time.
    Baseline and mutant subprocesses disable bytecode writes, preventing cached
    baseline code from masking same-size mutations in reused scratch copies.
    On `proof = "mutation-v1"` checks, the gate recomputes committed scope from raw
