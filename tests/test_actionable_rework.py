@@ -4,9 +4,8 @@ from __future__ import annotations
 import json
 import unittest
 
-import test_risk_merge as risk_tests
-
 from factory import dispatch, lifecycle
+from tests import test_risk_merge as risk_tests
 
 _REFRESH_CONTEXT = dispatch.refresh_requeue_context
 _ESCALATE = dispatch.escalate

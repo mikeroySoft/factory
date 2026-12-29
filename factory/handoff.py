@@ -175,8 +175,7 @@ def compose(n: int, request: str, token: str, escalation: dict, why: str, observ
 def handoff_pass(dry_run: bool = False) -> None:
     """Publish or reconcile the routed request for every terminal `ready-for-human` escalation."""
     cfg = dispatch.cfg
-    issues = dispatch.gh_json(["issue", "list", "--repo", cfg.repo, "--state", "open", "--label", LABEL_HUMAN,
-                               "--json", "number,title,labels", "--limit", "1000"])
+    issues = dispatch.list_issues(LABEL_HUMAN, "number,title,labels")
     for issue in issues:
         n = issue["number"]
         lock_path = cfg.factory / "locks" / f"{n}.lock"

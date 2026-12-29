@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory import config, dispatch, lifecycle, runtime_events, triage
+from tests.gh_helpers import owner_state_default
 
 
 class ListingLimitsTest(unittest.TestCase):
@@ -56,6 +57,8 @@ class ListingLimitsTest(unittest.TestCase):
                 result = next(pr for pr in prs if pr["number"] == int(args[3]))
             elif args[:3] == ["gh", "issue", "view"]:
                 result = {"labels": []}
+            elif args[0] == "gh" and (default := owner_state_default(args[1:])) is not NotImplemented:
+                result = default
             elif args[:2] == ["gh", "api"]:
                 result = {"behind_by": 0}
             elif args[:3] == ["gh", "pr", "merge"] or args[:2] == ["git", "fetch"]:

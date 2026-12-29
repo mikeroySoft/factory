@@ -27,6 +27,7 @@ atexit.register(shutil.rmtree, XDG, ignore_errors=True)
 from datetime import UTC
 
 from factory import __version__, config, lifecycle, manage, runtime_events
+from tests.gh_helpers import owner_state_default, owner_state_json
 from tests.venv_helpers import create_venv
 
 # A worker runs this suite inside the dispatcher's handoff env; an inherited context would
@@ -133,6 +134,8 @@ def merge_stage_mocks(origin: Path, pr_number: int, branch: str, title: str, ori
     }
 
     def fake_gh_json(args):
+        if (response := owner_state_default(args)) is not NotImplemented:
+            return response
         if args[:2] == ["pr", "list"]:
             return [pr]
         if args[0] == "api":
@@ -208,6 +211,21 @@ case "$*" in
     exit 0;;
 esac
 ''' + body
+            # Keep case syntax out of command substitution (not portable to older /bin/sh).
+            fixture = bindir / "gh-fixture"
+            fixture.write_text("#!/bin/sh\n" + body + "\n")
+            body = f'/bin/sh {shlex.quote(str(fixture))} "$@"'
+            body = (
+                'response=$(\n' + body + '\n)\nstatus=$?\n'
+                'if [ "$status" -ne 0 ]; then\n'
+                '  [ -z "$response" ] || printf "%s\\n" "$response"\n'
+                '  exit "$status"\nfi\n'
+                'if [ "$1 $2" = "issue view" ] || [ "$1" = "api" ]; then\n'
+                f'  if defaults=$(printf "%s" "$response" | {shlex.quote(sys.executable)} '
+                f'{shlex.quote(str(ROOT / "tests" / "gh_helpers.py"))} "$@"); then\n'
+                '    response=$defaults\n  fi\nfi\n'
+                '[ -z "$response" ] || printf "%s\\n" "$response"\nexit 0\n'
+            )
         exe = bindir / name
         exe.write_text(f'#!/bin/sh\necho "$@" >> "{bindir / name}.log"\n{body}\n')
         exe.chmod(0o755)
@@ -391,6 +409,12 @@ when = "Mechanical edits"
 
 class HostConfigTest(unittest.TestCase):
     """`$XDG_CONFIG_HOME/factory/config.toml` layers under the repo file."""
+    def setUp(self) -> None:
+        from unittest.mock import patch
+
+        # Discovery and package imports may load this module under both names.
+        self.enterContext(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(XDG)}))
+
 
     def tearDown(self) -> None:
         host_file("")
@@ -1879,6 +1903,8 @@ PY
                     raise ValueError("ticket #7 timeline lookup failed")
                 if args[:2] == ["issue", "view"]:
                     return {"labels": []}
+                if (response := owner_state_default(args)) is not NotImplemented:
+                    return response
                 if args[:2] == ["pr", "view"]:
                     return {"url": "https://github.com/acme/widgets/pull/9", "files": []}
                 raise AssertionError(args)
@@ -2131,6 +2157,8 @@ PY
                     return original_run(cmd, *args, **kwargs)
 
                 def fake_github(args, pr=pr, issue=issue):
+                    if args[0] == "api" and (response := owner_state_default(args)) is not NotImplemented:
+                        return response
                     return pr if args[:2] == ["pr", "view"] else issue
 
                 with mock.patch.dict(os.environ, {"PYTHONPATH": str(ROOT)}), \
@@ -2490,6 +2518,8 @@ class DispatchTest(unittest.TestCase):
         real_gh_json = dispatch.gh_json
 
         def github(args, *positional, **kwargs):
+            if (response := owner_state_default(args)) is not NotImplemented:
+                return response
             if args[:2] == ["issue", "view"] and args[-2:] == ["--json", "title,body,comments"]:
                 return {"title": "Fixture issue", "body": "Fixture acceptance criteria", "comments": []}
             return real_gh_json(args, *positional, **kwargs)
@@ -3883,7 +3913,7 @@ class DispatchTest(unittest.TestCase):
                     "baseRefName": "main", "reviewDecision": "",
                 },
             ]
-            with mock.patch.object(dispatch, "gh_json", side_effect=views), \
+            with mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=views)), \
                     mock.patch.object(
                         dispatch, "run",
                         return_value=subprocess.CompletedProcess([], 0, "", ""),
@@ -3927,7 +3957,7 @@ class DispatchTest(unittest.TestCase):
                 {"number": 17, "state": "OPEN", "headRefOid": "new-head",
                  "baseRefName": "main", "reviewDecision": ""},
             ]
-            with mock.patch.object(dispatch, "gh_json", side_effect=views), \
+            with mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=views)), \
                     mock.patch.object(
                         dispatch, "run",
                         return_value=subprocess.CompletedProcess([], 0, "", ""),

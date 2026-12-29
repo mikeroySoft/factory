@@ -256,7 +256,11 @@ class PromotionTest(unittest.TestCase):
         self.open_prs = [{"number": 42, "headRefName": self.BRANCH, "headRefOid": self.HEAD, "baseRefName": "main",
                           "isDraft": False, "reviewDecision": ""}]
         self.compare = {"behind_by": 0, "files": [{"filename": ".factory-lessons.md"}]}
-        self.gh.side_effect = lambda args: self.compare if "/compare/" in args[1] else self.open_prs
+        self.gh.side_effect = lambda args: (
+            self.compare if args[0] == "api" else
+            {**self.open_prs[0], "labels": self.open_prs[0].get("labels", [])}
+            if args[:2] == ["pr", "view"] else self.open_prs
+        )
 
     def journal(self, *rows: dict) -> None:
         with self.events.open("a") as f:
