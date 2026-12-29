@@ -274,6 +274,17 @@ class EvidenceTransportTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(self.marker_pids(), [], "the killed descendant is still live")
 
+    def test_marker_discovery_and_cleanup_without_proc(self):
+        listdir = os.listdir
+
+        def without_proc(path="."):
+            if os.fsdecode(path).rstrip("/") == "/proc":
+                raise FileNotFoundError("/proc is unavailable")
+            return listdir(path)
+
+        with patch.object(os, "listdir", side_effect=without_proc):
+            self.test_marker_enumeration_sees_and_kills_a_real_process_and_descendant()
+
     def test_marker_enumeration_fails_instead_of_reporting_no_processes(self):
         empty = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
         with patch.object(subprocess, "run", return_value=empty), self.assertRaises(AssertionError):

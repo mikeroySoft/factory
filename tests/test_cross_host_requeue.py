@@ -62,6 +62,18 @@ class CrossHostRequeueTest(unittest.TestCase):
         self.cfg.host_name = "ultron"
         self.cfg.workers["default"] = self.committing_worker()
         claim = mock.Mock(comment={"id": 50, "nonce": "ultron-claim"})
+        first_comments = True
+        provider = self.provider
+
+        def read(args):
+            nonlocal first_comments
+            if first_comments and any(arg.endswith("/comments") for arg in args):
+                # The claim read succeeds; the simulated outage hits shared intent.
+                first_comments = False
+                return CrossHostRequeueTest.provider(self, args)
+            return provider(args)
+
+        self.enterContext(mock.patch.object(self, "provider", new=read))
         with mock.patch.multiple(dispatch, gh_json=self.provider, run=self.github.run), \
                 mock.patch.object(dispatch, "host_claim_login", return_value="alice"), \
                 mock.patch.object(dispatch, "acquire_host_claim", return_value=claim), \

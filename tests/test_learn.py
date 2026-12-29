@@ -49,7 +49,6 @@ class PromoteRegressionTest(unittest.TestCase):
         self.gh = self.enterContext(mock.patch.object(
             dispatch,
             "gh_json",
-            side_effect=lambda args: self.compare if args[0] == "api" else {},
         ))
         self.gh.side_effect = lambda args: (
             self.compare if args[0] == "api" else {**self.pr, "labels": []}
@@ -388,9 +387,6 @@ class PromoteRegressionTest(unittest.TestCase):
                 self.events.unlink(missing_ok=True)
                 self.journal(self.gate(), self.review())
                 self.gh.side_effect = lambda args, state=state: (
-                    self.compare if args[0] == "api" else {"mergeStateStatus": state}
-                )
-                self.gh.side_effect = lambda args, state=state: (
                     self.compare if args[0] == "api" else
                     {**self.pr, "labels": [], "mergeStateStatus": state}
                 )
@@ -462,7 +458,6 @@ class PromoteRegressionTest(unittest.TestCase):
             {"event": "merged", "ticket": n} for n in range(1, 11)
         ))
         open_prs = [self.pr]
-        self.gh.side_effect = lambda args: self.compare if args[0] == "api" else open_prs
         self.gh.side_effect = lambda args: (
             self.compare if args[0] == "api" else
             {**self.pr, "labels": []} if args[:2] == ["pr", "view"] else open_prs

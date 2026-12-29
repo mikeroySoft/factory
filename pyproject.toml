@@ -30,6 +30,7 @@ Homepage = "https://github.com/mikeroySoft/factory"
 
 [project.scripts]
 factory = "factory.cli:main"
+factory-native-worker = "factory.native_worker:main"
 
 [tool.hatch.version]
 path = "factory/__init__.py"
