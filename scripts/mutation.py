@@ -950,9 +950,11 @@ def register_darwin_job(parent: Path, coalition: int):
     with tempfile.TemporaryDirectory(prefix=f".pending-{prefix}", dir=parent) as pending:
         staging = Path(pending)
         directory = staging.with_name(staging.name.removeprefix(".pending-"))
-        with darwin_job_lease(staging) as lease:
+        with darwin_job_lease(staging) as lease, (staging / "owner").open("xb") as owner:
             fcntl.flock(lease, fcntl.LOCK_EX)
-            staging.rename(directory)  # publish only after taking the owner lease
+            # Bootstrap inherits the directory lease, but only the scorer holds this lock.
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            staging.rename(directory)
             try:
                 yield directory, lease
             finally:
@@ -964,21 +966,47 @@ def darwin_cleanup_deadline() -> float:
     return time.monotonic() + SHARD_CLEANUP_GRACE + DARWIN_CLEANUP_GRACE
 
 
+def darwin_owner_alive(directory: Path) -> bool:
+    try:
+        with (directory / "owner").open("rb") as owner:
+            fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass  # legacy entry, or a peer has already removed it
+    return False
+
+
+def recover_darwin_job(directory: Path, scope: DarwinShardScope, deadline: float) -> bool:
+    with darwin_job_lease(directory) as lease:
+        waiting = False
+        while True:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not waiting and darwin_owner_alive(directory):
+                    return True
+                if not directory.exists():
+                    return True
+                if (remaining := deadline - time.monotonic()) <= 0:
+                    return False
+                waiting = True
+                time.sleep(min(0.01, remaining))
+        if directory.exists():
+            if not tidy_darwin_job(directory, scope, deadline):
+                return False
+            shutil.rmtree(directory)
+    return True
+
+
 def sweep_darwin_jobs(parent: Path, scope: DarwinShardScope) -> bool:
     deadline = darwin_cleanup_deadline()
     clean = True
     for directory in parent.glob("factory-test-shards-*"):
         try:
-            with darwin_job_lease(directory) as lease:
-                try:
-                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue  # a live owner (or another reaper)
-                if directory.exists():
-                    if tidy_darwin_job(directory, scope, deadline):
-                        shutil.rmtree(directory)
-                    else:
-                        clean = False
+            if not recover_darwin_job(directory, scope, deadline):
+                clean = False
         except FileNotFoundError:
             if directory.exists():
                 raise  # only a peer removing the entire directory is benign
