@@ -3550,6 +3550,7 @@ two MCP tools call that same function. Nothing else composes these label edits.
 | `requeue_agent` | `number`, `intent?` (`resume` or `fresh`), `comment?` | issue open and `ready-for-human`; not an `upstream sync:` issue (`routing_refused`) | add `ready-for-agent`, remove `ready-for-human`, unassign the actor; opens a [ticket generation](#owner-requeues-and-ticket-generations) |
 | `resolve_and_close` | `number`, `reason` (`completed` or `not planned`), `comment?` | issue open | close with that reason |
 | `add_needs_triage` | `number`, `comment?` | issue open, no pipeline label (`needs-triage`, `ready-for-agent`, `ready-for-human`, `needs-info`), not an `upstream sync:` issue | add `needs-triage` |
+| `lift_pr_hold` | PR `number`, `comment?` | PR open, head branch `agent/<n>`, targets configured `main`, and is draft or `factory-held` | mark ready for review and remove `factory-held` if present; do not approve or change the head |
 | `approve_pr` | PR `number`, `ruling_id?` (string) | PR open, not draft or `factory-held`, targets configured `main`, no changes-requested review; existing exact-head gate, independent review and required manager evidence | add only `factory-approved` through `decisions.apply` → `_approve` → `_approval_policy` |
 
 Preconditions run against the exact target the proposal binds to, so `apply`'s
@@ -3559,6 +3560,14 @@ structured `{ok: false, error: {code, message}}` with the same `code` on both pa
 `decisions` code. Every proposal records `caller` (`dashboard` or `mcp`) and
 `action` (`{name, args}`); the `human-decision` journal rows for `prepared`,
 `started` and the final status, and the receipt, carry both.
+
+For a held PR on an open `ready-for-agent` issue with an expired host election,
+`lift_pr_hold` records a nonce-bound `resume` decision and removes then re-adds
+`ready-for-agent` so GitHub emits the confirming label event. It preserves host
+labels and assignments and leaves dispatch to the owning host. It does not
+release live claims or relabel `ready-for-human` issues. If a provider error
+interrupts the cycle, inspect the decision receipt and issue before retrying;
+the two GitHub label edits are not atomic.
 
 For agent re-approval, prepare `{"action": "approve_pr", "args": {"number": 257,
 "ruling_id": "r3-0740"}}` with `factory_prepare_action` and the registered

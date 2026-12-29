@@ -437,7 +437,7 @@ def _comment(value: object) -> str:
     return value
 
 
-def _normalize_request(raw: object) -> dict:
+def _normalize_request(raw: object, *, lift: bool = False) -> dict:
     if not isinstance(raw, dict):
         raise DecisionError("each request must be a JSON object")
     op = raw.get("op")
@@ -493,7 +493,8 @@ def _normalize_request(raw: object) -> dict:
                 raise DecisionError(f"close must be one of {sorted(CLOSE_REASONS)}")
             request["close"] = raw["close"]
     if not (
-        request.get("comment", "").strip()
+        (lift and op == "pr")
+        or request.get("comment", "").strip()
         or request.get("add")
         or request.get("remove")
         or request.get("assign")
@@ -504,10 +505,10 @@ def _normalize_request(raw: object) -> dict:
     return request
 
 
-def _normalize_requests(requests: object) -> list[dict]:
+def _normalize_requests(requests: object, *, lift: bool = False) -> list[dict]:
     if not isinstance(requests, list) or not 0 < len(requests) <= MAX_REQUESTS:
         raise DecisionError(f"requests must contain between 1 and {MAX_REQUESTS} actions")
-    normalized = [_normalize_request(request) for request in requests]
+    normalized = [_normalize_request(request, lift=lift) for request in requests]
     if len(_json(normalized)) > REQUEST_CAP:
         raise DecisionError("requests exceed the decision input bound")
     return normalized
@@ -678,6 +679,10 @@ def _effect(request: dict, actor: str, target: dict) -> dict:
     changes = []
     if request.get("comment", "").strip():
         changes.append("post the exact stored comment")
+    if request.get("ready") and target["draft"]:
+        changes.append("mark pull request ready for review")
+    if request.get("resume_election"):
+        changes.append("publish a resume decision for the expired election and cycle ready-for-agent")
     changes.extend(f"add label {label}" for label in request.get("add", []))
     changes.extend(f"remove label {label}" for label in request.get("remove", []))
     if request.get("assign"):
@@ -715,6 +720,8 @@ def _plan_request(
                 f"{op}_comment",
                 ["gh", op, "comment", str(number), "--repo", cfg.repo, "--body", request["comment"]],
             ))
+        if request.get("ready") and target["draft"]:
+            steps.append(_command_step("pr_ready", ["gh", "pr", "ready", str(number), "--repo", cfg.repo]))
         add = [label for label in request.get("add", []) if label != LABEL_APPROVED]
         remove = request.get("remove", [])
         edit = []
@@ -774,24 +781,78 @@ def _plan_request(
     return steps
 
 
-def _requeue_election(cfg: Config, number: int, assignees: list[str], deadline: float) -> str | None:
+def _requeue_rows(cfg: Config, number: int, endpoint: str, deadline: float) -> list[dict]:
+    pages = _read_json(cfg, [
+        "gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
+        f"repos/{cfg.repo}/issues/{number}/{endpoint}",
+    ], deadline)
+    try:
+        return dispatch.shared_requeue_rows(pages, endpoint)
+    except ValueError as exc:
+        raise DecisionError(f"provider returned invalid issue {endpoint}", "provider_unavailable") from exc
+
+
+def _requeue_election(
+    cfg: Config, number: int, assignees: list[str], deadline: float, *, expired_only: bool = False,
+) -> str | None:
     # Host claims require host configuration. The sole assignee whose claim could
     # survive the release supplies the candidate login; admission independently
     # checks the receipt against its own authenticated factory account.
     if not cfg.host_name or len(assignees) != 1:
         return None
     assignee, = assignees
-    pages = _read_json(cfg, [
-        "gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
-        f"repos/{cfg.repo}/issues/{number}/comments",
-    ], deadline)
+    comments = _requeue_rows(cfg, number, "comments", deadline)
     try:
-        comments = dispatch.shared_requeue_rows(pages, "comments")
         claims, _ = dispatch.parse_host_claims(comments, assignee)
-        elected = dispatch.elect_host_claim(claims, cfg.claim_ttl_seconds)
+        ttl = cfg.claim_ttl_seconds
+        if expired_only:
+            now = datetime.now(UTC)
+            if any((now - claim["heartbeat"]).total_seconds() < ttl for claim in claims):
+                return None
+        elected = dispatch.elect_host_claim(claims, ttl)
     except ValueError as exc:
         raise DecisionError("provider returned invalid claim comments", "provider_unavailable") from exc
     return elected["nonce"] if elected else None
+
+
+def _requeue_intent(
+    cfg: Config, number: int, actor: str, proposal_id: str, intent: str, election: str | None,
+) -> dict:
+    shared = {
+        "repository": cfg.repo, "ticket": number, "actor": actor,
+        "decision": proposal_id, "intent": intent,
+    }
+    if election:
+        shared["election"] = election
+    return _command_step(
+        "requeue_intent",
+        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body",
+         generation.SHARED_PREFIX + json.dumps(shared)],
+    )
+
+
+def _lift_pr_hold(cfg: Config, request: dict, target: dict, deadline: float) -> tuple[dict, dict] | None:
+    if (target["state"] != "OPEN" or target["ticket"] is None or target["base"] != cfg.main
+            or not (target["draft"] or "factory-held" in target["labels"])):
+        raise DecisionError(
+            "lift requires an open agent/<n> PR targeting main that is draft or factory-held",
+            "precondition_failed",
+        )
+    request["ready"] = True
+    if "factory-held" in target["labels"]:
+        request["remove"] = ["factory-held"]
+    if not cfg.host_name:
+        return None
+    issue, raw = _issue_target(cfg, target["ticket"], deadline)
+    if issue["state"] != "OPEN" or LABEL_AGENT not in issue["labels"] or LABEL_HUMAN in issue["labels"]:
+        return None
+    number = issue["number"]
+    election = _requeue_election(cfg, number, issue["assignees"], deadline, expired_only=True)
+    if not election:
+        return None
+    resume = {"op": "issue", "number": number, "add": [LABEL_AGENT], "resume_election": election}
+    _sync_routing(resume, raw)
+    return issue, resume
 
 
 def prepare(
@@ -805,7 +866,8 @@ def prepare(
     """
     if caller not in CALLERS:
         raise DecisionError(f"caller must be one of {sorted(CALLERS)}")
-    normalized = _normalize_requests(requests)
+    lift = bool(action and action.get("name") == "lift_pr_hold")
+    normalized = _normalize_requests(requests, lift=lift)
     deadline = time.monotonic() + PREPARE_SECONDS
     actor = _actor(cfg, deadline)
     proposal_id = secrets.token_hex(16)
@@ -815,6 +877,7 @@ def prepare(
     merge_lock = False
     steps: list[dict] = []
     effects: list[dict] = []
+    resume = None
 
     for index, request in enumerate(normalized):
         op, number = request["op"], request["number"]
@@ -837,6 +900,9 @@ def prepare(
         _prepare_action_request(
             cfg, request, target, action=action, guard=guard, deadline=deadline)
         if kind == "pr":
+            if lift:
+                resume = _lift_pr_hold(cfg, request, target, deadline)
+                merge_lock = True
             ticket = target.get("ticket") or number
             locks.add(("ticket", ticket))
             if LABEL_APPROVED in request.get("add", []) or LABEL_APPROVED in request.get("remove", []):
@@ -858,19 +924,30 @@ def prepare(
             if election or remaining or any(
                 label.startswith("host:") for label in request.get("add", []) + target["labels"]
             ):
-                shared = {
-                    "repository": cfg.repo, "ticket": number, "actor": actor,
-                    "decision": proposal_id, "intent": intent,
-                }
-                if election:
-                    shared["election"] = election
-                steps.append({**_command_step(
-                    "requeue_intent",
-                    ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body",
-                     generation.SHARED_PREFIX + json.dumps(shared)],
-                ), "request": index})
+                steps.append({
+                    **_requeue_intent(cfg, number, actor, proposal_id, intent, election),
+                    "request": index,
+                })
         steps.extend({**step, "request": index} for step in planned)
         effects.append({"request": index, **_effect(request, actor, target)})
+
+    if resume:
+        issue, request = resume
+        index = len(normalized)
+        targets.append(issue)
+        normalized.append(request)
+        effects.append({"request": index, **_effect(request, actor, issue)})
+        number = issue["number"]
+        # GitHub does not emit a new labeled event for an already-present label.
+        # Keep the PR held until the label cycle has run.
+        release = [
+            _requeue_intent(cfg, number, actor, proposal_id, "resume", request["resume_election"]),
+            _command_step("resume_unlabel", [
+                "gh", "issue", "edit", str(number), "--repo", cfg.repo, "--remove-label", LABEL_AGENT,
+            ]),
+            *_plan_request(cfg, request, actor, issue, None),
+        ]
+        steps[:0] = [{**step, "request": index} for step in release]
 
     if merge_lock:
         locks.add(("merge", None))
@@ -1291,6 +1368,15 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                 for target in preview["targets"]:
                     if _live_target(cfg, target, deadline) != target:
                         raise DecisionError("target changed after prepare", "stale_target")
+                for request in preview["requests"]:
+                    if election := request.get("resume_election"):
+                        issue = next(target for target in preview["targets"]
+                                     if target["kind"] == "issue" and target["number"] == request["number"])
+                        current = _requeue_election(
+                            cfg, issue["number"], issue["assignees"], deadline, expired_only=True,
+                        )
+                        if current != election:
+                            raise DecisionError("host election changed after prepare", "stale_target")
                 for step in document["steps"]:
                     if step.get("kind") == "approve":
                         _approval_policy(cfg, step["target"])
@@ -1409,6 +1495,10 @@ def _postcondition(request: dict, actor: str, actual: dict | None) -> dict:
         return {"status": "unknown", "evidence": ["target observation unavailable"]}
     if op in {"issue", "pr"}:
         labels = set(actual.get("labels", []))
+        if request.get("ready"):
+            ready = not actual["draft"] and "factory-held" not in labels and actual["state"] == "OPEN"
+            checks.append(ready)
+            evidence.append("pull request is ready and unheld" if ready else "pull request is not ready or still held")
         for label in request.get("add", []):
             checks.append(label in labels)
             evidence.append(f"label {label} is {'present' if label in labels else 'absent'}")
@@ -1457,10 +1547,26 @@ def _observe(cfg: Config, document: dict) -> dict:
     postconditions = []
     for index, request in enumerate(document["preview"]["requests"]):
         kind = "pr" if request["op"] == "pr" else "cleanup" if request["op"] == "cleanup" else "issue"
-        postconditions.append({
-            "request": index,
-            **_postcondition(request, document["preview"]["actor"], actual.get((kind, request["number"]))),
-        })
+        number = request["number"]
+        condition = _postcondition(request, document["preview"]["actor"], actual.get((kind, number)))
+        if election := request.get("resume_election"):
+            try:
+                shared = generation.shared_requeue(
+                    _requeue_rows(cfg, number, "comments", deadline),
+                    _requeue_rows(cfg, number, "timeline", deadline), cfg.repo, number,
+                )
+            except (DecisionError, ValueError, TypeError, KeyError):
+                condition["status"] = "partial" if condition["status"] == "satisfied" else condition["status"]
+                condition["evidence"].append("resume decision confirmation is unknown")
+            else:
+                confirmed = (shared and shared.get("election") == election and shared["intent"] == "resume"
+                             and shared["decision"] == document["preview"]["proposal_id"])
+                if not confirmed:
+                    condition["status"] = "not_satisfied"
+                condition["evidence"].append(
+                    "resume decision is timeline-confirmed" if confirmed else "resume decision is not timeline-confirmed"
+                )
+        postconditions.append({"request": index, **condition})
     return {
         "observed_at": observed_at,
         "targets": targets,
