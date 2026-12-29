@@ -1272,15 +1272,14 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    the declared test and requires a subsequent commit. It runs the test at its
    introduction commit (it must fail) and at HEAD (it must pass); both results
    are written to the gate report and decision trace.
-   Supported repro languages are Python (pytest/unittest), Rust, and SwiftPM
-   (XCTest `test…` methods and Swift Testing `@Test` functions, including
-   parameterized tests and `@Suite` members). Swift IDs use `Suite.function`
-   (or `function` for top-level tests), with a package-qualified alias such as
-   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. An XCTest
-   handoff must identify one added declaration. At each revision the gate uses
-   that execution's SwiftPM build metadata to link its source to the runtime
-   module and requires one matching XCTest completion. Unqualified completions
-   require the declaration to be unique across the observed build inputs.
+   Supported repro languages are Python (pytest/unittest), Rust, and Swift
+   Testing `@Test` functions in SwiftPM (including parameterized tests and
+   `@Suite` members). Swift IDs use `Suite.function` (or `function` for
+   top-level tests), with a package-qualified alias such as
+   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. XCTest repros
+   are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
+   write the repro as a Swift Testing `@Test` instead. Existing-test protection
+   still covers both frameworks.
 
    Set `swift_package` on each SwiftPM test check the gate should use for
    reproduction. It is the repository-relative package directory (`"."` for
@@ -1295,8 +1294,6 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
 
    The gate passes `run` verbatim and appends the repro filter and reporting
    options, which any wrapper must forward to `swift test` for that package.
-   For XCTest this includes `--scratch-path` for a fresh build directory;
-   `--skip-build` fails closed because it cannot supply that build's metadata.
    It does not remove existing options, so avoid filters or reporting options
    that conflict. Omit `swift_package` on unrelated checks. If no check declares
    the repro's package, the gate fails and tells you which `swift_package`

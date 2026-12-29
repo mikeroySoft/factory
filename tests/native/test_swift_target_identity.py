@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from factory import config, gate
-from tests.test_swift_bug_gate import git, snapshot
+from tests.test_swift_bug_gate import assert_xctest_rejected, git, snapshot, xctest_probe
 from tests.test_swift_bug_gate import repository as fixture_repository
 
 
@@ -49,6 +49,20 @@ let package = Package(name: "Fixture", targets: [
 ])
 """)
     write(repo, "Tests/NativeTests/Other.swift", "import Testing\n@Test func otherCase() {}\n")
+
+
+class NativeXCTestReproRejectionTest(unittest.TestCase):
+    def test_generated_selector_alias(self):
+        for system in ("swiftbuild", "native"):
+            with self.subTest(system=system), repository() as (repo, _):
+                base = xctest_probe(repo, "selector-alias", system)
+                assert_xctest_rejected(self, gate.check_bug_reproduction(base, "Legacy.testBoundary", None))
+
+    def test_compiled_out_override(self):
+        with repository() as (repo, _):
+            base = xctest_probe(repo, "override")
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+            assert_xctest_rejected(self, gate.check_bug_reproduction(base, "Legacy.testBoundary", None))
 
 
 class SwiftTargetIdentityTest(unittest.TestCase):
@@ -383,11 +397,15 @@ swift_package = "."
                 snapshot(repo, "fix the bug")
                 head = git(repo, "rev-parse", "HEAD")
 
-                diagnostic = ("cannot find 'fixtureValue' in scope" if broken.startswith("//") else
-                              "Expectation failed" if framework == "testing" else "XCTAssertTrue failed")
-                self.assertIn(diagnostic, self.assert_reproduced(base, name))
-                self.assertEqual(launches.read_text().splitlines(),
-                                 [f"first {head}", f"second {head}", f"second {red}"])
+                if framework == "xctest":
+                    assert_xctest_rejected(self, gate.check_bug_reproduction(base, name, None))
+                    self.assertFalse(launches.exists())
+                else:
+                    diagnostic = ("cannot find 'fixtureValue' in scope" if broken.startswith("//") else
+                                  "Expectation failed")
+                    self.assertIn(diagnostic, self.assert_reproduced(base, name))
+                    self.assertEqual(launches.read_text().splitlines(),
+                                     [f"first {head}", f"second {head}", f"second {red}"])
 
     def test_head_without_a_matching_test_does_not_attempt_red(self):
         self.assert_empty_head(parameterized=False)
@@ -447,7 +465,7 @@ swift_package = "."
             self.assertEqual(gate.check_existing_tests(base),
                              (False, f"{extension}:Cards.expiry: modified"))
 
-    def test_same_named_xctest_in_wrong_package_cannot_supply_repro_evidence(self):
+    def test_same_named_swift_test_in_wrong_package_cannot_supply_repro_evidence(self):
         with repository() as (repo, _):
             for package in ("Intended", "Other"):
                 manifest(repo, f'.testTarget(name: "{package}Tests")', f"{package}/Package.swift")
@@ -457,22 +475,19 @@ swift_package = "."
             snapshot(repo, "base with two Swift packages")
             base = git(repo, "rev-parse", "HEAD")
 
-            source = ("import XCTest\nfinal class Legacy: XCTestCase {\n"
-                      "    func testBoundary() { XCTAssertEqual(fixtureValue, 1) }\n}\n")
+            source = "import Testing\nstruct Cards { @Test func boundary() { #expect(fixtureValue == 1) } }\n"
             for package in ("Intended", "Other"):
-                write(repo, f"{package}/Tests/{package}Tests/Legacy.swift", source)
-            snapshot(repo, "add same-named XCTest cases in both packages")
+                write(repo, f"{package}/Tests/{package}Tests/Cards.swift", source)
+            snapshot(repo, "add same-named Swift Testing cases in both packages")
             write(repo, "Other/Tests/OtherTests/Value.swift", "let fixtureValue = 1\n")
             snapshot(repo, "fix only the other package")
 
-            selector = ["--filter", "Legacy/testBoundary", "--verbose"]
-            self.assertRegex(self.successful_output([*gate.cfg.checks[0].run, *selector]),
-                             r"Test Case '.*OtherTests\.Legacy.*testBoundary.*' passed")
+            selector = ["--filter", "Cards/boundary"]
+            self.assertIn("Test boundary() passed", self.successful_output([*gate.cfg.checks[0].run, *selector]))
             intended = gate.timed(["swift", "test", "--package-path", "Intended", *selector])
             self.assertEqual(intended.returncode, 1, intended.stdout + intended.stderr)
-            self.assertRegex(intended.stdout + intended.stderr,
-                             r"Test Case '.*IntendedTests\.Legacy.*testBoundary.*' failed")
-            checks = gate.check_bug_reproduction(base, "Intended::Legacy.testBoundary", None)
+            self.assertIn("Expectation failed", intended.stdout + intended.stderr)
+            checks = gate.check_bug_reproduction(base, "Intended::Cards.boundary", None)
             self.assertEqual([(name, status) for name, status, _ in checks],
                              [("bug-repro-head", "FAIL")], checks)
             self.assertIn("did not pass in execution", checks[0][2])
@@ -509,12 +524,7 @@ swift_package = "."
                         write(repo, f"{destination}/Tests/{module}/Flag.swift", "let fixtureValue = 1\n")
                         snapshot(repo, "fix selected package")
                         name = "Intended::Legacy.testBoundary"
-                        if routed:
-                            self.assert_reproduced(base, name)
-                        else:
-                            checks = gate.check_bug_reproduction(base, name, None)
-                            self.assertEqual([(key, status) for key, status, _ in checks],
-                                             [("bug-repro-head", "FAIL")], checks)
+                        assert_xctest_rejected(self, gate.check_bug_reproduction(base, name, None))
 
     def test_xctest_compiled_out_with_generated_twin(self):
         for system in ("swiftbuild", "native"):
@@ -541,11 +551,9 @@ swift_package = "."
                     snapshot(repo, "add a compiled-out repro")
                     write(repo, f"Tests/{twin}/Flag.swift", "let fixtureValue = 1\n")
                     snapshot(repo, "fix the generated test only")
-                    checks = gate.check_bug_reproduction(base, "Legacy.testBoundary", None)
-                    self.assertEqual([(key, status) for key, status, _ in checks],
-                                     [("bug-repro-head", "FAIL")], checks)
+                    assert_xctest_rejected(self, gate.check_bug_reproduction(base, "Legacy.testBoundary", None))
 
-    def test_xctest_repro_uses_runtime_name_after_rename(self):
+    def test_xctest_repro_is_rejected_after_target_rename(self):
         for system in ("swiftbuild", "native"):
             with self.subTest(system=system), repository() as (repo, _):
                 path = "Quality/Checks With Spaces"
@@ -562,27 +570,25 @@ swift_package = "."
                 manifest(repo, f'.testTarget(name: "9-Fixed", path: "{path}")')
                 write(repo, f"{path}/Value.swift", "let fixtureValue = 1\n")
                 snapshot(repo, "fix bug and rename module")
-                self.assert_reproduced(base, "Legacy.testBoundary")
+                assert_xctest_rejected(self, gate.check_bug_reproduction(base, "Legacy.testBoundary", None))
 
-    def test_xctest_environment_wrapper_repro_with_compile_error(self):
+    def test_swift_testing_environment_wrapper_repro_with_compile_error(self):
         for system in ("swiftbuild", "native"):
             with self.subTest(system=system), repository() as (repo, _):
-                select_by_environment(repo, "INCLUDE_REPRO", "Legacy.swift")
-                write(repo, "Tests/NativeTests/Legacy.swift", "// no test yet\n")
+                select_by_environment(repo, "INCLUDE_REPRO", "Boundary.swift")
+                write(repo, "Tests/NativeTests/Boundary.swift", "// no test yet\n")
                 write(repo, "wrapper.sh", 'export INCLUDE_REPRO=1\n'
-                      f'exec swift test --build-system {system} --scratch-path .build "$@"\n')
+                      f'exec swift test --build-system {system} "$@"\n')
                 configure(repo, '[[gate.check]]\nname = "opaque"\nswift_package = "."\n'
                           'run = ["/bin/sh", "wrapper.sh"]\n')
                 snapshot(repo, "base with environment-dependent manifest")
                 base = git(repo, "rev-parse", "HEAD")
-                write(repo, "Tests/NativeTests/Legacy.swift", "import XCTest\n"
-                      "class Base: XCTestCase {}\nfinal class Legacy: Base {\n"
-                      "    func testBoundary() { XCTAssertTrue(fixed) }\n}\n")
+                write(repo, "Tests/NativeTests/Boundary.swift",
+                      "import Testing\n@Test func boundary() { #expect(fixed) }\n")
                 snapshot(repo, "add test referencing missing API")
                 write(repo, "Tests/NativeTests/Fix.swift", "let fixed = true\n")
                 snapshot(repo, "add missing API")
-                self.assertIn("cannot find 'fixed' in scope",
-                              self.assert_reproduced(base, "Legacy.testBoundary"))
+                self.assertIn("cannot find 'fixed' in scope", self.assert_reproduced(base, "boundary"))
 
     def test_swift_repro_requires_a_check_declaring_its_package(self):
         with repository() as (repo, _):
