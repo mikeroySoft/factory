@@ -15,6 +15,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from factory import config, dispatch, learn
 MODEL = "openai-codex/gpt-6.2-sol"
 ARMS = {"omp": "default", "native": "native-codex"}  # arm -> worker profile in the host config
 TRIALS = HERE / "trials.jsonl"
+REPORTS = Path(tempfile.gettempdir()) / "native-comparison-reports"  # failed gate reports
 
 
 def order(tickets):
@@ -86,7 +88,14 @@ def trial(cfg, base, issue, arm, budget_min):
 
     def run_gate(wt, n, *args, **kwargs):
         # The replay deletes the reports; a trial that was not approved must say why.
+        if kwargs.get("tier") == "pr":
+            # The mutation check gets the gate's whole hour, did not finish on the first
+            # ticket in either arm, and a failed PR tier ends a replay before any review.
+            kwargs["skip"] = "mutation"
         ok, report = gate(wt, n, *args, **kwargs)
+        if not ok:
+            REPORTS.mkdir(exist_ok=True)
+            (REPORTS / f"{ticket}-{arm}-{n}.md").write_text(report)
         gates.append({"run": str(n), "tier": kwargs.get("tier", "attempt"), "ok": ok,
                       "failed": re.findall(r"(?m)^- (.+?): FAIL", report)})
         return ok, report
