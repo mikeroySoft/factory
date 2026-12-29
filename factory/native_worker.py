@@ -677,8 +677,10 @@ def _chat_turn(
 
     The calls are None when the reply was cut at the output limit."""
     body = {"model": args.model, "messages": messages, "tools": TOOLS}
-    if args.context_tokens:  # The reply may use the fifth of the window that requests leave.
-        body["max_tokens"] = args.context_tokens - args.context_tokens * 4 // 5
+    if args.context_tokens:
+        # The reply may use the fifth of the window that requests leave, up to 8192 tokens:
+        # a local model that loops otherwise generates for half an hour at a 262k window.
+        body["max_tokens"] = min(8192, args.context_tokens - args.context_tokens * 4 // 5)
     request = Request(_chat_url(), data=json.dumps(body).encode(),
                       headers={"Content-Type": "application/json"})
     with urlopen(request, timeout=args.timeout) as response:
