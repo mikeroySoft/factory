@@ -614,6 +614,11 @@ class ChatWorkerTest(WorkerTest):
                          ["system", "user", "user"])
         self.assertIn("cut off at the output limit", second["messages"][-1]["content"])
 
+    def test_reply_limit_stops_growing_with_the_window(self):
+        self.turn(call("blocked", detail="stop here"))
+        self.outcome(self.worker("--context-tokens", "262144"), "scope_conflict")
+        self.assertEqual(self.requests[0][2]["max_tokens"], 8192)
+
     def test_without_a_context_size_reported_usage_changes_nothing(self):
         content = "x" * 20_000 + "\n"
         self.replies += [
