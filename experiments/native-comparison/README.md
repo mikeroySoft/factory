@@ -58,3 +58,15 @@ usage = { match = { type = "native-usage" }, model = "model", prompt_tokens = "p
 [defaults.review]
 command = ["omp", "-p", "--no-session", "--model", "anthropic/claude-opus-5-5", "{prompt}"]
 ```
+
+## Reading the result
+
+`REPORT.md` is generated; these are the facts its verdict line does not show.
+
+- **Same five tickets approved in both arms:** #512, #714, #715, #720, #753. On those five, native used 29.9% fewer tokens (10.05M against 14.34M) and 19.5% more seconds (17,215 against 14,404); #753 is the whole time difference (6,821 s against 3,693 s: the native worker hit the 48-turn limit on its first attempt and needed one review revision).
+- **Half of the token saving is two tickets neither arm finished.** On #716 and #767 OMP ran three full attempts and failed the gate's `test` check each time (16.5M tokens). The native worker stopped with `scope_conflict` after 6 to 12 turns each time: existing tests under the add-only `tests/**` assert the behaviour the ticket replaces. Without those two tickets native is 23.5% lower on tokens and 16.5% higher on seconds.
+- **#767 native, `First gate: pass`, is a gate run on an unchanged branch.** The worker committed nothing; the dispatcher still gated, opened the PR tier and ran four review rounds (14 findings) on a blocked result. That is "What the dispatcher does with a native result" (#1313), still open.
+- **#751:** native hit the turn limit on its second attempt; both arms failed `test-pr-tier` and were not reviewed.
+- **Seconds are dominated by the gate,** about 12 minutes per attempt-tier run on tank plus the PR tier, the same in both arms.
+- **No cost.** The subscription route reports none, so tokens are the efficiency measure.
+- **One trial per arm per ticket.** There is no estimate of run-to-run variation.
