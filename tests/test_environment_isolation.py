@@ -266,6 +266,30 @@ class EnvironmentIsolationTest(unittest.TestCase):
             self.assertIn("Unstubbed gh call", error)
             self.assertIn("issue list --repo acme/widgets", error)
 
+    def test_inherited_commit_identity_cannot_override_a_fixture_repo(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = (
+                "import tests, subprocess\n"
+                "def git(*args):\n"
+                f" return subprocess.run(['git', '-C', {directory!r}, *args],\n"
+                "  capture_output=True, text=True, check=True).stdout\n"
+                "git('init', '-q')\n"
+                "git('config', 'user.name', 'Fixture')\n"
+                "git('config', 'user.email', 'fixture@example.invalid')\n"
+                "for role in ('AUTHOR', 'COMMITTER'):\n"
+                " print(git('var', f'GIT_{role}_IDENT').rsplit(' ', 2)[0])\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script], cwd=ROOT,
+                env=os.environ | {
+                    f"GIT_{role}_{field}": "operator"
+                    for role in ("AUTHOR", "COMMITTER") for field in ("NAME", "EMAIL")
+                },
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.splitlines(), ["Fixture <fixture@example.invalid>"] * 2)
+
     def test_shell_fixture_preserves_case_patterns_and_owner_defaults(self):
         from tests.test_factory import stub_bin
 
