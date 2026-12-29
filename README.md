@@ -1274,6 +1274,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. The runner reuses
    the matching configured `swift test` check, preserving its wrapper/options
    and adding a SwiftPM `--filter`; without one it uses `swift test --package-path`.
+   A Swift repro must actually run and pass the selected test at HEAD; a skipped
+   test or a successful command that ran no matching test does not count.
    A `No repro test: <reason>` line in the ticket body or an
    authenticated triage account's `Triage:` comment records the nonempty reason
    and skips only this fail-before/pass-after check. Other commenters and worker

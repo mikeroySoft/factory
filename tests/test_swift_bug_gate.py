@@ -23,6 +23,10 @@ final class LegacyTests: XCTestCase {
         let braces = #"{ not a body }"#
     }
     func helper() {}
+    static func testStaticHelper() {}
+    class func testClassHelper() {}
+    func testHelperTakingInput(value: Int) {}
+    func testHelperReturningValue() -> Int { 24 }
 }
 
 @Suite("Card { lifetime }")
@@ -78,14 +82,41 @@ def repository():
         scripts = repo / "scripts"
         scripts.mkdir()
         # Runs in both real git checkouts; validates the configured wrapper and Swift selection.
+        line = SOURCE.splitlines().index("    @Test") + 1
+        test_id = f"KitTests.HomeMedicineCardTests/hiddenAfter24h()/CardTests.swift:{line}:6"
         (scripts / "gate-env.py").write_text(
-            "import re, sys\nfrom pathlib import Path\n"
+            "import json, re, sys\nfrom pathlib import Path\n"
             f"assert sys.argv[1:4] == [{PACKAGE!r}, 'swift', 'test'], sys.argv\n"
             "assert sys.argv[4] == '--filter', sys.argv\n"
-            "assert re.search(sys.argv[5], 'KitTests.HomeMedicineCardTests/hiddenAfter24h()')\n"
+            f"test = {test_id!r}\n"
+            "assert re.search(sys.argv[5], test), sys.argv\n"
             "state = Path(sys.argv[1], 'value.txt').read_text()\n"
-            "print('error: missing API' if state == 'compile-error' else state)\n"
-            "raise SystemExit(0 if state == 'green' else 1)\n"
+            "if state in {'no-match', 'no-match-error'}:\n"
+            "    print('warning: No matching test cases were run')\n"
+            "    raise SystemExit(int(state == 'no-match-error'))\n"
+            "if state == 'compile-error':\n"
+            f"    print('error: {TEST_PATH}:{line}:6 cannot find missing API in scope')\n"
+            "    raise SystemExit(1)\n"
+            "if state == 'unrelated':\n"
+            "    test = test.replace('/hiddenAfter24h()', '/unrelated()')\n"
+            "if state == 'other-target':\n"
+            "    test = test.replace('KitTests.', 'OtherTests.')\n"
+            "if '--event-stream-output-path' in sys.argv:\n"
+            "    event_file = Path(sys.argv[sys.argv.index('--event-stream-output-path') + 1])\n"
+            "    with event_file.open('w', encoding='utf-8') as stream:\n"
+            "        def row(record_kind, **payload):\n"
+            "            print(json.dumps(dict(version=0, kind=record_kind, payload=payload)), file=stream)\n"
+            "        row('test', kind='function', id=test, isParameterized=False, sourceLocation=dict(\n"
+            f"            _filePath=str(Path({TEST_PATH!r}).resolve()), line={line}))\n"
+            "        if state == 'skipped':\n"
+            "            row('event', kind='testSkipped', testID=test)\n"
+            "        else:\n"
+            "            row('event', kind='testStarted', testID=test, messages=[])\n"
+            "            if state == 'red':\n"
+            "                row('event', kind='issueRecorded', testID=test, issue=dict(isKnown=False))\n"
+            "            row('event', kind='testEnded', testID=test, messages=[])\n"
+            "print(state)\n"
+            "raise SystemExit(int(state == 'red'))\n"
         )
         (repo / PACKAGE / "value.txt").write_text("red")
         snapshot(repo, "base")
@@ -293,6 +324,9 @@ class SwiftBugGateTest(unittest.TestCase):
             for replacement in ("", method.replace("expired()", "true")):
                 with self.subTest(method=method, replacement=replacement), repository() as (repo, _):
                     (repo / TEST_PATH).write_text(source)
+                    (repo / TEST_PATH).with_name("ZProjectTestCase.swift").write_text(
+                        "import XCTest\nclass ProjectTestCase: XCTest.XCTestCase {}\n",
+                    )
                     snapshot(repo, "existing inherited and extension tests")
                     base = git(repo, "rev-parse", "HEAD")
                     records, error = gate._tests_at("HEAD")
@@ -393,7 +427,7 @@ class SwiftBugGateTest(unittest.TestCase):
                     f"@Test func literal() {{ let example = {literal} }}\n"
                     "@Test func expires() { #expect(expired()) }\n"
                 )
-                records = gate._swift_tests(TEST_PATH, source, PACKAGE)
+                records = gate._swift_tests(TEST_PATH, source, PACKAGE, {})
                 self.assertEqual(
                     [r["qualified"] for r in records.values()], ["literal", "expires"],
                 )
@@ -542,3 +576,133 @@ func pattern() -> Regex<Substring> { return /[{]/ }
             self.assertEqual(
                 [r["qualified"] for r in records.values()], ["first", "second", "third"],
             )
+
+    def test_regex_expressions_cannot_hide_deleted_xctest(self):
+        for expression in (
+            "let pattern = true ? /[{]/ : /x/",
+            "let pattern = (nil as Regex<Substring>?) ?? /[{]/",
+            "let pattern = await /[{]/",
+            "let pattern = await/[{]/",
+            "let pattern = try!/[{]/",
+            "let number = 3\n        /[{]/\n        _ = number",
+            r'let example = "\((true ? /[){]/ : /x/))"',
+        ):
+            with self.subTest(expression=expression), repository() as (repo, _):
+                source = (
+                    "import XCTest\n"
+                    "final class RegexTests: XCTestCase {\n"
+                    f"    func testPattern() async throws {{ {expression} }}\n"
+                )
+                path = repo / TEST_PATH
+                path.write_text(source + "    func testOther() { XCTAssertTrue(true) }\n}\n")
+                snapshot(repo, "existing XCTest methods")
+                base = git(repo, "rev-parse", "HEAD")
+                path.write_text(source + "}\n")
+                snapshot(repo, "delete a test beside a regex literal")
+                self.assertEqual(
+                    gate.check_existing_tests(base),
+                    (False, f"{TEST_PATH}:RegexTests.testOther: deleted"),
+                )
+
+    def test_primary_suite_traits_do_not_leak_across_targets(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(
+                "extension Cards { @Test func expires() { #expect(true) } }\n",
+            )
+            (repo / TEST_PATH).with_name("Cards.swift").write_text("@Suite struct Cards {}\n")
+            snapshot(repo, "existing Cards extension test in KitTests")
+            base = git(repo, "rev-parse", "HEAD")
+            other = repo / PACKAGE / "Tests" / "OtherTests"
+            other.mkdir()
+            (other / "Cards.swift").write_text(
+                "@Suite struct Cards { @Test func expires() { #expect(true) } }\n",
+            )
+            snapshot(repo, "add unrelated Cards suite in OtherTests")
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+
+    def test_plain_classes_and_their_extensions_cannot_supply_a_repro(self):
+        with repository() as (repo, base):
+            (repo / PACKAGE / "value.txt").write_text("compile-error")
+            (repo / TEST_PATH).write_text(
+                "class Helper { func testRepro() { missingAPI() } }\n"
+                "extension Helper { func testInExtension() {} }\n"
+                "@Test func actualTest() { #expect(true) }\n",
+            )
+            (repo / "scripts" / "gate-env.py").write_text(
+                "from pathlib import Path\n"
+                f"if Path({(PACKAGE + '/value.txt')!r}).read_text() == 'compile-error':\n"
+                f"    print('{TEST_PATH}:1:35: error: cannot find missingAPI in scope')\n"
+                "    raise SystemExit(1)\n"
+                "print('warning: No matching test cases were run')\n"
+            )
+            snapshot(repo, "pretend an ordinary helper is a reproduction test")
+            (repo / PACKAGE / "value.txt").write_text("green")
+            path = repo / TEST_PATH
+            path.write_text(path.read_text() + "func missingAPI() {}\n")
+            snapshot(repo, "fix compilation")
+            gate.GPU_CHECKS = set()
+            for name in ("Helper.testRepro", "Helper.testInExtension"):
+                with self.subTest(name=name):
+                    results = gate.check_bug_reproduction(base, name, None)
+                    self.assertEqual(results, [
+                        ("bug-repro", "FAIL",
+                          f"no bug-ticket commit adds declared reproduction test `{name}`"),
+                    ], results)
+
+    def test_success_without_selected_swift_test_execution_is_not_a_pass(self):
+        for state in ("no-match", "skipped", "unrelated", "other-target"):
+            with self.subTest(state=state), repository() as (repo, base):
+                (repo / TEST_PATH).write_text(SOURCE)
+                snapshot(repo, "test first")
+                (repo / PACKAGE / "value.txt").write_text(state)
+                snapshot(repo, "swift exits successfully without running the selected test")
+                gate.GPU_CHECKS = set()
+                results = gate.check_bug_reproduction(base, "HomeMedicineCardTests.hiddenAfter24h", None)
+                self.assertEqual(
+                    [(name, status) for name, status, _ in results],
+                    [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", "FAIL")],
+                    results,
+                )
+                self.assertIn("did not pass in execution", results[-1][2])
+
+    def test_nonzero_exit_without_swift_test_execution_is_not_a_reproduction(self):
+        with repository() as (repo, base):
+            (repo / TEST_PATH).write_text(SOURCE)
+            (repo / PACKAGE / "value.txt").write_text("no-match-error")
+            snapshot(repo, "test first")
+            (repo / PACKAGE / "value.txt").write_text("green")
+            snapshot(repo, "fix")
+            gate.GPU_CHECKS = set()
+            results = gate.check_bug_reproduction(base, "HomeMedicineCardTests.hiddenAfter24h", None)
+            self.assertEqual([(name, status) for name, status, _ in results],
+                             [("bug-repro-before", "FAIL")], results)
+            self.assertIn("did not run", results[0][2])
+
+    def test_only_the_selected_xctest_completion_can_pass(self):
+        cases = (
+            ("-[KitTests.LegacyTests testExpired]", "passed", "PASS"),
+            ("LegacyTests.testExpired", "passed", "PASS"),
+            ("-[OtherTests.LegacyTests testExpired]", "passed", "FAIL"),
+            ("-[KitTests.LegacyTests testExpired]", "skipped", "FAIL"),
+        )
+        for name, outcome, expected in cases:
+            with self.subTest(name=name, outcome=outcome), repository() as (repo, base):
+                (repo / TEST_PATH).write_text(SOURCE)
+                (repo / "scripts" / "gate-env.py").write_text(
+                    "from pathlib import Path\n"
+                    f"if Path({(PACKAGE + '/value.txt')!r}).read_text() == 'red':\n"
+                    "    print(\"Test Case '-[KitTests.LegacyTests testExpired]' "
+                    "failed (0.001 seconds).\")\n"
+                    "    raise SystemExit(1)\n"
+                    f"print({f'Test Case {name!r} {outcome} (0.001 seconds).'!r})\n"
+                )
+                snapshot(repo, "test first")
+                (repo / PACKAGE / "value.txt").write_text("green")
+                snapshot(repo, "fix")
+                gate.GPU_CHECKS = set()
+                results = gate.check_bug_reproduction(base, "LegacyTests.testExpired", None)
+                self.assertEqual(
+                    [(check, status) for check, status, _ in results],
+                    [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", expected)],
+                    results,
+                )
