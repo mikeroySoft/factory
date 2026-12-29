@@ -45,7 +45,15 @@ from unittest import mock
 
 from factory import gate
 from scripts import mutation
-from tests.test_mutation_proof import FACTORY_BASE, FACTORY_HEAD, KILLED, SPEC, TestOutcome, outcome
+from tests.test_mutation_proof import (
+    FACTORY_BASE,
+    FACTORY_HEAD,
+    KILLED,
+    SPEC,
+    TestOutcome,
+    baseline_popen,
+    outcome,
+)
 from tests.test_mutation_scope import REAL_RUN, build_repo
 
 SPEC2 = SimpleNamespace(**{**vars(SPEC), "occurrence": 1})  # a second changed-line mutant
@@ -140,7 +148,7 @@ class RunnerDurationTest(unittest.TestCase):
                 mock.patch.object(mutation.time, "monotonic", clock), \
                 mock.patch.object(mutation, "WORKERS", 1), \
                 mock.patch.object(mutation, "sample", sample), \
-                mock.patch.object(mutation.subprocess, "run", process), \
+                mock.patch.object(mutation.subprocess, "run", process), baseline_popen(process), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 code = mutation.main(argv)

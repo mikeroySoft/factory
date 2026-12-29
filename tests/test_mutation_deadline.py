@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from scripts import mutation
+from tests.test_mutation_proof import baseline_popen
 
 
 class TestOutcome(Enum):
@@ -75,7 +76,7 @@ class MutationDeadlineTest(unittest.TestCase):
                         mutation, "changed_lines", return_value={"factory/example.py": {1}},
                     ), \
                     mock.patch.object(mutation, "sample", return_value=([self.spec], 1)), \
-                    mock.patch.object(mutation.subprocess, "run", baseline), \
+                    mock.patch.object(mutation.subprocess, "run", baseline), baseline_popen(baseline), \
                     contextlib.redirect_stdout(output):
                 status = mutation.main(["--blocking"])
         return status, output.getvalue(), mutating.mutate_and_test, baseline

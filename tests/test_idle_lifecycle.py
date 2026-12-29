@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from factory import config, dashboard, dispatch, handoff, lifecycle, manage, triage
 from factory.config import Config
+from tests.gh_helpers import owner_state_json
 
 
 class IdlePasses(unittest.TestCase):
@@ -43,7 +44,7 @@ class IdlePasses(unittest.TestCase):
         return [row for row in lifecycle.read_events(self.events) if row.get("event") == "lifecycle"]
 
     def run_passes(self):
-        with patch.object(dispatch, "gh_json", return_value=self.issues), \
+        with patch.object(dispatch, "gh_json", side_effect=owner_state_json(return_value=self.issues)), \
                 patch.object(handoff, "observe", return_value={"route": self.route, "pr_url": None}):
             manage.escalation_pass()
             handoff.handoff_pass()

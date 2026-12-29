@@ -16,7 +16,7 @@ from pathlib import Path
 from statistics import pstdev
 from typing import Any
 
-from factory import config, feedback, lifecycle, onboard, risk
+from factory import config, dispatch, feedback, lifecycle, onboard, risk
 from factory.config import LABEL_AGENT, LABEL_HUMAN, USAGE_FIELDS, Config
 
 cfg: Config
@@ -761,8 +761,9 @@ def collect_rows(progress: bool = False) -> list[dict[str, Any]]:
             pulls[int(match.group(1))] = pull_request
     listed: dict[int, str | None] = dict.fromkeys(pulls)
     for label, state in ((LABEL_HUMAN, "escalated"), (LABEL_AGENT, "queued")):
-        for listed_issue in gh("issue", "list", "--state", "open", "--label", label,
-                               "--limit", "1000", "--json", "number"):
+        for listed_issue in dispatch.list_issues(
+            label, "number", repo=REPOSITORY, read=lambda args: gh(*args),
+        ):
             listed.setdefault(listed_issue["number"], state)
     for number in audit:
         listed.setdefault(number, None)
@@ -901,7 +902,7 @@ def escapes() -> list[dict[str, Any]]:
     """Candidate escaped defects: closed `bug` issues whose fix changed lines an earlier agent ticket wrote.
     SZZ-style and noisy: refactors yield false candidates, add-only fixes yield none."""
     bugs = gh("issue", "list", "--state", "closed", "--label", "bug", "--limit", "1000",
-              "--json", "number,title,body,closedAt")
+              "--json", "number,title,closedAt")
     if not bugs:
         return []
     commits = agent_commits()
@@ -917,7 +918,8 @@ def escapes() -> list[dict[str, Any]]:
                            "--json", "mergeCommit,closingIssuesReferences")
             fixes = [pr["mergeCommit"]["oid"] for pr in pulls if pr.get("mergeCommit")
                      and any(ref["number"] == number for ref in pr["closingIssuesReferences"])]
-        declared = sorted({int(n) for n in REGRESSED_BY.findall(bug.get("body") or "")})
+        body = bug["body"] if "body" in bug else gh("api", f"repos/{REPOSITORY}/issues/{number}")["body"]
+        declared = sorted({int(n) for n in REGRESSED_BY.findall(body or "")})
         candidates: dict[int, dict] = {}
         skipped: list[str] = []
         if declared:

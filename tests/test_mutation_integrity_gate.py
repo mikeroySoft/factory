@@ -29,6 +29,7 @@ counts.update(planned=1, ran=1, killed=1)
 record = dict(protocol="factory-mutation-proof", version=1, mode="blocking",
               status="complete", reason="no-blocking-survivors", exit=0,
               files=sorted(scope.lines), scope=scope.receipt(), counts=counts)
+record.update(hot=1, timeout_mutants=[])
 with open(os.environ["FACTORY_MUTATION_PROOF"], "w") as handle:
     json.dump(record, handle)
 '''

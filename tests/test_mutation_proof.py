@@ -59,6 +59,58 @@ def hidden() -> bool:
 
 
 @contextlib.contextmanager
+def baseline_popen(callback):
+    """Adapt a baseline run callback to Popen; leave every other child untouched."""
+    real_popen = mutation.subprocess.Popen
+
+    class BaselineProcess:
+        # No real process exists; the runner's killpg fallback must use kill().
+        @property
+        def pid(self):
+            raise ProcessLookupError
+
+        def __init__(self, command, kwargs):
+            self.command = command
+            self.kwargs = kwargs
+            self.returncode = None
+            self.output = b""
+            self.finished = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def communicate(self, *, timeout=None):
+            if not self.finished:
+                self.finished = True
+                try:
+                    result = callback(self.command, **self.kwargs, timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    self.output = exc.output or b""
+                    if isinstance(self.output, str):
+                        self.output = self.output.encode()
+                    raise
+                self.returncode = result.returncode
+                self.output = result.stdout or b""
+                if isinstance(self.output, str):
+                    self.output = self.output.encode()
+            return self.output, None
+
+        def kill(self):
+            self.returncode = -9
+
+    def popen(command, *args, **kwargs):
+        if command[:1] == ["env"]:
+            return BaselineProcess(command, kwargs)
+        return real_popen(command, *args, **kwargs)
+
+    with mock.patch.object(mutation.subprocess, "Popen", popen):
+        yield
+
+
+@contextlib.contextmanager
 def fake_runner(result, *, clock=None, baseline_returncode: int = 0, sampled=([SPEC], 1),
                 observed: list | None = None):
     """Patch only the runner's external boundaries; scripts.mutation.main and the shared
@@ -92,7 +144,7 @@ def fake_runner(result, *, clock=None, baseline_returncode: int = 0, sampled=([S
             mock.patch.object(mutation, "WORKERS", 1), \
             mock.patch.object(mutation, "gate_timeout", return_value=61 if clock else 1200), \
             mock.patch.object(mutation, "sample", return_value=sampled), \
-            mock.patch.object(mutation.subprocess, "run", process):
+            mock.patch.object(mutation.subprocess, "run", process), baseline_popen(process):
         yield observed
 
 
@@ -256,6 +308,42 @@ class ProducerTest(RunnerHarness):
                 self.assertRaises(subprocess.CalledProcessError):
             mutation.main(["--blocking"])
         self.assertEqual(self.verdict(1), "FAIL")
+
+
+class DeadlineReasonTest(RunnerHarness):
+    def test_cut_short_reason_includes_broken_count_at_gate(self) -> None:
+        for broken in (0, 3):
+            with self.subTest(broken=broken):
+                calls = 0
+
+                def result(_self, broken=broken):
+                    nonlocal calls
+                    calls += 1
+                    return "" if calls <= broken else "timeout"
+
+                type_with_output = type("TimedResult", (), {
+                    "output": property(result),
+                    "test_outcome": TestOutcome.INCOMPETENT,
+                    "worker_outcome": WorkerOutcome.NORMAL,
+                })
+                mixed = type_with_output()
+                # Baseline takes .1s; the final mutant starts with .125s,
+                # enough for baseline but less than the .2s timeout.
+                clock = [0, 0, 0, .1, .2, *([.3] * broken), .875, 2]
+                code, _, _ = self.runner(
+                    ["--blocking"], mixed, clock=clock,
+                    sampled=([SPEC] * (broken + 1), broken + 1),
+                )
+                record = self.record()
+                reason = f"deadline; {broken} tool-broken" if broken else "deadline"
+                self.assertEqual(record["counts"]["broken"], broken)
+                self.assertEqual(record["counts"]["cut_short"], 1)
+                self.assertEqual((record["status"], record["reason"]), ("incomplete", reason))
+                verdict, why = gate.read_mutation_proof(
+                    self.proof.read_bytes(), code, mutation_scope.compute(self.base),
+                )
+                self.assertEqual(verdict, "FAIL")
+                self.assertEqual(why, f"incomplete ({reason})")
 
 
 SCOPE = mutation_scope.Scope("b" * 40, "c" * 40, "d" * 40, (("factory/example.py", "e" * 40, (1, 2)),))

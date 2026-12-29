@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from unittest import mock
 
+import tomlkit
+
 from factory import config, dispatch
 from tests import test_mutation_duration_caller as duration
 from tests import test_mutation_proof_config as real_config
@@ -14,6 +16,9 @@ class HostMutationDurationTest(real_config.RealConfigCallerTest):
         host_path.parent.mkdir(parents=True, exist_ok=True)
         host_path.write_text(host)
         text = real_config.CANDIDATE if opted else real_config.BEFORE
+        fixture = tomlkit.parse(text)
+        fixture.setdefault("repo", {})["slug"] = "acme/widgets"
+        text = tomlkit.dumps(fixture)
         self.build(main_config=text, worktree_config=text)
         self.configure(tier=tier)
 

@@ -1,14 +1,17 @@
 """Mutation testing of changed `factory/` files for the pr-tier gate.
 
 Mutates the Python files under `factory/` that changed in `origin/main...HEAD`, runs
-the full discovered unittest suite against each mutant (related tests first,
-stopping at the first failure), and prints
+the full discovered unittest suite against each mutant in balanced parallel module
+shards (risk and related modules scheduled first, failfast within each module), and prints
 every survivor as `path:line: <mutation>`. The default report-only mode exits zero
 after a complete trial even when mutants survive. ``--blocking`` exits nonzero for
 completed survivors on changed lines, except exact reviewed ``--equivalents`` matches.
 Invalid or stale equivalent entries, tool and baseline failures always exit nonzero.
+Insufficient budget for a baseline-sized pending mutant also exits nonzero, even
+in report-only mode; it is incomplete proof, never a passing run.
 Mutants are sampled deterministically (sorted, then shuffled with a fixed
-seed, capped at CAP). One absolute deadline, `[gate].timeout` - 60 (or, with an
+seed): every changed-line mutant, then unchanged-line fill up to CAP total. One
+absolute deadline, `[gate].timeout` - 60 (or, with an
 explicit ``--duration SECONDS``, exactly SECONDS - 60, unclamped), covers preparation, the baseline and every mutant: each run is bounded by the time
 left, and mutants not started or cut short are reported as incomplete.
 
@@ -16,8 +19,8 @@ Each worker runs in its own copy of the tree because cosmic-ray mutates files on
 the worktree itself is never touched.
 
 When the gate sets ``FACTORY_MUTATION_PROOF`` (repositories that opted in with
-``proof = "mutation-v1"``), the runner writes one JSON completion record there just
-before exiting: mode, status, reason, counts, the exit code it returns and the scope
+``proof = "mutation-v1"``), the runner writes one JSON completion record there (JSON-lines
+frames above 64 KiB) just before exiting: mode, status, reason, counts, the exit code it returns and the scope
 (resolved base, merge-base, head, fingerprint) of the lines it mutated. The gate also sets
 ``FACTORY_MUTATION_PROOF_BASE`` to its caller's resolved base commit, which then replaces
 ``origin/main``. Both variables are removed from this process's environment first, so
@@ -46,21 +49,33 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 CAP = 200
 BASE = "origin/main"  # without a gate-named base (report-only and unopted runs)
 SEED = 197
 RESERVE = 60  # seconds kept for cleanup after the one deadline
-WORKERS = min(16, os.cpu_count() or 1)
+WORKERS = os.cpu_count() or 1
+SHARDS_ENV = "FACTORY_MUTATION_TEST_SHARDS"
+INCOMPLETE = 3  # Test child: missing, interrupted or invalid shard evidence; never a kill.
+# Measured Ultron module seconds; unknown modules use their static test-case count.
+MODULE_SECONDS = {
+    "test_dispatch_lifecycle": 347,
+    "test_factory": 205,
+    "test_tempdir_hygiene": 202,
+    "test_gate_resources": 190,
+}
 COPY_IGNORE = shutil.ignore_patterns(".git", ".venv", ".factory", "__pycache__", ".ruff_cache")
 PROOF_ENV = "FACTORY_MUTATION_PROOF"
 PROOF_BASE_ENV = "FACTORY_MUTATION_PROOF_BASE"  # the gate's resolved caller base commit
@@ -72,6 +87,7 @@ PROOF_COUNTS = ("planned", "ran", "killed", "survived", "timeouts", "blocking_su
 
 def proof_record(*, mode: str, status: str, reason: str, exit_code: int,
                  files: list[str] | tuple[str, ...] = (), scope: dict | None = None,
+                 hot: int = 0, timeout_mutants: list[str] | tuple[str, ...] = (),
                  **counts: int) -> dict:
     """The runner's completion record; the gate re-checks every field against its exit
     and `scope` against its own factory.mutation_scope computation."""
@@ -82,13 +98,23 @@ def proof_record(*, mode: str, status: str, reason: str, exit_code: int,
         "protocol": PROOF_PROTOCOL, "version": PROOF_VERSION, "mode": mode, "status": status,
         "reason": reason, "exit": exit_code, "files": sorted(files), "scope": scope,
         "counts": {name: int(counts.get(name, 0)) for name in PROOF_COUNTS},
+        "hot": hot, "timeout_mutants": sorted(timeout_mutants),
     }
 
 
 def write_proof(path: str, record: dict) -> None:
     target = Path(path)
     partial = target.with_name(target.name + ".partial")
-    partial.write_text(json.dumps(record, sort_keys=True))
+    data = json.dumps(record, sort_keys=True).encode()
+    with partial.open("wb") as stream:
+        if len(data) <= 64 * 1024:
+            stream.write(data)
+        else:
+            stream.write(b"factory-mutation-proof-jsonl-v1\n")
+            header = {**record, "timeout_mutants": []}
+            stream.write(json.dumps(header, sort_keys=True).encode() + b"\n")
+            for identity in record["timeout_mutants"]:
+                stream.write(json.dumps(identity).encode() + b"\n")
     os.replace(partial, target)  # never a half-written record at `path`
 
 
@@ -234,7 +260,7 @@ def gate_timeout() -> int:
 
 def sample(lines: dict[str, set[int]], scratch: Path) -> tuple[list, int]:
     """Deterministic mutant sample: mutants on changed lines first, then the rest of each
-    file; sorted, then shuffled with a fixed seed within each group, capped at CAP."""
+    file; sorted, then shuffled with a fixed seed within each group. Only fill is capped."""
     import cosmic_ray.commands
     from cosmic_ray.work_db import use_db
 
@@ -285,7 +311,9 @@ def sample(lines: dict[str, set[int]], scratch: Path) -> tuple[list, int]:
     ]
     for group in groups:
         rng.shuffle(group)
-    return (groups[0] + groups[1])[:CAP], len(groups[0])
+    hot = len(groups[0])
+    groups[0].extend(groups[1][:max(0, CAP - hot)])
+    return groups[0], hot
 
 
 def test_command(copy: Path, module: str | None = None) -> str:
@@ -320,32 +348,197 @@ def test_command(copy: Path, module: str | None = None) -> str:
     return shlex.join(command)
 
 
-def run_tests(module: str) -> int:
-    """Fail fast, but require the entire discovered suite to declare a survivor.
+def test_shard_workers(default: int) -> int:
+    """An environment cap may lower, but never oversubscribe, the caller's CPU share."""
+    try:
+        return min(default, max(1, int(os.environ.get(SHARDS_ENV, default))))
+    except ValueError:
+        return default
 
-    The feature map only changes ordering, never which tests run. Keeping cases
-    from each module/class together preserves unittest's shared fixture lifetime.
+
+def discover_test_modules() -> dict[str, int]:
+    """Match unittest's test*.py/package discovery without importing tests in the parent."""
+    modules = {}
+
+    def unreadable(error):
+        raise error
+
+    for current, dirs, files in os.walk("tests", onerror=unreadable):
+        dirs[:] = sorted(d for d in dirs if d.isidentifier()
+                         and (Path(current) / d / "__init__.py").is_file())
+        for name in sorted(files):
+            if not re.fullmatch(r"test\w*\.py", name):
+                continue
+            path = Path(current) / name
+            module = ".".join(path.relative_to("tests").with_suffix("").parts)
+            try:
+                tree = ast.parse(path.read_text())
+                count = sum(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and node.name.startswith("test") for node in ast.walk(tree))
+            except (SyntaxError, UnicodeError):
+                count = 1  # The child loader will report the actual import error.
+            modules[module] = max(1, count)
+    return modules
+
+
+def assign_test_shards(modules: dict[str, int], workers: int,
+                       related: set[str]) -> list[list[str]]:
+    """Priority-ordered LPT bins; each module is still run in its own fresh process."""
+    def priority(module):
+        name = module.rsplit(".", 1)[-1]
+        return 0 if name.startswith("test_risk_") else 1 if name in related else 2
+
+    def weight(module):
+        return MODULE_SECONDS.get(module.rsplit(".", 1)[-1], modules[module])
+
+    shards = [[] for _ in range(min(max(1, workers), len(modules)))]
+    loads = [0] * len(shards)
+    for module in sorted(modules, key=lambda name: (priority(name), -weight(name), name)):
+        index = min(range(len(shards)), key=lambda i: (loads[i], i))
+        shards[index].append(module)
+        loads[index] += weight(module)
+    return shards
+
+
+def run_test_module(module: str, result_path: str) -> int:
+    """Publish definitive loader failures or evidence after unittest returns normally."""
+    sys.path.insert(0, str(Path("tests").resolve()))
+    name = f"tests.{module}" if Path("tests/__init__.py").is_file() else module
+    try:
+        suite = unittest.TestLoader().loadTestsFromName(name)
+    except Exception:  # noqa: BLE001 - importing mutated code can raise any exception.
+        # Only loader exceptions are test failures; crashes while running tests must
+        # still leave no completion record.
+        expected = 1
+        result = unittest.TestResult()
+        result.testsRun = 1
+        result.errors.append((module, traceback.format_exc()))
+        print(result.errors[0][1], file=sys.stderr)
+        fixture_skipped = 0
+    else:
+        fixtures = collections.Counter()
+
+        def count_fixtures(tests):
+            for test in tests:
+                if isinstance(test, unittest.TestSuite):
+                    count_fixtures(test)
+                else:
+                    cls = type(test)
+                    fixtures[f"setUpModule ({cls.__module__})"] += 1
+                    fixtures[f"setUpClass ({cls.__module__}.{cls.__qualname__})"] += 1
+
+        count_fixtures(suite)
+
+        class ModuleResult(unittest.TextTestResult):
+            fixture_skipped = 0
+
+            def startTest(self, test):
+                cls = type(test)
+                fixtures[f"setUpModule ({cls.__module__})"] -= 1
+                fixtures[f"setUpClass ({cls.__module__}.{cls.__qualname__})"] -= 1
+                super().startTest(test)
+
+            def addSkip(self, test, reason):
+                super().addSkip(test, reason)
+                if not isinstance(test, unittest.TestCase):
+                    self.fixture_skipped += fixtures.pop(test.id(), 0)
+
+        expected = suite.countTestCases()
+        result = unittest.TextTestRunner(
+            failfast=True, verbosity=0, resultclass=ModuleResult,
+        ).run(suite)
+        fixture_skipped = result.fixture_skipped
+    summary = {
+        "module": module, "expected": expected, "run": result.testsRun,
+        "failures": len(result.failures), "errors": len(result.errors),
+        "skipped": len(result.skipped), "expected_failures": len(result.expectedFailures),
+        "unexpected_successes": len(result.unexpectedSuccesses), "stopped": result.shouldStop,
+    }
+    if fixture_skipped:
+        summary["fixture_skipped"] = fixture_skipped
+    Path(result_path).write_text(json.dumps(summary))
+    return 0 if result.wasSuccessful() else 1
+
+
+def shard_result(module: str, path: Path, returncode: int) -> int:
+    """No exit status alone proves completion, including zero and ordinary exit one."""
+    if returncode not in (0, 1):
+        return INCOMPLETE
+    try:
+        summary = json.loads(path.read_text())
+        if not isinstance(summary, dict) or summary.get("module") != module:
+            return INCOMPLETE
+        counts = ("expected", "run", "failures", "errors", "skipped",
+                  "expected_failures", "unexpected_successes")
+        if any(type(summary.get(key)) is not int or summary[key] < 0 for key in counts):
+            return INCOMPLETE
+        fixture_skipped = summary.get("fixture_skipped", 0)
+        if type(fixture_skipped) is not int or fixture_skipped < 0:
+            return INCOMPLETE
+        if fixture_skipped and not summary["skipped"]:
+            return INCOMPLETE
+        if type(summary.get("stopped")) is not bool:
+            return INCOMPLETE
+        failed = bool(summary["failures"] or summary["errors"] or summary["unexpected_successes"])
+        completed = summary["run"] + fixture_skipped
+        if returncode != int(failed) or completed > summary["expected"]:
+            return INCOMPLETE
+        # Failfast failures are definitive; a clean early stop is not a passing module.
+        if not failed and (summary["stopped"] or completed != summary["expected"]):
+            return INCOMPLETE
+        return int(failed)
+    except (OSError, ValueError, TypeError):
+        return INCOMPLETE
+
+
+def run_tests(module: str) -> int:
+    """Require every assigned module's definitive result, even after a real failure.
+
+    Exit 3 means incomplete evidence, not a killed or surviving mutant. Child modules
+    inherit this process's group so mutant_tests' existing killpg covers the entire pool.
     """
     related = set()
-    for line in Path("AGENTS.md").read_text().splitlines():
-        if f"`{module}`" in line:
-            related.update(re.findall(r"`tests/(\w+)\.py`", line))
+    try:
+        for line in Path("AGENTS.md").read_text().splitlines():
+            if f"`{module}`" in line:
+                related.update(re.findall(r"`tests/(\w+)\.py`", line))
+        modules = discover_test_modules()
+        shards = assign_test_shards(modules, test_shard_workers(WORKERS), related)
+        assigned = [name for shard in shards for name in shard]
+        # Fail closed before launching anything: exact union AND no duplicates.
+        if not modules or collections.Counter(assigned) != collections.Counter(modules.keys()):
+            print("incomplete test shards: module coverage mismatch", file=sys.stderr)
+            return INCOMPLETE
 
-    def cases(suite):
-        for test in suite:
-            if isinstance(test, unittest.TestSuite):
-                yield from cases(test)
-            else:
-                yield test
+        with tempfile.TemporaryDirectory(prefix="factory-test-shards-") as tmp:
+            directory = Path(tmp)
 
-    def priority(test):
-        name = type(test).__module__.rsplit(".", 1)[-1]
-        return (0 if name.startswith("test_risk_") else 1 if name in related else 2, name)
+            def run_shard(item):
+                index, names = item
+                results = []
+                for position, name in enumerate(names):
+                    path = directory / f"{index}-{position}.json"
+                    command = shlex.split(test_command(Path.cwd()))
+                    command[-2:] = ["--test-shard", name, "--shard-result", str(path)]
+                    try:
+                        proc = subprocess.run(command, stdout=subprocess.PIPE,
+                                              stderr=subprocess.STDOUT, text=True, check=False)
+                        verdict = shard_result(name, path, proc.returncode)
+                        if verdict:
+                            print(proc.stdout, end="", file=sys.stderr)
+                    except (OSError, subprocess.SubprocessError, UnicodeError):
+                        verdict = INCOMPLETE
+                    results.append(verdict)
+                return INCOMPLETE if INCOMPLETE in results else int(any(results))
 
-    suite = unittest.TestSuite(sorted(
-        cases(unittest.defaultTestLoader.discover("tests")), key=priority,
-    ))
-    return 0 if unittest.TextTestRunner(failfast=True, verbosity=0).run(suite).wasSuccessful() else 1
+            with ThreadPoolExecutor(len(shards)) as pool:
+                results = list(pool.map(run_shard, enumerate(shards)))
+        if len(results) != len(shards) or INCOMPLETE in results:
+            print("incomplete test shards: missing or interrupted module result", file=sys.stderr)
+            return INCOMPLETE
+        return int(any(results))
+    except (OSError, ValueError, RuntimeError):
+        return INCOMPLETE
 
 
 def describe(diff: str) -> str:
@@ -503,6 +696,36 @@ def stale_equivalents(reviewed: dict[tuple, dict], disproven: set[tuple]) -> boo
     return bool(stale)
 
 
+def mutant_tests(command: str, timeout: float, *, shards: int | None = None):
+    """Cosmic Ray's test boundary, retaining signal deaths as incomplete evidence."""
+    from cosmic_ray.work_item import TestOutcome
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    if shards is not None:
+        env[SHARDS_ENV] = str(shards)
+    try:
+        with subprocess.Popen(shlex.split(command), env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, start_new_session=True) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (AttributeError, OSError):
+                    proc.kill()
+                proc.communicate()
+                return TestOutcome.KILLED, "timeout"
+            if proc.returncode < 0 or proc.returncode in (INCOMPLETE, 137, 143):
+                return (TestOutcome.INCOMPETENT,
+                        f"test process terminated with return code {proc.returncode}\n"
+                        + stdout.decode("utf-8"))
+            return (TestOutcome.KILLED if proc.returncode else TestOutcome.SURVIVED,
+                    stdout.decode("utf-8"))
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        # Match Cosmic Ray's launch/communication error classification.
+        return TestOutcome.INCOMPETENT, traceback.format_exc()
+
+
 def main(argv: list[str] | None = None) -> int:
     # Popped before any work: baseline, mutant and --test-module children inherit
     # os.environ, and must never learn where the completion record goes or its base.
@@ -527,10 +750,16 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     parser.add_argument("--check-equivalents", action="store_true",
                         help="validate reviewed source/context without selecting or running mutants")
     parser.add_argument("--test-module", default=None)
+    parser.add_argument("--test-shard", default=None)
+    parser.add_argument("--shard-result", default=None)
     parser.add_argument("--duration", type=total_duration, default=None, metavar="SECONDS",
                         help="explicit total: the deadline is SECONDS - RESERVE after the anchor, "
                         "instead of max(1, [gate].timeout - RESERVE)")
     args = parser.parse_args(argv)
+    if args.test_shard is not None:
+        if args.shard_result is None:
+            return INCOMPLETE
+        return run_test_module(args.test_shard, args.shard_result)
     if args.test_module is not None:
         return run_tests(args.test_module)
     outcome["mode"] = "blocking" if args.blocking else "report-only"
@@ -605,6 +834,8 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     with tempfile.TemporaryDirectory(prefix="factory-mutation-") as tmp:
         scratch = Path(tmp)
         mutations, hot = sample(lines, scratch)
+        outcome["hot"] = hot
+        print(f"{hot} changed-line mutants")
         if drifted("dirty-tracked-inputs", root):
             return 1
         if args.blocking:
@@ -618,7 +849,19 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                            planned=len(mutations), not_started=len(mutations))
             return 1
 
-        workers = max(1, min(WORKERS, len(mutations)))
+        workers = WORKERS
+        worker_source = f"os.cpu_count() or 1 = {WORKERS}"
+        cap = os.environ.get("FACTORY_MUTATION_MAX_WORKERS")
+        if cap is not None:
+            worker_source += f"; FACTORY_MUTATION_MAX_WORKERS={cap!r}"
+            try:
+                workers = min(workers, max(1, int(cap)))
+            except ValueError:
+                worker_source += " invalid/empty, using cpu_count"
+        shards = test_shard_workers(WORKERS)
+        workers = max(1, min(workers, WORKERS // shards, len(mutations)))
+        print(f"workers: {workers} (source: {worker_source}; mutants: {len(mutations)}) "
+              f"test shards: {shards}")
         copies = [scratch / f"copy{i}" for i in range(workers)]
         for copy in copies:
             # Isolate Git metadata, but overlay current files rather than checking out HEAD:
@@ -648,18 +891,27 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         remaining = deadline - baseline_started
         if remaining <= 0:
             return baseline_timed_out()
-        try:
-            proc = subprocess.run(shlex.split(test_command(copies[0])), stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, check=False,
-                                  timeout=remaining)
-        except subprocess.TimeoutExpired:
-            return baseline_timed_out()
+        with subprocess.Popen(
+            shlex.split(test_command(copies[0])), stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, start_new_session=True,
+            env=dict(os.environ, **{SHARDS_ENV: str(shards)}),
+        ) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (AttributeError, OSError):
+                    proc.kill()
+                proc.communicate()
+                return baseline_timed_out()
+        baseline_output = stdout.decode("utf-8")
         baseline_finished = time.monotonic()
         if baseline_finished >= deadline:
             return baseline_timed_out()
         baseline = baseline_finished - baseline_started
         if proc.returncode:
-            print(f"baseline suite failed:\n{proc.stdout[-3000:]}")
+            print(f"baseline suite failed:\n{baseline_output[-3000:]}")
             outcome.update(status="error", reason="baseline-failed", planned=len(mutations))
             return 1
         # Again after the baseline and before any mutation: every copy back to the pinned
@@ -669,17 +921,26 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         if drifted("baseline-changed-inputs", root, *copies, rescope=True):
             return 1
         remaining = deadline - baseline_finished
-        timeout = min(max(60.0, 3 * baseline), remaining / 4)
+        baseline_limited = remaining < baseline
+        timeout = min(max(60.0, 3 * baseline), max(baseline, remaining / 4))
         print(f"baseline: {baseline:.0f}s, per-mutant timeout {timeout:.0f}s, "
               f"{remaining:.0f}s left before the deadline")
+        if baseline_limited and mutations:
+            print("incomplete: remaining budget cannot afford one baseline-sized mutant allowance")
 
         queue = collections.deque(mutations)  # popleft is atomic under the GIL
         results = []
         cut = []  # budget-limited runs: neither killed nor survived
 
         def worker(copy: Path) -> None:
-            # A timeout below baseline cannot disprove a survivor or equivalent.
+            nonlocal baseline_limited
             while (left := deadline - time.monotonic()) > 0:
+                # Do not dequeue work whose suite cannot finish within the deadline.
+                if left < baseline:
+                    if queue and not baseline_limited:
+                        baseline_limited = True
+                        print("incomplete: remaining budget cannot afford one baseline-sized mutant allowance")
+                    return
                 try:
                     mutation = queue.popleft()
                 except IndexError:
@@ -689,16 +950,24 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
                     [local], test_command(copy, str(mutation.module_path)), min(timeout, left),
                 )
                 if result.output == "timeout" and (
-                    timeout < baseline or left < timeout or time.monotonic() >= deadline
+                    timeout <= baseline or left < timeout or time.monotonic() >= deadline
                 ):
                     cut.append(mutation)
-                    if timeout >= baseline:
+                    # A baseline-clamped timeout is not evidence of non-termination.
+                    # Keep draining while another baseline-sized run still fits.
+                    if timeout > baseline:
                         return
                 else:
                     results.append((mutation, result))
 
-        with ThreadPoolExecutor(workers) as pool:
-            list(pool.map(worker, copies))
+        # Cosmic Ray 8.7 otherwise discards signal return codes as ordinary kills.
+        # Install once around the worker pool, never per worker (shared module state).
+        from unittest.mock import patch
+        if not baseline_limited:
+            test_runner = partial(mutant_tests, shards=shards)
+            with patch("cosmic_ray.mutating.run_tests", test_runner, create=True), \
+                    ThreadPoolExecutor(workers) as pool:
+                list(pool.map(worker, copies))
 
     survivors = [(m, r) for m, r in results if r.test_outcome == TestOutcome.SURVIVED]
     accepted = {mutation_key(m, r) for m, r in survivors} & reviewed.keys()
@@ -706,6 +975,13 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         (mutation, result) for mutation, result in survivors
         if on_changed_line(mutation, lines) and mutation_key(mutation, result) not in accepted
     ]
+    timeout_mutants = sorted(
+        f"{m.module_path}:{m.start_pos[0]}: {m.operator_name}"
+        for m, result in results if result.output == "timeout"
+    )
+    timeouts = len(timeout_mutants)
+    for identity in timeout_mutants:
+        print(f"timeout: {identity}")
     for mutation, result in sorted(survivors, key=lambda mr: (str(mr[0].module_path), mr[0].start_pos)):
         print(f"{mutation.module_path}:{mutation.start_pos[0]}: {mutation.operator_name} "
               f"{describe(result.diff or '')}")
@@ -717,12 +993,14 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         name = (result.test_outcome or result.worker_outcome).value
         counts[name] = counts.get(name, 0) + 1
     summary = ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "none"
-    timeouts = sum(result.output == "timeout" for _, result in results)
     print(f"ran {len(results)} of {len(mutations)} mutants in {time.monotonic() - started:.0f}s: "
           f"{timeouts} timeouts (included in killed); {summary}; {len(survivors)} survived")
+    print(f"{hot} changed-line mutants")
     if queue or cut:
         print(f"incomplete: {len(queue)} mutants not started and {len(cut)} cut short by the "
               f"{deadline - started:.0f}s deadline")
+    elif len(results) < hot:
+        print(f"incomplete: ran {len(results)} of {hot} changed-line mutants")
     disproven = {
         mutation_key(m, r) for m, r in results if r.test_outcome == TestOutcome.KILLED
     }
@@ -745,15 +1023,18 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
     }
     # Timeout-scored mutants stay "killed" here exactly as in the summary line above.
     status, reason = (
+        ("incomplete", f"deadline; {tally['broken']} tool-broken" if tally["broken"] else "deadline")
+        if cut else
         ("error", "tool-broken") if tally["broken"]
-        else ("incomplete", "deadline") if queue or cut
+        else ("incomplete", "baseline-budget" if baseline_limited else "deadline") if queue
+        else ("incomplete", "hot-not-run") if len(results) < hot
         else ("error", "stale-equivalents") if stale
         else ("complete", "blocking-survivors" if args.blocking and hot_survivors
               # Applicable lines exist but enumerated no candidate: complete, never a skip.
               else "no-mutation-candidates" if not mutations
               else "no-blocking-survivors")
     )
-    outcome.update(status=status, reason=reason, **tally)
+    outcome.update(status=status, reason=reason, timeout_mutants=timeout_mutants, **tally)
     # cosmic-ray swallows its own failures (a mutation it could not write, a test command it
     # could not launch) into INCOMPETENT results. NO_TEST also leaves the sampled
     # mutation untested; neither is evidence of a killed or surviving mutant.
@@ -766,7 +1047,7 @@ def _main(argv: list[str] | None, outcome: dict, base: str | None, *, proof: boo
         print(f"mutation check broke on {len(broken)} mutants; first at "
               f"{mutation.module_path}:{mutation.start_pos[0]}:\n{(result.output or '')[-3000:]}")
         return 1
-    if stale or (args.blocking and hot_survivors):
+    if stale or (args.blocking and hot_survivors) or (baseline_limited and queue):
         return 1
     return 0
 
