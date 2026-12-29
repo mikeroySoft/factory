@@ -474,8 +474,115 @@ swift_package = "."
                              r"Test Case '.*IntendedTests\.Legacy.*testBoundary.*' failed")
             checks = gate.check_bug_reproduction(base, "Intended::Legacy.testBoundary", None)
             self.assertEqual([(name, status) for name, status, _ in checks],
-                             [("bug-repro-before", "FAIL")], checks)
-            self.assertIn("ambiguous XCTest reproduction", checks[0][2])
+                             [("bug-repro-head", "FAIL")], checks)
+            self.assertIn("did not pass in execution", checks[0][2])
+
+    def test_xctest_package_binding(self):
+        for system in ("swiftbuild", "native"):
+            for same_module in (False, True):
+                for routed in (False, True):
+                    with (
+                        self.subTest(system=system, same_module=same_module, routed=routed),
+                        repository() as (repo, _),
+                    ):
+                        sibling = "IntendedTests" if same_module else "SiblingTests"
+                        for package, module in (("Intended", "IntendedTests"), ("Sibling", sibling)):
+                            manifest(repo, f'.testTarget(name: "{module}")', f"{package}/Package.swift")
+                            write(repo, f"{package}/Tests/{module}/Flag.swift", "let fixtureValue = 0\n")
+                        destination = "Intended" if routed else "Sibling"
+                        write(repo, "wrapper.sh", f'cd {destination}\n'
+                              + (f'mkdir -p Tests/{sibling}\n'
+                                 f'cp ../template.txt Tests/{sibling}/Generated.swift\n'
+                                 if not routed else "")
+                              + f'exec swift test --build-system {system} "$@"\n')
+                        configure(repo, '[[gate.check]]\nname = "opaque"\nswift_package = "Intended"\n'
+                                  'run = ["/bin/sh", "wrapper.sh"]\n')
+                        source = ("import XCTest\nfinal class Legacy: XCTestCase {\n"
+                                  "    func testBoundary() { XCTAssertEqual(fixtureValue, 1) }\n}\n")
+                        write(repo, (f"Sibling/Tests/{sibling}/Legacy.swift" if routed
+                                     else "template.txt"), source)
+                        snapshot(repo, "base with sibling test or generation template")
+                        base = git(repo, "rev-parse", "HEAD")
+                        write(repo, "Intended/Tests/IntendedTests/Legacy.swift", source)
+                        snapshot(repo, "introduce intended reproduction")
+                        module = "IntendedTests" if routed else sibling
+                        write(repo, f"{destination}/Tests/{module}/Flag.swift", "let fixtureValue = 1\n")
+                        snapshot(repo, "fix selected package")
+                        name = "Intended::Legacy.testBoundary"
+                        if routed:
+                            self.assert_reproduced(base, name)
+                        else:
+                            checks = gate.check_bug_reproduction(base, name, None)
+                            self.assertEqual([(key, status) for key, status, _ in checks],
+                                             [("bug-repro-head", "FAIL")], checks)
+
+    def test_xctest_compiled_out_with_generated_twin(self):
+        for system in ("swiftbuild", "native"):
+            for same_module in (False, True):
+                with self.subTest(system=system, same_module=same_module), repository() as (repo, _):
+                    twin = "Intended" if same_module else "Twin"
+                    targets = '.testTarget(name: "Intended")'
+                    if not same_module:
+                        targets += ', .testTarget(name: "Twin")'
+                    manifest(repo, targets)
+                    write(repo, "wrapper.sh", f'mkdir -p Tests/{twin}\n'
+                          f'cp template.txt Tests/{twin}/Generated.swift\n'
+                          f'exec swift test --build-system {system} "$@"\n')
+                    configure(repo, '[[gate.check]]\nname = "opaque"\nswift_package = "."\n'
+                              'run = ["/bin/sh", "wrapper.sh"]\n')
+                    source = ("import XCTest\nfinal class Legacy: XCTestCase {\n"
+                              "    func testBoundary() { XCTAssertEqual(fixtureValue, 1) }\n}\n")
+                    write(repo, "template.txt", source)
+                    for module in {"Intended", twin}:
+                        write(repo, f"Tests/{module}/Flag.swift", "let fixtureValue = 0\n")
+                    snapshot(repo, "base with generation template")
+                    base = git(repo, "rev-parse", "HEAD")
+                    write(repo, "Tests/Intended/Legacy.swift", "#if NEVER_DEFINED\n" + source + "#endif\n")
+                    snapshot(repo, "add a compiled-out repro")
+                    write(repo, f"Tests/{twin}/Flag.swift", "let fixtureValue = 1\n")
+                    snapshot(repo, "fix the generated test only")
+                    checks = gate.check_bug_reproduction(base, "Legacy.testBoundary", None)
+                    self.assertEqual([(key, status) for key, status, _ in checks],
+                                     [("bug-repro-head", "FAIL")], checks)
+
+    def test_xctest_repro_uses_runtime_name_after_rename(self):
+        for system in ("swiftbuild", "native"):
+            with self.subTest(system=system), repository() as (repo, _):
+                path = "Quality/Checks With Spaces"
+                manifest(repo, f'.testTarget(name: "Original", path: "{path}")')
+                configure(repo, '[[gate.check]]\nname = "swift"\nswift_package = "."\n'
+                          f'run = ["swift", "test", "--build-system", "{system}", "--parallel"]\n')
+                write(repo, f"{path}/Value.swift", "let fixtureValue = 0\n")
+                snapshot(repo, "base with custom path")
+                base = git(repo, "rev-parse", "HEAD")
+                write(repo, f"{path}/Suite.swift", "import XCTest\nclass Legacy: XCTestCase {}\n")
+                write(repo, f"{path}/Legacy.swift", "import XCTest\nextension Legacy {\n"
+                      "    func testBoundary() { XCTAssertEqual(fixtureValue, 1) }\n}\n")
+                snapshot(repo, "add reproduction in a separate extension")
+                manifest(repo, f'.testTarget(name: "9-Fixed", path: "{path}")')
+                write(repo, f"{path}/Value.swift", "let fixtureValue = 1\n")
+                snapshot(repo, "fix bug and rename module")
+                self.assert_reproduced(base, "Legacy.testBoundary")
+
+    def test_xctest_environment_wrapper_repro_with_compile_error(self):
+        for system in ("swiftbuild", "native"):
+            with self.subTest(system=system), repository() as (repo, _):
+                select_by_environment(repo, "INCLUDE_REPRO", "Legacy.swift")
+                write(repo, "Tests/NativeTests/Legacy.swift", "// no test yet\n")
+                write(repo, "wrapper.sh", 'export INCLUDE_REPRO=1\n'
+                      f'exec swift test --build-system {system} --scratch-path .build "$@"\n')
+                configure(repo, '[[gate.check]]\nname = "opaque"\nswift_package = "."\n'
+                          'run = ["/bin/sh", "wrapper.sh"]\n')
+                snapshot(repo, "base with environment-dependent manifest")
+                base = git(repo, "rev-parse", "HEAD")
+                write(repo, "Tests/NativeTests/Legacy.swift", "import XCTest\n"
+                      "class Base: XCTestCase {}\nfinal class Legacy: Base {\n"
+                      "    func testBoundary() { XCTAssertTrue(fixed) }\n}\n")
+                snapshot(repo, "add test referencing missing API")
+                write(repo, "Tests/NativeTests/Fix.swift", "let fixed = true\n")
+                snapshot(repo, "add missing API")
+                self.assertIn("cannot find 'fixed' in scope",
+                              self.assert_reproduced(base, "Legacy.testBoundary"))
 
     def test_swift_repro_requires_a_check_declaring_its_package(self):
         with repository() as (repo, _):

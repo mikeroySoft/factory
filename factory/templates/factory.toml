@@ -167,6 +167,8 @@ exclusive = false
 #
 # SwiftPM repro requires a check declaring its repository-relative package ("." for root).
 # Wrappers must forward the appended filter and reporting options to swift test.
+# XCTest uses --scratch-path to bind the source to the module built for this run.
+# Do not use --skip-build for XCTest repro checks; missing build metadata fails closed.
 # [[gate.check]]
 # name = "swift-tests"
 # run = ["scripts/test-kit.sh"]

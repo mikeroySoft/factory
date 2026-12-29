@@ -161,9 +161,11 @@ A Swift repro requires a test check declaring `swift_package = "packages/BenitoK
 names the setting to add; unrelated checks need no declaration. The gate appends
 the filter and reporting options to `run` without rewriting it. Swift selects by
 execution at HEAD and uses only the selected check at the test commit. The gate
-requires red at the test-introduction commit and green at HEAD. For XCTest, the
-`Suite.method` must be unique across tracked SwiftPM sources at both revisions,
-even when the handoff ID names a package. Swift existing-test protection scans
+requires red at the test-introduction commit and green at HEAD. An XCTest handoff
+must identify one added declaration. The gate links its file to the runtime
+module using metadata from the same build and requires a matching completion.
+Wrappers must forward `--scratch-path`; `--skip-build` fails closed.
+Swift existing-test protection scans
 tracked source and guards manifest changes independently of the configured
 checks and SwiftPM. See [the gate contract](../README.md).
 

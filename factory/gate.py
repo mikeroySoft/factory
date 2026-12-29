@@ -1614,23 +1614,102 @@ def _run_at(
 
 _SWIFT_BUILD_ERROR = re.compile(r"(?m)^(?:error: .+\.swift:\d+:\d+ |.+\.swift:\d+:\d+: error: )")
 _XCTEST_RESULT = re.compile(
-    r"(?m)^Test Case '(?:-\[(\S+) (\S+)\]|(\S+))' (passed|failed) \("
+    r"(?m)^Test Case '(?:-\[(\S+) (\S+)\]|(\S+))' (passed|failed|skipped) \("
 )
 
 
-def _xctest_outcome(output: str, record: dict) -> str | None:
-    qualified = record["qualified"]
-    passed = False
+def _xctest_completions(output: str):
     for match in _XCTEST_RESULT.finditer(output):
         suite, method, corelibs, outcome = match.groups()
-        case = corelibs or f"{suite}.{method}"
-        # XCTest completion lines omit source paths and may omit the module.
-        # Both revisions must have a repository-wide unique candidate.
-        if case == qualified or case.partition(".")[2] == qualified:
-            if outcome == "failed":
-                return outcome
-            passed = True
-    return "passed" if passed else None
+        yield corelibs or f"{suite}.{method}", outcome
+
+
+def _build_metadata(path: Path):
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate build metadata key")
+        return result
+
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+
+
+def _swift_build_inputs(manifest: Path):
+    for command in _build_metadata(manifest)["commands"].values():
+        if command["tool"] != "swift-driver-compilation":
+            continue
+        inputs = command["inputs"]
+        if not isinstance(inputs, list):
+            raise TypeError("expected compiler inputs")
+        filelist, = (Path(path) for path in inputs if path.endswith(".SwiftFileList"))
+        if not filelist.is_absolute():
+            raise ValueError("expected absolute compiler file list path")
+        # The XCBuild task names the display target. The Swift driver's adjacent
+        # explicit dependency map is named for the actual compiler module.
+        suffix = "-dependencies-1.json"
+        dependencies, = filelist.parent.glob(f"*{suffix}")
+        sources = [path for path in inputs if path.endswith(".swift")]
+        yield dependencies.name.removesuffix(suffix), sources
+
+
+def _xctest_build_inputs(scratch: Path) -> dict[str, set[Path]]:
+    # SwiftPM's top-level debug/release links are aliases for the triple directory.
+    native = [path for configuration in ("debug", "release")
+              for path in scratch.glob(f"*/{configuration}/description.json")]
+    swift_build = list(scratch.glob("out/Intermediates.noindex/XCBuildData/*.xcbuilddata/manifest.json"))
+    metadata, = [*native, *swift_build]
+    if native:
+        commands = _build_metadata(metadata)["swiftCommands"]
+        inputs = ((command["moduleName"], command["sources"]) for command in commands.values())
+    else:
+        inputs = _swift_build_inputs(metadata)
+    modules: dict[str, set[Path]] = {}
+    for module, sources in inputs:
+        if (not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", module) or module in modules
+                or not isinstance(sources, list) or not sources):
+            raise ValueError("invalid or duplicate Swift compiler module")
+        paths = set()
+        for source in sources:
+            path = Path(source)
+            if not path.is_absolute() or path.suffix != ".swift":
+                raise ValueError("expected absolute Swift source path")
+            paths.add(path.resolve())
+        if len(paths) != len(sources):
+            raise ValueError("duplicate Swift compiler source")
+        modules[module] = paths
+    return modules
+
+
+def _xctest_declarations(paths: set[Path], checkout: Path, qualified: str):
+    for path in paths:
+        source = path.read_text(encoding="utf-8")
+        for candidate in _swift_tests(str(path), source, (checkout,), defaultdict(list)).values():
+            if candidate["xctest_suite"] and candidate["qualified"] == qualified:
+                yield path
+
+
+def _xctest_outcome(output: str, record: dict, checkout: Path, scratch: Path) -> str | None:
+    qualified = record["qualified"]
+    intended = (checkout / record["path"]).resolve()
+    try:
+        modules = _xctest_build_inputs(scratch)
+        module, = (name for name, paths in modules.items() if intended in paths)
+        matching = [(case, outcome) for case, outcome in _xctest_completions(output)
+                    if case in (qualified, f"{module}.{qualified}")]
+        (case, outcome), = matching
+        if outcome == "skipped":
+            return None
+        declared, = _xctest_declarations(modules[module], checkout, qualified)
+        if declared != intended:
+            return None
+        if case == qualified and any(
+            next(_xctest_declarations(paths, checkout, qualified), None) is not None
+            for name, paths in modules.items() if name != module
+        ):
+            return None
+        return outcome
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        return None
 
 
 def _swift_testing_outcome(events: Path, record: dict, checkout: Path) -> str | None:
@@ -1684,13 +1763,15 @@ def _run_swift_repro(
         with worktree as (checkout, error):
             if error is not None:
                 return error, False, None
-            if record["xctest_suite"]:
-                # SwiftPM can hide passing XCTest console output (e.g. in parallel mode).
-                command.append("--verbose")
-                process = timed(command, cwd=checkout, pythonpath=checkout)
-                return process, True, _xctest_outcome(process.stdout + process.stderr, record)
-            with tempfile.TemporaryDirectory(prefix="factory-swift-repro-") as scratch:
-                events = Path(scratch, "events.jsonl").resolve()
+            with tempfile.TemporaryDirectory(prefix="factory-swift-repro-") as directory:
+                scratch = Path(directory).resolve()
+                if record["xctest_suite"]:
+                    # SwiftPM can hide passing XCTest console output in parallel mode.
+                    command.extend(["--verbose", "--scratch-path", str(scratch)])
+                    process = timed(command, cwd=checkout, pythonpath=checkout)
+                    outcome = _xctest_outcome(process.stdout + process.stderr, record, checkout, scratch)
+                    return process, True, outcome
+                events = scratch / "events.jsonl"
                 command.extend(["--event-stream-output-path", str(events), "--event-stream-version", "0"])
                 process = timed(command, cwd=checkout, pythonpath=checkout)
                 return process, True, _swift_testing_outcome(events, record, checkout)
@@ -1699,14 +1780,6 @@ def _run_swift_repro(
     finally:
         if lock is not None:
             _release_exclusive(execution, lock)
-
-
-def _swift_xctest_collision(record: dict, records: dict[str, dict]) -> bool:
-    return bool(record.get("xctest_suite")) and any(
-        other is not record and other.get("xctest_suite")
-        and other["qualified"] == record["qualified"]
-        for other in records.values()
-    )
 
 
 def _repro_head_record(test_id: str, test_key: str, test_record: dict) -> tuple[dict | None, str]:
@@ -1718,9 +1791,6 @@ def _repro_head_record(test_id: str, test_key: str, test_record: dict) -> tuple[
         return None, f"declared reproduction test `{test_id}` is missing at HEAD"
     if not _same_test(test_record, record):
         return None, f"declared reproduction test changed at HEAD: `{test_id}`"
-    if _swift_xctest_collision(record, head):
-        return None, (f"ambiguous XCTest reproduction at HEAD: `{test_id}` "
-                      "needs a repository-wide unique name")
     return record, ""
 
 
@@ -1768,8 +1838,16 @@ def _check_swift_reproduction(
     output = process.stdout + process.stderr
     if not ran or process.returncode == 124:
         return [("bug-repro-before", "FAIL", output)]
-    if outcome is None and not (process.returncode and _SWIFT_BUILD_ERROR.search(output)):
-        return [("bug-repro-before", "FAIL", f"selected Swift test `{test_id}` did not run\n" + output)]
+    if outcome is None:
+        build_error = process.returncode and _SWIFT_BUILD_ERROR.search(output)
+        qualified = test_record["qualified"]
+        if build_error and test_record["xctest_suite"]:
+            build_error = not any(
+                case == qualified or case.partition(".")[2] == qualified
+                for case, _ in _xctest_completions(output)
+            )
+        if not build_error:
+            return [("bug-repro-before", "FAIL", f"selected Swift test `{test_id}` did not run\n" + output)]
     if process.returncode == 0 or outcome == "passed":
         return [("bug-repro-before", "FAIL", "test does not reproduce the bug: it passes at the test commit")]
 
@@ -1824,9 +1902,8 @@ def check_bug_reproduction(
         )]
     test_key, test_record = added[0]
     if test_record["language"] == "swift":
-        if _swift_xctest_collision(test_record, with_test):
-            detail = (f"ambiguous XCTest reproduction at the test commit: `{test_id}` "
-                      "needs a repository-wide unique name")
+        if test_record["xctest_suite"] and sum(bool(record.get("xctest_suite")) for _, record in added) > 1:
+            detail = f"ambiguous XCTest reproduction at the test commit: `{test_id}` matches multiple declarations"
             return [("bug-repro-before", "FAIL", detail)]
         return _check_swift_reproduction(test_id, test_key, test_record, test_commit, execution)
 
