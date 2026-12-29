@@ -31,6 +31,10 @@ class LiftPRHoldTest(unittest.TestCase):
         }
         self.comments = []
         self.timeline = []
+        self.actor = "alice"
+        self.failed_adds = 0
+        self.add_attempts = 0
+        self.confirm_add = True
 
     def transport(self, argv, **kwargs):
         if argv[:3] == ["gh", "pr", "view"]:
@@ -39,13 +43,20 @@ class LiftPRHoldTest(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, json.dumps([self.comments]), "")
         if f"repos/{test_actions.SLUG}/issues/7/timeline" in argv:
             return subprocess.CompletedProcess(argv, 0, json.dumps([self.timeline]), "")
+        if argv[:2] == ["gh", "api"] and "user" in argv:
+            return subprocess.CompletedProcess(argv, 0, self.actor + "\n", "")
         command = argv[:3]
         result = test_actions.ActionPathsTest.transport(self, argv, **kwargs)
+        if command == ["gh", "issue", "edit"] and "--add-label" in argv:
+            self.add_attempts += 1
+            if self.failed_adds:
+                self.failed_adds -= 1
+                return subprocess.CompletedProcess(argv, 1, "", "label edit failed")
         if command == ["gh", "pr", "ready"]:
             self.pr["isDraft"] = False
         if command == ["gh", "issue", "comment"]:
             comment = {"id": len(self.comments) + 10, "body": argv[-1],
-                       "user": {"login": "alice"}, "author_association": "OWNER"}
+                       "user": {"login": self.actor}, "author_association": "OWNER"}
             self.comments.append(comment)
             self.timeline.append({**comment, "event": "commented"})
         if command in (["gh", "issue", "edit"], ["gh", "pr", "edit"]):
@@ -60,8 +71,8 @@ class LiftPRHoldTest(unittest.TestCase):
                     labels.remove(label)
                 else:
                     continue
-                if argv[1] == "issue":
-                    self.timeline.append({"event": event, "label": label, "actor": {"login": "alice"}})
+                if argv[1] == "issue" and (event != "labeled" or self.confirm_add):
+                    self.timeline.append({"event": event, "label": label, "actor": {"login": self.actor}})
         return result
 
     def route(self, *, live=False):
@@ -147,4 +158,80 @@ class LiftPRHoldTest(unittest.TestCase):
         with self.assertRaises(decisions.DecisionError) as stale:
             self.apply_dashboard(preview)
         self.assertEqual(stale.exception.code, "stale_target")
+        self.assertEqual(self.mutations, [])
+
+    def interrupt_resume(self, failures):
+        self.route()
+        self.failed_adds = failures
+        preview = self.via_dashboard("lift_pr_hold", {"number": 19})
+        return preview, self.apply_dashboard(preview)
+
+    def test_failed_readd_is_compensated_before_lifting_pr(self):
+        preview, receipt = self.interrupt_resume(1)
+        self.assertEqual(self.add_attempts, 2)
+        self.assertEqual(receipt["status"], "success")
+        self.assertTrue(any(not step["ok"] for step in receipt["steps"]))
+        self.assertEqual(self.apply_dashboard(preview), receipt)
+        self.assertFalse(self.pr["isDraft"])
+        self.assertEqual(generation.shared_requeue(self.comments, self.timeline, self.cfg.repo, 7)["decision"],
+                         preview["proposal_id"])
+
+    def test_failed_compensation_keeps_pr_held(self):
+        _, receipt = self.interrupt_resume(2)
+        self.assertEqual(self.add_attempts, 2)
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertTrue(self.pr["isDraft"])
+        self.assertIn({"name": "factory-held"}, self.pr["labels"])
+        self.assertNotIn({"name": config.LABEL_AGENT}, self.issue["labels"])
+
+    def test_retry_confirms_original_decision_without_republishing(self):
+        first, _ = self.interrupt_resume(2)
+        self.failed_adds = 0
+        retry = self.via_dashboard("lift_pr_hold", {"number": 19})
+        self.assertEqual(self.apply_dashboard(retry)["status"], "success")
+        self.assertFalse(self.pr["isDraft"])
+        self.assertEqual(len(self.comments), 2)
+        shared = generation.shared_requeue(self.comments, self.timeline, self.cfg.repo, 7)
+        self.assertIsNotNone(shared, "retry lifted the PR without confirming the original decision")
+        self.assertEqual(shared["decision"], first["proposal_id"])
+        receipt = decisions.receipt(self.cfg, retry["proposal_id"], observe=True)
+        self.assertEqual([row["status"] for row in receipt["observation"]["postconditions"]],
+                         ["satisfied", "satisfied"])
+
+    def test_retry_refuses_different_actor(self):
+        self.interrupt_resume(2)
+        self.actor = "bob"
+        self.mutations.clear()
+        code, message = self.refusals("lift_pr_hold", {"number": 19})
+        self.assertEqual(code, "precondition_failed")
+        self.assertIn("@alice", message)
+        self.assertTrue(self.pr["isDraft"])
+
+    def test_unconfirmed_resume_does_not_lift_pr(self):
+        self.confirm_add = False
+        _, receipt = self.interrupt_resume(1)
+        self.assertEqual(self.add_attempts, 2)
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertTrue(self.pr["isDraft"])
+
+    def test_preview_explains_skipped_resume(self):
+        cases = (
+            ("host configuration is missing", {}, "", False),
+            ("exactly one assignee", {"assignees": []}, "tank", False),
+            ("exactly one assignee", {"assignees": [{"login": "factory"}, {"login": "alice"}]}, "tank", False),
+            ("live claim", {}, "tank", True),
+            ("linked issue is closed", {"state": "CLOSED"}, "tank", False),
+            ("linked issue lacks ready-for-agent", {"labels": []}, "tank", False),
+            ("linked issue is ready-for-human", {"labels": [{"name": config.LABEL_HUMAN}]}, "tank", False),
+            ("no elected claim", {"assignees": [{"login": "other"}]}, "tank", False),
+        )
+        for reason, issue, host, live in cases:
+            with self.subTest(reason=reason, issue=issue):
+                self.route(live=live)
+                self.dashboard.repository_config.return_value = replace(self.cfg, host_name=host)
+                with mock.patch.dict(self.issue, issue):
+                    preview = self.via_dashboard("lift_pr_hold", {"number": 19})
+                    effects = [change for effect in preview["effects"] for change in effect["changes"]]
+                    self.assertTrue(any(e.startswith("Skip issue resume:") and reason in e for e in effects),
+                                    effects)
         self.assertEqual(self.mutations, [])

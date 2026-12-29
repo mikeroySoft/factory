@@ -3565,9 +3565,16 @@ For a held PR on an open `ready-for-agent` issue with an expired host election,
 `lift_pr_hold` records a nonce-bound `resume` decision and removes then re-adds
 `ready-for-agent` so GitHub emits the confirming label event. It preserves host
 labels and assignments and leaves dispatch to the owning host. It does not
-release live claims or relabel `ready-for-human` issues. If a provider error
-interrupts the cycle, inspect the decision receipt and issue before retrying;
-the two GitHub label edits are not atomic.
+release live claims or relabel `ready-for-human` issues. When the preview skips
+the issue resume, its expected effects say why.
+
+If removing `ready-for-agent` succeeds but re-adding it fails, the action makes
+one compensating re-add as the same authenticated actor. It leaves the PR held
+unless the label is restored and the timeline confirms the resume. If the
+label is still missing, prepare a new `lift_pr_hold` proposal as the actor who
+posted the pending resume. The new proposal restores the label to confirm the
+original decision rather than publishing another one. A different actor is
+refused; replaying the original proposal only returns its stored receipt.
 
 For agent re-approval, prepare `{"action": "approve_pr", "args": {"number": 257,
 "ruling_id": "r3-0740"}}` with `factory_prepare_action` and the registered

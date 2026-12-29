@@ -116,6 +116,13 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
 
 def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
     """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
+    return shared_requeue_state(comments, timeline, repo, n)[0]
+
+
+def shared_requeue_state(
+    comments: list[dict], timeline: list[dict], repo: str, n: int,
+) -> tuple[dict | None, dict | None]:
+    """Return the confirmed release and the still-pending decision, in that order."""
     decisions = {}
     seen = set()
     for comment in comments:
@@ -156,4 +163,4 @@ def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int
             case "labeled", "ready-for-agent":
                 released = pending if pending and (actor or {}).get("login") == pending["actor"] else None
                 pending = None
-    return released
+    return released, pending
