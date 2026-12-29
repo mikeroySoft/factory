@@ -64,6 +64,11 @@ def snapshot(repo: Path, message: str) -> None:
     git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", message)
 
 
+def swift_command(record):
+    check = gate._swift_repro_checks(record)[0]
+    return check.repro(record), check.exclusive
+
+
 @contextmanager
 def repository():
     with tempfile.TemporaryDirectory() as directory:
@@ -158,7 +163,7 @@ class SwiftTargetFallbackTest(unittest.TestCase):
                 records, error = gate._tests_at("HEAD")
                 self.assertEqual(error, "")
                 record, = records.values()
-                command, _ = gate._repro_command("expires", record)
+                command, _ = swift_command(record)
                 self.assertRegex("__Cards.expires()", command[-1])
                 self.assertNotRegex("_9_Cards.expires()", command[-1])
 
@@ -214,7 +219,7 @@ class SwiftBugGateTest(unittest.TestCase):
             records, _ = gate._tests_at("HEAD")
             self.assertTrue(records, "Swift tests were not discovered")
             for record in records.values():
-                command, exclusive = gate._repro_command(record["qualified"], record)
+                command, exclusive = swift_command(record)
                 self.assertEqual(command[:-2], gate.cfg.checks[0].run)
                 self.assertEqual(command[-2], "--filter")
                 selector = record["qualified"].replace(".", "/")
@@ -222,18 +227,14 @@ class SwiftBugGateTest(unittest.TestCase):
                 self.assertNotRegex(f"KitTests.{selector}Extra()", command[-1])
                 self.assertTrue(exclusive)
                 self.assertNotIn("cargo", command)
-                self.assertEqual(
-                    gate._repro_command(f"{PACKAGE}::{record['qualified']}", record),
-                    (command, exclusive),
-                )
             record = next(iter(records.values()))
             gate.cfg.checks = [config.Check(name="other", run=["swift", "test", "--package-path=other"]),
                                config.Check(name="correct", run=["swift", "test", "--package-path", PACKAGE])]
-            command, exclusive = gate._repro_command(record["qualified"], record)
+            command, exclusive = swift_command(record)
             self.assertEqual(command[:-2], gate.cfg.checks[1].run)
             self.assertFalse(exclusive)
             gate.cfg.checks = []
-            command, exclusive = gate._repro_command(record["qualified"], record)
+            command, exclusive = swift_command(record)
             self.assertEqual(command[:4], ["swift", "test", "--package-path", PACKAGE])
             self.assertFalse(exclusive)
 
@@ -255,6 +256,65 @@ class SwiftBugGateTest(unittest.TestCase):
                 gate.GPU_CHECKS = set()
                 results = gate.check_bug_reproduction(base, "HomeMedicineCardTests.hiddenAfter24h", None)
                 self.assertEqual([(n, s) for n, s, _ in results], expected, results)
+
+    def test_ambiguous_swift_checks_block_protection(self):
+        for run in (["swift", "test", "--package-path"],
+                    ["scripts/pkg-env", "packages/Other", "swift", "test"],
+                    ["env", "-i", "/usr/bin/swift", "test"],
+                    ["sh", "-c", "exec swift test"]):
+            with self.subTest(run=run), repository() as (repo, base):
+                (repo / TEST_PATH).write_text(SOURCE)
+                snapshot(repo, "Swift tests")
+                gate.cfg.checks.append(config.Check(name="ambiguous", run=run))
+                passed, detail = gate.check_existing_tests(base)
+                self.assertFalse(passed, detail)
+                self.assertIn("cannot classify Swift check 'ambiguous'", detail)
+
+    def test_swift_package_declarations_reject_invalid_metadata(self):
+        describe = 'swift_describe = ["swift", "package", "describe", "--type", "json"]\n'
+        for declaration in ('swift_package = "/tmp/Kit"\n' + describe,
+                            'swift_package = "../Kit"\n' + describe,
+                            'swift_package = 12\n' + describe,
+                            'swift_package = "."\n',
+                            'swift_package = "."\nswift_describe = []\n',
+                            'swift_package = false\n' + describe):
+            with self.subTest(declaration=declaration), repository() as (repo, _):
+                (repo / ".factory.toml").write_text(
+                    '[[gate.check]]\nname = "declared"\nrun = ["true"]\n' + declaration,
+                )
+                with self.assertRaisesRegex(config.ConfigError, r"'declared'.*swift_"):
+                    config.load(repo)
+
+    def test_multiple_swift_checks_cannot_hide_a_failing_or_missing_repro(self):
+        for modes, try_second in ((("no-match", "no-match"), True),
+                                  (("red", "green"), False)):
+            with self.subTest(modes=modes), repository() as (repo, base):
+                wrapper = repo / "scripts/gate-env.py"
+                wrapper.write_text(wrapper.read_text().replace(
+                    "if state in {'no-match', 'no-match-error'}:",
+                    "if state == 'green':\n"
+                    "    import os\n"
+                    "    state = os.environ['HEAD_OUTCOME']\n"
+                    "if state in {'no-match', 'no-match-error'}:",
+                ))
+                original, = gate.cfg.checks
+                gate.cfg.checks = [
+                    config.Check(name=name, run=["env", f"HEAD_OUTCOME={mode}", *original.run])
+                    for name, mode in zip(("first", "second"), modes)
+                ]
+                gate.GPU_CHECKS = set()
+                (repo / TEST_PATH).write_text(SOURCE)
+                snapshot(repo, "Swift test commit")
+                (repo / PACKAGE / "value.txt").write_text("green")
+                snapshot(repo, "fix commit")
+
+                result = gate.check_bug_reproduction(base, "HomeMedicineCardTests.hiddenAfter24h", None)
+                self.assertEqual([(n, status) for n, status, _ in result],
+                                 [("bug-repro-head", "FAIL")], result)
+                detail = result[0][2]
+                self.assertIn("first", detail)
+                self.assertEqual("second" in detail, try_second)
+                self.assertIn("No matching test" if try_second else "still fails", detail)
 
     def test_swift_timeout_and_worktree_failure_are_not_red(self):
         for ran, code in ((True, 124), (False, 1)):
@@ -328,7 +388,7 @@ class SwiftBugGateTest(unittest.TestCase):
             self.assertEqual(record["qualified"], "Outer.Inner.boundary")
             self.assertEqual(record["package"], ".")
             gate.cfg.checks = [config.Check(name="root", run=["swift", "test"])]
-            command, _ = gate._repro_command("./::Outer.Inner.boundary", record)
+            command, _ = swift_command(record)
             self.assertEqual(command[:-2], ["swift", "test"])
             self.assertRegex("RootTests.Outer/Inner/boundary(value:)/Nested.swift:4:9", command[-1])
             self.assertNotRegex("RootTests.Outer.Inner/boundary(value:)", command[-1])
@@ -344,7 +404,7 @@ class SwiftBugGateTest(unittest.TestCase):
                 name="filtered", run=["swift", "test", "--package-path", PACKAGE,
                                       "--filter", "unrelated", "--filter=other", "--parallel"],
             )]
-            command, _ = gate._repro_command(record["qualified"], record)
+            command, _ = swift_command(record)
             self.assertEqual(
                 command[:-2], ["swift", "test", "--package-path", PACKAGE, "--parallel"],
             )
@@ -386,7 +446,7 @@ class SwiftBugGateTest(unittest.TestCase):
                         test_id = f"{PACKAGE}::{record['qualified']}"
                         flags = dispatch.gate_flags(None, {"bug"}, "", f"Repro test: {test_id}")
                         self.assertTrue(gate._matches_test_id(flags["repro_test"], record))
-                        command, _ = gate._repro_command(test_id, record)
+                        command, _ = swift_command(record)
                         self.assertRegex(
                             "KitTests." + record["qualified"].replace(".", "/"), command[-1],
                         )
@@ -542,7 +602,7 @@ class SwiftBugGateTest(unittest.TestCase):
             matches = [record for record in records.values()
                        if gate._matches_test_id(test_id, record)]
             self.assertEqual(len(matches), 1)
-            command, _ = gate._repro_command(test_id, matches[0])
+            command, _ = swift_command(matches[0])
             self.assertRegex("KitTests.Outer/Inner/boundary()", command[-1])
             self.assertNotRegex("KitTests.Outer/boundary()", command[-1])
 
@@ -574,10 +634,8 @@ class SwiftBugGateTest(unittest.TestCase):
             for commands, expected, exclusive in (
                 ([wrong], fallback, False),
                 ([missing], fallback, False),
-                ([["scripts/pkg-env", "packages/Other", "swift", "test"]], fallback, False),
                 ([["swift", "test", "--package-path=packages/Z"]], fallback, False),
                 ([["swift", "test", "--package-path=packages/A"]], fallback, False),
-                ([["swift", "test", "--package-path"]], fallback, False),
                 ([["cargo", "test"], ["swift", "build"], ["swift", "run"], wrong,
                   ["swift", "test", "--parallel"],
                   ["swift", "test", f"--package-path=./{PACKAGE}", "--specifier", "old",
@@ -592,12 +650,12 @@ class SwiftBugGateTest(unittest.TestCase):
                         for i, command in enumerate(commands)
                     ]
                     gate.GPU_CHECKS = {gate.cfg.checks[-1].name}
-                    command, locked = gate._repro_command("boundary", record)
+                    command, locked = swift_command(record)
                     self.assertEqual(command[:-2], expected)
                     self.assertEqual(locked, exclusive)
 
             gate.cfg.checks = [config.Check(name="other", run=wrong)]
-            command, locked = gate._repro_command("rootBoundary", root)
+            command, locked = swift_command(root)
             self.assertEqual(command[:-2], ["swift", "test", "--package-path", "."])
             self.assertFalse(locked)
 

@@ -25,7 +25,7 @@ import tomllib
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from itertools import count, pairwise
+from itertools import count
 from pathlib import Path
 from typing import NamedTuple
 
@@ -1534,28 +1534,25 @@ def _swift_default_sources(
 
 
 class _SwiftCheck(NamedTuple):
-    launcher: tuple[str, ...]
-    package_args: tuple[str, ...]
-    test_args: tuple[str, ...] = ()
+    name: str
+    command: tuple[str, ...]
+    describe: tuple[str, ...]
     exclusive: bool = False
+    path_swift: bool = False
 
-    def describe(self) -> list[str]:
-        return [*self.launcher, "package", *self.package_args, "--manifest-cache", "local",
-                "describe", "--type", "json"]
-
-    def repro(self, selector: str) -> list[str]:
-        return [*self.launcher, "test", *self.package_args, *self.test_args, "--filter", selector]
+    def repro(self, record: dict) -> list[str]:
+        return [*self.command, "--filter", _swift_selector(record)]
 
 
 def _swift_described_sources(
     ref: str, package: Path, check: _SwiftCheck,
 ) -> dict[Path, _SwiftTarget] | None:
     """Evaluate the manifest using the check's launcher and package, not its test options."""
-    if check.launcher == ("swift",) and not shutil.which("swift"):
+    if check.describe[0] == "swift" and not shutil.which("swift"):
         return None
     try:
-        result, ran = _run_at(ref, check.describe())
-    except FileNotFoundError:
+        result, ran = _run_at(ref, list(check.describe))
+    except OSError:
         return None
     if not ran or result.returncode:
         return None
@@ -1579,41 +1576,48 @@ def _swift_described_sources(
 
 def _swift_package_sources(
     ref: str, package: Path, manifest: str, files: list[Path], versioned: bool,
-) -> tuple[dict[Path, tuple[_SwiftTarget, _SwiftCheck | None]], str]:
+) -> tuple[dict[Path, tuple[_SwiftTarget, list[_SwiftCheck]]], str]:
+    try:
+        checks = _swift_checks(package)
+    except ValueError as exc:
+        return {}, str(exc)
     tokens = _swift_tokens(manifest)
     if tokens or versioned:
         owned = {}
-        described_any = incomplete = False
-        seen = set()
-        for check in _swift_checks(package):
-            context = check.launcher, check.package_args
-            if context in seen:
-                continue
-            seen.add(context)
-            described = _swift_described_sources(ref, package, check)
+        descriptions = {}
+        unresolved = []
+        for check in checks:
+            if check.describe not in descriptions:
+                descriptions[check.describe] = _swift_described_sources(ref, package, check)
+            described = descriptions[check.describe]
             if described is None:
-                incomplete = True
+                unresolved.append(check)
                 continue
-            described_any = True
             for path, target in described.items():
-                prior, _ = owned.setdefault(path, (target, check))
-                if prior != target:
-                    return {}, f"conflicting SwiftPM test targets for {path} in {package} at {ref}"
-        if not incomplete:
+                if path not in owned:
+                    owned[path] = target, [check]
+                else:
+                    prior, eligible = owned[path]
+                    if prior != target:
+                        return {}, f"conflicting SwiftPM test targets for {path} in {package} at {ref}"
+                    eligible.append(check)
+        if not unresolved:
             return owned, ""
-        if described_any or shutil.which("swift") or versioned:
+        if (len(unresolved) != len(checks) or versioned or shutil.which("swift")
+                or any(not check.path_swift for check in unresolved)):
+            names = ", ".join(check.name for check in unresolved)
             return {}, (f"cannot determine SwiftPM test targets for {package} at {ref}; "
-                        "check every Swift launcher")
+                        f"discovery failed for {names}")
 
     fallback = _swift_default_sources(manifest, tokens, package, files)
     if fallback is None:
         return {}, f"cannot determine SwiftPM test targets for {package} at {ref}; run with SwiftPM"
-    return {path: (target, None) for path, target in fallback.items()}, ""
+    return {path: (target, []) for path, target in fallback.items()}, ""
 
 
 def _swift_sources_at(
     ref: str, paths: list[str],
-) -> tuple[dict[str, list[tuple[str, _SwiftTarget, _SwiftCheck | None]]], str]:
+) -> tuple[dict[str, list[tuple[str, _SwiftTarget, list[_SwiftCheck]]]], str]:
     packages = {
         Path(path).parent for path in paths if path == "Package.swift" or path.endswith("/Package.swift")
     }
@@ -1646,8 +1650,8 @@ def _swift_sources_at(
             return {}, error
         for path in files:
             if path in owned:
-                target, check = owned[path]
-                sources[str(path)].append((str(package), target, check))
+                target, checks = owned[path]
+                sources[str(path)].append((str(package), target, checks))
     return sources, ""
 
 
@@ -1671,10 +1675,10 @@ def _tests_at(ref: str) -> tuple[dict[str, dict], str]:
             if path.endswith(".py"):
                 tests = _python_tests(path, blob.stdout)
             elif path in swift_sources:
-                for package, target, check in swift_sources[path]:
+                for package, target, checks in swift_sources[path]:
                     tests = _swift_tests(path, blob.stdout, package, swift_suites, target)
                     for record in tests.values():
-                        record["swift_check"] = check
+                        record["swift_checks"] = checks
                     swift_tests.update(tests)
                     found.update(tests)
                 continue
@@ -1743,66 +1747,118 @@ def _swift_selector(record: dict) -> str:
     return rf"{prefix}{re.escape(name)}(?:\(|$)"
 
 
+_SWIFT_NON_TEST = {"build", "package", "run", "repl", "sdk", "--version", "--help", "-version", "-help"}
+_NON_SWIFT_TOOLS = {"cargo", "node", "pytest", "ruff", "swiftc", "true", "xcodebuild", "xcodegen"}
+_PYTHON_EXECUTABLE = re.compile(r"python(?:[23](?:\.\d+)?)?")
+_SWIFT_REPLACED_OPTIONS = {
+    "--filter", "--specifier", "-s", "--event-stream-output-path",
+    "--experimental-event-stream-output", "--event-stream-version",
+    "--experimental-event-stream-version",
+}
+_SWIFT_DESCRIBE = ("--manifest-cache", "local", "describe", "--type", "json")
+
+
+def _swift_env_end(argv: list[str], start: int) -> int:
+    if start < len(argv) and Path(argv[start]).name == "env":
+        start += 1
+        while start < len(argv):
+            name, equals, _ = argv[start].partition("=")
+            if not equals or not name.isidentifier():
+                break
+            start += 1
+    return start
+
+
+def _legacy_swift_check(
+    check: config.Check, package: Path,
+) -> tuple[_SwiftCheck | None, bool]:
+    """Infer argv only for Swift, env assignments, and the gate-env package wrapper."""
+    argv = check.run
+
+    def unclassified(reason: str) -> ValueError:
+        return ValueError(f"cannot classify Swift check {check.name!r}: {reason}; "
+                          "declare swift_package and swift_describe, or swift_package = false "
+                          "for a non-SwiftPM check")
+
+    i = _swift_env_end(argv, 0)
+    wrapper = i
+    if i + 1 < len(argv) and Path(argv[i + 1]).stem == "gate-env":
+        interpreter = Path(argv[i]).name
+        if interpreter in {"sh", "bash"} or _PYTHON_EXECUTABLE.fullmatch(interpreter):
+            wrapper += 1
+    wrapped = None
+    if wrapper + 1 < len(argv) and Path(argv[wrapper]).stem == "gate-env":
+        wrapped = argv[wrapper + 1]
+        i = _swift_env_end(argv, wrapper + 2)
+    executable = Path(argv[i]).name if i < len(argv) else ""
+    if executable != "swift":
+        if executable in _NON_SWIFT_TOOLS or _PYTHON_EXECUTABLE.fullmatch(executable):
+            return None, False
+        raise unclassified("unsupported launcher")
+    if i + 1 < len(argv) and argv[i + 1] in _SWIFT_NON_TEST:
+        return None, False
+    if argv[i + 1:i + 2] != ["test"]:
+        raise unclassified("expected a SwiftPM subcommand")
+
+    explicit = ()
+    path = "."
+    test_args = []
+    arguments = iter(argv[i + 2:])
+    for arg in arguments:
+        flag, equals, value = arg.partition("=")
+        if flag == "--":
+            raise unclassified("cannot append options after an argument separator")
+        if flag == "--package-path" or flag in _SWIFT_REPLACED_OPTIONS:
+            value = value if equals else next(arguments, "")
+            if not value or (not equals and value.startswith("-")):
+                raise unclassified(f"missing value for {flag}")
+            if flag == "--package-path":
+                if explicit:
+                    raise unclassified("multiple --package-path values")
+                explicit = (arg,) if equals else (arg, value)
+                path = value
+        else:
+            test_args.append(arg)
+
+    scope = Path(wrapped or ".") / path
+    if scope.is_absolute() or ".." in scope.parts:
+        raise unclassified("package path is not repository-relative")
+    scoped = wrapped is not None or bool(explicit)
+    if scoped and scope != package:
+        return None, False
+    args = explicit or (("--package-path", str(package)) if not scoped and package.parts else ())
+    launcher = tuple(argv[:i + 1])
+    return _SwiftCheck(check.name, (*launcher, "test", *args, *test_args),
+                       (*launcher, "package", *args, *_SWIFT_DESCRIBE),
+                       check.name in GPU_CHECKS, argv[i] == "swift"), scoped
+
+
 def _swift_checks(package: Path) -> list[_SwiftCheck]:
-    """Parse all applicable checks, preferring package-scoped checks for repro."""
-    package_args = ("--package-path", str(package))
     scoped, generic = [], []
     for check in cfg.checks:
-        swift = next((i for i, pair in enumerate(pairwise(check.run)) if pair == ("swift", "test")),
-                     None)
-        if swift is None:
+        if check.swift_package is False:
             continue
-        wrapper = check.run[:swift]
-        # gate-env's package operand is meaningful even if absent from this checkout.
-        wrapped_package = next((
-            Path(path) for launcher, path in pairwise(wrapper)
-            if Path(launcher).stem == "gate-env"
-        ), None)
-        if wrapped_package is None:
-            wrapped_package = next((
-                path for path in map(Path, wrapper)
-                if path == package or (path / "Package.swift").is_file()
-            ), None)
-        if wrapped_package is not None and wrapped_package != package:
-            continue
-
-        explicit = ()
-        test_args = []
-        arguments = iter(check.run[swift + 2:])
-        for arg in arguments:
-            flag, equals, value = arg.partition("=")
-            match flag:
-                case (
-                    "--filter" | "--specifier" | "-s" | "--event-stream-output-path"
-                    | "--experimental-event-stream-output" | "--event-stream-version"
-                    | "--experimental-event-stream-version"
-                ):
-                    if not equals:
-                        next(arguments, None)
-                case "--package-path":
-                    path = value if equals else next(arguments, "")
-                    if not path or Path(path) != package:
-                        break
-                    explicit = (arg,) if equals else (arg, path)
-                case _:
-                    test_args.append(arg)
+        if check.swift_package is not None:
+            if check.swift_package == package:
+                scoped.append(_SwiftCheck(check.name, tuple(check.run), check.swift_describe,
+                                          check.name in GPU_CHECKS))
         else:
-            args = explicit or (package_args if wrapped_package is None and package.parts else ())
-            invocation = _SwiftCheck((*wrapper, "swift"), args, tuple(test_args),
-                                     check.name in GPU_CHECKS)
-            (scoped if explicit or wrapped_package is not None else generic).append(invocation)
-    return scoped + generic or [_SwiftCheck(("swift",), package_args)]
+            invocation, is_scoped = _legacy_swift_check(check, package)
+            if invocation is not None:
+                (scoped if is_scoped else generic).append(invocation)
+    if scoped or generic:
+        return scoped + generic
+    args = "--package-path", str(package)
+    return [_SwiftCheck("swift test", ("swift", "test", *args),
+                        ("swift", "package", *args, *_SWIFT_DESCRIBE), path_swift=True)]
 
 
-def _swift_repro_command(record: dict) -> tuple[list[str], bool]:
-    check = record.get("swift_check") or _swift_checks(Path(record["package"]))[0]
-    return check.repro(_swift_selector(record)), check.exclusive
+def _swift_repro_checks(record: dict) -> list[_SwiftCheck]:
+    return record["swift_checks"] or _swift_checks(Path(record["package"]))
 
 
 def _repro_command(test_id: str, record: dict) -> tuple[list[str], bool]:
     language = record["language"]
-    if language == "swift":
-        return _swift_repro_command(record)
     for check in cfg.checks:
         if language == "python" and "pytest" in check.run:
             selector = next(alias for alias in record["aliases"] if "::" in alias)
@@ -1902,23 +1958,111 @@ def _swift_testing_outcome(events: Path, record: dict) -> str | None:
 
 
 def _run_swift_repro(
-    command: list[str], record: dict, ref: str | None = None,
+    check: _SwiftCheck, record: dict, execution, ref: str | None = None,
 ) -> tuple[subprocess.CompletedProcess, bool, str | None]:
-    def run(args):
-        if ref is not None:
-            return _run_at(ref, args)
-        return timed(args, cwd=Path.cwd(), pythonpath=Path.cwd()), True
+    command = check.repro(record)
 
-    if record["xctest_suite"]:
-        # SwiftPM normally hides passing XCTest console output in parallel mode.
-        args = [*command, "--verbose"] if "--parallel" in command else command
-        process, ran = run(args)
-        return process, ran, _xctest_outcome(process.stdout + process.stderr, record)
-    with tempfile.TemporaryDirectory(prefix="factory-swift-repro-") as scratch:
-        events = Path(scratch, "events.jsonl").resolve()
-        process, ran = run([*command, "--event-stream-output-path", str(events),
-                            "--event-stream-version", "0"])
-        return process, ran, _swift_testing_outcome(events, record)
+    def run(args):
+        try:
+            if ref is not None:
+                return _run_at(ref, args)
+            checkout = Path.cwd()
+            return timed(args, cwd=checkout, pythonpath=checkout), True
+        except OSError as exc:
+            return subprocess.CompletedProcess(args, 127, "", str(exc)), False
+
+    lock = _acquire_exclusive(execution) if check.exclusive else None
+    try:
+        if record["xctest_suite"]:
+            # SwiftPM can hide passing XCTest console output (e.g. in parallel mode).
+            process, ran = run([*command, "--verbose"])
+            return process, ran, _xctest_outcome(process.stdout + process.stderr, record)
+        with tempfile.TemporaryDirectory(prefix="factory-swift-repro-") as scratch:
+            events = Path(scratch, "events.jsonl").resolve()
+            process, ran = run([*command, "--event-stream-output-path", str(events),
+                                "--event-stream-version", "0"])
+            return process, ran, _swift_testing_outcome(events, record)
+    finally:
+        if lock is not None:
+            _release_exclusive(execution, lock)
+
+
+def _repro_head_record(test_id: str, test_key: str, test_record: dict) -> tuple[dict | None, str]:
+    head, error = _tests_at("HEAD")
+    if error:
+        return None, error
+    record = head.get(test_key)
+    if record is None or not _matches_test_id(test_id, record):
+        return None, f"declared reproduction test `{test_id}` is missing at HEAD"
+    if record["source"] != test_record["source"]:
+        return None, f"declared reproduction test changed at HEAD: `{test_id}`"
+    return record, ""
+
+
+def _swift_head_failure(
+    test_id: str, check: _SwiftCheck, process: subprocess.CompletedProcess, outcome: str | None,
+) -> str:
+    if outcome == "failed":
+        reason = "reproduction test still fails at HEAD"
+    else:
+        reason = f"selected Swift test `{test_id}` did not pass in execution"
+    return f"{reason} ({check.name}, exit {process.returncode})\n{process.stdout}{process.stderr}"
+
+
+def _select_swift_repro(
+    test_id: str, head_record: dict, candidates: list[_SwiftCheck], execution,
+) -> tuple[_SwiftCheck | None, str]:
+    """Choose by execution at HEAD; a red revision may not compile in any framework."""
+    failures = []
+    for check in _swift_repro_checks(head_record):
+        if check not in candidates:
+            continue
+        process, ran, outcome = _run_swift_repro(check, head_record, execution)
+        if ran and process.returncode == 0 and outcome == "passed":
+            return check, ""
+        failure = _swift_head_failure(test_id, check, process, outcome)
+        if outcome is not None:
+            return None, failure
+        failures.append(failure)
+    return None, "\n".join(failures) or f"no Swift check owns `{test_id}` at both revisions"
+
+
+def _check_swift_reproduction(
+    test_id: str, test_key: str, test_record: dict, test_commit: str, execution,
+) -> list[tuple[str, str, str]]:
+    candidates = _swift_repro_checks(test_record)
+    check = candidates[0]
+    head_verified = len(candidates) > 1
+    if head_verified:
+        head, error = _repro_head_record(test_id, test_key, test_record)
+        if error:
+            return [("bug-repro-head", "FAIL", error)]
+        check, error = _select_swift_repro(test_id, head, candidates, execution)
+        if check is None:
+            return [("bug-repro-head", "FAIL", error)]
+
+    process, ran, outcome = _run_swift_repro(check, test_record, execution, test_commit)
+    output = process.stdout + process.stderr
+    if not ran or process.returncode == 124:
+        return [("bug-repro-before", "FAIL", output)]
+    if outcome is None and not (process.returncode and _SWIFT_BUILD_ERROR.search(output)):
+        return [("bug-repro-before", "FAIL", f"selected Swift test `{test_id}` did not run\n" + output)]
+    if process.returncode == 0 or outcome == "passed":
+        return [("bug-repro-before", "FAIL", "test does not reproduce the bug: it passes at the test commit")]
+
+    results = [("bug-repro-before", "EXPECTED FAIL", output)]
+    if not head_verified:
+        head, error = _repro_head_record(test_id, test_key, test_record)
+        if error:
+            return [*results, ("bug-repro-head", "FAIL", error)]
+        if check not in _swift_repro_checks(head):
+            return [*results, ("bug-repro-head", "FAIL",
+                               f"Swift check {check.name!r} no longer owns `{test_id}` at HEAD")]
+        process, ran, outcome = _run_swift_repro(check, head, execution)
+        if not ran or process.returncode or outcome != "passed":
+            return [*results, ("bug-repro-head", "FAIL",
+                               _swift_head_failure(test_id, check, process, outcome))]
+    return [*results, ("bug-repro-head", "PASS", "")]
 
 
 def check_bug_reproduction(
@@ -1968,29 +2112,20 @@ def check_bug_reproduction(
             "bug ticket needs a test commit followed by a separate fix commit",
         )]
     test_key, test_record = added[0]
+    if test_record["language"] == "swift":
+        return _check_swift_reproduction(test_id, test_key, test_record, test_commit, execution)
+
     command, exclusive = _repro_command(test_id, test_record)
-    swift = test_record["language"] == "swift"
     gpu_lock = _acquire_exclusive(execution) if exclusive else None
     try:
-        if swift:
-            reproduced, ran, outcome = _run_swift_repro(command, test_record, test_commit)
-        else:
-            reproduced, ran = _run_at(test_commit, command)
+        reproduced, ran = _run_at(test_commit, command)
         if not ran or reproduced.returncode == 124:
             return [(
                 "bug-repro-before",
                 "FAIL",
                 reproduced.stdout + reproduced.stderr,
             )]
-        if swift and outcome is None and not (
-            reproduced.returncode and _SWIFT_BUILD_ERROR.search(reproduced.stdout + reproduced.stderr)
-        ):
-            return [(
-                "bug-repro-before",
-                "FAIL",
-                f"selected Swift test `{test_id}` did not run\n" + reproduced.stdout + reproduced.stderr,
-            )]
-        if reproduced.returncode == 0 or (swift and outcome == "passed"):
+        if reproduced.returncode == 0:
             return [(
                 "bug-repro-before",
                 "FAIL",
@@ -2001,36 +2136,10 @@ def check_bug_reproduction(
             "EXPECTED FAIL",
             reproduced.stdout + reproduced.stderr,
         )]
-        head, error = _tests_at("HEAD")
+        _, error = _repro_head_record(test_id, test_key, test_record)
         if error:
             return [*results, ("bug-repro-head", "FAIL", error)]
-        head_record = head.get(test_key)
-        if head_record is None or not _matches_test_id(test_id, head_record):
-            return [*results, (
-                "bug-repro-head",
-                "FAIL",
-                f"declared reproduction test `{test_id}` is missing at HEAD",
-            )]
-        if head_record["source"] != test_record["source"]:
-            return [*results, (
-                "bug-repro-head",
-                "FAIL",
-                f"declared reproduction test changed at HEAD: `{test_id}`",
-            )]
-        if swift:
-            command, head_exclusive = _swift_repro_command(head_record)
-            if head_exclusive and gpu_lock is None:
-                gpu_lock = _acquire_exclusive(execution)
-            fixed, _, outcome = _run_swift_repro(command, head_record)
-            if fixed.returncode == 0 and outcome != "passed":
-                return [*results, (
-                    "bug-repro-head",
-                    "FAIL",
-                    f"selected Swift test `{test_id}` did not pass in execution\n"
-                    + fixed.stdout + fixed.stderr,
-                )]
-        else:
-            fixed = timed(command, cwd=Path.cwd(), pythonpath=Path.cwd())
+        fixed = timed(command, cwd=Path.cwd(), pythonpath=Path.cwd())
         return [
             *results,
             (

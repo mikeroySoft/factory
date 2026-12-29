@@ -217,3 +217,111 @@ run = ["/bin/sh", "scripts/gate-env.sh", ".", "swift", "test"]
             passed, detail = gate.check_existing_tests(base)
             self.assertFalse(passed, detail)
             self.assertIn("cannot determine SwiftPM test targets", detail)
+
+    def test_absolute_swift_check_protects_its_tests(self):
+        with repository() as (repo, _):
+            protected = "Tests/NativeTests/Right.swift"
+            write(repo, "Package.swift", """// swift-tools-version: 6.0
+import PackageDescription
+import Foundation
+let right = ProcessInfo.processInfo.environment["SIDE"] == "right"
+let package = Package(name: "Fixture", targets: [
+    .testTarget(name: "NativeTests", exclude: right ? [] : ["Right.swift"])
+])
+""")
+            # The right check must not resolve Swift through PATH, even for discovery.
+            write(repo, "bin/swift", "#!/bin/sh\nexit 67\n")
+            (repo / "bin/swift").chmod(0o755)
+            write(repo, ".factory.toml", f"""[[gate.check]]
+name = "left"
+run = ["env", "SIDE=left", "swift", "test", "--package-path", "."]
+[[gate.check]]
+name = "right"
+run = ["env", "SIDE=right", "PATH={repo / 'bin'}:/usr/bin:/bin",
+       "/usr/bin/swift", "test", "--package-path", "."]
+""")
+            gate.configure(config.load(repo))
+            write(repo, "Tests/NativeTests/Left.swift", "import Testing\n@Test func leftCase() {}\n")
+            write(repo, protected, "import Testing\n@Test func rightCase() {}\n")
+            snapshot(repo, "base with an absolute Swift check")
+            base = git(repo, "rev-parse", "HEAD")
+
+            listed = gate.timed([*gate.cfg.checks[1].run, "list"])
+            self.assertEqual(listed.returncode, 0, listed.stdout)
+            self.assertIn("NativeTests.rightCase()", listed.stdout)
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+            write(repo, protected, "import Testing\n")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "delete right test", protected)
+            self.assertEqual(gate.check_existing_tests(base),
+                             (False, f"{protected}:rightCase: deleted"))
+
+    def test_repro_selects_a_check_that_runs_its_framework(self):
+        for framework, broken in (("testing", "let fixtureValue = 0\n"),
+                                  ("xctest", "let fixtureValue = 0\n"),
+                                  ("testing", "// fixtureValue is missing\n")):
+            with self.subTest(framework=framework, broken=broken), repository() as (repo, _):
+                manifest(repo, '.testTarget(name: "NativeTests")')
+                if framework == "testing":
+                    first, second = "--disable-swift-testing", "--disable-xctest"
+                    name = "boundary"
+                    source = "import Testing\n@Test func boundary() { #expect(fixtureValue == 1) }\n"
+                else:
+                    first, second = "--disable-xctest", "--disable-swift-testing"
+                    name = "Legacy.testBoundary"
+                    source = ("import XCTest\nfinal class Legacy: XCTestCase {\n"
+                              "    func testBoundary() { XCTAssertTrue(fixtureValue == 1) }\n}\n")
+                write(repo, ".factory.toml", f"""[[gate.check]]
+name = "wrong-framework"
+run = ["env", "CHECK=first", "swift", "test", "--package-path", ".", "{first}"]
+[[gate.check]]
+name = "right-framework"
+run = ["env", "CHECK=second", "swift", "test", "--package-path", ".", "{second}"]
+""")
+                gate.configure(config.load(repo))
+                value = "Tests/NativeTests/Value.swift"
+                write(repo, value, broken)
+                snapshot(repo, "base with two framework-specific checks")
+                base = git(repo, "rev-parse", "HEAD")
+                write(repo, "Tests/NativeTests/Repro.swift", source)
+                snapshot(repo, "add a failing test")
+                write(repo, value, "let fixtureValue = 1\n")
+                snapshot(repo, "fix the bug")
+
+                checks = gate.check_bug_reproduction(base, name, None)
+                self.assertEqual([(n, status) for n, status, _ in checks],
+                                 [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", "PASS")],
+                                 checks)
+                diagnostic = ("cannot find 'fixtureValue' in scope" if broken.startswith("//") else
+                              "Expectation failed" if framework == "testing" else "XCTAssertTrue failed")
+                self.assertIn(diagnostic, checks[0][2])
+
+    def test_undeclared_opaque_check_fails_closed(self):
+        with repository() as (repo, _):
+            manifest(repo, '.testTarget(name: "NativeTests")')
+            write(repo, "scripts/check.sh", '#!/bin/sh\nexec /usr/bin/swift test "$@"\n')
+            declaration = '[[gate.check]]\nname = "opaque"\nrun = ["/bin/sh", "scripts/check.sh"]\n'
+            write(repo, ".factory.toml", declaration)
+            gate.configure(config.load(repo))
+            value = "Tests/NativeTests/Value.swift"
+            write(repo, value, "let fixtureValue = 0\n")
+            snapshot(repo, "base with undeclared Swift wrapper")
+            base = git(repo, "rev-parse", "HEAD")
+            passed, detail = gate.check_existing_tests(base)
+            self.assertFalse(passed, detail)
+            self.assertIn("cannot classify Swift check 'opaque'", detail)
+
+            write(repo, ".factory.toml", declaration + 'swift_package = "."\n'
+                  'swift_describe = ["/usr/bin/swift", "package", "describe", "--type", "json"]\n'
+                  '[[gate.check]]\nname = "shell-lint"\nrun = ["/bin/sh", "-c", "true"]\n'
+                  'swift_package = false\n')
+            gate.configure(config.load(repo))
+            write(repo, "Tests/NativeTests/Repro.swift",
+                  "import Testing\n@Test func boundary() { #expect(fixtureValue == 1) }\n")
+            snapshot(repo, "add a test for the opaque wrapper")
+            write(repo, value, "let fixtureValue = 1\n")
+            snapshot(repo, "fix the bug")
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+            checks = gate.check_bug_reproduction(base, "boundary", None)
+            self.assertEqual([(n, status) for n, status, _ in checks],
+                             [("bug-repro-before", "EXPECTED FAIL"), ("bug-repro-head", "PASS")],
+                             checks)

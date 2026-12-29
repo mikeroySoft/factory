@@ -1271,18 +1271,31 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    (XCTest `test…` methods and Swift Testing `@Test` functions, including
    parameterized tests and `@Suite` members). Swift IDs use `Suite.function`
    (or `function` for top-level tests), with a package-qualified alias such as
-   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. The runner reuses
-   a configured `swift test` check that owns the test, preserving its wrapper
-   and test options while replacing the filter; without a matching check it
-   uses `swift test --package-path`. Test protection combines source ownership
-   from every applicable Swift check. Discovery runs `swift package describe`
-   through each check's launcher and package path, without passing its test
-   options. SwiftPM supplies target and compiled module names, including for
-   custom target paths. Without SwiftPM, discovery can use literal default-layout
-   declarations (`Tests/<TargetName>/…`). If ownership cannot be determined or
-   launchers disagree on the target for a source file, the gate fails.
-   A Swift repro must actually run and pass the selected test at HEAD; a skipped
-   test or a successful command that ran no matching test does not count.
+   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. Test protection
+   combines test sources from all applicable checks. For a direct `swift test`
+   command (including a path-qualified `swift`), `env` assignments, or a
+   `gate-env <package>` wrapper, the gate keeps the configured executable and
+   uses the same launcher and package path for `swift package describe`.
+   Test-only options do not affect discovery; the gate replaces the filter
+   when it runs the repro. Without a matching check it uses
+   `swift test --package-path`. SwiftPM supplies target and compiled module
+   names, including for custom target paths. Without SwiftPM, the gate can
+   resolve literal default-layout declarations (`Tests/<TargetName>/…`).
+   Unresolved or conflicting ownership fails the gate.
+
+   Declare opaque checks in SwiftPM repositories rather than relying on the
+   gate to infer what a script or shell command does. Set `swift_package` to
+   the repository-relative path (`"."` for the root) and `swift_describe` to an argv
+   array that returns `swift package describe --type json` for the same
+   package and environment. The gate appends the repro filter and reporting
+   options to `run` verbatim; the wrapper must forward them. For opaque checks
+   that do not run SwiftPM tests, set `swift_package = false`. Keep
+   `.factory.toml` and the declared wrappers in `protected_paths`.
+
+   If multiple checks own the repro, the gate selects one that actually runs
+   it at HEAD and uses that same check at the test commit. An observed failure
+   at HEAD cannot be hidden by a later check. A skipped test or a command that
+   succeeds without running the selected test does not count as a pass.
    A `No repro test: <reason>` line in the ticket body or an
    authenticated triage account's `Triage:` comment records the nonempty reason
    and skips only this fail-before/pass-after check. Other commenters and worker
