@@ -505,6 +505,25 @@ def signal_process(pid: int, sig: int) -> None:
         os.kill(pid, sig)
 
 
+def wait_linux_shard(proc: subprocess.Popen, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while proc.returncode is None:
+        # This supervisor is the only waiter. Hand Popen its own child's
+        # status; all other children are adopted orphans. No signals here.
+        pid, status = os.waitpid(-1, os.WNOHANG)
+        if pid == proc.pid:
+            proc.returncode = (-os.WSTOPSIG(status) if os.WIFSTOPPED(status)
+                               else os.waitstatus_to_exitcode(status))
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if proc.poll() is None:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            return
+        if not pid:
+            time.sleep(min(0.01, remaining))
+
+
 def reap_linux_shard_descendants(deadline: float) -> bool:
     # Only this single-threaded supervisor waits for its children. A listed
     # child cannot have its PID reused before we reap it, even if it exits.
@@ -1044,10 +1063,17 @@ def supervise_mutant(directory: Path) -> int:
         env[SHARD_CONTROL_ENV] = f"{fd}:{directory}"
         proc = subprocess.Popen(command, env=env, cwd=cwd, stdout=log,
                                 stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(fd,))
+
+        def wait(timeout: float) -> None:
+            if linux:
+                wait_linux_shard(proc, timeout)
+            else:
+                proc.wait(timeout=timeout)
+
         timed_out = stalled = False
         try:
             try:
-                proc.wait(timeout=max(0, deadline - time.monotonic()))
+                wait(max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 timed_out = True
                 if os.pread(fd, 1, 0):
@@ -1055,7 +1081,7 @@ def supervise_mutant(directory: Path) -> int:
                 else:
                     proc.kill()
                 try:
-                    proc.wait(timeout=grace)
+                    wait(grace)
                 except subprocess.TimeoutExpired:
                     stalled = True
         finally:
