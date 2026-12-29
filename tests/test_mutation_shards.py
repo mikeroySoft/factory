@@ -420,7 +420,7 @@ ctypes.CDLL = load
 """ + command[launcher]
         return shlex.join(command)
 
-    @unittest.skipUnless(sys.platform == "darwin", "Darwin responsibility scan")
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin coalition ownership")
     def test_repeated_unrelated_exits_make_darwin_cleanup_bounded_and_fail_closed(self):
         self.module("test_pass", ["Path('test.finished').touch()"])
         with contextlib.ExitStack() as stack:
@@ -434,15 +434,31 @@ ctypes.CDLL = load
             with self.subTest(exits=exits):
                 marker = self.root / "test.finished"
                 marker.unlink(missing_ok=True)
-                outcome = self.classify(self.replay_darwin_exits([p.pid for p in peers[:exits]]))
+                # A PID census no longer certifies cleanup. Make the coalition
+                # evidence unavailable in the inconclusive case.
+                count = (mock.patch.object(mutation.DarwinShardScope, "task_count",
+                                           side_effect=OSError("coalition table unavailable"))
+                         if exits > 1 else contextlib.nullcontext())
+                with count:
+                    outcome = self.classify(self.replay_darwin_exits([p.pid for p in peers[:exits]]))
                 self.assertTrue(marker.exists())
                 self.assertEqual(outcome, expected)
 
-    @unittest.skipUnless(sys.platform == "darwin", "Darwin responsibility scan")
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin coalition ownership")
     def test_darwin_rescans_for_an_orphan_after_a_snapshot_member_vanishes(self):
         with subprocess.Popen(["/usr/bin/true"]) as peer:
             self.assertEqual(peer.wait(), 0)
-        command = self.replay_darwin_exits([peer.pid])
+        with mock.patch.object(self, "command", return_value=self.replay_darwin_exits([peer.pid])):
+            self.test_early_stop_reaps_orphan_with_new_session_and_replaced_environment()
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin coalition ownership")
+    def test_eight_ambiguous_pids_do_not_hide_a_detached_orphan(self):
+        peers = []
+        for _ in range(8):
+            with subprocess.Popen(["/usr/bin/true"]) as peer:
+                self.assertEqual(peer.wait(), 0)
+                peers.append(peer.pid)
+        command = self.replay_darwin_exits(peers)
         with mock.patch.object(self, "command", return_value=command):
             self.test_early_stop_reaps_orphan_with_new_session_and_replaced_environment()
 
@@ -456,50 +472,32 @@ g = runpy.run_path(script)['main'].__globals__
 """ + probe + "\nraise SystemExit(g['main']())"
         return shlex.join(command)
 
+    def command_before_receipt(self, probe):
+        return self.command_with_cleanup_probe(probe + """
+pwrite = os.pwrite
+def write(fd, receipt, offset):
+    if receipt in (g['SHARD_DONE'], g['SHARD_TIMEOUT']):
+        before_receipt()
+    return pwrite(fd, receipt, offset)
+os.pwrite = write
+""")
+
     def confirmed_darwin_exits(self, *, repeat):
-        return self.command_with_cleanup_probe(f"repeat = {repeat!r}\n" + """
-import ctypes
-lib = ctypes.CDLL(None, use_errno=True)
-list_pids, pid_info = lib.proc_listallpids, lib.proc_pidinfo
-list_pids.argtypes = (ctypes.c_void_p, ctypes.c_int)
-pid_info.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
-peer = None
-confirmed = 0
-def snapshots(buf, size):
-    global peer
-    if buf is not None and (repeat or not confirmed) and not Path('release').exists():
-        peer = subprocess.Popen(['/bin/sleep', '10'])
-        buf[0], buf[1] = os.getpid(), peer.pid
-        return 2
-    return list_pids(buf, size)
-def inspect(pid, *args):
-    global confirmed
-    if peer is not None and pid == peer.pid and peer.returncode is None:
-        # The real responsibility lookup already confirmed membership. Reap
-        # between that lookup and proc_pidinfo to exercise the confirmed exit.
-        peer.kill()
-        peer.wait()
+        return self.command_before_receipt(f"repeat = {repeat!r}\n" + """
+def before_receipt():
+    api = g['DarwinShardScope']()
+    scope = api.coalition(os.getpid())
+    confirmed = 0
+    while not Path('release').exists():
+        with subprocess.Popen(['/bin/sleep', '10']) as peer:
+            assert scope and api.coalition(peer.pid) == scope, 'peer did not inherit the coalition'
+            peer.kill()
+            peer.wait()
         confirmed += 1
-        Path('confirmed').write_text(str(confirmed))
-    return pid_info(pid, *args)
-load = ctypes.CDLL
-def patched_load(*args, **kwargs):
-    lib = load(*args, **kwargs)
-    lib.proc_listallpids, lib.proc_pidinfo = snapshots, inspect
-    return lib
-real_clean = g['stop_darwin_shard_descendants']
-def clean(belongs):
-    def verify(pid):
-        member = belongs(pid)
-        if peer is not None and pid == peer.pid and peer.returncode is None:
-            assert member is True, 'probe peer did not inherit the real Darwin scope'
-        return member
-    ctypes.CDLL = patched_load
-    try:
-        return real_clean(verify)
-    finally:
-        ctypes.CDLL = load
-g['stop_darwin_shard_descendants'] = clean
+        Path('confirmed.tmp').write_text(str(confirmed))
+        Path('confirmed.tmp').replace('confirmed')
+        if not repeat:
+            return
 """)
 
     def classify_timeout(self, command):
@@ -511,9 +509,9 @@ g['stop_darwin_shard_descendants'] = clean
         self.assertTrue((self.root / "started").exists(), "the shard did not reach its test")
         return outcome
 
-    @unittest.skipUnless(sys.platform == "darwin", "Darwin responsibility scan")
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin coalition ownership")
     def test_repeated_confirmed_exits_cannot_keep_the_parent_waiting(self):
-        # A watchdog lets the old scan eventually finish instead of hanging the test.
+        # The watchdog releases the stuck coordinator if forced cleanup regresses.
         released = threading.Event()
 
         def release_scan():
@@ -523,16 +521,17 @@ g['stop_darwin_shard_descendants'] = clean
         watchdog = threading.Timer(4.5, release_scan)
         watchdog.start()
         try:
-            outcome, output = self.classify_timeout(self.confirmed_darwin_exits(repeat=True))
+            with mock.patch.object(mutation, "SHARD_CLEANUP_GRACE", 1.25):
+                outcome, output = self.classify_timeout(self.confirmed_darwin_exits(repeat=True))
         finally:
             watchdog.cancel()
             watchdog.join()
         self.assertGreater(int((self.root / "confirmed").read_text()), 8)
         self.assertFalse(released.is_set(), "parent waited until the watchdog ended confirmed churn")
         self.assertEqual(outcome, test_mutation_proof.TestOutcome.INCOMPETENT)
-        self.assertIn("could not verify Darwin descendants exited", output)
+        self.assertIn("timeout cleanup stalled", output)
 
-    @unittest.skipUnless(sys.platform == "darwin", "Darwin responsibility scan")
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin coalition ownership")
     def test_confirmed_darwin_exit_does_not_hide_a_cleanable_orphan(self):
         command = self.confirmed_darwin_exits(repeat=False)
         with mock.patch.object(self, "command", return_value=command):
@@ -540,13 +539,9 @@ g['stop_darwin_shard_descendants'] = clean
         self.assertEqual((self.root / "confirmed").read_text(), "1")
 
     def test_parent_aborts_stuck_timeout_cleanup_and_reaps_its_scope(self):
-        command = self.command_with_cleanup_probe("""
-import fcntl
-key = 'stop_darwin_shard_descendants' if sys.platform == 'darwin' else 'reap_linux_shard_descendants'
-real_clean = g[key]
-def clean(*args):
-    if sys.platform == 'darwin':
-        child = '''
+        command = self.command_before_receipt("""
+def before_receipt():
+    child = '''
 import fcntl, os, signal
 from pathlib import Path
 signal.alarm(10)
@@ -556,15 +551,13 @@ with open('cleanup.lock', 'w') as lock:
     Path('cleanup-child.tmp').rename('cleanup-child.pid')
     signal.pause()
 '''
-        subprocess.Popen([sys.executable, '-c', child], start_new_session=True, env={})
-        deadline = time.monotonic() + 2
-        while not Path('cleanup-child.pid').exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
+    subprocess.Popen([sys.executable, '-c', child], start_new_session=True, env={})
+    deadline = time.monotonic() + 2
+    while not Path('cleanup-child.pid').exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
     Path('coordinator.tmp').write_text(str(os.getpid()))
     Path('coordinator.tmp').rename('coordinator.pid')
     os.kill(os.getpid(), signal.SIGSTOP)
-    return real_clean(*args)
-g[key] = clean
 """)
         coordinator = self.root / "coordinator.pid"
         child = self.root / "cleanup-child.pid"
@@ -585,10 +578,9 @@ g[key] = clean
             self.assertFalse(released.is_set(), "parent waited for the watchdog to kill the coordinator")
             self.assertEqual(outcome, test_mutation_proof.TestOutcome.INCOMPETENT)
             self.assertIn("timeout cleanup stalled", output)
-            if sys.platform == "darwin":
-                self.assertTrue(child.exists(), "detached descendant did not reach the lock")
-                with (self.root / "cleanup.lock").open() as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(child.exists(), "detached descendant did not reach the lock")
+            with (self.root / "cleanup.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             watchdog.cancel()
             watchdog.join()
@@ -600,19 +592,56 @@ g[key] = clean
                         with contextlib.suppress(ProcessLookupError):
                             os.kill(int(child.read_text()), signal.SIGKILL)
 
-    @unittest.skipUnless(sys.platform == "darwin", "Darwin responsibility scan")
-    def test_darwin_cleanup_deadline_kills_a_member_frozen_before_an_inconclusive_rescan(self):
-        with subprocess.Popen(["/bin/sleep", "10"]) as peer:
-            clock = SimpleNamespace(monotonic=iter((0.0, 0.0, 10.0)).__next__)
-            snapshots = [{peer.pid: False}] * 3 + [None]
-            try:
-                with mock.patch.object(mutation, "time", clock), \
-                        mock.patch.object(mutation, "darwin_shard_processes", side_effect=snapshots):
-                    self.assertFalse(mutation.stop_darwin_shard_descendants(lambda p: p == peer.pid))
-                self.assertEqual(peer.wait(timeout=0.5), -signal.SIGKILL)
-            finally:
-                if peer.poll() is None:
-                    peer.kill()
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin coalition ownership")
+    def test_darwin_cleanup_kills_a_stopped_member_before_an_inconclusive_count(self):
+        self.module("test_frozen", ["""
+import fcntl
+if os.fork() == 0:
+    signal.alarm(10)
+    with open('frozen.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        Path('frozen.pid').write_text(str(os.getpid()))
+        os.kill(os.getpid(), signal.SIGSTOP)
+    os._exit(0)
+import time
+deadline = time.monotonic() + 3
+while not Path('frozen.pid').exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+self.assertTrue(Path('frozen.pid').exists())
+"""])
+        task_count = mutation.DarwinShardScope.task_count
+        observed = False
+
+        def count(scope, identity):
+            nonlocal observed
+            if observed:
+                raise OSError("cannot verify the final coalition count")
+            count = task_count(scope, identity)
+            observed = count > 0
+            return count
+
+        try:
+            with mock.patch.object(mutation.DarwinShardScope, "task_count", count):
+                self.assertEqual(self.classify(self.command()),
+                                 test_mutation_proof.TestOutcome.INCOMPETENT)
+            self.assertTrue(observed)
+            with (self.root / "frozen.lock").open() as lock:
+                deadline = time.monotonic() + 0.5
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        self.assertLess(time.monotonic(), deadline, "stopped cohort member leaked")
+                        time.sleep(0.01)
+        finally:
+            if (pid_file := self.root / "frozen.pid").exists():
+                with (self.root / "frozen.lock").open() as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
     def test_timeout_with_verified_shard_cleanup_is_killed(self):
         self.assertEqual(self.classify_timeout(self.command()),
