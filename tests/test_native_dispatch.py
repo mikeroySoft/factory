@@ -135,6 +135,40 @@ class NativeDispatchTest(unittest.TestCase):
         self.assertEqual(attempt["handoff"]["status"], "complete")
         self.assertTrue(dispatch._handoff_done(self.wt / ".factory" / f"handoff-{N}.md"))
 
+    def test_worker_checks_are_repaired_in_the_launch_and_the_suite_runs_once(self):
+        counter = self.root / "unrelated"
+        # The unrelated test counts actual discovery runs, including any worker-side run.
+        (self.wt / "tests/test_existing.py").write_text(
+            native.EXISTING + f"\n        with open({str(counter)!r}, 'a') as f: f.write('run\\n')\n"
+        )
+        lint = [sys.executable, "-c", (
+            "from pathlib import Path; import sys; "
+            "sys.exit('remove BAD' if 'BAD' in Path('value.py').read_text() else 0)"
+        )]
+        with (self.repo / ".factory.toml").open("a") as conf:
+            conf.write('[[gate.check]]\nname = "lint"\nrun = ' + json.dumps(lint) + "\n")
+        self.git("-C", str(self.wt), "commit", "-qam", "fixture checks")
+        self.git("update-ref", "refs/remotes/origin/main", f"agent/{N}")
+        self.turn(native.call("write_file", path="tests/test_regression.py", content=native.REGRESSION),
+                  native.call("write_file", path="value.py", content="def value(): return False  # BAD\n"),
+                  native.finish("first try"))
+        self.turn(native.call("write_file", path="value.py", content=native.FIXED),
+                  native.finish("fixed"))
+        _, attempt = self.round()
+        feedback = self.requests[1][2]["messages"][-1]["content"]
+        self.assertIn("False is not true", feedback)
+        self.assertIn("remove BAD", feedback)
+        self.assertEqual(counter.read_text(), "run\n")
+        log = (dispatch.LOGS / f"{N}-attempt-1.log").read_text()
+        for run in (1, 2):
+            self.assertIn(f"native worker: gate run {run} of 3 (without the test suite)\n", log)
+        self.assertEqual(attempt["gate"], "PASS")
+        self.assertTrue(attempt["finished"])
+        result = json.loads((self.wt / ".factory" / f"result-{N}.json").read_text())
+        self.assertEqual(result["gate"], [])
+        self.assertEqual([row["failed"] for row in result["focused_checks"]],
+                         [["lint", "focused-tests"], []])
+
     def fake_round(self, command: list[str], seconds: float = 120) -> tuple[str, dict]:
         """One round whose `native` profile runs `command`: the report and the attempt row."""
         dispatch.cfg.workers["native"] = command
@@ -301,6 +335,46 @@ class NativeTicketTest(unittest.TestCase):
         self.turn(native.call("blocked", detail="stop here"))  # the next launch starts from it
         self.dispatch(0)
         self.assertEqual([row["head"] for row in self.events("attempt")], [kept])
+
+    def test_suite_failure_is_the_dispatchers_and_drives_the_next_attempt(self):
+        # Only the suite runs this module: no file the worker changes matches it. It records
+        # the head of every run, the worker's included.
+        counter = self.root / "suite-heads"
+        (self.repo / "tests/test_contract.py").write_text(
+            "import subprocess, unittest\n\nfrom value import value\n\n"
+            "class ContractTest(unittest.TestCase):\n"
+            "    def test_value_is_a_bool(self):\n"
+            f"        with open({str(counter)!r}, 'a') as f:\n"
+            "            f.write(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True))\n"
+            "        self.assertIsInstance(value(), bool)\n"
+        )
+        reviewer = [sys.executable, "-c", (
+            "print('```json\\n{\"verdict\":\"APPROVE\",\"findings\":[]}\\n```\\nVERDICT: APPROVE')"
+        )]
+        with (self.repo / ".factory.toml").open("a") as conf:
+            conf.write('[review]\ncommand = ' + json.dumps(reviewer) + '\n')
+        self.git("add", "-A")
+        self.git("commit", "-qm", "add a contract test and a reviewer")
+        self.git("push", "-q", "origin", "main")
+        self.turn(native.call("write_file", path="value.py", content="def value():\n    return 1\n"),
+                  native.finish("first try"))
+        self.turn(native.call("write_file", path="value.py", content=native.FIXED),
+                  native.finish("repaired"))
+        self.dispatch(0)
+        first, second = self.events("attempt")
+        # The worker's own checks passed; the dispatcher's gate, alone, ran the suite and failed.
+        log = (self.repo / ".factory" / "logs" / f"{N}-attempt-1.log").read_text()
+        self.assertIn('"disposition": "completed"', log)
+        self.assertIn("native worker: gate run 1 of 1 (without the test suite)\n", log)
+        self.assertEqual([(row["worker_exit"], row["gate"]) for row in (first, second)],
+                         [(0, "FAIL"), (0, "PASS")])
+        self.assertNotEqual(first["head"], second["head"])
+        self.assertEqual(counter.read_text().splitlines(), [first["head"], second["head"]])
+        # Its report is in the next attempt's prompt.
+        self.assertIn("1 is not an instance of <class 'bool'>",
+                      self.requests[1][2]["messages"][1]["content"])
+        self.assertEqual(self.git("rev-parse", f"origin/agent/{N}"), second["head"])
+        self.assertEqual([row["verdict"] for row in self.events("review")], ["APPROVE"])
 
     def test_verification_failed_is_still_gated_and_retried(self):
         self.turn(native.call("write_file", path="tests/test_regression.py", content=native.REGRESSION),
