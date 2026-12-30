@@ -3,14 +3,12 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
-from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
@@ -339,10 +337,9 @@ class SwiftTargetFallbackTest(unittest.TestCase):
                     self.assertEqual(error, "")
                     record, = records.values()
                     self.assertEqual(record["package"], PACKAGE)
-                    self.assertEqual(
-                        gate.check_existing_tests(base),
-                        (False, f"{PACKAGE}/Custom/Expiry.swift: existing Swift test files are immutable on bug tickets; add new tests in a new file"),
-                    )
+                    passed, detail = gate.check_existing_tests(base)
+                    self.assertFalse(passed, detail)
+                    self.assertIn(f"{PACKAGE}/Custom/Expiry.swift:", detail)
 
     def test_undeclared_and_other_package_checks_do_not_run_swift_repro(self):
         with repository() as (repo, base):
@@ -361,29 +358,8 @@ class SwiftTargetFallbackTest(unittest.TestCase):
 
 class SwiftSourceScanTest(unittest.TestCase):
     def names(self, source):
-        records = gate._swift_tests(TEST_PATH, source, (Path(PACKAGE),), defaultdict(list))
+        records = gate._swift_tests(TEST_PATH, source, (Path(PACKAGE),))
         return [record["qualified"] for record in records.values()]
-
-    def test_expressions_do_not_swallow_the_surrounding_or_following_test(self):
-        for expression in (
-            r'"\"{"', r'"\\"', r'#"\"{"#', '"""\n"{\n"""', r'"\((1 + 2) * ("{".count))"',
-            r'"\(/[){]/)"', r'#"\#("{")"#',
-            r"#/\/#{/#", "##/{/#{/##", "#/a/#", "#/a/# + [1].count",
-            "/(a)[{]/", "/((a)b)[{]/", "/[)][{]/", "/[[a](]{/", r"/\([{]/", r"/\)[{]/", r"/[{]\ /",
-            "table[a/b]/c", "table[a /b] / c", "foo(/x)/2", "foo(/(x))/2", "foo(/(a)x)/2",
-            "1 // {", "1 /* { */", "1 /* /* { */ { */",
-        ):
-            with self.subTest(expression=expression):
-                self.assertEqual(
-                    self.names(f"@Test func before() {{ _ = {expression}\n}}\n@Test func after() {{}}\n"),
-                    ["before", "after"],
-                )
-
-    def test_conditional_branches_that_share_a_closing_brace_keep_later_tests(self):
-        self.assertEqual(self.names(
-            "#if DEBUG\n@Test func expiry() {\n#else\n@Test func expiry() async {\n#endif\n"
-            "    #expect(true)\n}\n@Test func after() {}\n@Suite struct Cards { @Test func last() {} }\n"
-        ), ["expiry", "after", "Cards.last"])
 
     def test_declarations_without_a_body_do_not_swallow_the_next_test(self):
         for before in (
@@ -402,80 +378,42 @@ class SwiftSourceScanTest(unittest.TestCase):
         self.assertEqual(self.names("let kind = Kind.import\nstruct Cards { @Test func expires() {} }\n"),
                          ["Cards.expires"])
 
-    def test_modifiers_effects_and_raw_identifiers(self):
+    def test_modifiers_and_identifiers(self):
         self.assertEqual(self.names(
             "@Test package func access() {}\n"
             "@MainActor @Test(.tags(.slow)) static func attributed() {}\n"
-            "@Test func `raw name`() {}\n"
+            "@Test func `repeat`() {}\n"
+            "@Test func 🧪() {}\n"
+            "extension KitTests.Cards { @Testing.Test func expiry🧪() {} }\n"
             "@Test nonisolated(nonsending) func sending() async {}\n"
-            "@Test distributed func remote() {}\n"
-            "@Test consuming func consumed() {}\n"
-            "@Test borrowing func borrowed() {}\n"
-            "@Test nonmutating func unchanged() {}\n"
-            "@Test @Built<Int> func generic() {}\n"
-            "@Test @Built<(Int) -> Set<Int>, [Int]?>(1) @MainActor func nestedGeneric() {}\n"
-            "@Test @Built<Set<Int>> func fusedGeneric() {}\n"
+            "@Test @Built<Array<Int>> func built() {}\n"
             "@Test.Other func unrelated() {}\n"
-            "class Cases: Base {\n"
-            "    func testTyped() async throws(CardError) -> Void {}\n"
-            "    func testTuple() rethrows -> () {}\n"
-            "    func testGeneric<T>() {}\n"
-            "    class func testClassMethod() {}\n"
-            "}\n"
-        ), ["access", "attributed", "raw name", "sending", "remote", "consumed", "borrowed", "unchanged",
-            "generic", "nestedGeneric", "fusedGeneric", "Cases.testTyped", "Cases.testTuple"])
-
-    def test_only_classes_with_a_superclass_contain_xctest_methods(self):
-        for header, inherits in (
-            ("class Cards: Base", True),
-            ("class Cards<T: Collection<Array<Int>>>: Support.Base", True),
-            ("class Cards<T: Transform<() -> Int>>", False),
-            ("class Cards", False),
-            ("struct Cards: Base", False),
-            ("actor Cards: Base", False),
-        ):
-            with self.subTest(header=header):
-                self.assertEqual(self.names(f"{header} {{ func testExpiry() {{}} }}"),
-                                 ["Cards.testExpiry"] if inherits else [])
+        ), ["access", "attributed", "repeat", "🧪", "KitTests.Cards.expiry🧪", "sending", "built"])
 
 
 class SwiftOutcomeTest(unittest.TestCase):
-    def outcome(self, *events, source="@MainActor\n@Test\nfunc expiry()\n{\n}\n",
-                line=3, column=1, parameterized=False, kind="function", declaration=0):
-        records = gate._swift_tests("T.swift", "\n" + source, (Path("."),), defaultdict(list))
-        record = [*records.values()][declaration]
+    def outcome(self, *events, kind="function", second_match=False):
+        record = {"path": "T.swift", "qualified": "expiry"}
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory).resolve()
             path = checkout / "events.jsonl"
             rows = [{"kind": "test", "payload": {
-                "kind": kind, "id": "M.expiry()", "isParameterized": parameterized,
-                "sourceLocation": {"_filePath": str(checkout / "T.swift"), "line": line, "column": column},
+                "kind": kind, "id": "M.expiry()", "isParameterized": False,
+                "sourceLocation": {"_filePath": str(checkout / "T.swift")},
             }}]
             rows += [{"kind": "event", "payload": {"testID": "M.expiry()", **event}} for event in events]
+            if second_match:
+                rows.append({"kind": "test", "payload": {**rows[0]["payload"], "id": "M.expiry(other:)"}})
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
             return gate._swift_testing_outcome(path, record, checkout)
 
-    def test_evidence_must_be_located_inside_the_declaration(self):
+    def test_evidence_must_name_a_unique_function_in_the_file(self):
         passed = {"kind": "testStarted"}, {"kind": "testEnded"}
-        # The declaration spans lines 2 (@MainActor) through 5 (the opening brace).
-        self.assertEqual({line: self.outcome(*passed, line=line) for line in range(1, 7)},
-                         {1: None, 2: "passed", 3: "passed", 4: "passed", 5: "passed", 6: None})
+        self.assertEqual(self.outcome(*passed), "passed")
         self.assertIsNone(self.outcome(*passed, kind="suite"))
-
-    def test_overloads_on_one_line_do_not_share_evidence(self):
-        # Swift counts columns in UTF-8 bytes: the first @ is in column 14, its body in column 40.
-        first = "/* \u00e9\U0001f48a */ @Test func expiry(a: Int) {}; "
-        source = first + "@Test func expiry(b: Int) {}\n"
-        second = len(first.encode()) + 1
-        passed = {"kind": "testStarted"}, {"kind": "testEnded"}
-        for column, expected in (
-            (13, [None, None]), (14, ["passed", None]), (15, ["passed", None]), (40, ["passed", None]),
-            (41, [None, None]), (second - 1, [None, None]), (second, [None, "passed"]),
-            (second + 1, [None, "passed"]),
-        ):
-            with self.subTest(column=column):
-                self.assertEqual([self.outcome(*passed, source=source, line=2, column=column, declaration=index)
-                                  for index in range(2)], expected)
+        self.assertEqual(self.outcome(*passed, second_match=True), "ambiguous")
+        failed = {"kind": "testStarted"}, {"kind": "issueRecorded", "issue": {"isKnown": False}}
+        self.assertEqual(self.outcome(*failed, second_match=True), "ambiguous")
 
     def test_issue_severity_decides_failure(self):
         for issue, expected in (
@@ -618,7 +556,7 @@ class SwiftFileProtectionTest(unittest.TestCase):
     def test_existing_files_are_frozen_based_on_base_paths_and_markers(self):
         cases = {
             TEST_PATH: "let fixture = 1\n",
-            f"{PACKAGE}/Sources/Support/Import.swift": "@testable import class XCTest.XCTestCase\n",
+            f"{PACKAGE}/Sources/Support/Import.swift": "@testable import func XCTest.XCTFail\n",
             f"{PACKAGE}/Sources/Support/Testing.swift": "import Testing\n",
             f"{PACKAGE}/Support/Base.swift": "class ProjectCase: XCTestCase {}\n",
             f"{PACKAGE}/Custom/Expiry.swift": "@Testing.Test func expiry() {}\n",
@@ -1015,7 +953,7 @@ class SwiftBugGateTest(unittest.TestCase):
                     f"@Test func literal() {{ let example = {literal} }}\n"
                     "@Test func expires() { #expect(expired()) }\n"
                 )
-                records = gate._swift_tests(TEST_PATH, source, (Path(PACKAGE),), {})
+                records = gate._swift_tests(TEST_PATH, source, (Path(PACKAGE),))
                 self.assertEqual(
                     [r["qualified"] for r in records.values()], ["literal", "expires"],
                 )
@@ -1124,7 +1062,7 @@ func pattern() -> Regex<Substring> { return /[{]/ }
 
     def test_success_without_selected_swift_test_execution_is_not_a_pass(self):
         for state in ("no-match", "skipped", "unrelated", "zero-cases",
-                      "other-checkout", "other-file", "other-line"):
+                      "other-checkout", "other-file"):
             with self.subTest(state=state), repository() as (repo, base):
                 introduce_repro(repo, after=state)
                 log = repo / "repro.log"

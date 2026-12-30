@@ -1267,18 +1267,19 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    label instead. If `factory-add-only-override` is already present and protection
    still fails, the escalation explicitly rules out repeated manager `AUTHORIZE`.
    The add-only override does not authorize `[gate].protected_paths`. On `bug`
-   tickets the attempt gate also compares every existing Python test function,
-   Rust `#[test]` function (including tests inside `src/*.rs`), and Swift test
-   in tracked source under a SwiftPM package with the base. Swift protection
-   scans source without running SwiftPM or consulting check commands. It
-   protects `@Test` functions, their `@Suite` traits (including across files),
-   and XCTest-shaped methods even when inheritance can't be resolved. It also
-   rejects changes to `Package.swift` or `Package@swift-*.swift` in a package
-   with existing tests, since a manifest change can exclude an unchanged test.
-   Deleting or changing a protected test, including adding skip/ignore/disabled
-   attributes, fails as `protected-tests`; other languages retain the configured
-   path-based add-only policy. `factory-add-only-override` bypasses
-   that function check as well, so manager authorization also works on bug
+   tickets the attempt gate also compares every existing Python test function
+   and Rust `#[test]` function (including tests inside `src/*.rs`) with the base.
+   For SwiftPM, existing test files are immutable on bug tickets: add new
+   tests in new files. The gate freezes tracked Swift files under `Tests/`,
+   files with XCTest or Swift Testing markers, and files outside `Sources/`
+   with `func test…` declarations. It also rejects adding, modifying, or
+   deleting `Package.swift` or `Package@swift-*.swift` at or above those files.
+   This check needs no Swift toolchain. Semantic shadowing from another file
+   is outside the static guarantee and tracked separately for runtime test
+   inventory on Swift hosts.
+   Deleting or changing a protected test fails as `protected-tests`; other
+   languages retain the configured path-based add-only policy.
+   `factory-add-only-override` can exempt explicitly approved paths on bug
    tickets. It still requires every pre-existing assertion in modified add-only
    Python test files to remain present in the same test function (including
    duplicate occurrences, mock `assert*` calls, and pytest assertion helpers).
@@ -1313,11 +1314,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    top-level tests), with a package-qualified alias such as
    `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. XCTest repros
    are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
-   write the repro as a Swift Testing `@Test` instead. Existing-test protection
-   still covers both frameworks. When Factory cannot account for possible tests
-   in an existing Swift file, leave that file unchanged and add tests in a new
-   file. Unresolved suite names, including aliases, also protect any existing
-   type declaration that could supply the suite.
+   write the repro as a Swift Testing `@Test` instead. Put it in a file absent
+   at the merge-base and leave that file unchanged after the test commit.
+   Put any later tests in a separate file.
 
    Set `swift_package` on each SwiftPM test check the gate should use for
    reproduction. It is the repository-relative package directory (`"."` for
@@ -1349,7 +1348,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    recorded test failure stops selection. Only a check that records the test
    passing and exits successfully is rerun at the test-introduction commit,
    where the test must fail or the Swift build must fail to compile. A skipped
-   test, zero matches, or zero executed parameter cases do not establish a pass.
+   test, zero or multiple matching functions in the repro file, or zero
+   executed parameter cases do not establish a pass.
    A package-qualified Swift ID never selects a Rust test. An unqualified ID
    fails as ambiguous if the branch adds both a Swift test and another
    language's test with that name.

@@ -164,12 +164,13 @@ the filter and reporting options to `run` without rewriting it. Swift selects by
 execution at HEAD and uses only the selected check at the test commit. The gate
 requires red at the test-introduction commit and green at HEAD. XCTest repros
 are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
-write a Swift Testing `@Test` repro instead. Existing-test protection still
-covers both frameworks: it scans tracked source and guards manifest changes
-independently of the configured checks and SwiftPM. If a Swift file contains
-possible tests the gate cannot resolve, keep that file unchanged and add tests
-in a new file. Unresolved suite relationships also protect existing type
-headers. See [the gate contract](../README.md).
+write a Swift Testing `@Test` repro instead. Introduce it in a new file and
+leave that file unchanged after the test commit; put later tests in a separate
+file. Existing Swift test files and SwiftPM manifests at or above them are
+immutable on bug tickets, independently of the configured checks and SwiftPM.
+Semantic shadowing from another file is outside this static guarantee and
+tracked separately for runtime test inventory on Swift hosts. See
+[the gate contract](../README.md).
 
 ## Owner requeues
 

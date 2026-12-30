@@ -61,11 +61,16 @@ class NativeXCTestReproRejectionTest(unittest.TestCase):
     def test_compiled_out_override(self):
         with repository() as (repo, _):
             base = xctest_probe(repo, "override")
-            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+            self.assertFalse(gate.check_existing_tests(base)[0])
             assert_xctest_rejected(self, gate.check_bug_reproduction(base, "Legacy.testBoundary", None))
 
 
 class SwiftTargetIdentityTest(unittest.TestCase):
+    def assert_protected(self, base, path):
+        passed, detail = gate.check_existing_tests(base)
+        self.assertFalse(passed, detail)
+        self.assertIn(f"{path}:", detail)
+
     def successful_output(self, argv):
         result = gate.timed(argv)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -95,8 +100,7 @@ class SwiftTargetIdentityTest(unittest.TestCase):
             write(repo, protected, "import Testing\n")
             snapshot(repo, "delete wrapper-selected test")
 
-            self.assertEqual(gate.check_existing_tests(base),
-                             (False, f"{protected}:protectedCase: deleted"))
+            self.assert_protected(base, protected)
 
     def test_python_wrapper_cannot_hide_test_deletion(self):
         with repository() as (repo, _):
@@ -118,8 +122,7 @@ class SwiftTargetIdentityTest(unittest.TestCase):
             write(repo, protected, "import Testing\n")
             snapshot(repo, "delete the wrapper-enabled test")
 
-            self.assertEqual(gate.check_existing_tests(base),
-                             (False, f"{protected}:protectedCase: deleted"))
+            self.assert_protected(base, protected)
 
     def test_opaque_swift_wrapper_and_make_lint_do_not_block_unchanged_tests(self):
         with repository() as (repo, _):
@@ -190,8 +193,7 @@ when = "pr"
             write(repo, protected, "import Testing\n")
             snapshot(repo, "delete a test from the real package, not the decoy")
 
-            self.assertEqual(gate.check_existing_tests(base),
-                             (False, f"{protected}:protectedCase: deleted"))
+            self.assert_protected(base, protected)
 
     def test_xctest_inheriting_from_support_target_is_protected_from_deletion(self):
         with repository() as (repo, _):
@@ -211,8 +213,7 @@ when = "pr"
             write(repo, protected, prefix + "}\n")
             snapshot(repo, "delete the inherited XCTest method")
 
-            self.assertEqual(gate.check_existing_tests(base),
-                             (False, f"{protected}:Inherited.testCrossTarget: deleted"))
+            self.assert_protected(base, protected)
 
     def test_custom_path_repro_runs_red_and_green(self):
         with repository() as (repo, _):
@@ -271,8 +272,7 @@ when = "pr"
 
             write(repo, primary, 'import Testing\n@Suite(.disabled("retired")) struct Cards {}\n')
             snapshot(repo, "disable Alpha only")
-            self.assertEqual(gate.check_existing_tests(base),
-                             (False, f"{extension}:Cards.expires: modified"))
+            self.assert_protected(base, primary)
 
     def test_repro_survives_swift_target_rename(self):
         with repository() as (repo, _):
@@ -309,8 +309,7 @@ when = "pr"
             self.assertEqual(gate.check_existing_tests(base), (True, ""))
             write(repo, protected, "import Testing\n")
             snapshot(repo, "delete the nested package test")
-            self.assertEqual(gate.check_existing_tests(base),
-                             (False, f"{protected}:visibleCase: deleted"))
+            self.assert_protected(base, protected)
 
     def test_repro_tries_another_declared_environment_and_protects_its_test(self):
         with repository() as (repo, _):
@@ -327,7 +326,6 @@ swift_package = "."
 """)
             value = "Tests/NativeTests/Flag.swift"
             write(repo, value, "let value = 0\n")
-            write(repo, protected, "import Testing\n")
             snapshot(repo, "base with two Swift check environments")
             base = git(repo, "rev-parse", "HEAD")
             write(repo, protected, "import Testing\n@Test func protectedCase() { #expect(value == 1) }\n")
@@ -344,8 +342,7 @@ swift_package = "."
 
             write(repo, protected, "import Testing\n")
             snapshot(repo, "delete protected test")
-            self.assertEqual(gate.check_existing_tests(fixed),
-                             (False, f"{protected}:protectedCase: deleted"))
+            self.assert_protected(fixed, protected)
 
     def test_absolute_swift_check_runs_repro_and_protects_its_tests(self):
         with repository() as (repo, _):
@@ -361,7 +358,6 @@ swift_package = "."
 """)
             value = "Tests/NativeTests/Value.swift"
             write(repo, value, "let value = 0\n")
-            write(repo, protected, "import Testing\n")
             snapshot(repo, "base with an absolute Swift check")
             base = git(repo, "rev-parse", "HEAD")
             write(repo, protected, "import Testing\n@Test func rightCase() { #expect(value == 1) }\n")
@@ -374,8 +370,7 @@ swift_package = "."
             self.assertEqual(gate.check_existing_tests(fixed), (True, ""))
             write(repo, protected, "import Testing\n")
             snapshot(repo, "delete right test")
-            self.assertEqual(gate.check_existing_tests(fixed),
-                             (False, f"{protected}:rightCase: deleted"))
+            self.assert_protected(fixed, protected)
 
     def test_repro_selects_framework_at_head_before_attempting_red(self):
         for framework, broken in (("testing", "let fixtureValue = 0\n"),
@@ -479,8 +474,7 @@ swift_package = "."
             snapshot(repo, "disable the outer test through its cross-package suite header")
 
             self.assertIn("Test expiry() skipped", self.successful_output(command))
-            self.assertEqual(gate.check_existing_tests(base),
-                             (False, f"{extension}:Cards.expiry: modified"))
+            self.assert_protected(base, primary)
 
     def test_outer_package_reproduces_a_test_below_a_nested_manifest(self):
         with repository() as (repo, _):
@@ -511,18 +505,18 @@ swift_package = "."
             snapshot(repo, "base")
             base = git(repo, "rev-parse", "HEAD")
             path = "Tests/NativeTests/Repro.swift"
-            source = ("import Testing\n/* \u00e9\U0001f48a */ "
-                      "@Test(.disabled(), arguments: [1]) func boundary(a: Int) {}; "
-                      "@Test(arguments: [1]) func boundary(b: Int) { #expect(b == 2) }\n")
-            write(repo, path, source)
-            snapshot(repo, "a disabled overload beside a failing one")
-            write(repo, path, source.replace("#expect(b == 2)", "#expect(b == 1)"))
-            snapshot(repo, "weaken only the failing overload")
+            write(repo, "Tests/NativeTests/Value.swift", "let fixtureValue = 0\n")
+            write(repo, path, "import Testing\n/* \u00e9\U0001f48a */ "
+                  "@Test(arguments: [1]) func boundary(a: Int) {}; "
+                  "@Test(arguments: [1]) func boundary(b: Int) { #expect(b == fixtureValue) }\n")
+            snapshot(repo, "two matching functions on one line")
+            write(repo, "Tests/NativeTests/Value.swift", "let fixtureValue = 1\n")
+            snapshot(repo, "fix the bug without touching the repro file")
 
             checks = gate.check_bug_reproduction(base, "boundary", None)
             self.assertEqual([(name, status) for name, status, _ in checks],
                              [("bug-repro-head", "FAIL")], checks)
-            self.assertIn("did not pass in execution", checks[0][2])
+            self.assertIn("multiple Swift test functions match", checks[0][2])
 
     def test_modifiers_between_attribute_and_function_keep_repro_and_protection(self):
         with repository() as (repo, _):
@@ -548,8 +542,7 @@ swift_package = "."
                     self.assertIn("Expectation failed", self.assert_reproduced(base, name))
             write(repo, path, "import Testing\n")
             snapshot(repo, "delete both")
-            self.assertEqual(gate.check_existing_tests(fixed),
-                             (False, f"{path}:sending: deleted\n{path}:built: deleted"))
+            self.assert_protected(fixed, path)
 
     def test_primary_suite_traits_protect_a_type_nested_through_extensions(self):
         with repository() as (repo, _):
@@ -570,9 +563,7 @@ swift_package = "."
             output = self.successful_output(["swift", "test"])
             for name in ("expiry", "qualified"):
                 self.assertIn(f"Test {name}() skipped", output)
-            self.assertEqual(gate.check_existing_tests(base), (False, "\n".join(
-                f"{extension}:{name}: modified"
-                for name in ("Outer.Inner.expiry", "NativeTests.Outer.qualified"))))
+            self.assert_protected(base, primary)
 
     def test_same_named_swift_test_in_wrong_package_cannot_supply_repro_evidence(self):
         with repository() as (repo, _):
@@ -685,7 +676,6 @@ swift_package = "."
         for system in ("swiftbuild", "native"):
             with self.subTest(system=system), repository() as (repo, _):
                 select_by_environment(repo, "INCLUDE_REPRO", "Boundary.swift")
-                write(repo, "Tests/NativeTests/Boundary.swift", "// no test yet\n")
                 write(repo, "wrapper.sh", 'export INCLUDE_REPRO=1\n'
                       f'exec swift test --build-system {system} "$@"\n')
                 configure(repo, '[[gate.check]]\nname = "opaque"\nswift_package = "."\n'

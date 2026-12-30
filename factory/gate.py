@@ -21,14 +21,9 @@ import sys
 import tempfile
 import time
 import tomllib
-from bisect import bisect_right
-from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections import Counter
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
-from itertools import accumulate, count
 from pathlib import Path
-from typing import NamedTuple
 
 from factory import config, lifecycle, mutation_scope, runner
 from factory.config import CONFIG_NAME, Config
@@ -1138,520 +1133,95 @@ def _rust_tests(path: str, source: str) -> dict[str, dict]:
     return found
 
 
-_SWIFT_OPERATOR = (
-    r"/=\-+!*%<>&|^?~\u00a1-\u00a7\u00a9\u00ab\u00ac\u00ae\u00b0-\u00b1"
-    r"\u00b6\u00bb\u00bf\u00d7\u00f7\u2016-\u2017\u2020-\u2027\u2030-\u203e"
-    r"\u2041-\u2053\u2055-\u205e\u2190-\u23ff\u2500-\u2775\u2794-\u2bff"
-    r"\u2e00-\u2e7f\u3001-\u3003\u3008-\u3030"
-)
-_SWIFT_IDENTIFIER = rf"(?:`[^`\n]+`|(?![0-9])(?:[a-zA-Z_0-9]|[^\x00-\x7f\s{_SWIFT_OPERATOR}])+)"
-_SWIFT_TOKEN = re.compile(
-    r'[ \t]*#(?:(?P<if>if\b)|(?P<branch>else(?:if)?\b)|(?P<endif>endif\b))|'
-    r'(?P<comment>//[^\n]*)|(?P<block_comment>/\*)|(?P<regex>\#+)/|'
-    r'(?P<hashes>\#*)(?P<quote>"""|")|'
-    rf'(?P<operator>\.{{2,}}|(?:(?!//|/\*)[{_SWIFT_OPERATOR}])+)|{_SWIFT_IDENTIFIER}|[^\s]',
-)
-_SWIFT_NESTING = {"/*": "(", "*/": ")"}
-_SWIFT_COMMENT = re.compile(r"/\*|\*/")
-_SWIFT_DIRECTIVE_END = re.compile(r"(?P<line_comment>//[^\r\n]*)|(?P<block_comment>/\*)|[\r\n]")
-_SWIFT_DIRECTIVE_TRAILER = re.compile(r"[ \t]*(?://|[\r\n]|$)")
-_SWIFT_NEWLINE = re.compile(r"[\r\n]")
-_SWIFT_MULTILINE_START = re.compile(r"[ \t]*[\r\n]")
-# A bare regex starts and ends with a nonblank character, unless the last blank is escaped.
-_SWIFT_BARE_REGEX = re.compile(
-    r"[^/]*/(?![/*\s])(?:\\[^\r\n]|[^/\\\r\n])*(?:\\[^\r\n]|[^/\\\r\n \t])/(?![/*])")
-_SWIFT_REGEX_GROUP = re.compile(r"\\.|[\[\]()]")
-_SWIFT_EXPRESSION_INTRODUCERS = {
-    "(", "[", "{", ",", ":", ";", "return", "throw", "yield", "case", "in", "where",
-    "if", "guard", "while", "switch", "try", "await", "consume", "borrow", "copy",
-    "repeat", "each", "discard",
-}
-
-# The declaration grammar reads sibling tokens one per line. A closed (), [] or {} group is
-# a single token: "()" when empty, "(...)" otherwise. `import struct A.B` declares nothing, and
-# a declaration without a body ends where the next one starts.
-_SWIFT_PATH = rf"{_SWIFT_IDENTIFIER}(?:\n\.\n{_SWIFT_IDENTIFIER})*"
-# `@Builder<Set<Int>>` ends at the first closing `>` that arguments, an attribute or a word follow.
-_SWIFT_ATTRIBUTE_GENERICS = r"(?:<\n(?:(?![{;}]).*\n)*?(?!->\n)[^\w\s]*>\n(?=[(@`\w]))?"
-_SWIFT_DECLARATION_MODIFIER = (
-    rf"(?:@\n(?:{_SWIFT_PATH}\n{_SWIFT_ATTRIBUTE_GENERICS})?(?:\(.*\)\n)?|"
-    r"(?:public|package|private|fileprivate|internal|open|final|static|nonisolated(?:\n\(.*\))?|"
-    r"mutating|nonmutating|consuming|borrowing|distributed|"
-    r"override|required|convenience|dynamic|indirect)\n)"
-)
-_SWIFT_DECLARATION = re.compile(
-    rf"(?m)^(?P<prefix>(?:(?<!^\.\n)(?:{_SWIFT_DECLARATION_MODIFIER}|"
-    rf"class\n(?={_SWIFT_DECLARATION_MODIFIER}*+func\n)))*+)"
-    r"(?<!^\.\n)(?:(?<!^import\n)|(?<=^\.\nimport\n))"
-    rf"(?P<kind>class|struct|enum|actor|protocol|extension|func)\n(?P<name>{_SWIFT_PATH})\n"
-    r"(?P<signature>(?:(?![{;}]|(?:class|struct|enum|actor|protocol|extension|func|import)\n).*\n)*+)"
-    r"(?P<body>\{.*\}\n)"
-)
-_SWIFT_TEST_ATTRIBUTE = re.compile(
-    r"(?m)^@\n(?:(?:Testing\n\.\n)?(?P<trait>Test|Suite)\n(?!\.\n)|`?objc`?\n(?P<args>\(\.\.\.\))\n)")
-_SWIFT_TYPE_METHOD = re.compile(r"(?m)^(?:static|class)$")
-_SWIFT_EFFECTS = re.compile(r"(?m)^(?:async|rethrows|throws(?:\n\(.*\))?)\n")
-_SWIFT_XCTEST_SIGNATURES = {"()", "()->Void", "()->Swift.Void", "()->()"}
-_SWIFT_NONVOID_RETURNS = {"Int", "Bool", "String", "Double"}
-_SWIFT_GENERICS = re.compile(r"<(?:->|[^<>])*+>")
-_SWIFT_SUPERCLASS = re.compile(rf"(?m)^:\n({_SWIFT_PATH})?")
-_SWIFT_RAW_PATH = rf"{_SWIFT_IDENTIFIER}(?:\s*\.\s*{_SWIFT_IDENTIFIER})*"
-_SWIFT_CENSUS = re.compile(
-    r"(?P<member>\.{2,}|\.\s*(?:import|func|class|struct|enum|actor|protocol|typealias)\b)"
-    rf"|\bimport\s+(?:(?:class|struct|enum|protocol|typealias|func|var|let)\s+)?(?P<module>{_SWIFT_RAW_PATH})"
-    r"|@\s*`?objc`?\s*\(\s*(?P<selector>`?test)"
-    rf"|@\s*(?P<attribute>{_SWIFT_RAW_PATH})|#(?P<macro>{_SWIFT_IDENTIFIER})"
-    r"|\b(?P<method>func)\s+`?test"
-    rf"|\b(?P<type>class|struct|enum|actor|protocol|typealias)\s+"
-    rf"(?!(?:func|var|subscript)\b)(?P<name>{_SWIFT_IDENTIFIER})"
-)
-_SWIFT_KNOWN_ATTRIBUTES = {
-    "Test", "Suite", "Tag", "testable", "available", "MainActor", "Sendable", "unchecked",
-    "preconcurrency", "retroactive", "discardableResult", "escaping", "autoclosure", "convention",
-    "isolated", "concurrent", "objc", "objcMembers", "nonobjc", "inline", "inlinable",
-    "usableFromInline", "frozen", "globalActor", "propertyWrapper", "resultBuilder", "attached",
-    "freestanding", "dynamicMemberLookup", "dynamicCallable", "main", "unknown", "TaskLocal",
-    "_exported", "_implementationOnly", "_extern", "_spi",
-}
-_SWIFT_KNOWN_MACROS = {
-    "if", "elseif", "else", "endif", "expect", "require", "warning", "error", "sourceLocation",
-    "available", "unavailable", "file", "fileID", "filePath", "line", "column", "function",
-    "dsohandle", "selector", "keyPath", "externalMacro", "Preview",
-}
-
-
-@dataclass
-class _SwiftNode:
-    text: str
-    start: int
-    end: int
-    guards: str
-    children: list[_SwiftNode]
-
-
-def _swift_group_end(delimiters: Iterable[tuple[str, int]]) -> int | None:
-    """Where an already open parenthesis or block comment closes, allowing nested ones."""
-    nested = ["("]
-    for text, end in delimiters:
-        match text:
-            case "(":
-                nested.append(text)
-            case ")":
-                nested.pop()
-                if not nested:
-                    return end
-    return None
-
-
-def _swift_block_comment_end(source: str, cursor: int) -> int | None:
-    return _swift_group_end(
-        (_SWIFT_NESTING[delimiter.group()], delimiter.end())
-        for delimiter in _SWIFT_COMMENT.finditer(source, cursor))
-
-
-def _swift_directive_end(
-    source: str, cursor: int, trivia: list[tuple[int, int]] | None,
-) -> tuple[int, bool]:
-    while found := _SWIFT_DIRECTIVE_END.search(source, cursor):
-        start, cursor = found.span()
-        match found.lastgroup:
-            case "line_comment":
-                if trivia is not None:
-                    trivia.append((start, cursor))
-                return cursor, True
-            case "block_comment":
-                end = _swift_block_comment_end(source, cursor)
-                if end is None:
-                    return len(source), False
-                if trivia is not None:
-                    trivia.append((start, end))
-                cursor = end
-                if _SWIFT_NEWLINE.search(source, start, end):
-                    # Do not swallow possible declarations after a multiline comment.
-                    return cursor, _SWIFT_DIRECTIVE_TRAILER.match(source, cursor) is not None
-            case _:
-                return start, True
-    return len(source), True
-
-
-def _swift_string_end(source: str, cursor: int, quote: str, hashes: str) -> int | None:
-    multiline = quote == '"""'
-    escape = r"(?s:.)" if multiline else r"[^\r\n]"
-    newline = "" if multiline else r"|(?P<newline>[\r\n])"
-    delimiter = re.compile(rf'(?P<close>{quote}{hashes})|\\{hashes}(?:(?P<interpolation>\()|{escape}){newline}')
-    while found := delimiter.search(source, cursor):
-        cursor = found.end()
-        match found.lastgroup:
-            case "close":
-                return cursor
-            case "interpolation":
-                end = _swift_group_end((token.text, token.end) for token in _swift_scan(source, cursor))
-                if end is None or (not multiline and _SWIFT_NEWLINE.search(source, cursor, end)):
-                    return None
-                cursor = end
-            case "newline":
-                return None
-    return None
-
-
-def _swift_bare_regex_end(source: str, start: int) -> int | None:
-    literal = _SWIFT_BARE_REGEX.match(source, start)
-    if not literal:
-        return None
-    # SE-0354: an unmatched ')' is an operator use such as foo(/x)/2,
-    # not a regex. Parentheses inside a character class are literal.
-    nested = []
-    for delimiter in _SWIFT_REGEX_GROUP.findall(literal.group()):
-        match delimiter, nested:
-            case ("[", _) | ("(", [] | [*_, "("]):
-                nested.append(delimiter)
-            case ("]", [*_, "["]) | (")", [*_, "("]):
-                nested.pop()
-            case ")", []:
-                return None
-    return literal.end()
-
-
-def _swift_literal_end(source: str, token: re.Match, operand: bool) -> int | None:
-    start, cursor = token.span()
-    match token.lastgroup:
-        case "quote":
-            quote, hashes = token["quote"], token["hashes"]
-            if quote == '"""':
-                # An extended single-line literal may start with two literal quotes.
-                if hashes and (end := _swift_string_end(source, cursor - 2, '"', hashes)):
-                    return end
-                if not _SWIFT_MULTILINE_START.match(source, cursor):
-                    return None
-            return _swift_string_end(source, cursor, quote, hashes)
-        case "regex":
-            closing = f"/{token['regex']}"
-            char = "." if _SWIFT_MULTILINE_START.match(source, cursor) else r"[^\r\n]"
-            literal = re.compile(rf"(?s)(?:\\{char}|(?!{closing}){char})*{closing}").match(source, cursor)
-            return literal and literal.end()
-        case "operator" if operand and "/" in token["operator"]:
-            return _swift_bare_regex_end(source, start)
-    return None
-
-
-def _swift_scan(
-    source: str, cursor: int, trivia: list[tuple[int, int]] | None = None,
-) -> Iterator[_SwiftNode]:
-    guards = []
-    previous, previous_end = "(", cursor
-    while found := _SWIFT_TOKEN.search(source, cursor):
-        start, cursor = found.span()
-        text = found.group()
-        kind = found.lastgroup
-        if kind in {"if", "branch", "endif"}:
-            cursor, balanced = _swift_directive_end(source, cursor, trivia)
-            text = source[start:cursor]
-            if not balanced:
-                yield _SwiftNode("<unbalanced>", start, cursor, "", [])
-        match kind, guards:
-            case "if", _:
-                guards.append(f"{text}\n")
-            case "branch", [*outer, branches]:
-                guards = [*outer, f"{branches}{text}\n"]
-            case "endif", [*outer, _]:
-                guards = outer
-            case "branch" | "endif", _:
-                yield _SwiftNode("<unbalanced>", start, cursor, "", [])
-            case "comment" | "block_comment", _:
-                if kind == "block_comment":
-                    end = _swift_block_comment_end(source, cursor)
-                    if end is None:
-                        yield _SwiftNode("<unbalanced>", start, len(source), "", [])
-                        return
-                    cursor = end
-                if trivia is not None:
-                    trivia.append((start, cursor))
-            case _:
-                # An infix slash needs balanced whitespace. With no space on its
-                # right, a regex can start after trivia, or in operand position
-                # (including inside a prefix operator token such as ^^/x/).
-                operand = previous not in {"func", "operator"} and (
-                    previous in _SWIFT_EXPRESSION_INTRODUCERS or source[previous_end:start])
-                if end := _swift_literal_end(source, found, operand):
-                    cursor, text = end, "<literal>"
-                    if trivia is not None and found.lastgroup != "operator":
-                        trivia.append((start, cursor))
-                elif kind in {"quote", "regex"} or text == "'":
-                    yield _SwiftNode("<unbalanced>", start, len(source), "", [])
-                    return
-                yield _SwiftNode(text, start, cursor, "".join(guards), [])
-                previous, previous_end = text, cursor
-    if guards:
-        yield _SwiftNode("<unbalanced>", cursor, cursor, "", [])
-
-
-def _swift_tree(tokens: Iterable[_SwiftNode]) -> tuple[list[_SwiftNode], bool]:
-    root = siblings = []
-    unclosed = []
-    balanced = True
-    for token in tokens:
-        match token.text, unclosed:
-            case "(" | "[" | "{", _:
-                siblings.append(token)
-                unclosed.append((token.text, token, siblings))
-                siblings = token.children
-            case (
-                (")", [*_, ("(", group, parent)])
-                | ("]", [*_, ("[", group, parent)])
-                | ("}", [*_, ("{", group, parent)])
-            ):
-                group.text += f"...{token.text}" if siblings else token.text
-                group.end = token.end
-                siblings = parent
-                unclosed.pop()
-            case ")" | "]" | "}" | "<unbalanced>", _:
-                balanced = False
-            case _:
-                siblings.append(token)
-    # Alternative #if branches can each open the brace that one shared '}' closes.
-    # Keep what follows an unclosed delimiter visible beside it.
-    for _, group, parent in reversed(unclosed):
-        parent += group.children
-    return root, balanced and not unclosed
-
-
-class _SwiftSuite(NamedTuple):
-    path: str
-    header: str
-    superclass: str | None
-
-
-_SwiftSuiteKey = tuple[Path, str]
-
-
-def _swift_superclass(signature: str) -> str | None:
-    for _ in range(signature.count("<")):  # innermost generic clauses first
-        signature = _SWIFT_GENERICS.sub("", signature)
-    base = _SWIFT_SUPERCLASS.search(signature)
-    return (base[1] or "").replace("\n", "").replace("`", "") if base else None
-
-
-class _SwiftProtection:
-    def __init__(self) -> None:
-        self.opaque: dict[str, tuple[Path, ...]] = {}
-        self.uncertain_types: dict[str, set[tuple[str, str]]] = defaultdict(set)
-
-    def census(
-        self, path: str, source: str, roots: tuple[Path, ...], trivia: list[tuple[int, int]],
-        resolved: set[int], bodies: list[range], protocols: list[range], balanced: bool,
-    ) -> None:
-        # Only the lexer can excuse comments and literals. The raw census does not
-        # depend on the declaration grammar and retains every source offset.
-        pieces, end = [], 0
-        for start, stop in trivia:
-            pieces.extend((source[end:start], " " * (stop - start)))
-            end = stop
-        pieces.append(source[end:])
-        text = "".join(pieces)
-        types, unresolved_types = set(), set()
-        test_context, unexplained, unknown_macro, orphan_suite = False, False, False, False
-        functions = iter(bodies)
-        body = next(functions, range(0))
-        for token in _SWIFT_CENSUS.finditer(text):
-            start = token.start()
-            while body and start >= body.stop:
-                body = next(functions, range(0))
-            if token["member"]:
-                continue
-            if module := token["module"]:
-                test_context |= module.split(".")[0].strip(" \t\r\n`") in {"Testing", "XCTest"}
-            elif token["selector"]:
-                test_context = True
-                unexplained |= start not in resolved
-            elif attribute := token["attribute"]:
-                name = re.sub(r"[\s`]", "", attribute)
-                trait = name.rsplit(".", 1)[-1]
-                if trait == "Test":
-                    test_context = True
-                    unexplained |= start not in resolved
-                elif trait == "Suite":
-                    test_context = True
-                    orphan_suite |= start not in resolved
-                if start not in body:
-                    unknown_macro |= name.removeprefix("Testing.") not in _SWIFT_KNOWN_ATTRIBUTES
-            elif macro := token["macro"]:
-                unknown_macro |= start not in body and macro not in _SWIFT_KNOWN_MACROS
-            elif token["method"]:
-                if start not in body and not any(start in protocol for protocol in protocols):
-                    test_context = True
-                    unexplained |= start not in resolved
-            else:
-                name = token["name"].strip("`")
-                types.add(name)
-                if token["type"] == "typealias" or start not in resolved:
-                    unresolved_types.add(name)
-        unknown_test_macro = test_context and unknown_macro
-        if unexplained or orphan_suite or unknown_test_macro or (test_context and not balanced):
-            self.opaque[path] = roots
-        if orphan_suite or unknown_test_macro or not balanced:
-            unresolved_types = types
-        for name in unresolved_types:
-            self.uncertain_types[name].add((path, source))
-
-
-def _swift_tests(
-    path: str, source: str, roots: tuple[Path, ...], suites: dict[_SwiftSuiteKey, list[_SwiftSuite]],
-    protection: _SwiftProtection | None = None,
-) -> dict[str, dict]:
-    """Collect test-like declarations without assuming which targets compile the file."""
-    package = str(roots[0])
-    # Any enclosing package may compile this source. The outermost root groups
-    # all sources that could share one of those packages, without parsing manifests.
-    suite_root = roots[-1]
-    found, occurrences = {}, defaultdict(count)
-    resolved, bodies, protocols, trivia = set(), [], [], []
-    line_starts = [line.start() for line in re.finditer("(?m)^", source)]
-
-    def position(offset):
-        """The 1-based line and UTF-8 column that Swift reports for an offset."""
-        line = bisect_right(line_starts, offset)
-        return line, len(source[line_starts[line - 1]:offset].encode()) + 1
-
-    def visit(nodes, parent, enclosing, extended, could_be_xctest):
-        lines = [f"{node.text}\n" for node in nodes]
-        at = dict(zip(accumulate(map(len, lines), initial=0), nodes))
-        for declaration in _SWIFT_DECLARATION.finditer("".join(lines)):
-            first = at[declaration.start()]
-            beginning = first.start
-            body = at[declaration.start("body")]
-            name = declaration["name"].replace("\n", "").replace("`", "")
-            qualified = f"{parent}.{name}" if parent else name
-            suite = suite_root, qualified
-            # Directives after the first attribute are already part of the source.
-            header = first.guards + enclosing + source[beginning:body.start]
-            kind, prefix = declaration["kind"], declaration["prefix"]
-            testing, selectors = False, {}
-            offset = declaration.start()
-            for attribute in _SWIFT_TEST_ATTRIBUTE.finditer(prefix):
-                first_attr = at[offset + attribute.start()].start
-                if attribute["args"]:
-                    selector = at[offset + attribute.start("args")].children[0].text.strip("`")
-                    if selector.startswith("test"):
-                        selectors[first_attr] = f"{parent}.{selector}"
-                elif attribute["trait"] == ("Test" if kind == "func" else "Suite"):
-                    testing = kind == "func"
-                    if protection is not None:
-                        resolved.add(first_attr)
-            if protection is not None:
-                start = at[declaration.start("kind")].start
-                resolved.add(start)
-            match kind:
-                case "func":
-                    signature = _SWIFT_EFFECTS.sub("", declaration["signature"]).replace("\n", "")
-                    xctest = (could_be_xctest and (name.startswith("test") or selectors)
-                              and not _SWIFT_TYPE_METHOD.search(prefix))
-                    if protection is not None:
-                        bodies.append(range(body.start, body.end))
-                        # A named return type can be an alias for Void. If it is not
-                        # a standard non-Void return, do not certify this as a helper.
-                        if (xctest and signature.startswith("()->")
-                                and signature not in _SWIFT_XCTEST_SIGNATURES
-                                and signature[4:].removeprefix("Swift.") not in _SWIFT_NONVOID_RETURNS):
-                            resolved.discard(start)
-                        else:
-                            resolved.update(selectors)
-                    if testing or (xctest and signature in _SWIFT_XCTEST_SIGNATURES):
-                        occurrence = next(occurrences[qualified])
-                        names = {qualified} if testing else {qualified, *selectors.values()}
-                        found[f"swift:{package}:{path}:{qualified}:{occurrence}"] = {
-                            "source": header + source[body.start:body.end],
-                            "aliases": names | {f"{root}::{name}" for root in roots for name in names},
-                            "language": "swift",
-                            "display": f"{path}:{qualified}",
-                            "path": path,
-                            "package": package,
-                            "package_roots": roots,
-                            "qualified": qualified,
-                            "extended": extended,
-                            "xctest_suite": None if testing else (suite_root, parent),
-                            "declaration_span": (position(beginning), position(body.start)),
-                        }
-                case "extension":
-                    # A superclass may come from another target or module. A source
-                    # scan cannot safely rule out XCTest for it or for an extension.
-                    visit(body.children, qualified, header, suite, True)
-                case "protocol":
-                    protocols.append(range(body.start, body.end))
-                case _:
-                    superclass = _swift_superclass(declaration["signature"]) if kind == "class" else None
-                    suites[suite].append(_SwiftSuite(path, header, superclass))
-                    visit(body.children, qualified, header, extended, superclass is not None)
-
-    tree, balanced = _swift_tree(_swift_scan(source, 0, trivia if protection is not None else None))
-    visit(tree, "", "", None, False)
-    if protection is not None:
-        protection.census(path, source, roots, trivia, resolved, bodies, protocols, balanced)
-    return found
-
-
-def _swift_suite_headers(
-    suite: _SwiftSuiteKey, suites: dict[_SwiftSuiteKey, list[_SwiftSuite]],
-    by_name: dict[str, list[_SwiftSuite]], uncertain_types: dict[str, set[tuple[str, str]]],
-) -> tuple[Counter[tuple[str, str]], frozenset[tuple[str, str]], frozenset[str], Counter[_SwiftSuite]]:
-    """Keep all plausible base/extension headers without assigning them to targets."""
-    root, name = suite
-
-    def declarations(name):
-        return suites.get((root, name)) or by_name.get(name, ())
-
-    # Another extension can declare a nested type, so its enclosing types count too.
-    scopes = name.split(".")
-    names = list(accumulate(scopes, "{}.{}".format))
-    missing = {(name, "") for name in names if not declarations(name)}
-    if (root, scopes[0]) not in suites:  # `extension Module.Suite`
-        names += accumulate(scopes[1:], "{}.{}".format)
-    seen, aliases, headers = set(names), set(), Counter()
-    superclass_names = set()
-    for name in names:  # grows while superclasses are found
-        aliases.update(part for part in name.split(".") if part in uncertain_types)
-        for path, header, base in declarations(name):
-            headers[path, header] += 1
-            if base is None:
-                continue
-            if not base:
-                missing.add((name, base))
-                continue
-            # A declaration in another package is a candidate, but can still be shadowed locally.
-            bases = [base, base.partition(".")[2]]
-            bases.extend(f"{scope}.{base}" for scope in accumulate(name.split("."), "{}.{}".format))
-            if not any((root, candidate) in suites for candidate in bases):
-                missing.add((name, base))
-            for candidate in filter(None, bases):
-                superclass_names.add(candidate)
-                if candidate not in seen:
-                    seen.add(candidate)
-                    names.append(candidate)
-    # Even declarations outside the preferred package can shadow an imported superclass.
-    superclass_declarations = Counter(
-        item for name in superclass_names for item in by_name.get(name, ())
-    )
-    return headers, frozenset(missing), frozenset(aliases), superclass_declarations
-
-
 def _swift_manifest(path: Path) -> bool:
     return re.fullmatch(r"Package(?:@swift-.*)?\.swift", path.name) is not None
 
 
-def _tests_at(ref: str, protection: _SwiftProtection | None = None) -> tuple[dict[str, dict], str]:
+def _swift_packages(paths: list[str]) -> set[Path]:
+    return {Path(path).parent for path in paths if path.endswith(".swift") and _swift_manifest(Path(path))}
+
+
+def _swift_roots(path: Path, packages: set[Path]) -> tuple[Path, ...]:
+    if _swift_manifest(path):
+        return ()
+    return tuple(parent for parent in path.parents if parent in packages)
+
+
+_SWIFT_REPRO_UNICODE = r"[^\x00-\x7f\s]"
+_SWIFT_REPRO_NAME = rf"(?:`[^`\n]+`|(?:[^\W\d]|{_SWIFT_REPRO_UNICODE})(?:\w|{_SWIFT_REPRO_UNICODE})*)"
+_SWIFT_REPRO_ARGS = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
+_SWIFT_REPRO_TOKEN = re.compile(
+    r'(?P<trivia>//[^\n]*|/\*(?:/\*.*?\*/|(?!/\*|\*/).)*\*/'
+    r'|(?P<hashes>\#*)(?P<quote>"""|")'
+    rf'(?:\\(?P=hashes){_SWIFT_REPRO_ARGS}|\\.|(?!(?P=quote)(?P=hashes))[^\\])*'
+    r'(?P=quote)(?P=hashes)'
+    r'|(?P<regex_hashes>\#+)/.*?/(?P=regex_hashes)'
+    r'|(?<![\w)/])/(?![/*\s])(?:\\.|\[[^\]\n]*\]|[^/\n])+/)'
+    r'|(?<![\w.])\bimport[^\n;{}]*'
+    rf'|@(?P<attribute>[\w.]+)(?:<[^\n{{}}()]*>)?\s*(?:{_SWIFT_REPRO_ARGS})?'
+    rf'|(?<![\w.])\b(?P<type>class|struct|enum|actor|extension|protocol)\s+'
+    rf'(?P<scope>(?!func\b){_SWIFT_REPRO_NAME}(?:\s*\.\s*{_SWIFT_REPRO_NAME})*)\s*(?P<header>[^{{}};\n]*)\{{'
+    rf'|(?<![\w.])\b(?P<method>(?:class|static)\s+(?:\w+\s+)*)?func\s+(?P<name>{_SWIFT_REPRO_NAME})'
+    r'\s*(?P<empty>\(\s*\)(?:[ \t]+(?:async|(?:re)?throws)(?:\([^()\n]*\))?)*)?'
+    r'(?:[ \t]*->[ \t]*(?P<return>[\w.]+|\(\s*\)|[^\s]))?'
+    r'|(?P<brace>[{};])',
+    re.DOTALL,
+)
+
+
+def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, dict]:
+    """Suggest repro names, not target membership or test protection. Execution confirms the match."""
+    found = {}
+    scopes: list[tuple[str, bool] | None] = []
+    testing, objc = False, None
+    for token in _SWIFT_REPRO_TOKEN.finditer(source):
+        if token["trivia"]:
+            continue
+        if attribute := token["attribute"]:
+            testing |= attribute in {"Test", "Testing.Test"}
+            if attribute == "objc":
+                selector = re.search(r"\(\s*(test\w*)\s*\)", token[0])
+                objc = selector[1] if selector else None
+            continue
+        if kind := token["type"]:
+            scope = ".".join(part.strip().strip("`") for part in token["scope"].split("."))
+            xctest = kind == "extension" or (kind == "class" and ":" in token["header"])
+            scopes.append((scope, xctest))
+        elif token["brace"] == "{":
+            scopes.append(None)
+        elif token["brace"] == "}" and scopes:
+            scopes.pop()
+        elif (raw_name := token["name"]) and all(scope is not None for scope in scopes):
+            name = raw_name.strip("`")
+            parent = ".".join(scope[0] for scope in scopes)
+            xctest = (scopes and scopes[-1][1] and not token["method"] and token["empty"]
+                      and (name.startswith("test") or objc)
+                      and (token["return"] in {None, "Void", "Swift.Void"} or re.fullmatch(r"\(\s*\)", token["return"])))
+            if testing or xctest:
+                qualified = f"{parent}.{name}" if parent else name
+                names = {qualified}
+                if not testing and objc:
+                    names.add(f"{parent}.{objc}")
+                framework = "testing" if testing else "xctest"
+                key = f"swift:{roots[0]}:{path}:{qualified}:{framework}"
+                record = found.setdefault(key, {
+                    "aliases": set(), "language": "swift", "path": path, "package": str(roots[0]),
+                    "package_roots": roots, "qualified": qualified, "xctest": not testing,
+                })
+                record["aliases"].update(names | {f"{root}::{name}" for root in roots for name in names})
+        testing, objc = False, None
+    return found
+
+
+def _tests_at(ref: str, *, include_swift: bool = True) -> tuple[dict[str, dict], str]:
     listing = timed(["git", "ls-tree", "-r", "--name-only", "-z", ref])
     if listing.returncode:
         return {}, listing.stdout + listing.stderr
-    found, swift_tests = {}, {}
-    swift_suites = defaultdict(list)
-    listing_paths = listing.stdout.split("\0")
-    packages = {Path(path).parent for path in listing_paths
-                if path == "Package.swift" or path.endswith("/Package.swift")}
-    for path in listing_paths:
-        roots = ()
-        if path.endswith(".swift"):
-            source = Path(path)
-            if not _swift_manifest(source) or source.parent not in packages:
-                roots = tuple(parent for parent in source.parents if parent in packages)
+    found = {}
+    paths = listing.stdout.split("\0")
+    packages = _swift_packages(paths) if include_swift else set()
+    for path in paths:
+        roots = _swift_roots(Path(path), packages) if packages and path.endswith(".swift") else ()
         if not roots and not path.endswith((".py", ".rs")):
             continue
         blob = timed(["git", "show", f"{ref}:{path}"])
@@ -1661,93 +1231,91 @@ def _tests_at(ref: str, protection: _SwiftProtection | None = None) -> tuple[dic
             if path.endswith(".py"):
                 tests = _python_tests(path, blob.stdout)
             elif roots:
-                swift_tests.update(_swift_tests(path, blob.stdout, roots, swift_suites, protection))
-                continue
+                tests = _swift_tests(path, blob.stdout, roots)
             else:
                 tests = _rust_tests(path, blob.stdout)
         except SyntaxError:
             continue
         found.update(tests)
-    by_name = defaultdict(list)
-    if protection is not None:
-        for (_, name), group in swift_suites.items():
-            by_name[name].extend(group)
-    uncertain_types = protection.uncertain_types if protection is not None else {}
-    headers = {None: (Counter(), frozenset(), frozenset(), Counter())}
-    all_headers = None
-    for record in swift_tests.values():
-        suite = record["xctest_suite"] or record["extended"]
-        if suite not in headers:
-            resolved, missing, aliases, bases = _swift_suite_headers(
-                suite, swift_suites, by_name, uncertain_types,
-            )
-            # The framework root is normally missing from source but can still be shadowed.
-            if aliases or any(base not in {"XCTestCase", "XCTest.XCTestCase"} for _, base in missing):
-                # An alias or unresolved reference can lead to any suite.
-                if all_headers is None:
-                    all_headers = Counter((item.path, item.header) for group in swift_suites.values()
-                                          for item in group)
-                    all_headers.update({item for group in uncertain_types.values() for item in group})
-                resolved = all_headers
-            headers[suite] = resolved, missing, aliases, bases
-        resolved, missing, aliases, bases = headers[suite]
-        record["suite_headers"] = resolved
-        if protection is not None:
-            record["suite_state"] = bool(resolved), missing, aliases, bases
-    found.update(swift_tests)
     return found, ""
 
 
 def _same_test(before: dict, after: dict) -> bool:
-    return before["source"] == after["source"] and (
-        "suite_headers" not in before or (
-            before.get("suite_state") == after.get("suite_state")
-            and not (before["suite_headers"] - after["suite_headers"])
-        )
-    )
+    return before["source"] == after["source"]
+
+
+_SWIFT_TEST_MARKER = re.compile(
+    r"\bimport\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?(?:XCTest|Testing)\b"
+    r"|\bXCTestCase\b|@(?:Testing\.)?(?:Test|Suite)\b"
+)
+_SWIFT_TEST_METHOD = re.compile(r"\bfunc\s+`?test")
+
+
+def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool, str]:
+    listing = timed(["git", "ls-tree", "-r", "--name-only", "-z", base])
+    if listing.returncode:
+        return False, listing.stdout + listing.stderr
+    paths = listing.stdout.split("\0")
+    packages = _swift_packages(paths)
+    if not packages:
+        return True, ""
+    diff = timed(["git", "diff", "--name-status", "--no-renames", "-z", base, "HEAD"])
+    if diff.returncode:
+        return False, diff.stdout + diff.stderr
+    fields = iter(diff.stdout.split("\0"))
+    changes = {path: status for status, path in zip(fields, fields) if path not in exempt}
+    manifests = {Path(path).parent: path for path in changes if _swift_manifest(Path(path))}
+    protected_manifests = set()
+    errors = []
+    for path in paths:
+        if not path.endswith(".swift"):
+            continue
+        swift = Path(path)
+        affected = manifests.keys() & swift.parents if manifests else set()
+        changed = path in changes and changes[path] != "A"
+        if not changed and not affected:
+            continue
+        roots = _swift_roots(swift, packages)
+        if not roots:
+            continue
+        # The outermost root includes all path components considered by nested packages.
+        parts = swift.relative_to(roots[-1]).parts
+        if "Tests" not in parts:
+            blob = timed(["git", "show", f"{base}:{path}"])
+            if blob.returncode:
+                return False, blob.stdout + blob.stderr
+            outside_sources = "Sources" not in swift.relative_to(roots[0]).parts
+            if not (_SWIFT_TEST_MARKER.search(blob.stdout)
+                    or (outside_sources and _SWIFT_TEST_METHOD.search(blob.stdout))):
+                continue
+        protected_manifests.update(affected)
+        if changed:
+            errors.append(f"{path}: existing Swift test files are immutable on bug tickets; add new tests in a new file")
+    errors.extend(f"{manifests[parent]}: SwiftPM manifests at or above existing Swift tests are immutable on bug tickets"
+                  for parent in sorted(protected_manifests))
+    return not errors, "\n".join(errors)
 
 
 def check_existing_tests(base: str, exempt: frozenset[str] = frozenset()) -> tuple[bool, str]:
-    """`exempt`: paths whose exact content was externally approved (`--add-only-allow`); test
-    functions in them may change, every other existing test may not."""
+    """Protect existing tests except in paths explicitly approved by `--add-only-allow`."""
     common = timed(["git", "merge-base", base, "HEAD"])
     if common.returncode:
         return False, common.stdout + common.stderr
     base = common.stdout.strip()
-    base_swift, head_swift = _SwiftProtection(), _SwiftProtection()
-    before, error = _tests_at(base, base_swift)
+    before, error = _tests_at(base, include_swift=False)
     if error:
         return False, error
-    after, error = _tests_at("HEAD", head_swift)
+    after, error = _tests_at("HEAD", include_swift=False)
     if error:
         return False, error
-    changed, reported = [], set()
+    changed = []
     for key, record in before.items():
-        path = record.get("path")
-        if path not in exempt and (key not in after or not _same_test(record, after[key])):
+        if record.get("path") not in exempt and (key not in after or not _same_test(record, after[key])):
             changed.append(f"{record['display']}: {'deleted' if key not in after else 'modified'}")
-            reported.add(path)
-            if key in after and "suite_headers" in record:
-                reported.update(suite_path for suite_path, _ in record["suite_headers"] - after[key]["suite_headers"])
-    # An enclosing package can use a custom target inside a nested package.
-    packages = {root for record in before.values() for root in record.get("package_roots", ())}
-    packages.update(root for roots in base_swift.opaque.values() for root in roots)
-    if packages:
-        diff = timed(["git", "diff", "--name-status", "--no-renames", "-z", base, "HEAD"])
-        if diff.returncode:
-            return False, diff.stdout + diff.stderr
-        fields = iter(diff.stdout.split("\0"))
-        for status, path in zip(fields, fields):
-            if path in exempt:
-                continue
-            manifest = Path(path)
-            if manifest.parent in packages and _swift_manifest(manifest):
-                changed.append(f"{path}: SwiftPM manifest changed in a package with existing tests")
-            if path not in reported and (path in base_swift.opaque or (
-                status != "A" and not packages.isdisjoint(head_swift.opaque.get(path, ()))
-            )):
-                changed.append(f"{path}: unresolved Swift test syntax; leave this file unchanged")
-    return not changed, "\n".join(changed)
+    passed, detail = _check_swift_existing_tests(base, exempt)
+    if not passed:
+        changed.append(detail)
+    return passed and not changed, "\n".join(changed)
 
 
 def _matches_test_id(test_id: str, record: dict) -> bool:
@@ -1862,9 +1430,7 @@ _SWIFT_BUILD_ERROR = re.compile(r"(?m)^(?:error: .+\.swift:\d+:\d+ |.+\.swift:\d
 def _swift_testing_outcome(events: Path, record: dict, checkout: Path) -> str | None:
     selector = re.compile(_swift_selector(record))
     source_path = checkout.resolve() / record["path"]
-    first, last = record["declaration_span"]
-    tests, ran, failed = {}, set(), set()
-    passed = False
+    tests, ran, failed, ended, failures = {}, set(), set(), set(), set()
     try:
         with events.open(encoding="utf-8") as stream:
             for line in stream:
@@ -1872,8 +1438,7 @@ def _swift_testing_outcome(events: Path, record: dict, checkout: Path) -> str | 
                 match row["kind"], row["payload"]:
                     case "test", {"kind": "function", "id": test, "sourceLocation": location} as function:
                         path = Path(location.get("_filePath", location.get("filePath", "")))
-                        if (first <= (location["line"], location["column"]) <= last and path == source_path
-                                and selector.search(test)):
+                        if path == source_path and selector.search(test):
                             tests[test] = function["isParameterized"]
                     case "event", {"kind": kind, "testID": test} as event if test in tests:
                         match kind:
@@ -1889,12 +1454,16 @@ def _swift_testing_outcome(events: Path, record: dict, checkout: Path) -> str | 
                                 if issue.get("isFailure", not issue.get("isKnown")):
                                     failed.add(test)
                             case "testEnded" if test in ran:
-                                passed = True
+                                ended.add(test)
                         if test in failed and test in ran:
-                            return "failed"
+                            failures.add(test)
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    return "passed" if passed else None
+    if len(tests) != 1:
+        return "ambiguous" if tests else None
+    if failures:
+        return "failed"
+    return "passed" if ended else None
 
 
 def _run_swift_repro(
@@ -1925,8 +1494,6 @@ def _repro_head_record(
     record = head.get(test_key)
     if record is None or not _matches_test_id(test_id, record):
         return None, f"declared reproduction test `{test_id}` is missing at HEAD"
-    if record.get("xctest_suite"):
-        return None, _XCTEST_REPRO_UNSUPPORTED
     if not _same_test(test_record, record):
         return None, f"declared reproduction test changed at HEAD: `{test_id}`"
     return record, ""
@@ -1938,6 +1505,8 @@ def _swift_head_failure(
     match outcome:
         case "failed":
             reason = "reproduction test still fails at HEAD"
+        case "ambiguous":
+            reason = f"multiple Swift test functions match `{test_id}` at HEAD"
         case _:
             reason = f"selected Swift test `{test_id}` did not pass in execution"
     return f"{reason} ({check.name}, exit {process.returncode})\n{process.stdout}{process.stderr}"
@@ -1966,11 +1535,30 @@ def _select_swift_repro(
 
 
 def _check_swift_reproduction(
-    test_id: str, test_key: str, test_record: dict, test_commit: str, head: dict[str, dict], execution,
+    base: str, test_id: str, test_record: dict, test_commit: str, head: dict[str, dict], execution,
 ) -> list[tuple[str, str, str]]:
-    head_record, error = _repro_head_record(test_id, test_key, test_record, head)
-    if head_record is None:
-        return [("bug-repro-head", "FAIL", error)]
+    path = test_record["path"]
+    common = timed(["git", "merge-base", base, "HEAD"])
+    if common.returncode:
+        return [("bug-repro-head", "FAIL", common.stdout + common.stderr)]
+    existing = timed(["git", "--literal-pathspecs", "ls-tree", "--full-tree", "-z", common.stdout.strip(), "--", path])
+    if existing.returncode:
+        return [("bug-repro-head", "FAIL", existing.stdout + existing.stderr)]
+    if existing.stdout:
+        return [("bug-repro-head", "FAIL", f"put the reproduction test in a new Swift file: {path} already exists at the merge-base")]
+    matches = [record for record in head.values()
+               if record["language"] == "swift" and record["path"] == path and _matches_test_id(test_id, record)]
+    if any(record["xctest"] for record in matches):
+        return [("bug-repro-head", "FAIL", _XCTEST_REPRO_UNSUPPORTED)]
+    if not matches:
+        return [("bug-repro-head", "FAIL", f"declared reproduction test `{test_id}` is missing at HEAD")]
+    blobs = timed(["git", "rev-parse", f"{test_commit}:{path}", f"HEAD:{path}"])
+    if blobs.returncode:
+        return [("bug-repro-head", "FAIL", blobs.stdout + blobs.stderr)]
+    before_blob, head_blob = blobs.stdout.splitlines()
+    if before_blob != head_blob:
+        return [("bug-repro-head", "FAIL", f"reproduction test changed at HEAD: {path}; put later tests in a separate file")]
+    head_record = matches[0]
     check, error = _select_swift_repro(test_id, head_record, execution)
     if check is None:
         return [("bug-repro-head", "FAIL", error)]
@@ -1981,6 +1569,8 @@ def _check_swift_reproduction(
     match process.returncode, outcome:
         case 124, _:
             return [("bug-repro-before", "FAIL", output)]
+        case _, "ambiguous":
+            return [("bug-repro-before", "FAIL", f"multiple Swift test functions match `{test_id}` at the test commit\n{output}")]
         case _, None if not _SWIFT_BUILD_ERROR.search(output):
             return [("bug-repro-before", "FAIL", f"selected Swift test `{test_id}` did not run\n{output}")]
         case (0, _) | (_, "passed"):
@@ -2030,7 +1620,7 @@ def check_bug_reproduction(
             "FAIL",
             f"no bug-ticket commit adds declared reproduction test `{test_id}`",
         )]
-    if any(record.get("xctest_suite") for _, record in added):
+    if any(record.get("xctest") for _, record in added):
         return [("bug-repro-before", "FAIL", _XCTEST_REPRO_UNSUPPORTED)]
     match sorted({record["language"] for record in named.values()}):
         case [_, *_, "swift"] as languages:
@@ -2045,7 +1635,9 @@ def check_bug_reproduction(
     test_key, test_record = added[0]
     match test_record["language"]:
         case "swift":
-            return _check_swift_reproduction(test_id, test_key, test_record, test_commit, head, execution)
+            if len(added) != 1:
+                return [("bug-repro", "FAIL", f"multiple Swift reproduction candidates match `{test_id}`; use a unique test ID")]
+            return _check_swift_reproduction(base, test_id, test_record, test_commit, head, execution)
 
     command, exclusive = _repro_command(test_id, test_record)
     gpu_lock = _acquire_exclusive(execution) if exclusive else None
