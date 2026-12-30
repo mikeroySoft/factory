@@ -859,9 +859,8 @@ class SwiftSuiteProtectionTest(unittest.TestCase):
         self.assertIn("modified", self.assert_edit(source, edited))
         self.assertIn("unresolved Swift test syntax", self.assert_edit(source, edited, patch_parser=True))
 
-    def test_unknown_attribute_still_protects_suite_and_xctest_context_without_import(self):
-        for test_context in ("@Suite struct Cases {}\n",
-                             "class Cases: XCTestCase { func testExpiry() {} }\n"):
+    def test_unknown_attribute_still_protects_suite_and_test_like_context_without_import(self):
+        for test_context in ("@Suite struct Cases {}\n", "func testExpiry() {}\n"):
             with self.subTest(test_context=test_context):
                 before = test_context + "@Generate struct Helpers {}\n"
                 self.assertIn("unresolved Swift test syntax", self.assert_edit(before, before + "// edit\n"))
