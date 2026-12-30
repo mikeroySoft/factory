@@ -1314,7 +1314,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. XCTest repros
    are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
    write the repro as a Swift Testing `@Test` instead. Existing-test protection
-   still covers both frameworks.
+   still covers both frameworks. When Factory cannot account for possible tests
+   in an existing Swift file, leave that file unchanged and add tests in a new
+   file. Unresolved suite names, including aliases, also protect any existing
+   type declaration that could supply the suite.
 
    Set `swift_package` on each SwiftPM test check the gate should use for
    reproduction. It is the repository-relative package directory (`"."` for

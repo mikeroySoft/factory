@@ -656,7 +656,7 @@ class SwiftSuiteProtectionTest(unittest.TestCase):
 
             with mock.patch.object(gate, "timed", side_effect=fail_diff):
                 self.assertEqual(gate.check_existing_tests(base, frozenset({manifest})),
-                                  (False, "partial diff failed"))
+                                 (False, "partial diff failed"))
 
     def assert_edit(self, before, after, *, patch_parser=False, allowed=False):
         with repository() as (repo, _):

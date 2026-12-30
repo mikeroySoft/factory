@@ -113,7 +113,7 @@ KNOWN_KEYS = {
 }
 # Normalized numeric fields of an `llm-usage` event; a worker profile maps each to JSON paths.
 USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cost")
-CHECK_KEYS = ("name", "run", "exclusive", "when", "proof")
+CHECK_KEYS = ("name", "run", "exclusive", "when", "proof", "swift_package")
 CHECK_TIERS = ("attempt", "pr", "release")
 # Repository-owned opt-in (`proof = "mutation-v1"` on a `when = "pr"` check): High-risk PR
 # gates then accept that check only from the runner's own completion record, never from

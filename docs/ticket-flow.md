@@ -166,7 +166,10 @@ requires red at the test-introduction commit and green at HEAD. XCTest repros
 are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
 write a Swift Testing `@Test` repro instead. Existing-test protection still
 covers both frameworks: it scans tracked source and guards manifest changes
-independently of the configured checks and SwiftPM. See [the gate contract](../README.md).
+independently of the configured checks and SwiftPM. If a Swift file contains
+possible tests the gate cannot resolve, keep that file unchanged and add tests
+in a new file. Unresolved suite relationships also protect existing type
+headers. See [the gate contract](../README.md).
 
 ## Owner requeues
 
