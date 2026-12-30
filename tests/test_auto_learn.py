@@ -8,7 +8,9 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 
@@ -180,6 +182,125 @@ class AutoLearnTest(unittest.TestCase):
         self.assertEqual(event["branch"], f"agent/lessons-{datetime.now().astimezone().date().isoformat()}-t10")
         learn.learn_pass()  # the count restarts after the recorded run
         self.propose.assert_called_once()
+
+    def git(self, *args: str) -> str:
+        return REAL_RUN(["git", *args], cwd=self.cfg.root).stdout.strip()
+
+    def seed_lessons_base(self) -> None:
+        origin = self.cfg.factory / "origin.git"
+        self.git("init", "-q", "--bare", "-b", "main", str(origin))
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.com")
+        lessons = learn.lessons_content(self.cfg.root, list(range(1, 11)),
+                                        "- Run `make test` before the gate.\n")
+        (self.cfg.root / learn.LESSONS_NAME).write_text(lessons)
+        self.git("add", learn.LESSONS_NAME)
+        self.git("commit", "-qm", "seed lessons")
+        self.git("remote", "add", "origin", str(origin))
+        self.git("push", "-q", "origin", "main")
+        self.finish(range(1, 11))
+
+    def test_unchanged_lessons_complete_the_batch_without_a_branch(self) -> None:
+        self.seed_lessons_base()
+        # The checkout used to build the model prompt is not the publication base.
+        (self.cfg.root / learn.LESSONS_NAME).write_text("- stale local copy\n")
+        with mock.patch.object(learn, "chore_pr", REAL_CHORE_PR), \
+                mock.patch.object(dispatch, "push_and_pr") as publish:
+            learn.learn_pass()
+            [event] = self.learns()
+            self.assertEqual(event.get("status"), "unchanged", event)
+            self.assertIsNone(event["branch"])
+            self.assertEqual(learn.finished_since_learn(), 0)
+            learn.learn_pass()
+            publish.assert_not_called()
+        self.propose.assert_called_once()
+        self.assertEqual(self.git("branch", "--list", "agent/lessons-*"), "")
+        self.assertFalse(list(self.cfg.factory.glob("wt-lessons-*")))
+
+    def test_evaluated_unchanged_lessons_match_origin_not_the_local_checkout(self) -> None:
+        self.seed_lessons_base()
+        (self.cfg.root / learn.LESSONS_NAME).write_text("- stale local copy\n")
+        with mock.patch.object(learn.config, "load", return_value=self.cfg), \
+                mock.patch.object(learn, "chore_pr", REAL_CHORE_PR), \
+                mock.patch.object(dispatch, "push_and_pr") as publish:
+            self.assertEqual(learn.main(["--evaluate"]), 0)
+            learn.learn_pass()
+            publish.assert_not_called()
+        [event] = self.learns()
+        self.assertEqual(event["status"], "unchanged")
+        self.assertIsNone(event["branch"])
+        self.assertEqual(event["evaluation"], {})
+        self.propose.assert_called_once()
+        self.assertEqual(self.git("branch", "--list", "agent/lessons-*"), "")
+
+    def test_evaluated_changed_lessons_are_not_skipped(self) -> None:
+        self.seed_lessons_base()
+        rejected = {"candidate": "lessons", "status": "rejected", "reason": "regression"}
+        # The committed lesson starts with "Run"; neither sort order implies equality.
+        for lesson in ("Check the logs.", "Verify the gate report."):
+            with self.subTest(lesson=lesson):
+                self.propose.return_value = ([lesson], None)
+                # Even if the local copy matches, replay changes relative to origin.
+                path = self.cfg.root / learn.LESSONS_NAME
+                path.write_text(learn.lessons_content(self.cfg.root, list(range(1, 11)), f"- {lesson}\n"))
+                with mock.patch.object(learn, "evaluate_candidates", return_value={"lessons": rejected}):
+                    event = learn.run(self.cfg, evaluate=True)
+                self.assertEqual(event["evaluation"], {"lessons": "rejected"})
+
+    def test_evaluated_local_learn_skips_replaying_identical_lessons(self) -> None:
+        self.cfg.manager = None
+        self.finish(range(1, 11))
+        path = self.cfg.root / learn.LESSONS_NAME
+        content = learn.lessons_content(
+            self.cfg.root, list(range(1, 11)), "- Run `make test` before the gate.\n",
+        )
+        path.write_text(content)
+        with mock.patch.object(learn.config, "load", return_value=self.cfg), \
+                mock.patch.object(learn, "evaluate_candidates", return_value={
+                    "lessons": {
+                        "candidate": "lessons", "status": "rejected", "reason": "regression",
+                        "tickets": [], "cost": {"tokens": 0, "seconds": 0},
+                    },
+                }):
+            self.assertEqual(learn.main(["--evaluate"]), 0)
+        [event] = self.learns()
+        self.assertEqual(event["evaluation"], {})
+        self.assertEqual(path.read_text(), content)
+
+    def test_manual_unchanged_learn_reports_no_pr_and_explains_why(self) -> None:
+        self.seed_lessons_base()
+        out = StringIO()
+        with mock.patch.object(learn.config, "load", return_value=self.cfg), \
+                mock.patch.object(learn, "chore_pr", REAL_CHORE_PR), \
+                mock.patch.object(dispatch, "push_and_pr") as publish, redirect_stdout(out):
+            self.assertEqual(learn.main([]), 0)
+            publish.assert_not_called()
+        self.assertIn(f"{learn.LESSONS_NAME} unchanged; no lessons PR", out.getvalue())
+        [decision] = [
+            row for row in lifecycle.read_events(self.events)
+            if row.get("event") == "decision" and row.get("stage") == "learn"
+        ]
+        self.assertEqual(decision["chosen"], "skip")
+        self.assertEqual(decision["rationale"], "lessons match the base")
+
+    def test_lessons_commit_hook_failure_preserves_stderr_and_the_batch(self) -> None:
+        self.seed_lessons_base()
+        self.propose.return_value = (["A new lesson."], None)
+        hooks = self.cfg.factory / "hooks"
+        hooks.mkdir()
+        hook = hooks / "pre-commit"
+        hook.write_text("#!/bin/sh\necho 'lessons rejected by pre-commit hook' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.git("config", "core.hooksPath", str(hooks))
+        with mock.patch.object(learn, "chore_pr", REAL_CHORE_PR), \
+                mock.patch.object(dispatch, "push_and_pr") as publish:
+            learn.learn_pass()
+            publish.assert_not_called()
+        [event] = self.learns()
+        self.assertEqual(event["status"], "failed")
+        self.assertIn("lessons rejected by pre-commit hook", event["reason"])
+        self.assertEqual(learn.finished_since_learn(), 10)
 
     def test_open_lessons_pr_skips_and_keeps_the_count(self) -> None:
         self.finish(range(1, 11))
