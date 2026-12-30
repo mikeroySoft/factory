@@ -179,3 +179,45 @@ class WatchResumeTest(unittest.TestCase):
             with self.subTest(source=source):
                 self.unavailable = source
                 self.assert_stays_open()
+
+
+class RecentResumeTest(unittest.TestCase):
+    def resumed(self, *rows, history=()):
+        base = {"ticket": 104800, "repository": "acme/product", "at": RESUMED}
+        # Journal rows are parsed JSON, so compare by value with an equally fresh ticket number.
+        events = json.loads(json.dumps([{**base, **row} for row in rows]))
+        with mock.patch.object(dispatch, "REPO", "acme/product", create=True), \
+             mock.patch.object(dispatch, "gh_json", return_value=[list(history)]), \
+             mock.patch.object(watch, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            return watch._recent_resume("acme/product", int("104800"), events)
+
+    def test_only_applied_requeues_and_owner_generations_count(self):
+        decision = {"event": "human-decision", "action": {"name": "requeue_agent"}, "status": "success"}
+        generation = {"event": "generation", "cause": "owner_requeue"}
+        self.assertTrue(self.resumed(decision))
+        self.assertTrue(self.resumed(generation))
+        for row in (
+            {**decision, "event": "audit"},
+            {**decision, "event": "notification"},
+            {**decision, "action": {"name": "route_ticket"}},
+            {**decision, "repository": "acme/another"},
+            {**generation, "event": "claimed"},
+            {**generation, "event": "release"},
+            {**generation, "cause": "manager_retry"},
+            {**generation, "cause": "scope_change"},
+        ):
+            with self.subTest(row=row):
+                self.assertFalse(self.resumed(row))
+
+    def test_only_recent_reopen_or_agent_label_history_counts(self):
+        agent = {"name": config.LABEL_AGENT}
+        self.assertTrue(self.resumed(history=[{"event": "labeled", "label": agent, "created_at": RESUMED}]))
+        for row in (
+            {"event": "unlabeled", "label": agent, "created_at": RESUMED},
+            {"event": "assigned", "created_at": RESUMED},
+            {"event": "labeled", "label": {"name": "wontfix"}, "created_at": RESUMED},
+            {"event": "labeled", "label": agent, "created_at": (NOW - timedelta(hours=24)).isoformat()},
+        ):
+            with self.subTest(row=row):
+                self.assertFalse(self.resumed(history=json.loads(json.dumps([row]))))
