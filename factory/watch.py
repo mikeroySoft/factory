@@ -225,7 +225,8 @@ def _dispatcher_cause(row: dict) -> str:
     if expired := re.search(r"claim expired([^;]*)", reason):
         return f"claim-expired:{expired[1].strip()}"
     # `str()` of a subprocess error names the command and outcome, but not the class.
-    command_error = re.search(r"Command '(\[.*?\])' (returned|died|timed out)", reason, re.DOTALL)
+    # Quotes around the argv list depend on the Python build (some 3.15 builds omit them).
+    command_error = re.search(r"Command '?(\[.*?\])'? (returned|died|timed out)", reason, re.DOTALL)
     exception = re.search(r"\b([A-Za-z_]\w*)\(", reason)
     words = []
     if command_error:

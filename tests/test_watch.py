@@ -1003,7 +1003,7 @@ class DispatcherCauseEdgeTest(DispatcherFingerprintTest):
                 self.assertEqual(self.cause(reason), expected)
 
     def test_command_text_is_parsed_with_and_without_quotes_around_argv(self):
-        # str() of a subprocess error quotes the argv list up to Python 3.14 but not on 3.15.
+        # str() of a subprocess error quotes the argv list on some Python builds, not on others.
         for outcome, name in (("returned non-zero exit status 1.", "CalledProcessError"),
                               ("died with <Signals.SIGKILL: 9>.", "CalledProcessError"),
                               ("timed out after 7 seconds", "TimeoutExpired")):
