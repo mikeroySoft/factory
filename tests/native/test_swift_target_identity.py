@@ -464,6 +464,98 @@ swift_package = "."
             self.assertEqual(gate.check_existing_tests(base),
                              (False, f"{extension}:Cards.expiry: modified"))
 
+    def test_outer_package_reproduces_a_test_below_a_nested_manifest(self):
+        with repository() as (repo, _):
+            manifest(repo, '.testTarget(name: "OuterTests", path: "Quality", '
+                     'exclude: ["Nested/Package.swift", "Nested/Tests"])')
+            manifest(repo, '.testTarget(name: "InnerTests")', "Quality/Nested/Package.swift")
+            configure(repo)
+            write(repo, "Quality/Nested/Tests/InnerTests/Inner.swift",
+                  "import Testing\n@Test func innerCase() {}\n")
+            write(repo, "Quality/Value.swift", "let fixtureValue = 0\n")
+            snapshot(repo, "outer test target with sources below a nested manifest")
+            base = git(repo, "rev-parse", "HEAD")
+            write(repo, "Quality/Nested/Expiry.swift", "import Testing\n"
+                  "struct Cards { @Test func expiry() { #expect(fixtureValue == 1) } }\n")
+            snapshot(repo, "introduce the reproduction")
+            write(repo, "Quality/Value.swift", "let fixtureValue = 1\n")
+            snapshot(repo, "fix the bug")
+
+            for name in ("Cards.expiry", ".::Cards.expiry"):
+                with self.subTest(name=name):
+                    self.assertIn("Expectation failed", self.assert_reproduced(base, name))
+
+    def test_overload_on_the_same_line_cannot_supply_repro_evidence(self):
+        with repository() as (repo, _):
+            manifest(repo, '.testTarget(name: "NativeTests")')
+            configure(repo)
+            write(repo, "Tests/NativeTests/Other.swift", "import Testing\n@Test func otherCase() {}\n")
+            snapshot(repo, "base")
+            base = git(repo, "rev-parse", "HEAD")
+            path = "Tests/NativeTests/Repro.swift"
+            source = ("import Testing\n/* \u00e9\U0001f48a */ "
+                      "@Test(.disabled(), arguments: [1]) func boundary(a: Int) {}; "
+                      "@Test(arguments: [1]) func boundary(b: Int) { #expect(b == 2) }\n")
+            write(repo, path, source)
+            snapshot(repo, "a disabled overload beside a failing one")
+            write(repo, path, source.replace("#expect(b == 2)", "#expect(b == 1)"))
+            snapshot(repo, "weaken only the failing overload")
+
+            checks = gate.check_bug_reproduction(base, "boundary", None)
+            self.assertEqual([(name, status) for name, status, _ in checks],
+                             [("bug-repro-head", "FAIL")], checks)
+            self.assertIn("did not pass in execution", checks[0][2])
+
+    def test_modifiers_between_attribute_and_function_keep_repro_and_protection(self):
+        with repository() as (repo, _):
+            manifest(repo, '.testTarget(name: "NativeTests")')
+            configure(repo)
+            write(repo, "Tests/NativeTests/Value.swift", "let fixtureValue = 0\n"
+                  "@resultBuilder struct Built<T> { static func buildBlock() {}\n"
+                  "    static func buildExpression(_ value: Void) {}\n"
+                  "    static func buildBlock(_ value: Void) {} }\n")
+            snapshot(repo, "base")
+            base = git(repo, "rev-parse", "HEAD")
+            path = "Tests/NativeTests/Repro.swift"
+            write(repo, path, "import Testing\n"
+                  "@Test nonisolated(nonsending) func sending() async { #expect(fixtureValue == 1) }\n"
+                  "@Test @Built<Array<Int>> func built() { #expect(fixtureValue == 1) }\n")
+            snapshot(repo, "introduce the reproductions")
+            value = repo / "Tests/NativeTests/Value.swift"
+            value.write_text(value.read_text().replace("= 0", "= 1"))
+            snapshot(repo, "fix the bug")
+            fixed = git(repo, "rev-parse", "HEAD")
+            for name in ("sending", "built"):
+                with self.subTest(name=name):
+                    self.assertIn("Expectation failed", self.assert_reproduced(base, name))
+            write(repo, path, "import Testing\n")
+            snapshot(repo, "delete both")
+            self.assertEqual(gate.check_existing_tests(fixed),
+                             (False, f"{path}:sending: deleted\n{path}:built: deleted"))
+
+    def test_primary_suite_traits_protect_a_type_nested_through_extensions(self):
+        with repository() as (repo, _):
+            manifest(repo, '.testTarget(name: "NativeTests")')
+            primary = "Tests/NativeTests/Outer.swift"
+            write(repo, primary, "import Testing\n@Suite struct Outer {}\n")
+            write(repo, "Tests/NativeTests/Inner.swift", "extension Outer { struct Inner {} }\n")
+            extension = "Tests/NativeTests/Expiry.swift"
+            write(repo, extension, "import Testing\n"
+                  "extension Outer.Inner { @Test func expiry() { #expect(24 > 0) } }\n"
+                  "extension NativeTests.Outer { @Test func qualified() { #expect(24 > 0) } }\n")
+            snapshot(repo, "suites split across extensions")
+            base = git(repo, "rev-parse", "HEAD")
+            self.assertIn("Test expiry() passed", self.successful_output(["swift", "test"]))
+            write(repo, primary, 'import Testing\n@Suite(.disabled("retired")) struct Outer {}\n')
+            snapshot(repo, "disable the outermost suite")
+
+            output = self.successful_output(["swift", "test"])
+            for name in ("expiry", "qualified"):
+                self.assertIn(f"Test {name}() skipped", output)
+            self.assertEqual(gate.check_existing_tests(base), (False, "\n".join(
+                f"{extension}:{name}: modified"
+                for name in ("Outer.Inner.expiry", "NativeTests.Outer.qualified"))))
+
     def test_same_named_swift_test_in_wrong_package_cannot_supply_repro_evidence(self):
         with repository() as (repo, _):
             for package in ("Intended", "Other"):

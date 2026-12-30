@@ -144,7 +144,7 @@ def repository():
             "            print(json.dumps(dict(version=0, kind=record_kind, payload=payload)), file=stream)\n"
             "        row('test', kind='function', id=test,\n"
             "            isParameterized=state in {'zero-cases', 'one-case'}, sourceLocation=dict(\n"
-            f"                _filePath=str(source), line={line} + (20 if state == 'other-line' else 0)))\n"
+            f"                _filePath=str(source), line={line} + (20 if state == 'other-line' else 0), column=6))\n"
             "        if state == 'skipped':\n"
             "            row('event', kind='testSkipped', testID=test)\n"
             "        else:\n"
@@ -393,6 +393,14 @@ class SwiftSourceScanTest(unittest.TestCase):
             "@Test package func access() {}\n"
             "@MainActor @Test(.tags(.slow)) static func attributed() {}\n"
             "@Test func `raw name`() {}\n"
+            "@Test nonisolated(nonsending) func sending() async {}\n"
+            "@Test distributed func remote() {}\n"
+            "@Test consuming func consumed() {}\n"
+            "@Test borrowing func borrowed() {}\n"
+            "@Test nonmutating func unchanged() {}\n"
+            "@Test @Built<Int> func generic() {}\n"
+            "@Test @Built<(Int) -> Set<Int>, [Int]?>(1) @MainActor func nestedGeneric() {}\n"
+            "@Test @Built<Set<Int>> func fusedGeneric() {}\n"
             "@Test.Other func unrelated() {}\n"
             "class Cases: Base {\n"
             "    func testTyped() async throws(CardError) -> Void {}\n"
@@ -400,7 +408,8 @@ class SwiftSourceScanTest(unittest.TestCase):
             "    func testGeneric<T>() {}\n"
             "    class func testClassMethod() {}\n"
             "}\n"
-        ), ["access", "attributed", "raw name", "Cases.testTyped", "Cases.testTuple"])
+        ), ["access", "attributed", "raw name", "sending", "remote", "consumed", "borrowed", "unchanged",
+            "generic", "nestedGeneric", "fusedGeneric", "Cases.testTyped", "Cases.testTuple"])
 
     def test_only_classes_with_a_superclass_contain_xctest_methods(self):
         for header, inherits in (
@@ -418,14 +427,15 @@ class SwiftSourceScanTest(unittest.TestCase):
 
 class SwiftOutcomeTest(unittest.TestCase):
     def outcome(self, *events, source="@MainActor\n@Test\nfunc expiry()\n{\n}\n",
-                line=3, parameterized=False, kind="function"):
-        record, = gate._swift_tests("T.swift", "\n" + source, (Path("."),), defaultdict(list)).values()
+                line=3, column=1, parameterized=False, kind="function", declaration=0):
+        records = gate._swift_tests("T.swift", "\n" + source, (Path("."),), defaultdict(list))
+        record = [*records.values()][declaration]
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory).resolve()
             path = checkout / "events.jsonl"
             rows = [{"kind": "test", "payload": {
                 "kind": kind, "id": "M.expiry()", "isParameterized": parameterized,
-                "sourceLocation": {"_filePath": str(checkout / "T.swift"), "line": line},
+                "sourceLocation": {"_filePath": str(checkout / "T.swift"), "line": line, "column": column},
             }}]
             rows += [{"kind": "event", "payload": {"testID": "M.expiry()", **event}} for event in events]
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -437,6 +447,21 @@ class SwiftOutcomeTest(unittest.TestCase):
         self.assertEqual({line: self.outcome(*passed, line=line) for line in range(1, 7)},
                          {1: None, 2: "passed", 3: "passed", 4: "passed", 5: "passed", 6: None})
         self.assertIsNone(self.outcome(*passed, kind="suite"))
+
+    def test_overloads_on_one_line_do_not_share_evidence(self):
+        # Swift counts columns in UTF-8 bytes: the first @ is in column 14, its body in column 39.
+        first = "/* \u00e9\U0001f48a */ @Test func expiry(a: Int) {}; "
+        source = first + "@Test func expiry(b: Int) {}\n"
+        second = len(first.encode()) + 1
+        passed = {"kind": "testStarted"}, {"kind": "testEnded"}
+        for column, expected in (
+            (13, [None, None]), (14, ["passed", None]), (15, ["passed", None]), (39, ["passed", None]),
+            (40, [None, None]), (second - 1, [None, None]), (second, [None, "passed"]),
+            (second + 1, [None, "passed"]),
+        ):
+            with self.subTest(column=column):
+                self.assertEqual([self.outcome(*passed, source=source, line=2, column=column, declaration=index)
+                                  for index in range(2)], expected)
 
     def test_issue_severity_decides_failure(self):
         for issue, expected in (
@@ -523,7 +548,7 @@ class SwiftReproInfrastructureTest(unittest.TestCase):
 
     def test_missing_declaration_message_is_valid_toml_for_any_package_name(self):
         package = 'packages/\U0001f48a"Kit'
-        record = {"package": package, "qualified": "Cards.expiry"}
+        record = {"package_roots": (Path(package),), "qualified": "Cards.expiry"}
         with repository():
             _, message = gate._select_swift_repro("Cards.expiry", record, None)
         self.assertEqual(tomllib.loads(message.split("`")[3]), {"swift_package": package})
@@ -577,6 +602,38 @@ class SwiftSuiteProtectionTest(unittest.TestCase):
              "Quality/Cards.swift": "@Suite struct Cards {}\n",
              nested: "extension Cards { @Test func expiry() { #expect(expired()) } }\n"},
             ("Quality/Cards.swift", "@Suite", '@Suite(.disabled("retired"))'), f"{nested}:Cards.expiry")
+
+    def test_enclosing_type_headers_are_protected_wherever_they_are_declared(self):
+        path = f"{PACKAGE}/Tests/KitTests/Expiry.swift"
+        test = "@Test func expiry() { #expect(expired()) }"
+        for source, suite, name in (
+            (f"extension Outer {{ struct Inner {{}} }}\nextension Outer.Inner {{ {test} }}\n",
+             "Outer", "Outer.Inner.expiry"),
+            (f"extension Outer {{ enum A {{ enum B {{}} }} }}\nextension Outer.A.B {{ {test} }}\n",
+             "Outer", "Outer.A.B.expiry"),
+            ("extension Outer { class Cases: XCTestCase { func testExpiry() {} } }\n",
+             "Outer", "Outer.Cases.testExpiry"),
+            (f"extension KitTests.Cards {{ {test} }}\n", "Cards", "KitTests.Cards.expiry"),
+            (f"extension Cards {{ struct Inner {{}} }}\nextension KitTests.Cards.Inner {{ {test} }}\n",
+             "Cards", "KitTests.Cards.Inner.expiry"),
+        ):
+            with self.subTest(source=source):
+                self.assert_header_change_is_caught(
+                    {path: source, TEST_PATH: f"@Suite struct {suite} {{}}\n"},
+                    (TEST_PATH, "@Suite", "@Suite(.disabled())"), f"{path}:{name}")
+
+    def test_an_unrelated_suite_named_like_a_nested_one_may_change(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(
+                "@Suite struct Outer {}\nextension Outer { struct Inner {} }\n"
+                "extension Outer.Inner { @Test func expiry() { #expect(expired()) } }\n")
+            unrelated = (repo / TEST_PATH).with_name("Inner.swift")
+            unrelated.write_text("@Suite struct Inner {}\n")
+            snapshot(repo, "existing suites")
+            base = git(repo, "rev-parse", "HEAD")
+            unrelated.write_text("@Suite(.serialized) struct Inner {}\n")
+            snapshot(repo, "change the top-level suite")
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
 
     def test_exempt_manifest_and_failed_manifest_comparison(self):
         with repository() as (repo, _):
@@ -884,14 +941,59 @@ class SwiftBugGateTest(unittest.TestCase):
                 self.assertIn("expires: modified", detail)
 
     def test_deleting_a_test_after_a_selective_import_is_caught(self):
+        self.assert_deletion_is_caught(
+            "import Testing\nimport struct Foundation.Date\n", "@Test func expires() { #expect(expired()) }\n")
+
+    def test_deleting_a_nonsending_test_is_caught(self):
+        self.assert_deletion_is_caught(
+            "import Testing\n", "@Test nonisolated(nonsending) func expires() async { #expect(expired()) }\n")
+
+    def assert_deletion_is_caught(self, source, test):
         with repository() as (repo, _):
-            source = "import Testing\nimport struct Foundation.Date\n"
-            (repo / TEST_PATH).write_text(source + "@Test func expires() { #expect(expired()) }\n")
-            snapshot(repo, "existing test after a selective import")
+            (repo / TEST_PATH).write_text(source + test)
+            snapshot(repo, "existing test")
             base = git(repo, "rev-parse", "HEAD")
             (repo / TEST_PATH).write_text(source)
             snapshot(repo, "delete it")
             self.assertEqual(gate.check_existing_tests(base), (False, f"{TEST_PATH}:expires: deleted"))
+
+    def test_enclosing_package_check_reproduces_a_test_below_a_nested_manifest(self):
+        for name, expected in ((REPRO, REPRO_PASS), (f".::{REPRO}", REPRO_PASS),
+                               (f"{PACKAGE}::{REPRO}", HEAD_FAIL)):
+            with self.subTest(name=name), repository() as (repo, base):
+                (repo / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+                introduce_repro(repo)
+                inner, = gate.cfg.checks
+                gate.cfg.checks = [config.Check(name="outer", run=inner.run, swift_package=Path("."))]
+                results = gate.check_bug_reproduction(base, name, None)
+                self.assertEqual(verdicts(results), expected, results)
+                if expected is HEAD_FAIL:
+                    self.assertIn(f'`swift_package = "{PACKAGE}"` to', results[0][2])
+
+                gate.cfg.checks = []
+                (_, _, detail), = gate.check_bug_reproduction(base, name, None)
+                suggested = [f'`swift_package = "{package}"`' for package in (PACKAGE, ".")
+                             if name in (REPRO, f"{package}::{REPRO}")]
+                self.assertIn(f"add {' or '.join(suggested)} to", detail)
+
+    def test_a_package_qualified_id_prefers_that_package_own_test(self):
+        nested = f"{PACKAGE}/Tests/KitTests/Boundary.swift"
+        for commits, test_id, expected in (
+            ((nested, "zRoot.swift"), ".::boundary", "zRoot.swift"),
+            (("zRoot.swift", nested), ".::boundary", "zRoot.swift"),
+            ((nested, "zRoot.swift"), f"{PACKAGE}::boundary", nested),
+            ((nested,), ".::boundary", nested),
+        ):
+            with self.subTest(commits=commits, test_id=test_id), repository() as (repo, base):
+                (repo / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+                for path in commits:
+                    (repo / path).write_text("@Test func boundary() {}\n")
+                    snapshot(repo, "add a test")
+                (repo / "fix.txt").write_text("fix")
+                snapshot(repo, "fix")
+                with mock.patch.object(gate, "_check_swift_reproduction", return_value=[]) as launch:
+                    gate.check_bug_reproduction(base, test_id, None)
+                self.assertEqual(launch.call_args.args[2]["path"], expected)
 
     def test_package_qualified_swift_id_never_selects_a_rust_test(self):
         swift, rust = "@Test func boundary() {}\n", "#[test]\nfn boundary() {}\n"
@@ -1081,12 +1183,18 @@ class SwiftBugGateTest(unittest.TestCase):
                 name="second", run=["other-wrapper"], swift_package=Path(PACKAGE),
             )
             gate.cfg.checks = [undeclared, unrelated, declared, second]
-            self.assertEqual(gate._swift_repro_checks(nested), [declared, second])
+            self.assertEqual(gate._swift_repro_checks("boundary", nested), [declared, second])
             self.assertTrue(declared.exclusive)
-            self.assertEqual(gate._swift_repro_checks(root), [])
+            self.assertEqual(gate._swift_repro_checks("rootBoundary", root), [])
+
+            outer = config.Check(name="outer", run=["swift", "test"], swift_package=Path("."))
+            gate.cfg.checks = [outer, declared]
+            for test_id, checks in (("boundary", [declared, outer]), (f"{PACKAGE}::boundary", [declared]),
+                                    (".::boundary", [outer])):
+                self.assertEqual(gate._swift_repro_checks(test_id, nested), checks, test_id)
 
             gate.cfg.checks = [undeclared, unrelated]
-            self.assertEqual(gate._swift_repro_checks(nested), [])
+            self.assertEqual(gate._swift_repro_checks("boundary", nested), [])
             self.assertEqual(gate.check_existing_tests("HEAD"), (True, ""))
 
     def test_comments_and_literals_do_not_create_or_hide_declarations(self):
