@@ -1002,6 +1002,16 @@ class DispatcherCauseEdgeTest(DispatcherFingerprintTest):
             with self.subTest(reason=reason):
                 self.assertEqual(self.cause(reason), expected)
 
+    def test_command_text_is_parsed_with_and_without_quotes_around_argv(self):
+        # str() of a subprocess error quotes the argv list up to Python 3.14 but not on 3.15.
+        for outcome, name in (("returned non-zero exit status 1.", "CalledProcessError"),
+                              ("died with <Signals.SIGKILL: 9>.", "CalledProcessError"),
+                              ("timed out after 7 seconds", "TimeoutExpired")):
+            for argv in ("'['gh', 'issue', 'view', '7']'", "['gh', 'issue', 'view', '7']"):
+                reason = f"shared requeue decision unavailable: Command {argv} {outcome}; refusing to resume"
+                with self.subTest(reason=reason):
+                    self.assertEqual(self.cause(reason), f"{name}:gh issue view")
+
     def test_split_signals_keep_code_wide_command_and_newest_row(self):
         now = datetime.now(UTC)
         stamps = [(now - timedelta(hours=h)).isoformat().replace("+00:00", "Z") for h in (3, 1, 2)]
