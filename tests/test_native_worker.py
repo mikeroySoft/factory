@@ -96,6 +96,12 @@ class WorkerTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.repo = self.root / "repo"
         self.repo.mkdir()
+        # Git's process environment can override the fixture's repository-local identity.
+        self.git_env = {
+            name: value for name, value in os.environ.items()
+            if not name.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG"))
+        }
+        self.git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Test")
         self.git("config", "user.email", "test@example.invalid")
@@ -160,7 +166,7 @@ class WorkerTest(unittest.TestCase):
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
-                              capture_output=True, text=True).stdout.strip()
+                              capture_output=True, text=True, env=self.git_env).stdout.strip()
 
     def config(self, globs: str, checks: str = "") -> None:
         (self.repo / ".factory.toml").write_text(
@@ -179,8 +185,7 @@ class WorkerTest(unittest.TestCase):
         return subprocess.run(
             [str(PYTHON), "-c", LAUNCH, str(served), sandbox, *argv],
             cwd=self.root, capture_output=True, text=True, timeout=60, check=False,
-            env={**os.environ, "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / "xdg"),
-                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            env={**self.git_env, "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / "xdg"),
                  "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}", "no_proxy": "127.0.0.1",
                  "FACTORY_LLM_URL": f"http://127.0.0.1:{port or served}/v1/chat/completions"},
         )
@@ -716,9 +721,11 @@ class ChatWorkerTest(WorkerTest):
         up = self.launch("--probe", "--model", "test-model")
         self.assertEqual((up.returncode, up.stderr), (0, ""))
         self.assertEqual(self.requests, [])
-        with socket.socket() as closed:  # bound, never listening: connections are refused
-            closed.bind(("127.0.0.1", 0))
-            down = self.launch("--probe", "--model", "test-model", port=closed.getsockname()[1])
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+        down = self.launch("--probe", "--model", "test-model", port=port)
         self.assertEqual(down.returncode, 1)
         self.assertRegex(down.stderr, r"^native worker probe: .*refused.*\n$")
         broken = self.launch("--probe", "--model", "test-model", "--cwd", str(self.repo),
