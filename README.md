@@ -1321,7 +1321,12 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    setting to add; it never substitutes a default command. Keep `.factory.toml`
    and any wrappers in `protected_paths`.
 
-   For Swift, the gate tries checks in declaration order at HEAD. A launcher
+   A target can compile sources below another package's nested manifest. Such a
+   test can use a check for any enclosing package; a package-qualified ID allows
+   only that package's checks, and names the package's own test first.
+
+   For Swift, the gate tries the nearest package's checks first, each package's
+   in declaration order, at HEAD. A launcher
    failure or no evidence of the selected test lets the next check try; a
    recorded test failure stops selection. Only a check that records the test
    passing and exits successfully is rerun at the test-introduction commit,

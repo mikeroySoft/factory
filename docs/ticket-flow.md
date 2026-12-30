@@ -157,7 +157,8 @@ The handoff's `Repro test:` names the test, such as
 `HomeMedicineCardTests.hiddenAfter24h` or
 `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`.
 A Swift repro requires an attempt-tier test check declaring `swift_package = "packages/BenitoKit"`
-(or `"."` for a root package). With no matching declaration, the gate fails and
+(or `"."` for a root package). For a test below a nested manifest, any enclosing
+package counts. With no matching declaration, the gate fails and
 names the setting to add; unrelated checks need no declaration. The gate appends
 the filter and reporting options to `run` without rewriting it. Swift selects by
 execution at HEAD and uses only the selected check at the test commit. The gate

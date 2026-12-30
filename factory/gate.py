@@ -1167,9 +1167,12 @@ _SWIFT_EXPRESSION_INTRODUCERS = {
 # a single token: "()" when empty, "(...)" otherwise. `import struct A.B` declares nothing, and
 # a declaration without a body ends where the next one starts.
 _SWIFT_PATH = rf"{_SWIFT_IDENTIFIER}(?:\n\.\n{_SWIFT_IDENTIFIER})*"
+# `@Builder<Set<Int>>` ends at the first closing `>` that arguments, an attribute or a word follow.
+_SWIFT_ATTRIBUTE_GENERICS = r"(?:<\n(?:(?![{;}]).*\n)*?(?!->\n)[^\w\s]*>\n(?=[(@`\w]))?"
 _SWIFT_DECLARATION = re.compile(
-    rf"(?m)^(?P<prefix>(?:@\n(?:{_SWIFT_PATH}\n)?(?:\(.*\)\n)?|"
-    r"(?:public|package|private|fileprivate|internal|open|final|static|nonisolated|mutating|"
+    rf"(?m)^(?P<prefix>(?:@\n(?:{_SWIFT_PATH}\n{_SWIFT_ATTRIBUTE_GENERICS})?(?:\(.*\)\n)?|"
+    r"(?:public|package|private|fileprivate|internal|open|final|static|nonisolated(?:\n\(.*\))?|"
+    r"mutating|nonmutating|consuming|borrowing|distributed|"
     r"override|required|convenience|dynamic|indirect|class(?=\nfunc\n))\n)*+)"
     r"(?:(?<!^import\n)|(?<=^\.\nimport\n))"
     rf"(?P<kind>class|struct|enum|actor|extension|func)\n(?P<name>{_SWIFT_PATH})\n"
@@ -1337,6 +1340,11 @@ def _swift_tests(
     found, occurrences = {}, defaultdict(count)
     line_starts = [line.start() for line in re.finditer("(?m)^", source)]
 
+    def position(offset):
+        """The 1-based line and UTF-8 column that Swift reports for an offset."""
+        line = bisect_right(line_starts, offset)
+        return line, len(source[line_starts[line - 1]:offset].encode()) + 1
+
     def visit(nodes, parent, enclosing, extended, could_be_xctest):
         lines = [f"{node.text}\n" for node in nodes]
         at = dict(zip(accumulate(map(len, lines), initial=0), nodes))
@@ -1361,7 +1369,7 @@ def _swift_tests(
                         occurrence = next(occurrences[qualified])
                         found[f"swift:{package}:{path}:{qualified}:{occurrence}"] = {
                             "source": header + source[body.start:body.end],
-                            "aliases": {qualified, f"{package}::{qualified}"},
+                            "aliases": {qualified, *(f"{root}::{qualified}" for root in roots)},
                             "language": "swift",
                             "display": f"{path}:{qualified}",
                             "path": path,
@@ -1370,10 +1378,7 @@ def _swift_tests(
                             "qualified": qualified,
                             "extended": extended,
                             "xctest_suite": None if testing else (suite_root, parent),
-                            "declaration_lines": (
-                                bisect_right(line_starts, beginning),
-                                bisect_right(line_starts, body.start),
-                            ),
+                            "declaration_span": (position(beginning), position(body.start)),
                         }
                 case "extension":
                     # A superclass may come from another target or module. A source
@@ -1393,7 +1398,11 @@ def _swift_suite_headers(
 ) -> Counter[tuple[str, str]]:
     """Keep all plausible base/extension headers without assigning them to targets."""
     root, name = suite
-    names, headers = [name], []
+    # Another extension can declare a nested type, so its enclosing types count too.
+    scopes = name.split(".")
+    names, headers = [*accumulate(scopes, "{}.{}".format)], []
+    if (root, scopes[0]) not in suites:  # `extension Module.Suite`
+        names += accumulate(scopes[1:], "{}.{}".format)
     for name in names:  # grows while superclasses are found
         for path, header, base in suites.get((root, name), ()):
             headers.append((path, header))
@@ -1494,12 +1503,16 @@ def _matches_test_id(test_id: str, record: dict) -> bool:
     )
 
 
-def _named_tests(test_id: str, records: dict[str, dict]) -> dict[str, dict]:
+def _added_tests(test_id: str, records: dict[str, dict], before: dict[str, dict]) -> dict[str, dict]:
+    """The tests an ID names that `before` lacks."""
     named = {key: record for key, record in records.items() if _matches_test_id(test_id, record)}
     if "::" in test_id:
         # `Package::test` is an exact Swift ID, but its last part can also match a Rust test.
-        return {key: record for key, record in named.items() if key.startswith("swift:")} or named
-    return named
+        named = {key: record for key, record in named.items() if key.startswith("swift:")} or named
+    added = {key: record for key, record in named.items() if key not in before}
+    # It also names tests below nested manifests; the package's own test comes first.
+    return {key: record for key, record in added.items()
+            if test_id == f"{record.get('package')}::{record.get('qualified')}"} or added
 
 
 _UNITTEST_ONE = """import importlib.util, sys, unittest
@@ -1524,10 +1537,16 @@ def _swift_selector(record: dict) -> str:
     return rf"^(?:[^./]+\.)?{re.escape(name)}(?:\(|$)"
 
 
-def _swift_repro_checks(record: dict) -> list[config.Check]:
+def _swift_repro_packages(test_id: str, record: dict) -> list[Path]:
+    """The packages that may compile the test, nearest first. A qualified ID allows only its own."""
+    name = record["qualified"]
+    return [root for root in record["package_roots"] if test_id in {name, f"{root}::{name}"}]
+
+
+def _swift_repro_checks(test_id: str, record: dict) -> list[config.Check]:
     # bug-repro belongs to the attempt tier, where later-tier checks are skipped.
-    declared = Path(record["package"]), "attempt"
-    return [check for check in cfg.checks if (check.swift_package, check.when) == declared]
+    return [check for root in _swift_repro_packages(test_id, record) for check in cfg.checks
+            if (check.swift_package, check.when) == (root, "attempt")]
 
 
 def _repro_command(test_id: str, record: dict) -> tuple[list[str], bool]:
@@ -1590,7 +1609,7 @@ _SWIFT_BUILD_ERROR = re.compile(r"(?m)^(?:error: .+\.swift:\d+:\d+ |.+\.swift:\d
 def _swift_testing_outcome(events: Path, record: dict, checkout: Path) -> str | None:
     selector = re.compile(_swift_selector(record))
     source_path = checkout.resolve() / record["path"]
-    first, last = record["declaration_lines"]
+    first, last = record["declaration_span"]
     tests, ran, failed = {}, set(), set()
     passed = False
     try:
@@ -1600,7 +1619,7 @@ def _swift_testing_outcome(events: Path, record: dict, checkout: Path) -> str | 
                 match row["kind"], row["payload"]:
                     case "test", {"kind": "function", "id": test, "sourceLocation": location} as function:
                         path = Path(location.get("_filePath", location.get("filePath", "")))
-                        if (first <= location["line"] <= last and path == source_path
+                        if (first <= (location["line"], location["column"]) <= last and path == source_path
                                 and selector.search(test)):
                             tests[test] = function["isParameterized"]
                     case "event", {"kind": kind, "testID": test} as event if test in tests:
@@ -1675,11 +1694,12 @@ def _select_swift_repro(
     test_id: str, head_record: dict, execution,
 ) -> tuple[config.Check | None, str]:
     """Choose by execution at HEAD; a red revision may not compile in any framework."""
-    checks = _swift_repro_checks(head_record)
+    checks = _swift_repro_checks(test_id, head_record)
     if not checks:
-        package = json.dumps(head_record["package"], ensure_ascii=False)
+        settings = " or ".join(f"`swift_package = {json.dumps(str(package), ensure_ascii=False)}`"
+                               for package in _swift_repro_packages(test_id, head_record))
         return None, (f"no Swift repro check declared for `{test_id}`: add "
-                      f"`swift_package = {package}` to its attempt-tier `[[gate.check]]` in {CONFIG_NAME}")
+                      f"{settings} to its attempt-tier `[[gate.check]]` in {CONFIG_NAME}")
     failures = []
     for check in checks:
         process, outcome = _run_swift_repro(check, head_record, execution)
@@ -1747,8 +1767,7 @@ def check_bug_reproduction(
         if error:
             return [("bug-repro", "FAIL", error)]
         # HEAD also decides what the ID names, so an earlier commit's Rust test can't claim a Swift ID.
-        named = {key: record for key, record in _named_tests(test_id, {**with_test, **head}).items()
-                 if key not in before}
+        named = _added_tests(test_id, {**with_test, **head}, before)
         added = [(key, record) for key, record in with_test.items() if key in named]
         if added:
             break

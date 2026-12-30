@@ -449,14 +449,14 @@ class SwiftOutcomeTest(unittest.TestCase):
         self.assertIsNone(self.outcome(*passed, kind="suite"))
 
     def test_overloads_on_one_line_do_not_share_evidence(self):
-        # Swift counts columns in UTF-8 bytes: the first @ is in column 14, its body in column 39.
+        # Swift counts columns in UTF-8 bytes: the first @ is in column 14, its body in column 40.
         first = "/* \u00e9\U0001f48a */ @Test func expiry(a: Int) {}; "
         source = first + "@Test func expiry(b: Int) {}\n"
         second = len(first.encode()) + 1
         passed = {"kind": "testStarted"}, {"kind": "testEnded"}
         for column, expected in (
-            (13, [None, None]), (14, ["passed", None]), (15, ["passed", None]), (39, ["passed", None]),
-            (40, [None, None]), (second - 1, [None, None]), (second, [None, "passed"]),
+            (13, [None, None]), (14, ["passed", None]), (15, ["passed", None]), (40, ["passed", None]),
+            (41, [None, None]), (second - 1, [None, None]), (second, [None, "passed"]),
             (second + 1, [None, "passed"]),
         ):
             with self.subTest(column=column):
