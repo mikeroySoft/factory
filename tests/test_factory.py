@@ -526,6 +526,10 @@ class HostConfigTest(unittest.TestCase):
         raw = {"triage": {"mdoel": "x"}, "gate": {"check": [{"name": "a", "run": [], "exclusiv": True}]}, "bogus": {}}
         self.assertEqual(config.unknown_keys(raw), ["triage.mdoel", "gate.check[0].exclusiv", "bogus"])
 
+    def test_swift_package_is_a_recognized_gate_check_key(self) -> None:
+        raw = {"gate": {"check": [{"name": "swift", "run": ["swift", "test"], "swift_package": "."}]}}
+        self.assertEqual(config.unknown_keys(raw), [])
+
     def test_journal_settings(self) -> None:
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b, tempfile.TemporaryDirectory() as c:
             cfg = config.load(make_repo(Path(a)))

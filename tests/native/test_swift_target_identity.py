@@ -229,6 +229,24 @@ when = "pr"
 
             self.assertIn("Expectation failed", self.assert_reproduced(base, "customPath"))
 
+    def test_module_qualified_extension_repro_runs_red_and_green(self):
+        with repository() as (repo, _):
+            manifest(repo, '.testTarget(name: "NativeTests")')
+            configure(repo)
+            value = "Tests/NativeTests/Value.swift"
+            write(repo, value, "struct Outer {}\nlet fixtureValue = 0\n")
+            snapshot(repo, "base with a suite and a failing value")
+            base = git(repo, "rev-parse", "HEAD")
+            write(repo, "Tests/NativeTests/Repro.swift",
+                  "import Testing\nextension NativeTests.Outer {\n"
+                  "    @Test func qualified() { #expect(fixtureValue == 1) }\n}\n")
+            snapshot(repo, "add module-qualified reproduction")
+            write(repo, value, "struct Outer {}\nlet fixtureValue = 1\n")
+            snapshot(repo, "fix the bug")
+
+            self.assertIn("NativeTests.Outer/qualified()", self.successful_output(["swift", "test", "list"]))
+            self.assertIn("Expectation failed", self.assert_reproduced(base, "NativeTests.Outer.qualified"))
+
     def test_same_name_suite_addition_does_not_mask_cross_file_trait_changes(self):
         with repository() as (repo, _):
             manifest(repo, '.testTarget(name: "Alpha", path: "Tests/Shared/Alpha"), '

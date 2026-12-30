@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -655,7 +656,128 @@ class SwiftSuiteProtectionTest(unittest.TestCase):
 
             with mock.patch.object(gate, "timed", side_effect=fail_diff):
                 self.assertEqual(gate.check_existing_tests(base, frozenset({manifest})),
-                                 (False, "partial diff failed"))
+                                  (False, "partial diff failed"))
+
+    def assert_edit(self, before, after, *, patch_parser=False, allowed=False):
+        with repository() as (repo, _):
+            path = repo / TEST_PATH
+            path.write_text(before)
+            snapshot(repo, "original Swift file")
+            base = git(repo, "rev-parse", "HEAD")
+            if after is None:
+                path.unlink()
+            else:
+                path.write_text(after)
+            snapshot(repo, "change Swift file")
+            parser = re.compile(r"(?!)") if patch_parser else gate._SWIFT_DECLARATION
+            with mock.patch.object(gate, "_SWIFT_DECLARATION", parser):
+                passed, detail = gate.check_existing_tests(base)
+                if allowed:
+                    self.assertEqual((passed, detail), (True, ""))
+                else:
+                    self.assertFalse(passed, detail)
+                    self.assertIn(TEST_PATH, detail)
+                    self.assertEqual(gate.check_existing_tests(base, frozenset({TEST_PATH})), (True, ""))
+            return detail
+
+    def test_emoji_test_is_reported_as_a_deleted_declaration(self):
+        self.assertEqual(self.assert_edit("import Testing\n@Test func 🧪() {}\n", "import Testing\n"),
+                         f"{TEST_PATH}:🧪: deleted")
+
+    def test_census_protects_tests_even_without_any_parsed_declarations(self):
+        for source in (
+            "import Testing\n@Test func expiry() { #expect(expired()) }\n",
+            "class Cases: XCTestCase { func testExpiry() { XCTAssertTrue(expired()) } }\n",
+        ):
+            for edit in (source.replace("expired()", "true"), None, f"#if false\n{source}#endif\n"):
+                with self.subTest(source=source, edit=edit):
+                    detail = self.assert_edit(source, edit, patch_parser=True)
+                    self.assertIn("unresolved Swift test syntax", detail)
+        self.assert_edit("func expiry() -> Int { 0 }\n", "func expiry() -> Int { 1 }\n",
+                         patch_parser=True, allowed=True)
+
+    def test_unresolved_test_markers_and_macros_protect_the_whole_file(self):
+        for declaration in (
+            "@Testing./* trivia */Test futureModifier func expiry() {}",
+            "@`Test` futureModifier func expiry() {}",
+            "@Generate struct Cases {}",
+            "@MyTest func expiry() {}",
+            "#makeTests()",
+            "struct Cases { #makeTests() }",
+            "@Test func expiry() {}\n#if DEBUG",
+        ):
+            with self.subTest(declaration=declaration):
+                source = f"import Testing\n{declaration}\n"
+                self.assertIn("unresolved Swift test syntax", self.assert_edit(source, source + "// edit\n"))
+
+    def test_new_unresolved_syntax_cannot_hide_an_existing_test(self):
+        source = "import Testing\n@Test func expiry() {}\n"
+        for edit in ("/**/ #if false\n" + source + "#endif\n", source + "@Generate struct Cases {}\n",
+                     source + "@Test.Other func unknown() {}\n"):
+            with self.subTest(edit=edit):
+                self.assert_edit(source, edit)
+
+    def test_new_files_and_edits_without_tests_still_pass(self):
+        with repository() as (repo, _):
+            path = repo / TEST_PATH
+            path.write_text("import Testing\n@Test func expiry() {}\n")
+            production = path.with_name("View.swift")
+            production.write_text("protocol Connection { func testConnection() }\n#Preview { 0 }\n")
+            snapshot(repo, "existing test and production protocol")
+            base = git(repo, "rev-parse", "HEAD")
+            path.with_name("Generated.swift").write_text("import Testing\n#makeTests()\n")
+            production.write_text("protocol Connection { func testConnection() }\n#Preview { 1 }\n")
+            snapshot(repo, "add generated tests and edit production")
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+
+    def test_aliased_suite_headers_in_the_same_file_and_other_files(self):
+        extension = "extension CardTests { @Test func expiry() {} }\n"
+        suite = "@Suite struct Cards {}\n"
+        for paths, name in (
+            ({TEST_PATH: suite + "typealias CardTests = Cards\n" + extension}, "CardTests.expiry"),
+            ({TEST_PATH: extension, f"{PACKAGE}/Cards.swift": suite,
+              f"{PACKAGE}/Aliases.swift": "typealias CardTests = Cards\n"}, "CardTests.expiry"),
+            ({TEST_PATH: extension.replace("CardTests", "KitTests.Outer.CardTests"),
+              f"{PACKAGE}/Cards.swift": suite,
+              f"{PACKAGE}/Aliases.swift": "enum Outer { typealias CardTests = Cards }\n"},
+             "KitTests.Outer.CardTests.expiry"),
+        ):
+            with self.subTest(paths=paths):
+                primary = next(path for path, source in paths.items() if suite in source)
+                self.assert_header_change_is_caught(
+                    paths, (primary, "@Suite", "@Suite(.disabled())"), f"{TEST_PATH}:{name}")
+
+    def test_xctest_superclass_alias_and_sibling_package_header(self):
+        self.assert_header_change_is_caught(
+            {TEST_PATH: "class Cases: Support.ProjectCase { func testExpiry() {} }\n",
+             "Support/Package.swift": "", "Support/Aliases.swift": "typealias ProjectCase = Base\n",
+             "Support/Base.swift": "class Base: XCTestCase {}\n"},
+            ("Support/Base.swift", "class Base", "@available(*, unavailable) class Base"),
+            f"{TEST_PATH}:Cases.testExpiry",
+        )
+
+    def test_unparsed_type_header_cannot_change_a_suite(self):
+        self.assert_header_change_is_caught(
+            {TEST_PATH: "extension Cards { @Test func expiry() {} }\n",
+             f"{PACKAGE}/Cards.swift": "@Suite futureModifier struct Cards {}\n"},
+            (f"{PACKAGE}/Cards.swift", "@Suite", "@Suite(.disabled())"), f"{TEST_PATH}:Cards.expiry",
+        )
+
+    def test_alias_retargeting_is_rejected_but_production_body_edits_and_new_types_are_not(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text("extension CardTests { @Test func expiry() {} }\n")
+            alias = repo / PACKAGE / "Aliases.swift"
+            alias.write_text("typealias CardTests = Cards\n")
+            production = repo / PACKAGE / "Cards.swift"
+            production.write_text("struct Cards { func limit() -> Int { 1 } }\n")
+            snapshot(repo, "aliased suite")
+            base = git(repo, "rev-parse", "HEAD")
+            production.write_text("struct Cards { func limit() -> Int { 2 } }\nstruct Another {}\n")
+            snapshot(repo, "edit production and add a type")
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+            alias.write_text("typealias CardTests = Another\n")
+            snapshot(repo, "retarget the suite extension")
+            self.assertEqual(gate.check_existing_tests(base), (False, f"{TEST_PATH}:CardTests.expiry: modified"))
 
 
 class SwiftBugGateTest(unittest.TestCase):
