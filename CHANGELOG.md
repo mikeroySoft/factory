@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A mutant whose test exception cannot be formatted, such as a chained argument-less `PackageNotFoundError` on Python 3.15, is scored as caught instead of making the mutation check incomplete. Crashed or interrupted test processes still count as incomplete (#1316).
+
 - Unchanged distilled lessons now finish the learn batch without a commit, branch, PR, or retry on the next pass. Real commit failures still leave the batch eligible for retry and include Git's error in the journal (#1260).
 - The native worker asks a local endpoint for at most 8,192 reply tokens (a fifth of `--context-tokens` below that). On a 262k window the old limit of 52,429 let one looping reply generate for 28 minutes of a 45-minute run.
 

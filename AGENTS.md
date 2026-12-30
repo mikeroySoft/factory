@@ -33,7 +33,7 @@ map or a path in it does not exist; update the map in the same change.
 | Dispatch host/login and GitHub budget preflight | `factory/claims.py`, `factory/dispatch.py`, `factory/onboard.py` | `tests/test_host_setup.py`, `tests/test_dispatch_preflight.py` | `test` |
 | Configuration | `factory/config.py`, `factory/templates/factory.toml` | `tests/test_factory.py`, `tests/test_settings.py`, `tests/test_dashboard_port.py`, `tests/test_add_only_override.py`, `tests/test_llm_usage_local.py`, `tests/test_host_config.py`, `tests/test_host_mutation_duration.py`, `tests/test_engine_yield.py`, `tests/test_triage_requests.py` | `test` |
 | Host mutation admission | `factory/config.py`, `factory/gate.py` | `tests/test_host_mutation_slots.py`, `tests/test_mutation_slot_ownership.py` | `test` |
-| Mutation test-process signal classification | `scripts/mutation.py` | `tests/test_mutation_signals.py`, `tests/test_mutation_proof.py` | `test` |
+| Mutation test-process signal and unformattable-exception classification | `scripts/mutation.py` | `tests/test_mutation_signals.py`, `tests/test_mutation_result_reporting.py`, `tests/test_mutation_proof.py` | `test` |
 | Mutation runner clock and startup recovery | `scripts/mutation.py` | `tests/test_mutation_startup.py` | `test` |
 |Balanced mutation test-module shards and completion evidence|`scripts/mutation.py`|`tests/test_mutation_shards.py`, `tests/test_mutation_live_reaping.py`, `tests/test_mutation_recovery_contention.py`, `tests/test_mutation_workers.py`, `tests/test_mutation_budget.py`, `tests/test_dispatch_journal_reads.py`, `tests/test_handoff_missing_pr.py`|`test`|
 | Darwin ABI health diagnostics | `factory/darwin_observer.py`, `factory/onboard.py`, `factory/watch.py` | `tests/test_darwin_abi_health.py` | `test` |
