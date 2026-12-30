@@ -125,6 +125,9 @@ def repository():
             "if state == 'compile-error':\n"
             f"    print('error: {TEST_PATH}:{line}:6 cannot find missing API in scope')\n"
             "    raise SystemExit(1)\n"
+            "if state == 'colored-compile-error':\n"
+            f"    print('{TEST_PATH}:{line}:6: \\x1b[1;31merror: \\x1b[1;39mcannot find missing API in scope')\n"
+            "    raise SystemExit(1)\n"
             "if state == 'unrelated':\n"
             "    test = test.replace('/hiddenAfter24h()', '/unrelated()')\n"
             "if state == 'different-module':\n"
@@ -632,6 +635,8 @@ class SwiftBugGateTest(unittest.TestCase):
         for before, after, expected, attempts in (
             ("red", "green", REPRO_PASS, ["default green", "default red"]),
             ("compile-error", "green", REPRO_PASS, ["default green", "default compile-error"]),
+            ("colored-compile-error", "green", REPRO_PASS,
+             ["default green", "default colored-compile-error"]),
             ("green", "different-module", BEFORE_FAIL, ["default different-module", "default green"]),
             ("red", "different-module", REPRO_PASS, ["default different-module", "default red"]),
             ("red", "red", HEAD_FAIL, ["default red"]),
