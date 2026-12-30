@@ -810,6 +810,21 @@ Factory takes the result only from a profile whose command runs
 last line of that launch's worker log (within its last 64 KiB), and only when the
 worker exited 1 by itself: any other worker's output, a worker that a timeout
 stopped, or a `.factory/result-<n>.json` in the worktree, decides nothing.
+
+A native worker the dispatcher launched (eval replays included) never runs the
+full test suite: the dispatcher's gate runs after the launch and decides. Its
+`finish` runs the gate with the check named `test` skipped, which is every other
+attempt check: the built-in ones (protected paths, bug reproduction, leak scan)
+and `exclusive` ones, under the gate's lock. It then runs the changed
+`tests/test_*.py` modules and the `tests/test_<module>.py` of each changed
+`<module>.py`, when `test` is not `exclusive` and its command ends in
+`-m unittest discover -s tests`; the model runs any other test it needs in its
+sandboxed shell. Failures of either go back to the model for up to `--gate-rounds`
+rounds within the launch. The worker's `completed` then means its own checks
+passed: its result record lists them under `focused_checks` and leaves `gate`
+empty. A failed dispatcher gate goes to the next attempt under `max_attempts` and
+the ticket deadline. A worker started by hand still runs the full gate itself.
+
 Availability changes, and a launch failure on a profile already down
 for another reason,
 are journaled once each as `worker-health` rows with `worker`,
