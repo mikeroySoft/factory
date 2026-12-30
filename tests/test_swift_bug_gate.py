@@ -848,15 +848,6 @@ class SwiftBugGateTest(unittest.TestCase):
                     self.assertFalse(passed, detail)
                     self.assertIn(TEST_PATH, detail)
 
-    def assert_deletion_is_caught(self, source, test):
-        with repository() as (repo, _):
-            (repo / TEST_PATH).write_text(source + test)
-            snapshot(repo, "existing test")
-            base = git(repo, "rev-parse", "HEAD")
-            (repo / TEST_PATH).write_text(source)
-            snapshot(repo, "delete it")
-            self.assertEqual(gate.check_existing_tests(base), (False, f"{TEST_PATH}:expires: deleted"))
-
     def test_enclosing_package_check_reproduces_a_test_below_a_nested_manifest(self):
         for name, expected in ((REPRO, REPRO_PASS), (f".::{REPRO}", REPRO_PASS),
                                (f"{PACKAGE}::{REPRO}", HEAD_FAIL)):

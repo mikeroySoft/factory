@@ -1279,10 +1279,12 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    inventory on Swift hosts.
    Deleting or changing a protected test fails as `protected-tests`; other
    languages retain the configured path-based add-only policy.
-   `factory-add-only-override` can exempt explicitly approved paths on bug
-   tickets. It still requires every pre-existing assertion in modified add-only
-   Python test files to remain present in the same test function (including
-   duplicate occurrences, mock `assert*` calls, and pytest assertion helpers).
+   On bug tickets, `factory-add-only-override` bypasses the entire existing-test
+   check, including the Swift test-file and manifest freeze. Only
+   `--add-only-allow` exempts individual paths. The label still requires every
+   pre-existing assertion in modified add-only Python test files to remain
+   present in the same test function (including duplicate occurrences, mock
+   `assert*` calls, and pytest assertion helpers).
    Non-test helper assertions are protected too. Renaming or deleting tests,
    adding skip/xfail markers, changing enclosing conditions or loops, wrapping
    assertions in conditional/loop/exception handlers, or adding early exits

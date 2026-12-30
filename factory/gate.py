@@ -1134,11 +1134,12 @@ def _rust_tests(path: str, source: str) -> dict[str, dict]:
 
 
 def _swift_manifest(path: Path) -> bool:
-    return re.fullmatch(r"Package(?:@swift-.*)?\.swift", path.name) is not None
+    return re.fullmatch(r"Package(?:@swift-.*)?\.swift", path.name, re.IGNORECASE) is not None
 
 
 def _swift_packages(paths: list[str]) -> set[Path]:
-    return {Path(path).parent for path in paths if path.endswith(".swift") and _swift_manifest(Path(path))}
+    return {path.parent for name in paths
+            if name[-6:].lower() == ".swift" and _swift_manifest(path := Path(name))}
 
 
 def _swift_roots(path: Path, packages: set[Path]) -> tuple[Path, ...]:
