@@ -169,7 +169,7 @@ when = "pr"
             self.assertIn("lint ran", self.successful_output(gate.cfg.checks[1].run))
             self.assertEqual(gate.check_existing_tests(base), (True, ""))
 
-    def test_swift_describe_of_a_different_real_package_cannot_hide_deletion(self):
+    def test_a_nested_real_package_cannot_hide_deletion(self):
         with repository() as (repo, _):
             protected = "Tests/NativeTests/Protected.swift"
             manifest(repo, '.testTarget(name: "NativeTests")')
@@ -178,9 +178,8 @@ when = "pr"
             write(repo, "Decoy/Tests/NativeTests/Decoy.swift", "import Testing\n@Test func decoyCase() {}\n")
             describe = ["swift", "package", "--package-path", "Decoy", "describe", "--type", "json"]
             configure(repo, '[[gate.check]]\nname = "swift"\n'
-                      'run = ["swift", "test", "--package-path", "."]\nswift_package = "."\n'
-                      f'swift_describe = {json.dumps(describe)}\n')
-            snapshot(repo, "real Swift tests with misleading discovery metadata")
+                      'run = ["swift", "test", "--package-path", "."]\nswift_package = "."\n')
+            snapshot(repo, "real Swift tests beside a decoy package")
             base = git(repo, "rev-parse", "HEAD")
 
             self.assertIn("NativeTests.protectedCase()",

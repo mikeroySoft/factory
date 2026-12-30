@@ -636,13 +636,12 @@ class SwiftBugGateTest(unittest.TestCase):
                 with self.assertRaisesRegex(config.ConfigError, r"'declared'.*swift_package"):
                     config.load(repo)
 
-    def test_only_explicit_package_metadata_marks_a_check_and_describe_is_ignored(self):
+    def test_only_explicit_package_metadata_marks_a_check(self):
         with repository() as (repo, _):
             (repo / ".factory.toml").write_text(
                 '[[gate.check]]\nname = "root"\nrun = ["wrapper", "anything"]\n'
-                'swift_package = "."\nswift_describe = false\n'
-                '[[gate.check]]\nname = "undeclared"\nrun = ["swift", "test"]\n'
-                'swift_describe = ["must-not-run"]\n',
+                'swift_package = "."\n'
+                '[[gate.check]]\nname = "undeclared"\nrun = ["swift", "test"]\n',
             )
             root, undeclared = config.load(repo).checks
             self.assertEqual(root.swift_package, Path("."))

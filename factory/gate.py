@@ -1164,14 +1164,17 @@ _SWIFT_EXPRESSION_INTRODUCERS = {
 }
 
 # The declaration grammar reads sibling tokens one per line. A closed (), [] or {} group is
-# a single token: "()" when empty, "(...)" otherwise.
+# a single token: "()" when empty, "(...)" otherwise. `import struct A.B` declares nothing, and
+# a declaration without a body ends where the next one starts.
 _SWIFT_PATH = rf"{_SWIFT_IDENTIFIER}(?:\n\.\n{_SWIFT_IDENTIFIER})*"
 _SWIFT_DECLARATION = re.compile(
     rf"(?m)^(?P<prefix>(?:@\n(?:{_SWIFT_PATH}\n)?(?:\(.*\)\n)?|"
     r"(?:public|package|private|fileprivate|internal|open|final|static|nonisolated|mutating|"
     r"override|required|convenience|dynamic|indirect|class(?=\nfunc\n))\n)*+)"
+    r"(?:(?<!^import\n)|(?<=^\.\nimport\n))"
     rf"(?P<kind>class|struct|enum|actor|extension|func)\n(?P<name>{_SWIFT_PATH})\n"
-    r"(?P<signature>(?:(?![{;}]).*\n)*+)(?P<body>\{.*\}\n)"
+    r"(?P<signature>(?:(?![{;}]|(?:class|struct|enum|actor|extension|func|import)\n).*\n)*+)"
+    r"(?P<body>\{.*\}\n)"
 )
 _SWIFT_TEST_ATTRIBUTE = re.compile(r"(?m)^@\n(?:Testing\n\.\n)?Test\n(?!\.\n)")
 _SWIFT_TYPE_METHOD = re.compile(r"(?m)^(?:static|class)$")
@@ -1338,13 +1341,14 @@ def _swift_tests(
         lines = [f"{node.text}\n" for node in nodes]
         at = dict(zip(accumulate(map(len, lines), initial=0), nodes))
         for declaration in _SWIFT_DECLARATION.finditer("".join(lines)):
-            beginning = at[declaration.start()].start
+            first = at[declaration.start()]
+            beginning = first.start
             body = at[declaration.start("body")]
-            guards = at[declaration.start("kind")].guards
             name = declaration["name"].replace("\n", "").replace("`", "")
             qualified = f"{parent}.{name}" if parent else name
             suite = suite_root, qualified
-            header = guards + enclosing + source[beginning:body.start]
+            # Directives after the first attribute are already part of the source.
+            header = first.guards + enclosing + source[beginning:body.start]
             match declaration["kind"]:
                 case "func":
                     testing = _SWIFT_TEST_ATTRIBUTE.search(declaration["prefix"])
@@ -1490,6 +1494,14 @@ def _matches_test_id(test_id: str, record: dict) -> bool:
     )
 
 
+def _named_tests(test_id: str, records: dict[str, dict]) -> dict[str, dict]:
+    named = {key: record for key, record in records.items() if _matches_test_id(test_id, record)}
+    if "::" in test_id:
+        # `Package::test` is an exact Swift ID, but its last part can also match a Rust test.
+        return {key: record for key, record in named.items() if key.startswith("swift:")} or named
+    return named
+
+
 _UNITTEST_ONE = """import importlib.util, sys, unittest
 path, name = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("_factory_repro", path)
@@ -1500,6 +1512,7 @@ raise SystemExit(not result.wasSuccessful())
 """
 
 
+# Factory PM moved XCTest repros from #1185 to #1320: a completion does not prove which body ran.
 _XCTEST_REPRO_UNSUPPORTED = (
     "XCTest bug repros are not supported yet. Write the repro as a Swift Testing @Test instead. "
     "See follow-up issue #1320."
@@ -1512,8 +1525,9 @@ def _swift_selector(record: dict) -> str:
 
 
 def _swift_repro_checks(record: dict) -> list[config.Check]:
-    package = Path(record["package"])
-    return [check for check in cfg.checks if check.swift_package == package]
+    # bug-repro belongs to the attempt tier, where later-tier checks are skipped.
+    declared = Path(record["package"]), "attempt"
+    return [check for check in cfg.checks if (check.swift_package, check.when) == declared]
 
 
 def _repro_command(test_id: str, record: dict) -> tuple[list[str], bool]:
@@ -1633,10 +1647,9 @@ def _run_swift_repro(
             _release_exclusive(execution, lock)
 
 
-def _repro_head_record(test_id: str, test_key: str, test_record: dict) -> tuple[dict | None, str]:
-    head, error = _tests_at("HEAD")
-    if error:
-        return None, error
+def _repro_head_record(
+    test_id: str, test_key: str, test_record: dict, head: dict[str, dict],
+) -> tuple[dict | None, str]:
     record = head.get(test_key)
     if record is None or not _matches_test_id(test_id, record):
         return None, f"declared reproduction test `{test_id}` is missing at HEAD"
@@ -1666,7 +1679,7 @@ def _select_swift_repro(
     if not checks:
         package = json.dumps(head_record["package"], ensure_ascii=False)
         return None, (f"no Swift repro check declared for `{test_id}`: add "
-                      f"`swift_package = {package}` to its `[[gate.check]]` in {CONFIG_NAME}")
+                      f"`swift_package = {package}` to its attempt-tier `[[gate.check]]` in {CONFIG_NAME}")
     failures = []
     for check in checks:
         process, outcome = _run_swift_repro(check, head_record, execution)
@@ -1680,12 +1693,12 @@ def _select_swift_repro(
 
 
 def _check_swift_reproduction(
-    test_id: str, test_key: str, test_record: dict, test_commit: str, execution,
+    test_id: str, test_key: str, test_record: dict, test_commit: str, head: dict[str, dict], execution,
 ) -> list[tuple[str, str, str]]:
-    head, error = _repro_head_record(test_id, test_key, test_record)
-    if head is None:
+    head_record, error = _repro_head_record(test_id, test_key, test_record, head)
+    if head_record is None:
         return [("bug-repro-head", "FAIL", error)]
-    check, error = _select_swift_repro(test_id, head, execution)
+    check, error = _select_swift_repro(test_id, head_record, execution)
     if check is None:
         return [("bug-repro-head", "FAIL", error)]
 
@@ -1726,14 +1739,17 @@ def check_bug_reproduction(
     before, error = _tests_at(base)
     if error:
         return [("bug-repro", "FAIL", error)]
+    head, error = _tests_at("HEAD")
+    if error:
+        return [("bug-repro", "FAIL", error)]
     for test_commit in revisions:
         with_test, error = _tests_at(test_commit)
         if error:
             return [("bug-repro", "FAIL", error)]
-        added = [
-            (key, record) for key, record in with_test.items()
-            if key not in before and _matches_test_id(test_id, record)
-        ]
+        # HEAD also decides what the ID names, so an earlier commit's Rust test can't claim a Swift ID.
+        named = {key: record for key, record in _named_tests(test_id, {**with_test, **head}).items()
+                 if key not in before}
+        added = [(key, record) for key, record in with_test.items() if key in named]
         if added:
             break
     else:
@@ -1744,6 +1760,10 @@ def check_bug_reproduction(
         )]
     if any(record.get("xctest_suite") for _, record in added):
         return [("bug-repro-before", "FAIL", _XCTEST_REPRO_UNSUPPORTED)]
+    match sorted({record["language"] for record in named.values()}):
+        case [_, *_, "swift"] as languages:
+            error = f"`{test_id}` is ambiguous: the branch adds matching tests in {' and '.join(languages)}"
+            return [("bug-repro", "FAIL", f"{error}; use a `::`-qualified ID")]
     if test_commit == revisions[-1]:
         return [(
             "bug-repro",
@@ -1753,7 +1773,7 @@ def check_bug_reproduction(
     test_key, test_record = added[0]
     match test_record["language"]:
         case "swift":
-            return _check_swift_reproduction(test_id, test_key, test_record, test_commit, execution)
+            return _check_swift_reproduction(test_id, test_key, test_record, test_commit, head, execution)
 
     command, exclusive = _repro_command(test_id, test_record)
     gpu_lock = _acquire_exclusive(execution) if exclusive else None
@@ -1776,7 +1796,7 @@ def check_bug_reproduction(
             "EXPECTED FAIL",
             reproduced.stdout + reproduced.stderr,
         )]
-        _, error = _repro_head_record(test_id, test_key, test_record)
+        _, error = _repro_head_record(test_id, test_key, test_record, head)
         if error:
             return [*results, ("bug-repro-head", "FAIL", error)]
         fixed = timed(command, cwd=Path.cwd(), pythonpath=Path.cwd())

@@ -156,7 +156,7 @@ and `@Suite` members.
 The handoff's `Repro test:` names the test, such as
 `HomeMedicineCardTests.hiddenAfter24h` or
 `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`.
-A Swift repro requires a test check declaring `swift_package = "packages/BenitoKit"`
+A Swift repro requires an attempt-tier test check declaring `swift_package = "packages/BenitoKit"`
 (or `"."` for a root package). With no matching declaration, the gate fails and
 names the setting to add; unrelated checks need no declaration. The gate appends
 the filter and reporting options to `run` without rewriting it. Swift selects by

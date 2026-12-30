@@ -42,6 +42,7 @@ Judgment that code and tests cannot hold. Behavior lives in `factory/*.py`, `tes
 - Tests defend public behavior, not source wording, forwarding echoes or argument order (was outcome-control-plan.md "Safeguards"; c1-read-interface-ticket.md exit gate).
 - Exercise mutations on a disposable target and record what was and was not exercised; no real requeue or cleanup to demonstrate UI (was outcome-control-plan.md "Safeguards").
 - Calibration scores in `experiments/reviewer-calibration/` are not the live reviewer rules; those are the prompt and parser in `dispatch.review` (was guide/shipped.md).
+- Factory PM split XCTest bug repros out of #1185 into [#1320](https://github.com/mikeroySoft/factory/issues/1320): an XCTest completion names a method, not the body that ran, so it could supply false red/green evidence. #1185 ships Swift Testing repros and existing-test protection for both frameworks; "until this ticket lands, the gate rejects XCTest repros and names this issue" (#1320; ruling recorded in [PR #1213](https://github.com/mikeroySoft/factory/pull/1213#issuecomment-8202883523)).
 
 ## District and rollout
 

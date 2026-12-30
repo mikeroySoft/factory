@@ -1315,8 +1315,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    The gate passes `run` verbatim and appends the repro filter and reporting
    options, which any wrapper must forward to `swift test` for that package.
    It does not remove existing options, so avoid filters or reporting options
-   that conflict. Omit `swift_package` on unrelated checks. If no check declares
-   the repro's package, the gate fails and tells you which `swift_package`
+   that conflict. Omit `swift_package` on unrelated checks. Only attempt-tier
+   checks run repros (`when = "pr"` and `"release"` ones don't). If no such check
+   declares the repro's package, the gate fails and tells you which `swift_package`
    setting to add; it never substitutes a default command. Keep `.factory.toml`
    and any wrappers in `protected_paths`.
 
@@ -1326,6 +1327,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    passing and exits successfully is rerun at the test-introduction commit,
    where the test must fail or the Swift build must fail to compile. A skipped
    test, zero matches, or zero executed parameter cases do not establish a pass.
+   A package-qualified Swift ID never selects a Rust test. An unqualified ID
+   fails as ambiguous if the branch adds both a Swift test and another
+   language's test with that name.
    A `No repro test: <reason>` line in the ticket body or an
    authenticated triage account's `Triage:` comment records the nonempty reason
    and skips only this fail-before/pass-after check. Other commenters and worker
