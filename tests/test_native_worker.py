@@ -788,6 +788,18 @@ class ChatWorkerTest(WorkerTest):
         self.assertEqual(sorted(path.name for path in (self.repo / "cache").iterdir()), ["kept"])
         self.assertEqual(list(outside.iterdir()), [])
 
+    def test_shell_made_venv_leaves_no_empty_directories(self):
+        # `uv run` refuses a `.venv` that has its directories but none of its files.
+        (self.repo / ".git" / "info" / "exclude").write_text("venv/\n")
+        self.turn(
+            call("write_file", path="value.py", content=FIXED),
+            call("shell", command="mkdir -p venv/lib/site; echo made > venv/lib/site/module.py"),
+            call("commit", message="Fix the value"),
+        )
+        self.turn(finish("Fixed value()"))
+        self.outcome(self.worker(), "completed")
+        self.assertFalse((self.repo / "venv").exists())
+
     def test_failures_before_and_at_the_endpoint(self):
         result = self.worker(sandbox="unavailable")
         data = self.outcome(result, "environment_failure")
