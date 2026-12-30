@@ -83,6 +83,21 @@ class SwiftTargetIdentityTest(unittest.TestCase):
                          checks)
         return checks[0][2]
 
+    def test_case_variant_versioned_manifest_is_rejected(self):
+        with repository() as (repo, _):
+            manifest(repo, '.testTarget(name: "NativeTests")')
+            write(repo, "Tests/NativeTests/Existing.swift", "import Testing\n@Test func existingCase() {}\n")
+            snapshot(repo, "base with an existing SwiftPM test")
+            base = git(repo, "rev-parse", "HEAD")
+            self.assertIn("NativeTests.existingCase()",
+                          self.successful_output(["swift", "test", "list"]))
+
+            path = "package@swift-6.0.swift"
+            manifest(repo, "", path=path)
+            snapshot(repo, "add a case-variant manifest with no test target")
+
+            self.assert_protected(base, path)
+
     def test_wrapper_selected_test_is_protected_from_deletion(self):
         with repository() as (repo, _):
             protected = "Tests/NativeTests/Protected.swift"

@@ -582,7 +582,10 @@ class SwiftFileProtectionTest(unittest.TestCase):
 
     def test_manifests_at_or_above_test_files_are_frozen(self):
         for directory in (".", PACKAGE, f"{PACKAGE}/Tests", str(Path(TEST_PATH).parent)):
-            for filename in ("Package.swift", "Package@swift-6.0.swift"):
+            filenames = ["Package.swift", "Package@swift-6.0.swift", "package@swift-6.0.swift"]
+            if directory == f"{PACKAGE}/Tests":
+                filenames.append("package.swift")
+            for filename in filenames:
                 for operation in ("add", "edit", "delete"):
                     name = str(Path(directory) / filename)
                     if operation == "add" and name == f"{PACKAGE}/Package.swift":
