@@ -949,10 +949,10 @@ class SwiftReviewProtectionTest(unittest.TestCase):
             source = f"import XCTest\nclass Cases: XCTestCase {{\nlet valid = {expression}\n{test}\n}}\n"
             for replacement in ("", test.replace("expired()", "true")):
                 with self.subTest(expression=expression, replacement=replacement):
+                    action = "modified" if replacement else "deleted"
                     self.assertEqual(
                         self.check_edit({TEST_PATH: source}, {TEST_PATH: source.replace(test, replacement)}),
-                        (False, f"{TEST_PATH}:Cases.testExpiry: "
-                                f"{'modified' if replacement else 'deleted'}"),
+                        (False, f"{TEST_PATH}:Cases.testExpiry: {action}"),
                     )
 
     def test_new_file_cannot_shadow_project_xctest_base(self):

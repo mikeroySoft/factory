@@ -1149,7 +1149,7 @@ _SWIFT_TOKEN = re.compile(
     r'[ \t]*#(?:(?P<if>if\b)|(?P<branch>else(?:if)?\b)|(?P<endif>endif\b))|'
     r'(?P<comment>//[^\n]*)|(?P<block_comment>/\*)|(?P<regex>\#+)/|'
     r'(?P<hashes>\#*)(?P<quote>"""|")|'
-    rf'(?P<operator>(?:(?!//|/\*)[{_SWIFT_OPERATOR}])+)|{_SWIFT_IDENTIFIER}|[^\s]',
+    rf'(?P<operator>\.{{2,}}|(?:(?!//|/\*)[{_SWIFT_OPERATOR}])+)|{_SWIFT_IDENTIFIER}|[^\s]',
 )
 _SWIFT_NESTING = {"/*": "(", "*/": ")"}
 _SWIFT_COMMENT = re.compile(r"/\*|\*/")
@@ -1173,11 +1173,15 @@ _SWIFT_EXPRESSION_INTRODUCERS = {
 _SWIFT_PATH = rf"{_SWIFT_IDENTIFIER}(?:\n\.\n{_SWIFT_IDENTIFIER})*"
 # `@Builder<Set<Int>>` ends at the first closing `>` that arguments, an attribute or a word follow.
 _SWIFT_ATTRIBUTE_GENERICS = r"(?:<\n(?:(?![{;}]).*\n)*?(?!->\n)[^\w\s]*>\n(?=[(@`\w]))?"
-_SWIFT_DECLARATION = re.compile(
-    rf"(?m)^(?P<prefix>(?:(?<!^\.\n)(?:@\n(?:{_SWIFT_PATH}\n{_SWIFT_ATTRIBUTE_GENERICS})?(?:\(.*\)\n)?|"
+_SWIFT_DECLARATION_MODIFIER = (
+    rf"(?:@\n(?:{_SWIFT_PATH}\n{_SWIFT_ATTRIBUTE_GENERICS})?(?:\(.*\)\n)?|"
     r"(?:public|package|private|fileprivate|internal|open|final|static|nonisolated(?:\n\(.*\))?|"
     r"mutating|nonmutating|consuming|borrowing|distributed|"
-    r"override|required|convenience|dynamic|indirect|class(?=\nfunc\n))\n))*+)"
+    r"override|required|convenience|dynamic|indirect)\n)"
+)
+_SWIFT_DECLARATION = re.compile(
+    rf"(?m)^(?P<prefix>(?:(?<!^\.\n)(?:{_SWIFT_DECLARATION_MODIFIER}|"
+    rf"class\n(?={_SWIFT_DECLARATION_MODIFIER}*+func\n)))*+)"
     r"(?<!^\.\n)(?:(?<!^import\n)|(?<=^\.\nimport\n))"
     rf"(?P<kind>class|struct|enum|actor|protocol|extension|func)\n(?P<name>{_SWIFT_PATH})\n"
     r"(?P<signature>(?:(?![{;}]|(?:class|struct|enum|actor|protocol|extension|func|import)\n).*\n)*+)"
@@ -1193,7 +1197,7 @@ _SWIFT_GENERICS = re.compile(r"<(?:->|[^<>])*+>")
 _SWIFT_SUPERCLASS = re.compile(rf"(?m)^:\n({_SWIFT_PATH})?")
 _SWIFT_RAW_PATH = rf"{_SWIFT_IDENTIFIER}(?:\s*\.\s*{_SWIFT_IDENTIFIER})*"
 _SWIFT_CENSUS = re.compile(
-    r"\.\s*(?P<member>import|func|class|struct|enum|actor|protocol|typealias)\b"
+    r"(?P<member>\.{2,}|\.\s*(?:import|func|class|struct|enum|actor|protocol|typealias)\b)"
     rf"|\bimport\s+(?:(?:class|struct|enum|protocol|typealias|func|var|let)\s+)?(?P<module>{_SWIFT_RAW_PATH})"
     r"|@\s*`?objc`?\s*\(\s*(?P<selector>`?test)"
     rf"|@\s*(?P<attribute>{_SWIFT_RAW_PATH})|#(?P<macro>{_SWIFT_IDENTIFIER})"
@@ -1322,7 +1326,8 @@ def _swift_literal_end(source: str, token: re.Match, operand: bool) -> int | Non
             return _swift_string_end(source, cursor, quote, hashes)
         case "regex":
             closing = f"/{token['regex']}"
-            literal = re.compile(rf"(?s)(?:\\.|(?!{closing}).)*{closing}").match(source, cursor)
+            char = "." if _SWIFT_MULTILINE_START.match(source, cursor) else r"[^\r\n]"
+            literal = re.compile(rf"(?s)(?:\\{char}|(?!{closing}){char})*{closing}").match(source, cursor)
             return literal and literal.end()
         case "operator" if operand and "/" in token["operator"]:
             return _swift_bare_regex_end(source, start)
@@ -1371,7 +1376,7 @@ def _swift_scan(
                     cursor, text = end, "<literal>"
                     if trivia is not None and found.lastgroup != "operator":
                         trivia.append((start, cursor))
-                elif found.lastgroup in {"quote", "regex"}:
+                elif kind in {"quote", "regex"} or text == "'":
                     yield _SwiftNode("<unbalanced>", start, len(source), "", [])
                     return
                 yield _SwiftNode(text, start, cursor, "".join(guards), [])
@@ -1587,7 +1592,7 @@ def _swift_tests(
 def _swift_suite_headers(
     suite: _SwiftSuiteKey, suites: dict[_SwiftSuiteKey, list[_SwiftSuite]],
     by_name: dict[str, list[_SwiftSuite]], uncertain_types: dict[str, set[tuple[str, str]]],
-) -> tuple[Counter[tuple[str, str]], frozenset[tuple[str, str]], frozenset[str]]:
+) -> tuple[Counter[tuple[str, str]], frozenset[tuple[str, str]], frozenset[str], Counter[_SwiftSuite]]:
     """Keep all plausible base/extension headers without assigning them to targets."""
     root, name = suite
 
@@ -1601,6 +1606,7 @@ def _swift_suite_headers(
     if (root, scopes[0]) not in suites:  # `extension Module.Suite`
         names += accumulate(scopes[1:], "{}.{}".format)
     seen, aliases, headers = set(names), set(), Counter()
+    superclass_names = set()
     for name in names:  # grows while superclasses are found
         aliases.update(part for part in name.split(".") if part in uncertain_types)
         for path, header, base in declarations(name):
@@ -1615,11 +1621,16 @@ def _swift_suite_headers(
             bases.extend(f"{scope}.{base}" for scope in accumulate(name.split("."), "{}.{}".format))
             if not any((root, candidate) in suites for candidate in bases):
                 missing.add((name, base))
-            for candidate in bases:
-                if candidate and candidate not in seen:
+            for candidate in filter(None, bases):
+                superclass_names.add(candidate)
+                if candidate not in seen:
                     seen.add(candidate)
                     names.append(candidate)
-    return headers, frozenset(missing), frozenset(aliases)
+    # Even declarations outside the preferred package can shadow an imported superclass.
+    superclass_declarations = Counter(
+        item for name in superclass_names for item in by_name.get(name, ())
+    )
+    return headers, frozenset(missing), frozenset(aliases), superclass_declarations
 
 
 def _swift_manifest(path: Path) -> bool:
@@ -1662,24 +1673,27 @@ def _tests_at(ref: str, protection: _SwiftProtection | None = None) -> tuple[dic
         for (_, name), group in swift_suites.items():
             by_name[name].extend(group)
     uncertain_types = protection.uncertain_types if protection is not None else {}
-    headers = {None: (Counter(), frozenset(), frozenset())}
+    headers = {None: (Counter(), frozenset(), frozenset(), Counter())}
     all_headers = None
     for record in swift_tests.values():
         suite = record["xctest_suite"] or record["extended"]
         if suite not in headers:
-            resolved, missing, aliases = _swift_suite_headers(suite, swift_suites, by_name, uncertain_types)
-            if missing or aliases:
+            resolved, missing, aliases, bases = _swift_suite_headers(
+                suite, swift_suites, by_name, uncertain_types,
+            )
+            # The framework root is normally missing from source but can still be shadowed.
+            if aliases or any(base not in {"XCTestCase", "XCTest.XCTestCase"} for _, base in missing):
                 # An alias or unresolved reference can lead to any suite.
                 if all_headers is None:
                     all_headers = Counter((item.path, item.header) for group in swift_suites.values()
                                           for item in group)
                     all_headers.update({item for group in uncertain_types.values() for item in group})
                 resolved = all_headers
-            headers[suite] = resolved, missing, aliases
-        resolved, missing, aliases = headers[suite]
+            headers[suite] = resolved, missing, aliases, bases
+        resolved, missing, aliases, bases = headers[suite]
         record["suite_headers"] = resolved
         if protection is not None:
-            record["suite_state"] = bool(resolved), missing, aliases
+            record["suite_state"] = bool(resolved), missing, aliases, bases
     found.update(swift_tests)
     return found, ""
 
