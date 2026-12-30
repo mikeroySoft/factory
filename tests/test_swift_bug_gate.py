@@ -885,6 +885,117 @@ class SwiftSuiteProtectionTest(unittest.TestCase):
                 self.assertEqual(gate.check_existing_tests(base), (True, ""))
 
 
+class SwiftReviewProtectionTest(unittest.TestCase):
+    def check_edit(self, before, after):
+        with repository() as (repo, _):
+            for files in (before, after):
+                for name, source in files.items():
+                    path = repo / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(source)
+                snapshot(repo, "existing Swift sources" if files is before else "proposed edit")
+                if files is before:
+                    base = git(repo, "rev-parse", "HEAD")
+            return gate.check_existing_tests(base)
+
+    def test_xctest_does_not_freeze_unrelated_production_files(self):
+        for base in ("XCTestCase", "XCTest.XCTestCase"):
+            before = {
+                TEST_PATH: f"import XCTest\nclass Cases: {base} {{ func testExpiry() {{}} }}\n",
+                f"{PACKAGE}/Sources/Kit/Card.swift": "struct Card {}\n",
+                f"{PACKAGE}/Sources/Kit/ID.swift": (
+                    "import Foundation\ntypealias ID = UUID\nfunc makeID() -> ID { UUID() }\n"
+                ),
+            }
+            for path, source in (
+                (f"{PACKAGE}/Sources/Kit/Card.swift", "struct Card: Sendable {}\n"),
+                (f"{PACKAGE}/Sources/Kit/ID.swift", before[f"{PACKAGE}/Sources/Kit/ID.swift"].replace(
+                    "UUID()", "ID()",
+                )),
+            ):
+                with self.subTest(base=base, path=path):
+                    self.assertEqual(self.check_edit(before, {path: source}), (True, ""))
+
+            with self.subTest(base=base, edit="shadow"):
+                passed, detail = self.check_edit(
+                    before, {f"{PACKAGE}/Sources/Kit/Shadow.swift": "class XCTestCase {}\n"},
+                )
+                self.assertFalse(passed, detail)
+                self.assertIn("Cases.testExpiry", detail)
+
+    def test_class_before_modifiers_cannot_disable_xctest(self):
+        for modifiers in ("public", "override", "public @available(macOS 13, *)"):
+            with self.subTest(modifiers=modifiers):
+                source = (
+                    "import XCTest\n"
+                    "class Fixture: XCTestCase {\n"
+                    "    func testExpiry() {}\n"
+                    "    class func testExpiry() {}\n"
+                    "}\n"
+                    "class Cases: Fixture {\n"
+                    f"    {modifiers} func testExpiry() {{ XCTAssertTrue(expired()) }}\n"
+                    "}\n"
+                )
+                passed, detail = self.check_edit(
+                    {TEST_PATH: source},
+                    {TEST_PATH: source.replace(f"    {modifiers}", f"    class {modifiers}")},
+                )
+                self.assertFalse(passed, detail)
+                self.assertIn("Cases.testExpiry", detail)
+
+    def test_open_ended_range_does_not_hide_following_xctest(self):
+        test = "func testExpiry() { XCTAssertTrue(expired()) }"
+        for expression in ("0...", "0 ..."):
+            source = f"import XCTest\nclass Cases: XCTestCase {{\nlet valid = {expression}\n{test}\n}}\n"
+            for replacement in ("", test.replace("expired()", "true")):
+                with self.subTest(expression=expression, replacement=replacement):
+                    self.assertEqual(
+                        self.check_edit({TEST_PATH: source}, {TEST_PATH: source.replace(test, replacement)}),
+                        (False, f"{TEST_PATH}:Cases.testExpiry: "
+                                f"{'modified' if replacement else 'deleted'}"),
+                    )
+
+    def test_new_file_cannot_shadow_project_xctest_base(self):
+        before = {
+            f"{PACKAGE}/Sources/TestSupport/FixtureCase.swift": (
+                "import XCTest\nopen class FixtureCase: XCTestCase {}\n"
+            ),
+            TEST_PATH: (
+                "import TestSupport\nfinal class Inherited: FixtureCase {\n"
+                "    func testExpiry() { XCTAssertTrue(expired()) }\n}\n"
+            ),
+        }
+        self.assertEqual(
+            self.check_edit(before, {
+                str(Path(TEST_PATH).with_name("FixtureCase.swift")): "class FixtureCase {}\n",
+            }),
+            (False, f"{TEST_PATH}:Inherited.testExpiry: modified"),
+        )
+
+    def test_invalid_inactive_tokens_cannot_hide_existing_test(self):
+        source = "import Testing\n@Test func expiry() { #expect(expired()) }\n"
+        for condition in ("compiler(>=99)", "swift(>=99)"):
+            for invalid in ("""let quote = '"' /* "\n""", "let pattern = #/ x\n/*\n/#\n"):
+                with self.subTest(condition=condition, invalid=invalid):
+                    after = (
+                        f"import Testing\n#if {condition}\n{invalid}#endif\n"
+                        "@Test func expiry() { #expect(expired()) }\n"
+                        "#if true // */\n#endif\n"
+                    )
+                    passed, detail = self.check_edit({TEST_PATH: source}, {TEST_PATH: after})
+                    self.assertFalse(passed, detail)
+                    self.assertIn(TEST_PATH, detail)
+
+    def test_valid_extended_regexes_do_not_freeze_test_file(self):
+        for regex in ("#/x/#", "#/  \nx\n/#"):
+            with self.subTest(regex=regex):
+                source = f"import Testing\nlet pattern = {regex}\n@Test func expiry() {{}}\n"
+                self.assertEqual(
+                    self.check_edit({TEST_PATH: source}, {TEST_PATH: source + "let helper = 0\n"}),
+                    (True, ""),
+                )
+
+
 class SwiftBugGateTest(unittest.TestCase):
     def test_discovers_swiftpm_xctest_and_testing_handoff_ids(self):
         with repository() as (repo, _):
