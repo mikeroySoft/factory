@@ -159,6 +159,10 @@ class LiftPRHoldTest(unittest.TestCase):
                       {"event": "approved", "ticket": 7, "execution_id": "run"},
                   ])):
                 claims, _ = dispatch.host_claim_state(7)
+                if host != "tank":
+                    self.assertEqual(dispatch.host_claim_hold(7, issue, claims), "host label (tank)")
+                    # Even once a human removes the pin, the open PR still holds other hosts.
+                    issue["labels"].remove({"name": "host:tank"})
                 self.assertEqual(dispatch.host_claim_hold(7, issue, claims), None if host == "tank" else "open PR")
 
     def test_live_claim_is_not_released(self):

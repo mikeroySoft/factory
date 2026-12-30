@@ -281,6 +281,12 @@ class RequeueHeldPRTest(unittest.TestCase):
         self.requeue()
         foreign = self.dispatcher("zeta")
         [issue] = foreign.frontier()
+        self.assertEqual(issue.get("held"), "host label (ultron)")
+        foreign.process_ticket(issue, 1, False)
+        self.assertEqual(self.launched, [])
+        # Even once a human removes the pin, the open PR still holds other hosts.
+        self.github.issue["labels"].remove({"name": "host:ultron"})
+        [issue] = foreign.frontier()
         self.assertEqual(issue.get("held"), "open PR")
         foreign.process_ticket(issue, 1, False)
         self.assertEqual(self.launched, [])
