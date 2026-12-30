@@ -53,6 +53,7 @@ from tests.test_mutation_proof import (
     TestOutcome,
     baseline_popen,
     outcome,
+    runner_clock,
 )
 from tests.test_mutation_scope import REAL_RUN, build_repo
 
@@ -145,7 +146,7 @@ class RunnerDurationTest(unittest.TestCase):
         }
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(sys.modules, modules), \
-                mock.patch.object(mutation.time, "monotonic", clock), \
+                runner_clock(clock), \
                 mock.patch.object(mutation, "WORKERS", 1), \
                 mock.patch.object(mutation, "sample", sample), \
                 mock.patch.object(mutation.subprocess, "run", process), baseline_popen(process), \

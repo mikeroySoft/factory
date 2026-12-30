@@ -59,7 +59,7 @@ from factory import cli, config, dispatch, gate, lifecycle, mutation_scope
 from scripts import mutation
 from tests import test_mutation_caller_witness as witness
 from tests import test_mutation_proof_config as real_config
-from tests.test_mutation_proof import KILLED, SPEC, baseline_popen
+from tests.test_mutation_proof import KILLED, SPEC, baseline_popen, runner_clock
 from tests.test_mutation_proof import TestOutcome as Outcome
 from tests.test_mutation_scope import REAL_RUN, git
 
@@ -122,7 +122,7 @@ def clocked_runner(seen: dict, *, sample_cost: float = 0.0, clone_cost: float = 
         out = io.StringIO()
         with mock.patch.dict(os.environ, child.kwargs["env"], clear=True), \
                 mock.patch.dict(sys.modules, modules), \
-                mock.patch.object(mutation.time, "monotonic", clock), \
+                runner_clock(clock), \
                 mock.patch.object(mutation, "WORKERS", 1), \
                 mock.patch.object(mutation, "sample", sample), \
                 mock.patch.object(mutation.subprocess, "run", process), baseline_popen(process), \

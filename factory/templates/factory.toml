@@ -61,6 +61,51 @@
 # ROUTE and FIX cannot invent profiles or write host config. FIX uses
 # {"worker": "ci-fix", "guidance": "..."}.
 #
+# Native worker (`factory-native-worker`): Factory's own tool loop for a trusted
+# tool-calling endpoint or a Codex subscription. The model's shell runs in a sandbox
+# (bwrap on Linux, sandbox-exec on macOS): no network, a clean environment, read-only
+# git, and only the worktree writable. There is no unsandboxed fallback: a host
+# without a working sandbox stops the worker with `environment_failure` before any
+# model request. The worker, not the model, commits, reverts files the shell changed,
+# runs the gate and writes `.factory/handoff-<n>.md` and `.factory/result-<n>.json`.
+# Its profiles belong in the host config (~/.config/factory/config.toml), under
+# [defaults.workers.<name>] or [repo."owner/name".workers.<name>], not in this file:
+# endpoint, model and limits differ per host. Keep a `default` worker configured too.
+# Only tickets with the profile's label select it, and a label-selected profile never
+# falls back to `default`: while its probe fails, its tickets wait for the next pass.
+# The command is called by name, so the installed engine runs and not the worktree's
+# copy; `transcript` makes the dispatcher pass it `--session-dir`. `native` uses the
+# host's local endpoint, `env.FACTORY_LLM_URL`, and its probe asks that endpoint for
+# its model list. `native-codex` needs `omp login openai-codex` on the worker host,
+# which is what its probe checks: Factory streams Responses directly, only login and
+# refresh use OMP, and FACTORY_LLM_URL is ignored. With `--cwd` a probe also runs one
+# sandboxed command there, so a host without a working sandbox takes no native
+# tickets instead of failing each one. `--timeout` is seconds of model
+# work (gate runs do not count) and `--gate-rounds` is rounds of gate failures
+# returned to the model to fix; left out, the limits are --max-turns 32,
+# --timeout 900 and --gate-rounds 2. `--context-tokens` is the endpoint's context
+# size: one turn's tool results are cut so that a request stays under 80% of it,
+# and once a response reports over 70% in use the worker drops the conversation
+# and continues from the ticket and a note of the branch's state. Left out, the
+# worker never does either. `version` is your name for this setup, recorded with
+# each claim and attempt. `usage` sums the token counts the worker logs after
+# every model response.
+# [defaults.workers.native]
+# when = { label = "native" }
+# command = ["factory-native-worker", "--model", "qwen3:30b", "--cwd", "{cwd}", "--max-turns", "48", "--timeout", "2700", "--gate-rounds", "2", "--context-tokens", "55296", "{prompt}"]
+# probe = ["factory-native-worker", "--probe", "--model", "qwen3:30b", "--cwd", "{root}"]
+# env = { FACTORY_LLM_URL = "http://127.0.0.1:11434/v1/chat/completions" }
+# version = "native-1"
+# transcript = "omp-session"
+# usage = { match = { type = "native-usage" }, model = "model", prompt_tokens = "prompt_tokens", completion_tokens = "completion_tokens", cached_tokens = "cached_tokens" }
+# [defaults.workers.native-codex]
+# when = { label = "native-codex" }
+# command = ["factory-native-worker", "--codex", "--model", "openai-codex/gpt-6.2-sol", "--cwd", "{cwd}", "--max-turns", "48", "--timeout", "2700", "--gate-rounds", "2", "{prompt}"]
+# probe = ["factory-native-worker", "--probe", "--codex", "--model", "openai-codex/gpt-6.2-sol", "--cwd", "{root}"]
+# version = "native-1"
+# transcript = "omp-session"
+# usage = { match = { type = "native-usage" }, model = "model", prompt_tokens = "prompt_tokens", completion_tokens = "completion_tokens", cached_tokens = "cached_tokens" }
+#
 # Human-applied host profiles: copy these into the host config under
 # [defaults.workers.<label>] or [repo."owner/name".workers.<label>].
 # Keep a default worker in that layer when configuring workers there.
@@ -141,6 +186,7 @@
 
 [gate]
 # timeout = 1200                      # seconds per check; a wedged check FAILs
+# mutation_report_duration = 7200    # optional total seconds for the report-only mutation-v1 PR check
 # lock = "/tmp/factory.lock"          # host-wide lock held by `exclusive` checks
 # fixups = [["cargo", "xtask", "manifest"]]  # opt-in mechanical repair before gate escalation
 # Commands run once in order, without a shell; stop on failure. Changed files are

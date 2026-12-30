@@ -490,11 +490,14 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         if not ok:
             if not _manager_owns_ticket(n):
                 return
-            reason = "gate failed after manager FIX"
+            # A native worker's own `blocked`: its reason, not a gate result (the gate never ran).
+            blocked = report.startswith("worker blocked")
+            code = "scope_conflict" if blocked else "gate_failed"
+            reason = f"{report}; worktree kept at {wt}" if blocked else "gate failed after manager FIX"
             if already_human:
-                record_fix_failure("gate_failed", reason)
+                record_fix_failure(code, reason)
             else:
-                dispatch.escalate(n, reason, logfile, code="gate_failed")
+                dispatch.escalate(n, reason, logfile, code=code)
             return
         fresh = dispatch.gh_json(
             ["pr", "view", f"agent/{n}", "--repo", dispatch.REPO, "--json", "baseRefName"]

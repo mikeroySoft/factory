@@ -13,6 +13,9 @@ os.environ.setdefault(
 os.environ.setdefault("PYTHONUSERBASE", site.getuserbase())
 _home = tempfile.TemporaryDirectory(prefix="factory-test-home-")
 atexit.register(_home.cleanup)
+# A dispatcher unit exports its commit identity, which outranks the identity a fixture repo configures.
+for _name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+    os.environ.pop(_name, None)
 root = Path(_home.name)
 config_home = root / ".config"
 config_home.mkdir()

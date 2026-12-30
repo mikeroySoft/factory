@@ -284,6 +284,12 @@ class WatchTest(unittest.TestCase):
         watch.run_pass(self.cfg)
         self.assertEqual(self.gh.created, [])
 
+    def test_repeated_scope_conflict_outcome_is_not_filed(self) -> None:
+        # #1313: a native worker's `blocked` is the ticket's question for a human.
+        self.journal(*(escalate_row(n, "scope_conflict", "worker blocked: needs a decision") for n in (1, 2, 3)))
+        watch.run_pass(self.cfg)
+        self.assertEqual(self.gh.created, [])
+
     def test_repeated_review_revise_outcome_is_not_filed(self) -> None:
         self.journal(*(escalate_row(n, "review_revise", "review requested changes") for n in (1, 2, 3)))
         watch.run_pass(self.cfg)

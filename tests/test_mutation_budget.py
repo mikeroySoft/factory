@@ -15,7 +15,7 @@ from unittest import mock
 from scripts import mutation
 from tests import test_mutation_deadline, test_mutation_duration
 from tests.test_mutation_deadline import TestOutcome, WorkerOutcome
-from tests.test_mutation_proof import baseline_popen
+from tests.test_mutation_proof import baseline_popen, runner_clock
 
 
 class MutationBudgetTest(unittest.TestCase):
@@ -200,7 +200,7 @@ class MutationBudgetTest(unittest.TestCase):
             }]))
             output = io.StringIO()
             with contextlib.chdir(root), mock.patch.dict(sys.modules, modules), \
-                    mock.patch.object(mutation.time, "monotonic", side_effect=lambda: now[0]), \
+                    runner_clock(lambda: now[0]), \
                     mock.patch.object(mutation, "WORKERS", 1), \
                     mock.patch.object(mutation, "gate_timeout", return_value=180), \
                     mock.patch.object(mutation, "changed_lines", return_value={"factory/example.py": {1, 2, 3, 4}}), \

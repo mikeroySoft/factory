@@ -1,6 +1,7 @@
 """#535: a completed failed FIX is resolved even when the issue is already human-owned."""
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -101,6 +102,38 @@ class ManagerFixOutcomeTest(unittest.TestCase):
         [attempt] = self.events("attempt")
         self.assertEqual((attempt["gate"], attempt["worker_model"]), ("FAIL", "fixture/pinned"))
         self.assert_failed_cohort()
+
+    def test_a_blocked_native_worker_is_reported_with_its_reason_not_as_a_failed_gate(self) -> None:
+        # #1313: the worker stopped itself with a question for a human, and no gate ran.
+        self.prepare_fix()
+        worker = self.tmp / "factory-native-worker"
+        worker.write_text(
+            "#!/bin/sh\necho '" + json.dumps({"disposition": "scope_conflict", "detail": "needs an owner decision"})
+            + "'\nexit 1\n")
+        worker.chmod(0o755)
+        self.cfg.workers = {"default": [str(worker), "--model", "fixture/pinned"]}
+        for labels in ({config.LABEL_HUMAN}, {config.LABEL_AGENT}):
+            with self.subTest(labels=labels):
+                dispatch.EVENTS.unlink()
+                dispatch.record("manage", ticket=9, decision="FIX", round=1)
+                self.github.issue_labels = set(labels)
+                with self.patched(), \
+                        mock.patch.object(dispatch, "build_prompt", return_value="prompt"), \
+                        mock.patch.object(dispatch, "commit_leftovers"), \
+                        mock.patch.object(dispatch, "run_gate") as gate:
+                    self.apply_fix()
+                gate.assert_not_called()
+                reason = "worker blocked: needs an owner decision"
+                if config.LABEL_HUMAN in labels:  # already with the human: recorded, not escalated again
+                    receipt = self.events("decision")[-1]
+                    self.assertEqual((receipt["stage"], receipt["chosen"]), ("manager", "FIX_FAILED"))
+                    self.assertTrue(receipt["rationale"].startswith(f"scope_conflict: {reason}"))
+                    self.assert_failed_cohort()
+                else:
+                    [escalation] = self.events("escalate")
+                    self.assertEqual(escalation["code"], "scope_conflict")
+                    self.assertIn(reason, escalation["reason"])
+                    self.assertIn(config.LABEL_HUMAN, self.github.issue_labels)
 
     def test_post_worker_failures_resolve_but_mutation_wait_and_approval_remain_pending(self) -> None:
         self.prepare_fix()
