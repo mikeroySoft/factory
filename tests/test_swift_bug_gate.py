@@ -143,7 +143,8 @@ def repository():
             "            print(json.dumps(dict(version=0, kind=record_kind, payload=payload)), file=stream)\n"
             "        row('test', kind='function', id=test,\n"
             "            isParameterized=state in {'zero-cases', 'one-case'}, sourceLocation=dict(\n"
-            f"                _filePath=str(source), line={line} + (20 if state == 'other-line' else 0), column=6))\n"
+            f"                _filePath=str(source), line={line} + (state == 'other-line'),\n"
+            "                column=6 + (state == 'other-column')))\n"
             "        if state == 'skipped':\n"
             "            row('event', kind='testSkipped', testID=test)\n"
             "        else:\n"
@@ -374,6 +375,18 @@ class SwiftSourceScanTest(unittest.TestCase):
                 with self.subTest(before=before, test=test):
                     self.assertEqual(self.names(f"{before}\n{test}\n@Test func after() {{}}\n"), [name, "after"])
 
+    def test_type_headers_may_span_lines_and_contain_comments(self):
+        for header in ("@Suite struct Cards: Sendable\n{", "struct Cards<T>\n    : Sendable\n    where T: Sendable\n{",
+                       "struct Cards /* { */ : Sendable // {\n{", "extension Cards\n{"):
+            with self.subTest(header=header):
+                source = header + "\n    @Test func /* { */ expires() {}\n}\n@Test func after() {}\n"
+                self.assertEqual(self.names(source), ["Cards.expires", "after"])
+        self.assertEqual(self.names("final class LegacyTests: XCTestCase\n{\n    func testExpiry() {}\n}\n"),
+                         ["LegacyTests.testExpiry"])
+        self.assertEqual(self.names("class LegacyTests: XCTestCase {\n    class var retries: Int { 1 }\n"
+                                    "    class var limit = 1\n    func testExpiry() {}\n}\n"),
+                         ["LegacyTests.testExpiry"])
+
     def test_member_named_import_does_not_hide_the_next_suite(self):
         self.assertEqual(self.names("let kind = Kind.import\nstruct Cards { @Test func expires() {} }\n"),
                          ["Cards.expires"])
@@ -579,6 +592,27 @@ class SwiftFileProtectionTest(unittest.TestCase):
                         path.rename(path.with_name("Moved.swift"))
                     snapshot(repo, operation)
                     self.assert_frozen(base, name)
+
+    def test_comments_and_backticks_cannot_hide_a_test_marker(self):
+        custom, support = f"{PACKAGE}/Custom/Legacy.swift", f"{PACKAGE}/Sources/Support/Legacy.swift"
+        for name, before in (
+            (custom, "extension LegacyTests { func /* boundary */ testExpiry() {} }\n"),
+            (custom, "extension LegacyTests { func // boundary\n    /* a /* b */ c */ `testExpiry`() {} }\n"),
+            (support, "import /* framework */ XCTest\n"),
+            (support, "import `Testing`\n"),
+            (support, "@testable import /* one */ func /* two */ XCTest.XCTFail\n"),
+            (support, "@`Test` func expiry() {}\n"),
+            (support, "@Testing /* module */ . /* macro */ Suite struct Cards {}\n"),
+        ):
+            with self.subTest(before=before), repository() as (repo, _):
+                path = repo / name
+                path.parent.mkdir(parents=True)
+                path.write_text(before)
+                snapshot(repo, "existing Swift tests")
+                base = git(repo, "rev-parse", "HEAD")
+                path.unlink()
+                snapshot(repo, "delete the tests")
+                self.assert_frozen(base, name)
 
     def test_manifests_at_or_above_test_files_are_frozen(self):
         for directory in (".", PACKAGE, f"{PACKAGE}/Tests", str(Path(TEST_PATH).parent)):
@@ -920,6 +954,26 @@ class SwiftBugGateTest(unittest.TestCase):
                     gate.check_bug_reproduction(base, test_id, None)
                 self.assertEqual(launch.call_args.args[2]["path"], expected)
 
+    def test_red_and_head_must_run_the_same_declaration(self):
+        # One file can declare the test in both branches of `#if`; the fix can switch branches.
+        for after in ("other-line", "other-column"):
+            with self.subTest(after=after), repository() as (repo, base):
+                introduce_repro(repo, after=after)
+                results = gate.check_bug_reproduction(base, REPRO, None)
+                self.assertEqual(verdicts(results), BEFORE_FAIL, results)
+                self.assertIn("different declaration", results[0][2])
+
+    def test_a_removed_package_prefix_still_excludes_rust_tests(self):
+        with repository() as (repo, base):
+            (repo / "card.rs").write_text("#[test]\nfn boundary() {}\n")
+            snapshot(repo, "add a Rust test")
+            (repo / PACKAGE / "Package.swift").unlink()
+            snapshot(repo, "remove the Swift package")
+            with mock.patch.object(gate, "_run_at") as cargo:
+                results = gate.check_bug_reproduction(base, f"{PACKAGE}::boundary", None)
+            cargo.assert_not_called()
+            self.assertEqual(verdicts(results), [("bug-repro", "FAIL")], results)
+
     def test_package_qualified_swift_id_never_selects_a_rust_test(self):
         swift, rust = "@Test func boundary() {}\n", "#[test]\nfn boundary() {}\n"
         qualified = f"{PACKAGE}::boundary"
@@ -929,7 +983,7 @@ class SwiftBugGateTest(unittest.TestCase):
             (qualified, ("", "rust", "swift"), "swift"),
             (qualified, ("", "swift", "rust"), "swift"),
             (qualified, ("swift", "rust"), "no bug-ticket commit adds"),
-            (qualified, ("", "rust"), "rust"),
+            (qualified, ("", "rust"), "no bug-ticket commit adds"),
             ("card::boundary", ("", "rust swift"), "rust"),
             ("boundary", ("swift", "rust"), "rust"),
             ("boundary", ("rust", "swift"), "swift"),

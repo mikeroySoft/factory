@@ -533,6 +533,32 @@ swift_package = "."
                              [("bug-repro-head", "FAIL")], checks)
             self.assertIn("multiple Swift test functions match", checks[0][2])
 
+    def test_a_fix_cannot_switch_the_repro_to_another_declaration(self):
+        with repository() as (repo, _):
+            target = '.testTarget(name: "NativeTests"{})'
+            manifest(repo, target.format(""))
+            configure(repo)
+            write(repo, "Tests/NativeTests/Value.swift", "let fixtureValue = 0\n")
+            snapshot(repo, "base")
+            base = git(repo, "rev-parse", "HEAD")
+            write(repo, "Tests/NativeTests/Repro.swift", "import Testing\n"
+                  "@Suite struct Cards: Sendable // {\n{\n"
+                  "#if FIXED\n    @Test func boundary() { #expect(fixtureValue == 0) }\n"
+                  "#else\n    @Test func boundary() { #expect(fixtureValue == 1) }\n#endif\n}\n")
+            snapshot(repo, "introduce both declarations")
+            manifest(repo, target.format(', swiftSettings: [.define("FIXED")]'))
+            snapshot(repo, "switch to the passing declaration")
+
+            checks = gate.check_bug_reproduction(base, "Cards.boundary", None)
+            self.assertEqual([(name, status) for name, status, _ in checks],
+                             [("bug-repro-before", "FAIL")], checks)
+            self.assertIn("different declaration", checks[0][2])
+
+            manifest(repo, target.format(""))
+            write(repo, "Tests/NativeTests/Value.swift", "let fixtureValue = 1\n")
+            snapshot(repo, "fix the bug instead")
+            self.assertIn("Expectation failed", self.assert_reproduced(base, "Cards.boundary"))
+
     def test_modifiers_between_attribute_and_function_keep_repro_and_protection(self):
         with repository() as (repo, _):
             manifest(repo, '.testTarget(name: "NativeTests")')
