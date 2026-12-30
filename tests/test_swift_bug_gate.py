@@ -249,6 +249,19 @@ class XCTestReproRejectionTest(unittest.TestCase):
         with mock.patch.object(gate, "timed", side_effect=git_only):
             assert_xctest_rejected(self, gate.check_bug_reproduction(base, name, None))
 
+    def test_explicit_objc_test_selector_cannot_be_a_repro(self):
+        with repository() as (repo, base):
+            (repo / TEST_PATH).write_text(
+                "import XCTest\nclass Legacy: XCTestCase {\n"
+                "    @objc(testBoundary) func generatedBoundary() { XCTFail() }\n}\n")
+            snapshot(repo, "introduce XCTest with explicit selector")
+            (repo / "fix.txt").write_text("fix")
+            snapshot(repo, "fix")
+            for name in ("Legacy.testBoundary", f"{PACKAGE}::Legacy.testBoundary",
+                         "Legacy.generatedBoundary"):
+                with self.subTest(name=name):
+                    self.assert_rejected_without_runner(base, name)
+
     def test_generated_selector_alias(self):
         with repository() as (repo, _):
             base = xctest_probe(repo, "selector-alias")
@@ -778,6 +791,99 @@ class SwiftSuiteProtectionTest(unittest.TestCase):
             alias.write_text("typealias CardTests = Another\n")
             snapshot(repo, "retarget the suite extension")
             self.assertEqual(gate.check_existing_tests(base), (False, f"{TEST_PATH}:CardTests.expiry: modified"))
+
+    def test_directive_comments_cannot_hide_an_existing_test(self):
+        source = "import Testing\n@Test func expiry() {}\n"
+        for directive, trailer in (
+            ("#if true\n#endif /*\n", ""),
+            ("#if true /*\n", "#endif\n"),
+            ("#if false\n#else /*\n", "#endif\n"),
+        ):
+            with self.subTest(directive=directive):
+                self.assert_edit(source, directive + source + "// */\n" + trailer)
+
+    def test_directive_condition_after_block_comment_is_protected(self):
+        before = "#if true /* condition */ && true\n@Test func expiry() {}\n#endif\n"
+        self.assert_edit(before, before.replace("&& true", "&& false"))
+
+    def test_single_line_raw_quotes_cannot_hide_existing_tests(self):
+        for hashes in ("#", "##"):
+            with self.subTest(hashes=hashes):
+                raw = f'{hashes}"""{hashes}'
+                before, after = f"import Testing\nlet quote = {raw}\n", f"let other = {raw}\n"
+                detail = self.assert_edit(before + "@Test func expiry() {}\n" + after, before + after)
+                self.assertEqual(detail, f"{TEST_PATH}:expiry: deleted")
+
+    def test_multiline_raw_quotes_inside_literals_are_not_tests(self):
+        before = 'import Testing\nlet text = #"""\n@Test func example() {}\n"""#\n@Test func expiry() {}\n'
+        self.assert_edit(before, before.replace("example()", "sample()"), allowed=True)
+
+    def test_unterminated_single_line_string_keeps_file_opaque(self):
+        before = 'import Testing\nlet text = #"one\ntwo"#\n@Test func expiry() {}\n'
+        self.assertIn("unresolved Swift test syntax", self.assert_edit(before, before.replace("one", "three")))
+
+    def test_inherited_and_unresolved_nested_suite_headers_are_protected(self):
+        for declarations in ("class Derived: Base {}\n", ""):
+            with self.subTest(declarations=declarations):
+                self.assert_header_change_is_caught(
+                    {TEST_PATH: "class Base { @Suite struct Inner {} }\n" + declarations
+                     + "extension Derived.Inner { @Test func expiry() {} }\n"},
+                    (TEST_PATH, "@Suite", "@Suite(.disabled())"), f"{TEST_PATH}:Derived.Inner.expiry")
+
+    def test_new_file_cannot_shadow_an_existing_xctest_base(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(
+                "import XCTest\nclass Cases: XCTestCase { func testExpiry() {} }\n")
+            snapshot(repo, "existing XCTest")
+            base = git(repo, "rev-parse", "HEAD")
+            (repo / TEST_PATH).with_name("Shadow.swift").write_text("class XCTestCase {}\n")
+            snapshot(repo, "shadow the imported XCTest base")
+            self.assertEqual(gate.check_existing_tests(base), (False, f"{TEST_PATH}:Cases.testExpiry: modified"))
+
+    def test_keyword_members_cannot_hide_xctest_declarations(self):
+        method = "func testExpiry() {}\n"
+        for member in ("static", "class", "func", "struct", "actor", "protocol", "import"):
+            with self.subTest(member=member):
+                binding = f"let linkage = Linkage.{member}\n"
+                if member in {"static", "class"}:
+                    before = f"import XCTest\nclass Cases: XCTestCase {{\n{binding}{method}}}\n"
+                else:
+                    before = f"import XCTest\n{binding}class Cases: XCTestCase {{\n{method}}}\n"
+                self.assertEqual(self.assert_edit(before, before.replace(method, "")),
+                                 f"{TEST_PATH}:Cases.testExpiry: deleted")
+
+    def test_objc_selector_protects_xctest_body_and_unparsed_file(self):
+        source = ("import XCTest\nclass Cases: XCTestCase {\n"
+                  "    @objc(testBoundary) func generatedBoundary() { XCTAssertTrue(expired()) }\n}\n")
+        edited = source.replace("expired()", "true")
+        self.assertIn("modified", self.assert_edit(source, edited))
+        self.assertIn("unresolved Swift test syntax", self.assert_edit(source, edited, patch_parser=True))
+
+    def test_unknown_attribute_still_protects_suite_and_xctest_context_without_import(self):
+        for test_context in ("@Suite struct Cases {}\n",
+                             "class Cases: XCTestCase { func testExpiry() {} }\n"):
+            with self.subTest(test_context=test_context):
+                before = test_context + "@Generate struct Helpers {}\n"
+                self.assertIn("unresolved Swift test syntax", self.assert_edit(before, before + "// edit\n"))
+
+    def test_swiftui_production_edits_do_not_lock_files_without_test_context(self):
+        for has_tests in (False, True):
+            with self.subTest(has_tests=has_tests), repository() as (repo, _):
+                if has_tests:
+                    (repo / TEST_PATH).write_text("import Testing\n@Test func expiry() {}\n")
+                view = repo / PACKAGE / "Sources" / "Kit" / "Card.swift"
+                view.parent.mkdir(parents=True)
+                before = ('import SwiftUI\nstruct Card: View {\n    @State private var count = 0\n'
+                          '    var body: some View { Text("count") }\n}\n'
+                          'let matching = #Predicate<Int> { $0 > 0 }\n')
+                view.write_text(before)
+                snapshot(repo, "SwiftUI production source")
+                base = git(repo, "rev-parse", "HEAD")
+                view.write_text(before.replace("count = 0", "count = 1"))
+                if not has_tests:
+                    (repo / PACKAGE / "Package.swift").write_text("// swift-tools-version: 6.1\n")
+                snapshot(repo, "edit production source")
+                self.assertEqual(gate.check_existing_tests(base), (True, ""))
 
 
 class SwiftBugGateTest(unittest.TestCase):
