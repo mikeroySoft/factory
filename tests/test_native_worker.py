@@ -346,7 +346,7 @@ class ChatWorkerTest(WorkerTest):
                   call("commit", message="Fix the value"), call("check", name="test"),
                   finish("Fixed value()", repro_test=TEST_ID.replace("test_value", "test_other")))
         self.turn(finish("Fixed value()", repro_test=TEST_ID))
-        with mock.patch.dict(os.environ, FACTORY_DISPATCH_GATE="1"):  # as the dispatcher launches
+        with mock.patch.dict(self.git_env, FACTORY_DISPATCH_GATE="1"):  # as the dispatcher launches
             result = self.worker("--gate-rounds", "1")
         data = self.outcome(result, "completed")
         # A built-in gate check failed in the worker and one round repaired it.
@@ -382,7 +382,7 @@ class ChatWorkerTest(WorkerTest):
                   finish("Slow test"))
         self.turn(call("write_file", path="tests/test_slow.py", content=test.format(0)),
                   finish("Fast test"))
-        with mock.patch.dict(os.environ, FACTORY_DISPATCH_GATE="1"):
+        with mock.patch.dict(self.git_env, FACTORY_DISPATCH_GATE="1"):
             # As a gate run, the three seconds do not count against the model's two.
             result = self.worker("--gate-rounds", "1", "--timeout", "2")
         data = self.outcome(result, "completed")
