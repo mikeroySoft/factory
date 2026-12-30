@@ -371,6 +371,23 @@ class SwiftSourceScanTest(unittest.TestCase):
             "    #expect(true)\n}\n@Test func after() {}\n@Suite struct Cards { @Test func last() {} }\n"
         ), ["expiry", "after", "Cards.last"])
 
+    def test_declarations_without_a_body_do_not_swallow_the_next_test(self):
+        for before in (
+            "import struct Foundation.Date", "import class Foundation.Bundle", "import enum Support.Kind",
+            "@testable import struct Support.Card", "import func Support.expiry",
+            "@_extern(c) func expiry() -> Int",
+        ):
+            for test, name in (
+                ("@Test func expires() {}", "expires"),
+                ("actor Cards { @Test func expires() {} }", "Cards.expires"),
+            ):
+                with self.subTest(before=before, test=test):
+                    self.assertEqual(self.names(f"{before}\n{test}\n@Test func after() {{}}\n"), [name, "after"])
+
+    def test_member_named_import_does_not_hide_the_next_suite(self):
+        self.assertEqual(self.names("let kind = Kind.import\nstruct Cards { @Test func expires() {} }\n"),
+                         ["Cards.expires"])
+
     def test_modifiers_effects_and_raw_identifiers(self):
         self.assertEqual(self.names(
             "@Test package func access() {}\n"
@@ -850,6 +867,86 @@ class SwiftBugGateTest(unittest.TestCase):
                 passed, detail = gate.check_existing_tests(base)
                 self.assertFalse(passed, detail)
                 self.assertIn("boundary: modified", detail)
+
+    def test_conditions_around_attributes_are_protected(self):
+        for source in (
+            "#if DEBUG\n@Test\n#endif\nfunc expires() { #expect(expired()) }\n",
+            "#if DEBUG\n@Suite(.serialized)\n#endif\nstruct Cards { @Test func expires() { #expect(expired()) } }\n",
+            "@Test\n#if DEBUG\n@MainActor\n#endif\nfunc expires() { #expect(expired()) }\n",
+        ):
+            with self.subTest(source=source), repository() as (repo, _):
+                (repo / TEST_PATH).write_text(source)
+                snapshot(repo, "existing test with a conditional attribute")
+                base = git(repo, "rev-parse", "HEAD")
+                (repo / TEST_PATH).write_text(source.replace("#if DEBUG", "#if false"))
+                snapshot(repo, "turn the attribute off")
+                passed, detail = gate.check_existing_tests(base)
+                self.assertFalse(passed, detail)
+                self.assertIn("expires: modified", detail)
+
+    def test_deleting_a_test_after_a_selective_import_is_caught(self):
+        with repository() as (repo, _):
+            source = "import Testing\nimport struct Foundation.Date\n"
+            (repo / TEST_PATH).write_text(source + "@Test func expires() { #expect(expired()) }\n")
+            snapshot(repo, "existing test after a selective import")
+            base = git(repo, "rev-parse", "HEAD")
+            (repo / TEST_PATH).write_text(source)
+            snapshot(repo, "delete it")
+            self.assertEqual(gate.check_existing_tests(base), (False, f"{TEST_PATH}:expires: deleted"))
+
+    def test_package_qualified_swift_id_never_selects_a_rust_test(self):
+        swift, rust = "@Test func boundary() {}\n", "#[test]\nfn boundary() {}\n"
+        qualified = f"{PACKAGE}::boundary"
+        # Each commit adds the listed languages; "base" ones exist before the branch.
+        for test_id, commits, expected in (
+            (qualified, ("", "rust swift"), "swift"),
+            (qualified, ("", "rust", "swift"), "swift"),
+            (qualified, ("", "swift", "rust"), "swift"),
+            (qualified, ("swift", "rust"), "no bug-ticket commit adds"),
+            (qualified, ("", "rust"), "rust"),
+            ("card::boundary", ("", "rust swift"), "rust"),
+            ("boundary", ("swift", "rust"), "rust"),
+            ("boundary", ("rust", "swift"), "swift"),
+            ("boundary", ("", "rust swift"), "ambiguous"),
+            ("boundary", ("", "rust", "swift"), "ambiguous"),
+            ("boundary", ("", "swift", "rust"), "ambiguous"),
+        ):
+            with self.subTest(test_id=test_id, commits=commits), repository() as (repo, _):
+                for index, languages in enumerate(commits):
+                    for language in languages.split():
+                        path = TEST_PATH if language == "swift" else "card.rs"
+                        (repo / path).write_text(swift if language == "swift" else rust)
+                    (repo / "commit.txt").write_text(str(index))
+                    snapshot(repo, f"add {languages}")
+                    if index == 0:
+                        base = git(repo, "rev-parse", "HEAD")
+                (repo / "fix.txt").write_text("fix")
+                snapshot(repo, "fix")
+                with mock.patch.object(gate, "_check_swift_reproduction",
+                                       return_value=[("ran", "swift", "")]) as launch, \
+                        mock.patch.object(gate, "_run_at", return_value=(
+                            subprocess.CompletedProcess([], 0, "", ""), True)) as cargo:
+                    (_, status, detail), *_ = gate.check_bug_reproduction(base, test_id, None)
+                self.assertEqual((launch.called, cargo.called), (expected == "swift", expected == "rust"), detail)
+                if expected not in {"swift", "rust"}:
+                    self.assertEqual(status, "FAIL")
+                    self.assertIn(expected, detail)
+
+    def test_later_tier_checks_are_not_repro_runners(self):
+        with repository() as (repo, base):
+            introduce_repro(repo)
+            original = (repo / ".factory.toml").read_text()
+            for tier, expected in (("release", HEAD_FAIL), ("pr", HEAD_FAIL), ("attempt", REPRO_PASS)):
+                with self.subTest(tier=tier):
+                    (repo / ".factory.toml").write_text(original + f'when = "{tier}"\n')
+                    gate.cfg.checks = config.load(repo).checks
+                    log = repo / f"{tier}.log"
+                    with mock.patch.dict(os.environ, {"REPRO_LOG": str(log)}):
+                        results = gate.check_bug_reproduction(base, REPRO, None)
+                    self.assertEqual(verdicts(results), expected, results)
+                    self.assertEqual(log.exists(), tier == "attempt")
+                    if expected is HEAD_FAIL:
+                        self.assertIn("attempt-tier", results[0][2])
 
     def test_adding_unrelated_guarded_tests_keeps_existing_tests_unchanged(self):
         with repository() as (repo, _):
