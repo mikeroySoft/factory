@@ -1569,6 +1569,7 @@ def _run_at(
         return timed(command, cwd=checkout, pythonpath=checkout), True
 
 
+_TERMINAL_STYLE = re.compile(r"\x1b\[[0-9;]*m")
 _SWIFT_BUILD_ERROR = re.compile(r"(?m)^(?:error: .+\.swift:\d+:\d+ |.+\.swift:\d+:\d+: error: )")
 
 
@@ -1689,7 +1690,8 @@ def _check_swift_reproduction(
         return [("bug-repro-head", "FAIL", error)]
 
     process, outcome = _run_swift_repro(check, test_record, execution, test_commit)
-    output = process.stdout + process.stderr
+    # Xcode's build system colors diagnostics even when they are captured.
+    output = _TERMINAL_STYLE.sub("", process.stdout + process.stderr)
     match process.returncode, outcome:
         case 124, _:
             return [("bug-repro-before", "FAIL", output)]
