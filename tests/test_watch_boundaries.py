@@ -48,6 +48,13 @@ class WatchSignalBoundaryTest(unittest.TestCase):
             {"worker_exit:1": failures},
         )
 
+    def test_unparseable_runtime_report_is_itself_a_failure(self):
+        reply = subprocess.CompletedProcess([], 0, "not json", "boom")
+        with mock.patch.object(subprocess, "run", return_value=reply):
+            errors = watch.runtime_errors(mock.Mock(root=Path()))
+        self.assertEqual(errors, [
+            {"source": "dashboard", "scope": "runtime-json", "code": "exit:0", "stderr": "boom"}])
+
     def test_more_than_the_minimum_tickets_still_repeat(self):
         rows = [{"event": "escalate", "ticket": n, "code": "worker_stuck", "at": lifecycle._now()}
                 for n in range(watch.REPEAT_MIN + 1)]
@@ -71,9 +78,10 @@ class WatchSignalBoundaryTest(unittest.TestCase):
 
     def test_rework_counts_reviews_up_to_the_tickets_last_terminal_row(self):
         rows = [{"event": event, "ticket": 104800, "at": f"2026-12-01T{hour}:00:00Z"} for event, hour in (
-            ("review", "09"), ("escalate", "10"), ("review", "11"), ("merged", "12"))]
+            ("review", "09"), ("escalate", "10"), ("review", "11"), ("review", "12"), ("merged", "12"),
+            ("review", "13"))]
         series = watch.metric_series(fresh(rows), NOW.date(), NOW.date())
-        self.assertEqual(series["rework_rounds"]["2026-12-01"]["value"], 1)
+        self.assertEqual(series["rework_rounds"]["2026-12-01"]["value"], 2)
 
     def fired(self, rule, values):
         return watch.fired_rules((rule,), mean=5, deviation=1, values=values) == [rule]
