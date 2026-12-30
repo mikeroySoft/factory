@@ -75,6 +75,18 @@ def verdicts(results):
     return [(name, status) for name, status, _ in results]
 
 
+def failing_git(*prefix):
+    """Fail the Git subcommand that starts with `prefix`, with text on both output streams."""
+    timed = gate.timed
+
+    def run(command, *args, **kwargs):
+        if command[1:1 + len(prefix)] == list(prefix):
+            return subprocess.CompletedProcess(command, 128, "partial ", "failure")
+        return timed(command, *args, **kwargs)
+
+    return mock.patch.object(gate, "timed", side_effect=run)
+
+
 def introduce_repro(repo, *, before="red", after="green"):
     (repo / TEST_PATH).write_text(SOURCE)
     (repo / PACKAGE / "value.txt").write_text(before)
@@ -304,7 +316,11 @@ class XCTestReproRejectionTest(unittest.TestCase):
             snapshot(repo, "introduce Swift Testing repro")
             path.write_text("import XCTest\nclass Legacy: XCTestCase { func testBoundary() {} }\n")
             snapshot(repo, "replace repro with XCTest")
-            self.assert_rejected_without_runner(base, "Legacy.testBoundary")
+            with mock.patch.object(gate, "_run_swift_repro") as launch:
+                results = gate.check_bug_reproduction(base, "Legacy.testBoundary", None)
+            launch.assert_not_called()
+            self.assertEqual(verdicts(results), HEAD_FAIL, results)
+            self.assertIn("is missing at HEAD", results[0][2])
 
 
 class SwiftTargetFallbackTest(unittest.TestCase):
@@ -412,13 +428,15 @@ class SwiftOutcomeTest(unittest.TestCase):
             path = checkout / "events.jsonl"
             rows = [{"kind": "test", "payload": {
                 "kind": kind, "id": "M.expiry()", "isParameterized": False,
-                "sourceLocation": {"_filePath": str(checkout / "T.swift")},
+                "sourceLocation": {"_filePath": str(checkout / "T.swift"), "line": 3, "column": 5},
             }}]
             rows += [{"kind": "event", "payload": {"testID": "M.expiry()", **event}} for event in events]
             if second_match:
                 rows.append({"kind": "test", "payload": {**rows[0]["payload"], "id": "M.expiry(other:)"}})
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            return gate._swift_testing_outcome(path, record, checkout)
+            outcome, declaration = gate._swift_testing_outcome(path, record, checkout)
+            self.assertEqual(declaration, (3, 5) if outcome in {"passed", "failed"} else None)
+            return outcome
 
     def test_evidence_must_name_a_unique_function_in_the_file(self):
         passed = {"kind": "testStarted"}, {"kind": "testEnded"}
@@ -505,8 +523,8 @@ class SwiftReproInfrastructureTest(unittest.TestCase):
         ):
             with self.subTest(code=code, outcome=outcome), repository() as (repo, base):
                 introduce_repro(repo)
-                runs = [(subprocess.CompletedProcess([], 0, "", ""), "passed"),
-                        (subprocess.CompletedProcess([], code, "", ""), outcome)]
+                runs = [(subprocess.CompletedProcess([], 0, "", ""), "passed", (1, 1)),
+                        (subprocess.CompletedProcess([], code, "", ""), outcome, (1, 1))]
                 with mock.patch.object(gate, "_run_swift_repro", side_effect=runs):
                     results = gate.check_bug_reproduction(base, REPRO, None)
                 self.assertEqual(verdicts(results)[0], ("bug-repro-before", status), results)
@@ -515,7 +533,7 @@ class SwiftReproInfrastructureTest(unittest.TestCase):
         package = 'packages/\U0001f48a"Kit'
         record = {"package_roots": (Path(package),), "qualified": "Cards.expiry"}
         with repository():
-            _, message = gate._select_swift_repro("Cards.expiry", record, None)
+            *_, message = gate._select_swift_repro("Cards.expiry", record, None)
         self.assertEqual(tomllib.loads(message.split("`")[3]), {"swift_package": package})
 
     def test_swift_never_falls_back_to_the_rust_command(self):
@@ -687,20 +705,44 @@ class SwiftFileProtectionTest(unittest.TestCase):
             snapshot(repo, "add a test file and edit production")
             self.assertEqual(gate.check_existing_tests(base), (True, ""))
 
-    def test_failed_diff_is_not_a_pass(self):
+    def test_failed_git_reads_are_not_a_pass(self):
         with repository() as (repo, _):
-            (repo / TEST_PATH).write_text(SOURCE)
-            snapshot(repo, "existing tests")
+            production = repo / PACKAGE / "Sources/View.swift"
+            production.parent.mkdir()
+            production.write_text("let view = 1\n")
+            snapshot(repo, "existing production source")
             base = git(repo, "rev-parse", "HEAD")
-            timed = gate.timed
+            production.write_text("let view = 2\n")
+            snapshot(repo, "edit production source")
+            self.assertEqual(gate._check_swift_existing_tests(base, frozenset()), (True, ""))
+            for command in ("ls-tree", "diff", "show"):
+                with self.subTest(command=command), failing_git(command):
+                    self.assertEqual(gate._check_swift_existing_tests(base, frozenset()), (False, "partial failure"))
 
-            def fail_diff(command, *args, **kwargs):
-                if command[:2] == ["git", "diff"]:
-                    return subprocess.CompletedProcess(command, 128, "partial ", "diff failed")
-                return timed(command, *args, **kwargs)
+    def test_unprotected_changes_do_not_end_the_scan(self):
+        with repository() as (repo, _):
+            loose = repo / "Loose.swift"
+            loose.write_text("let outsideAnyPackage = 1\n")
+            (repo / TEST_PATH).write_text(SOURCE)
+            snapshot(repo, "a loose source and existing tests")
+            base = git(repo, "rev-parse", "HEAD")
+            loose.write_text("let outsideAnyPackage = 2\n")
+            (repo / TEST_PATH).write_text("")
+            snapshot(repo, "edit both")
+            self.assert_frozen(base, TEST_PATH)
 
-            with mock.patch.object(gate, "timed", side_effect=fail_diff):
-                self.assertEqual(gate.check_existing_tests(base), (False, "partial diff failed"))
+    def test_sources_directory_is_relative_to_the_nearest_package(self):
+        with repository() as (repo, _):
+            path = "Sources/Kit/Custom/Legacy.swift"
+            (repo / path).parent.mkdir(parents=True)
+            (repo / path).write_text("extension LegacyTests { func testExpiry() {} }\n")
+            for root in (".", "Sources/Kit"):
+                (repo / root / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+            snapshot(repo, "a package below another package's Sources")
+            base = git(repo, "rev-parse", "HEAD")
+            (repo / path).unlink()
+            snapshot(repo, "delete the test")
+            self.assert_frozen(base, path)
 
 
 class SwiftBugGateTest(unittest.TestCase):
@@ -806,7 +848,7 @@ class SwiftBugGateTest(unittest.TestCase):
                 def run_with_red_failure(check, record, execution, ref=None, *, run=run, outcome=outcome, code=code):
                     if ref is None:
                         return run(check, record, execution)
-                    return subprocess.CompletedProcess([], code, "failure", ""), outcome
+                    return subprocess.CompletedProcess([], code, "failure", ""), outcome, None
 
                 with mock.patch.object(gate, "_run_swift_repro", side_effect=run_with_red_failure):
                     result = gate.check_bug_reproduction(base, REPRO, None)
@@ -953,6 +995,46 @@ class SwiftBugGateTest(unittest.TestCase):
                 with mock.patch.object(gate, "_check_swift_reproduction", return_value=[]) as launch:
                     gate.check_bug_reproduction(base, test_id, None)
                 self.assertEqual(launch.call_args.args[2]["path"], expected)
+
+    def test_failed_git_reads_are_not_a_reproduction(self):
+        with repository() as (repo, base):
+            introduce_repro(repo)
+            record = next(record for record in gate._tests_at("HEAD")[0].values() if record["qualified"] == REPRO)
+            for command in (("merge-base",), ("--literal-pathspecs", "ls-tree"), ("rev-parse",)):
+                with self.subTest(command=command), failing_git(*command), \
+                        mock.patch.object(gate, "_run_swift_repro") as launch:
+                    results = gate._check_swift_reproduction(base, REPRO, record, "HEAD~1", record, None)
+                    launch.assert_not_called()
+                    self.assertEqual(results, [("bug-repro-head", "FAIL", "partial failure")])
+            with failing_git("ls-tree"):
+                self.assertEqual(gate._names_swift_package(f"{PACKAGE}::{REPRO}", base),
+                                 (False, f"cannot list {base}: partial failure"))
+
+    def test_a_failed_package_listing_fails_the_gate(self):
+        with repository() as (repo, base):
+            introduce_repro(repo)
+            with mock.patch.object(gate, "_names_swift_package", return_value=(False, "cannot list HEAD")):
+                self.assertEqual(gate.check_bug_reproduction(base, REPRO, None),
+                                 [("bug-repro", "FAIL", "cannot list HEAD")])
+
+    def test_two_added_swift_testing_functions_matching_the_handoff_prevent_launch(self):
+        with repository() as (repo, base):
+            for name in ("First.swift", "Second.swift"):
+                (repo / TEST_PATH).with_name(name).write_text("@Test func boundary() {}\n")
+            snapshot(repo, "introduce two matching tests")
+            (repo / "fix.txt").write_text("fix")
+            snapshot(repo, "fix")
+            with mock.patch.object(gate, "_run_swift_repro") as launch:
+                results = gate.check_bug_reproduction(base, "boundary", None)
+            launch.assert_not_called()
+            self.assertEqual(verdicts(results), [("bug-repro", "FAIL")], results)
+            self.assertIn("multiple Swift reproduction candidates", results[0][2])
+
+    def test_selector_accepts_a_module_dot_only_before_the_first_type(self):
+        selector = gate._swift_selector({"qualified": "KitTests.Outer.Inner.boundary"})
+        for test in ("KitTests.Outer/Inner/boundary()", "KitTests/Outer/Inner/boundary()"):
+            self.assertRegex(test, selector)
+        self.assertNotRegex("KitTests.Outer.Inner/boundary()", selector)
 
     def test_red_and_head_must_run_the_same_declaration(self):
         # One file can declare the test in both branches of `#if`; the fix can switch branches.

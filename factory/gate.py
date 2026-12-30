@@ -1156,17 +1156,22 @@ def _swift_roots(path: Path, packages: set[Path]) -> tuple[Path, ...]:
 _SWIFT_REPRO_UNICODE = r"[^\x00-\x7f\s]"
 _SWIFT_REPRO_NAME = rf"(?:`[^`\n]+`|(?:[^\W\d]|{_SWIFT_REPRO_UNICODE})(?:\w|{_SWIFT_REPRO_UNICODE})*)"
 _SWIFT_REPRO_ARGS = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
-_SWIFT_REPRO_TOKEN = re.compile(
-    r'(?P<trivia>//[^\n]*|/\*(?:/\*.*?\*/|(?!/\*|\*/).)*\*/'
-    r'|(?P<hashes>\#*)(?P<quote>"""|")'
+_SWIFT_REPRO_LITERAL = (
+    r'(?P<hashes>\#*)(?P<quote>"""|")'
     rf'(?:\\(?P=hashes){_SWIFT_REPRO_ARGS}|\\.|(?!(?P=quote)(?P=hashes))[^\\])*'
     r'(?P=quote)(?P=hashes)'
     r'|(?P<regex_hashes>\#+)/.*?/(?P=regex_hashes)'
-    r'|(?<![\w)/])/(?![/*\s])(?:\\.|\[[^\]\n]*\]|[^/\n])+/)'
+    r'|(?<![\w)/])/(?![/*\s])(?:\\.|\[[^\]\n]*\]|[^/\n])+/'
+)
+_SWIFT_REPRO_COMMENT = re.compile(
+    rf'(?P<comment>//[^\n]*|/\*(?:/\*.*?\*/|(?!/\*|\*/).)*\*/)|{_SWIFT_REPRO_LITERAL}', re.DOTALL)
+_SWIFT_REPRO_TOKEN = re.compile(
+    rf'(?P<literal>{_SWIFT_REPRO_LITERAL})'
     r'|(?<![\w.])\bimport[^\n;{}]*'
     rf'|@(?P<attribute>[\w.]+)(?:<[^\n{{}}()]*>)?\s*(?:{_SWIFT_REPRO_ARGS})?'
     rf'|(?<![\w.])\b(?P<type>class|struct|enum|actor|extension|protocol)\s+'
-    rf'(?P<scope>(?!func\b){_SWIFT_REPRO_NAME}(?:\s*\.\s*{_SWIFT_REPRO_NAME})*)\s*(?P<header>[^{{}};\n]*)\{{'
+    rf'(?P<scope>(?!func\b){_SWIFT_REPRO_NAME}(?:\s*\.\s*{_SWIFT_REPRO_NAME})*)\s*'
+    r'(?P<header>(?:(?:[<:]|where\b)[^{};]*)?)\{'
     rf'|(?<![\w.])\b(?P<method>(?:class|static)\s+(?:\w+\s+)*)?func\s+(?P<name>{_SWIFT_REPRO_NAME})'
     r'\s*(?P<empty>\(\s*\)(?:[ \t]+(?:async|(?:re)?throws)(?:\([^()\n]*\))?)*)?'
     r'(?:[ \t]*->[ \t]*(?P<return>[\w.]+|\(\s*\)|[^\s]))?'
@@ -1180,8 +1185,10 @@ def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, d
     found = {}
     scopes: list[tuple[str, bool] | None] = []
     testing, objc = False, None
+    source = _SWIFT_REPRO_COMMENT.sub(
+        lambda match: re.sub(r"[^\n]", " ", match[0]) if match["comment"] else match[0], source)
     for token in _SWIFT_REPRO_TOKEN.finditer(source):
-        if token["trivia"]:
+        if token["literal"]:
             continue
         if attribute := token["attribute"]:
             testing |= attribute in {"Test", "Testing.Test"}
@@ -1209,17 +1216,17 @@ def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, d
                 if not testing and objc:
                     names.add(f"{parent}.{objc}")
                 framework = "testing" if testing else "xctest"
-                key = f"swift:{roots[0]}:{path}:{qualified}:{framework}"
+                key = f"swift:{path}:{qualified}:{framework}"
                 record = found.setdefault(key, {
                     "aliases": set(), "language": "swift", "path": path, "package": str(roots[0]),
                     "package_roots": roots, "qualified": qualified, "xctest": not testing,
                 })
-                record["aliases"].update(names | {f"{root}::{name}" for root in roots for name in names})
+                record["aliases"].update(names, (f"{root}::{name}" for root in roots for name in names))
         testing, objc = False, None
     return found
 
 
-def _tests_at(ref: str, *, include_swift: bool = True) -> tuple[dict[str, dict], str]:
+def _tests_at(ref: str, include_swift: bool = True) -> tuple[dict[str, dict], str]:
     listing = timed(["git", "ls-tree", "-r", "--name-only", "-z", ref])
     if listing.returncode:
         return {}, listing.stdout + listing.stderr
@@ -1227,7 +1234,7 @@ def _tests_at(ref: str, *, include_swift: bool = True) -> tuple[dict[str, dict],
     paths = listing.stdout.split("\0")
     packages = _swift_packages(paths) if include_swift else set()
     for path in paths:
-        roots = _swift_roots(Path(path), packages) if packages and path.endswith(".swift") else ()
+        roots = _swift_roots(Path(path), packages) if path.endswith(".swift") else ()
         if not roots and not path.endswith((".py", ".rs")):
             continue
         blob = timed(["git", "show", f"{ref}:{path}"])
@@ -1250,11 +1257,16 @@ def _same_test(before: dict, after: dict) -> bool:
     return before["source"] == after["source"]
 
 
+# Swift allows whitespace, comments and backticks here. From a comment on, accept any text up to
+# a line or comment end, so nested comments cannot hide a test.
+_SWIFT_GAP = r"[\s`]*(?:/[/*].*?(?:\*/|\n)[\s`]*)?"
 _SWIFT_TEST_MARKER = re.compile(
-    r"\bimport\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?(?:XCTest|Testing)\b"
-    r"|\bXCTestCase\b|@(?:Testing\.)?(?:Test|Suite)\b"
+    rf"\bimport\b{_SWIFT_GAP}(?:(?:typealias|struct|class|enum|protocol|let|var|func)\b{_SWIFT_GAP})?"
+    r"(?:XCTest|Testing)\b"
+    rf"|\bXCTestCase\b|@{_SWIFT_GAP}(?:Testing\b{_SWIFT_GAP}\.{_SWIFT_GAP})?(?:Test|Suite)\b",
+    re.DOTALL,
 )
-_SWIFT_TEST_METHOD = re.compile(r"\bfunc\s+`?test")
+_SWIFT_TEST_METHOD = re.compile(rf"\bfunc\b{_SWIFT_GAP}test", re.DOTALL)
 
 
 def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool, str]:
@@ -1265,11 +1277,10 @@ def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool
     packages = {_swift_fold(str(root)) for root in _swift_packages(paths)}
     if not packages:
         return True, ""
-    diff = timed(["git", "diff", "--name-status", "--no-renames", "-z", base, "HEAD"])
+    diff = timed(["git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD"])
     if diff.returncode:
         return False, diff.stdout + diff.stderr
-    fields = iter(diff.stdout.split("\0"))
-    changes = {path: status for status, path in zip(fields, fields) if path not in exempt}
+    changes = set(diff.stdout.split("\0")) - exempt
     manifests: dict[Path, list[str]] = defaultdict(list)
     for path in changes:
         if _swift_manifest(Path(path)):
@@ -1279,7 +1290,7 @@ def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool
     for path in paths:
         if not path.endswith(".swift"):
             continue
-        changed = path in changes and changes[path] != "A"
+        changed = path in changes
         if not changed and not manifests:
             continue
         folded_parents = _swift_fold(path).parents
@@ -1316,11 +1327,9 @@ def check_existing_tests(base: str, exempt: frozenset[str] = frozenset()) -> tup
     if common.returncode:
         return False, common.stdout + common.stderr
     base = common.stdout.strip()
-    before, error = _tests_at(base, include_swift=False)
-    if error:
-        return False, error
-    after, error = _tests_at("HEAD", include_swift=False)
-    if error:
+    (before, before_error), (after, after_error) = (
+        _tests_at(ref, include_swift=False) for ref in (base, "HEAD"))
+    if error := before_error or after_error:
         return False, error
     changed = []
     for key, record in before.items():
@@ -1338,13 +1347,25 @@ def _matches_test_id(test_id: str, record: dict) -> bool:
     )
 
 
-def _added_tests(test_id: str, records: dict[str, dict], before: dict[str, dict]) -> dict[str, dict]:
+def _names_swift_package(test_id: str, base: str) -> tuple[bool, str]:
+    """Whether the ID starts with a SwiftPM package that exists at `base` or HEAD."""
+    packages = set()
+    for ref in (base, "HEAD"):
+        listing = timed(["git", "ls-tree", "-r", "--name-only", "-z", ref])
+        if listing.returncode:
+            return False, f"cannot list {ref}: {listing.stdout}{listing.stderr}"
+        packages.update(map(str, _swift_packages(listing.stdout.split("\0"))))
+    return test_id.rpartition("::")[0] in packages, ""
+
+
+def _added_tests(
+    test_id: str, records: dict[str, dict], before: dict[str, dict], swift_only: bool,
+) -> dict[str, dict]:
     """The tests an ID names that `before` lacks."""
-    named = {key: record for key, record in records.items() if _matches_test_id(test_id, record)}
-    if "::" in test_id:
-        # `Package::test` is an exact Swift ID, but its last part can also match a Rust test.
-        named = {key: record for key, record in named.items() if key.startswith("swift:")} or named
-    added = {key: record for key, record in named.items() if key not in before}
+    # `Package::test` is an exact Swift ID, but its last part can also match a Rust test.
+    added = {key: record for key, record in records.items()
+             if _matches_test_id(test_id, record) and key not in before
+             and (key.startswith("swift:") or not swift_only)}
     # It also names tests below nested manifests; the package's own test comes first.
     return {key: record for key, record in added.items()
             if test_id == f"{record.get('package')}::{record.get('qualified')}"} or added
@@ -1441,10 +1462,14 @@ _TERMINAL_STYLE = re.compile(r"\x1b\[[0-9;]*m")
 _SWIFT_BUILD_ERROR = re.compile(r"(?m)^(?:error: .+\.swift:\d+:\d+ |.+\.swift:\d+:\d+: error: )")
 
 
-def _swift_testing_outcome(events: Path, record: dict, checkout: Path) -> str | None:
+def _swift_testing_outcome(
+    events: Path, record: dict, checkout: Path,
+) -> tuple[str | None, tuple[int, int] | None]:
+    """The selected test's result, and the line and column of the declaration that ran."""
     selector = re.compile(_swift_selector(record))
     source_path = checkout.resolve() / record["path"]
     tests, ran, failed, ended, failures = {}, set(), set(), set(), set()
+    declaration = None
     try:
         with events.open(encoding="utf-8") as stream:
             for line in stream:
@@ -1454,6 +1479,7 @@ def _swift_testing_outcome(events: Path, record: dict, checkout: Path) -> str | 
                         path = Path(location.get("_filePath", location.get("filePath", "")))
                         if path == source_path and selector.search(test):
                             tests[test] = function["isParameterized"]
+                            declaration = location["line"], location["column"]
                     case "event", {"kind": kind, "testID": test} as event if test in tests:
                         match kind:
                             case "testStarted" if not tests[test]:
@@ -1472,31 +1498,31 @@ def _swift_testing_outcome(events: Path, record: dict, checkout: Path) -> str | 
                         if test in failed and test in ran:
                             failures.add(test)
     except (OSError, ValueError, KeyError, TypeError):
-        return None
-    if len(tests) != 1:
-        return "ambiguous" if tests else None
+        return None, None
+    if len(tests) > 1:
+        return "ambiguous", None
     if failures:
-        return "failed"
-    return "passed" if ended else None
+        return "failed", declaration
+    return "passed" if ended else None, declaration
 
 
 def _run_swift_repro(
     check: config.Check, record: dict, execution, ref: str | None = None,
-) -> tuple[subprocess.CompletedProcess, str | None]:
+) -> tuple[subprocess.CompletedProcess, str | None, tuple[int, int] | None]:
     command = [*check.run, "--filter", _swift_selector(record)]
     lock = _acquire_exclusive(execution) if check.name in GPU_CHECKS else None
     try:
         worktree = nullcontext((Path.cwd(), None)) if ref is None else _repro_checkout(ref)
         with worktree as (checkout, error):
             if error is not None:
-                return error, None
+                return error, None, None
             with tempfile.TemporaryDirectory(prefix="factory-swift-repro-") as directory:
                 events = Path(directory).resolve() / "events.jsonl"
                 command.extend(["--event-stream-output-path", str(events), "--event-stream-version", "0"])
                 process = timed(command, cwd=checkout, pythonpath=checkout)
-                return process, _swift_testing_outcome(events, record, checkout)
+                return process, *_swift_testing_outcome(events, record, checkout)
     except OSError as exc:
-        return subprocess.CompletedProcess(command, 127, "", str(exc)), None
+        return subprocess.CompletedProcess(command, 127, "", str(exc)), None, None
     finally:
         if lock is not None:
             _release_exclusive(execution, lock)
@@ -1528,28 +1554,28 @@ def _swift_head_failure(
 
 def _select_swift_repro(
     test_id: str, head_record: dict, execution,
-) -> tuple[config.Check | None, str]:
+) -> tuple[config.Check | None, tuple[int, int] | None, str]:
     """Choose by execution at HEAD; a red revision may not compile in any framework."""
     checks = _swift_repro_checks(test_id, head_record)
     if not checks:
         settings = " or ".join(f"`swift_package = {json.dumps(str(package), ensure_ascii=False)}`"
                                for package in _swift_repro_packages(test_id, head_record))
-        return None, (f"no Swift repro check declared for `{test_id}`: add "
-                      f"{settings} to its attempt-tier `[[gate.check]]` in {CONFIG_NAME}")
+        return None, None, (f"no Swift repro check declared for `{test_id}`: add "
+                            f"{settings} to its attempt-tier `[[gate.check]]` in {CONFIG_NAME}")
     failures = []
     for check in checks:
-        process, outcome = _run_swift_repro(check, head_record, execution)
+        process, outcome, declaration = _run_swift_repro(check, head_record, execution)
         match process.returncode, outcome:
             case 0, "passed":
-                return check, ""
+                return check, declaration, ""
         failures.append(_swift_head_failure(test_id, check, process, outcome))
         if outcome is not None:
             break
-    return None, "\n".join(failures)
+    return None, None, "\n".join(failures)
 
 
 def _check_swift_reproduction(
-    base: str, test_id: str, test_record: dict, test_commit: str, head: dict[str, dict], execution,
+    base: str, test_id: str, test_record: dict, test_commit: str, head_record: dict | None, execution,
 ) -> list[tuple[str, str, str]]:
     path = test_record["path"]
     common = timed(["git", "merge-base", base, "HEAD"])
@@ -1560,11 +1586,7 @@ def _check_swift_reproduction(
         return [("bug-repro-head", "FAIL", existing.stdout + existing.stderr)]
     if existing.stdout:
         return [("bug-repro-head", "FAIL", f"put the reproduction test in a new Swift file: {path} already exists at the merge-base")]
-    matches = [record for record in head.values()
-               if record["language"] == "swift" and record["path"] == path and _matches_test_id(test_id, record)]
-    if any(record["xctest"] for record in matches):
-        return [("bug-repro-head", "FAIL", _XCTEST_REPRO_UNSUPPORTED)]
-    if not matches:
+    if head_record is None or not _matches_test_id(test_id, head_record):
         return [("bug-repro-head", "FAIL", f"declared reproduction test `{test_id}` is missing at HEAD")]
     blobs = timed(["git", "rev-parse", f"{test_commit}:{path}", f"HEAD:{path}"])
     if blobs.returncode:
@@ -1572,12 +1594,11 @@ def _check_swift_reproduction(
     before_blob, head_blob = blobs.stdout.splitlines()
     if before_blob != head_blob:
         return [("bug-repro-head", "FAIL", f"reproduction test changed at HEAD: {path}; put later tests in a separate file")]
-    head_record = matches[0]
-    check, error = _select_swift_repro(test_id, head_record, execution)
+    check, head_declaration, error = _select_swift_repro(test_id, head_record, execution)
     if check is None:
         return [("bug-repro-head", "FAIL", error)]
 
-    process, outcome = _run_swift_repro(check, test_record, execution, test_commit)
+    process, outcome, declaration = _run_swift_repro(check, test_record, execution, test_commit)
     # Xcode's build system colors diagnostics even when they are captured.
     output = _TERMINAL_STYLE.sub("", process.stdout + process.stderr)
     match process.returncode, outcome:
@@ -1589,6 +1610,9 @@ def _check_swift_reproduction(
             return [("bug-repro-before", "FAIL", f"selected Swift test `{test_id}` did not run\n{output}")]
         case (0, _) | (_, "passed"):
             return [("bug-repro-before", "FAIL", "test does not reproduce the bug: it passes at the test commit")]
+        case _, "failed" if declaration != head_declaration:
+            return [("bug-repro-before", "FAIL",
+                     f"a different declaration of `{test_id}` ran at the test commit than at HEAD\n{output}")]
     return [("bug-repro-before", "EXPECTED FAIL", output), ("bug-repro-head", "PASS", "")]
 
 
@@ -1619,12 +1643,15 @@ def check_bug_reproduction(
     head, error = _tests_at("HEAD")
     if error:
         return [("bug-repro", "FAIL", error)]
+    swift_only, error = _names_swift_package(test_id, base)
+    if error:
+        return [("bug-repro", "FAIL", error)]
     for test_commit in revisions:
         with_test, error = _tests_at(test_commit)
         if error:
             return [("bug-repro", "FAIL", error)]
         # HEAD also decides what the ID names, so an earlier commit's Rust test can't claim a Swift ID.
-        named = _added_tests(test_id, {**with_test, **head}, before)
+        named = _added_tests(test_id, {**with_test, **head}, before, swift_only)
         added = [(key, record) for key, record in with_test.items() if key in named]
         if added:
             break
@@ -1649,9 +1676,10 @@ def check_bug_reproduction(
     test_key, test_record = added[0]
     match test_record["language"]:
         case "swift":
-            if len(added) != 1:
+            if len(added) > 1:
                 return [("bug-repro", "FAIL", f"multiple Swift reproduction candidates match `{test_id}`; use a unique test ID")]
-            return _check_swift_reproduction(base, test_id, test_record, test_commit, head, execution)
+            return _check_swift_reproduction(
+                base, test_id, test_record, test_commit, head.get(test_key), execution)
 
     command, exclusive = _repro_command(test_id, test_record)
     gpu_lock = _acquire_exclusive(execution) if exclusive else None

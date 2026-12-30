@@ -1351,7 +1351,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    passing and exits successfully is rerun at the test-introduction commit,
    where the test must fail or the Swift build must fail to compile. A skipped
    test, zero or multiple matching functions in the repro file, or zero
-   executed parameter cases do not establish a pass.
+   executed parameter cases do not establish a pass. If the test runs and fails
+   at the test commit, it must be the declaration that passes at HEAD, not
+   another one with the same name in a different `#if` branch.
    A package-qualified Swift ID never selects a Rust test. An unqualified ID
    fails as ambiguous if the branch adds both a Swift test and another
    language's test with that name.
