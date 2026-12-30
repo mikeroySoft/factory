@@ -2168,6 +2168,10 @@ def run_worker(
             launch.update(env_overrides)
             if context is not None:
                 launch[lifecycle.CONTEXT_ENV] = context
+        # Both ticket attempts and learn/eval replays run the full gate after this launch.
+        if any(Path(arg).name == "factory-native-worker" or arg == "factory.native_worker"
+               for arg in cmd):
+            launch["FACTORY_DISPATCH_GATE"] = "1"
         match = re.fullmatch(r"handoff-(\d+)\.md", handoff.name)
         snapshot = wt / ".factory" / f"issue-{match[1]}.json" if match else None
         if snapshot is not None and snapshot.is_file():

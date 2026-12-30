@@ -96,6 +96,12 @@ class WorkerTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.repo = self.root / "repo"
         self.repo.mkdir()
+        # Git's process environment can override the fixture's repository-local identity.
+        self.git_env = {
+            name: value for name, value in os.environ.items()
+            if not name.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG"))
+        }
+        self.git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Test")
         self.git("config", "user.email", "test@example.invalid")
@@ -160,7 +166,7 @@ class WorkerTest(unittest.TestCase):
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
-                              capture_output=True, text=True).stdout.strip()
+                              capture_output=True, text=True, env=self.git_env).stdout.strip()
 
     def config(self, globs: str, checks: str = "") -> None:
         (self.repo / ".factory.toml").write_text(
@@ -179,8 +185,7 @@ class WorkerTest(unittest.TestCase):
         return subprocess.run(
             [str(PYTHON), "-c", LAUNCH, str(served), sandbox, *argv],
             cwd=self.root, capture_output=True, text=True, timeout=60, check=False,
-            env={**os.environ, "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / "xdg"),
-                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            env={**self.git_env, "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / "xdg"),
                  "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}", "no_proxy": "127.0.0.1",
                  "FACTORY_LLM_URL": f"http://127.0.0.1:{port or served}/v1/chat/completions"},
         )
@@ -327,6 +332,87 @@ class ChatWorkerTest(WorkerTest):
         self.assertEqual(self.git("show", "HEAD:tests/test_regression.py"), REGRESSION.strip())
         self.assertFalse(dispatch._handoff_done(self.handoff()))
         self.assertIn("## Unverified\nverification_failed\n", self.handoff().read_text())
+
+    def test_dispatched_finish_runs_every_gate_check_but_the_suite(self):
+        # Only the suite runs this module: no file the worker changes matches it.
+        ran = self.root / "suite-ran"
+        (self.repo / "tests/test_existing.py").write_text(
+            EXISTING + f"        open({str(ran)!r}, 'w').close()\n")
+        self.git("commit", "-qam", "mark suite runs")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.turn(call("write_file", path="tests/test_regression.py", content=REGRESSION),
+                  call("commit", message="Reproduce the bug"))
+        self.turn(call("write_file", path="value.py", content=FIXED),
+                  call("commit", message="Fix the value"), call("check", name="test"),
+                  finish("Fixed value()", repro_test=TEST_ID.replace("test_value", "test_other")))
+        self.turn(finish("Fixed value()", repro_test=TEST_ID))
+        with mock.patch.dict(self.git_env, FACTORY_DISPATCH_GATE="1"):  # as the dispatcher launches
+            result = self.worker("--gate-rounds", "1")
+        data = self.outcome(result, "completed")
+        # A built-in gate check failed in the worker and one round repaired it.
+        self.assertEqual(data["gate"], [])
+        self.assertEqual(data["focused_checks"],
+                         [{"run": 1, "passed": False, "failed": ["bug-repro"]},
+                          {"run": 2, "passed": True, "failed": []}])
+        checked, feedback = self.tool_results(2)[-2:]
+        self.assertEqual(checked, "check test (every other check skipped)\n- focused-tests: PASS")
+        self.assertTrue(feedback.startswith("focused checks failed (run 1 of 2)\n"), feedback)
+        for expected in ("- bug-repro: FAIL", "## bug-repro failure", "- conflict-markers: PASS",
+                         "no bug-ticket commit adds declared reproduction test", "- test: SKIP",
+                         "- focused-tests: PASS"):
+            self.assertIn(expected, feedback)
+        report = (self.repo / ".factory" / f"gate-report-{N}.md").read_text()
+        self.assertIn("- bug-repro-head: PASS", report)
+        self.assertIn("- test: SKIP", report)
+        self.assertFalse(ran.exists(), "the worker ran the suite")
+        for line in ("gate run 1 of 2 (without the test suite)", "gate still running",
+                     "focused tests: test_regression"):
+            self.assertIn(f"native worker: {line}\n", result.stdout)
+        self.assertIn("## Focused checks\n- run 1: FAIL (bug-repro)\n- run 2: PASS",
+                      self.handoff().read_text())
+        self.assertIn("never run it here", self.requests[0][2]["messages"][0]["content"])
+
+    def test_dispatched_focused_tests_stop_at_the_check_timeout(self):
+        self.config(GLOBS + "timeout = 3\n")  # the gate's per-check limit
+        self.git("commit", "-qam", "three seconds a check")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        test = "import time, unittest\n\nclass Slow(unittest.TestCase):\n" \
+               "    def test_slow(self):\n        time.sleep({})\n"
+        self.turn(call("write_file", path="tests/test_slow.py", content=test.format(300)),
+                  finish("Slow test"))
+        self.turn(call("write_file", path="tests/test_slow.py", content=test.format(0)),
+                  finish("Fast test"))
+        with mock.patch.dict(self.git_env, FACTORY_DISPATCH_GATE="1"):
+            # As a gate run, the three seconds do not count against the model's two.
+            result = self.worker("--gate-rounds", "1", "--timeout", "2")
+        data = self.outcome(result, "completed")
+        self.assertEqual([run["failed"] for run in data["focused_checks"]], [["focused-tests"], []])
+        feedback = self.tool_results(1)[-1]
+        self.assertIn("## focused-tests failure", feedback)
+        self.assertIn("check timed out after 3s", feedback)
+        self.assertIn("native worker: focused tests still running\n", result.stdout)
+
+    def test_dispatched_focused_tests_clean_up_tempdirs_on_timeout(self):
+        self.config(GLOBS + "timeout = 3\n")
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        test = (
+            "import tempfile, time, unittest\n\nclass Slow(unittest.TestCase):\n"
+            "    def test_slow(self):\n"
+            "        with tempfile.TemporaryDirectory(prefix='factory-test-home-') as home:\n"
+            "            print('created', home, flush=True)\n"
+            "            time.sleep(300)\n"
+        )
+        self.turn(call("write_file", path="tests/test_slow.py", content=test),
+                  call("check", name="test"))
+        self.turn(call("blocked", detail="stop after the check"))
+        with mock.patch.dict(self.git_env, FACTORY_DISPATCH_GATE="1", TMPDIR=str(tmp)):
+            result = self.worker()
+        self.outcome(result, "scope_conflict")
+        feedback = self.tool_results(1)[-1]
+        self.assertRegex(feedback, r"created .*/factory-test-home-\w+")
+        self.assertIn("check timed out after 3s", feedback)
+        self.assertEqual(list(tmp.iterdir()), [])
 
     def test_gate_time_does_not_count_against_the_timeout(self):
         slow = "import time, unittest\n\nclass Slow(unittest.TestCase):\n" \
@@ -716,9 +802,11 @@ class ChatWorkerTest(WorkerTest):
         up = self.launch("--probe", "--model", "test-model")
         self.assertEqual((up.returncode, up.stderr), (0, ""))
         self.assertEqual(self.requests, [])
-        with socket.socket() as closed:  # bound, never listening: connections are refused
-            closed.bind(("127.0.0.1", 0))
-            down = self.launch("--probe", "--model", "test-model", port=closed.getsockname()[1])
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+        down = self.launch("--probe", "--model", "test-model", port=port)
         self.assertEqual(down.returncode, 1)
         self.assertRegex(down.stderr, r"^native worker probe: .*refused.*\n$")
         broken = self.launch("--probe", "--model", "test-model", "--cwd", str(self.repo),

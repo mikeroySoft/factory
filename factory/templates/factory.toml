@@ -68,6 +68,8 @@
 # without a working sandbox stops the worker with `environment_failure` before any
 # model request. The worker, not the model, commits, reverts files the shell changed,
 # runs the gate and writes `.factory/handoff-<n>.md` and `.factory/result-<n>.json`.
+# Launched by the dispatcher, its gate run skips the `test` check: it runs the test
+# modules matching its changed files and leaves the suite to the dispatcher's gate.
 # Its profiles belong in the host config (~/.config/factory/config.toml), under
 # [defaults.workers.<name>] or [repo."owner/name".workers.<name>], not in this file:
 # endpoint, model and limits differ per host. Keep a `default` worker configured too.

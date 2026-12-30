@@ -70,3 +70,21 @@ command = ["omp", "-p", "--no-session", "--model", "anthropic/claude-opus-5-5", 
 - **Seconds are dominated by the gate,** about 12 minutes per attempt-tier run on tank plus the PR tier, the same in both arms.
 - **No cost.** The subscription route reports none, so tokens are the efficiency measure.
 - **One trial per arm per ticket.** There is no estimate of run-to-run variation.
+
+## Single dispatcher gate re-run
+
+`single-gate-trials.jsonl` is the native arm run again on the five tickets both arms finished, with the worker leaving the test suite to the dispatcher's gate (issue #1318). Same tickets, model, limits, reviewer and host as the comparison; one trial each; harness at `bf05a13`.
+
+| Ticket | Approved | Seconds | Comparison seconds | Tokens | Comparison tokens | Worker attempts |
+|---|---|---|---|---|---|---|
+| #512 | yes | 1,677 | 2,333 | 481,433 | 440,003 | 1 |
+| #714 | yes | 1,728 | 2,442 | 1,329,820 | 1,375,310 | 1 |
+| #715 | yes | 2,691 | 3,294 | 2,569,241 | 2,273,529 | 2 |
+| #720 | yes | 1,602 | 2,324 | 429,041 | 491,079 | 1 |
+| #753 | yes | 4,212 | 6,821 | 6,249,665 | 5,469,665 | 2 |
+| Total | 5 of 5 | 11,910 | 17,215 | 11,059,200 | 10,049,586 | |
+
+- Seconds are 30.8% lower; tokens are 10.0% higher.
+- #715 shows the cost: the dispatcher's gate failed `test` on the first attempt's head, a failure the worker's matching test modules did not cover, and a second worker attempt fixed it. It was still faster than the comparison's single attempt with two gate runs inside the worker.
+- #753's first attempt hit the 48-turn limit in both runs. Here the dispatcher's gate passed on what it had committed and the reviewer asked for one revision; in the comparison that gate failed and a second attempt came first.
+- An earlier run of these five trials was discarded: its root had no local `main`, so every worker's own gate failed `protected-paths` and the rows did not test the change.
