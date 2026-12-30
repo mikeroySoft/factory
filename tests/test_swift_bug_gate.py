@@ -1,12 +1,15 @@
 """Swift bug repro discovery/protection works without a Swift toolchain on the gate host."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
+from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
@@ -339,6 +342,245 @@ class SwiftTargetFallbackTest(unittest.TestCase):
             self.assertIn(f'swift_package = "{PACKAGE}"', results[0][2])
 
 
+class SwiftSourceScanTest(unittest.TestCase):
+    def names(self, source):
+        records = gate._swift_tests(TEST_PATH, source, (Path(PACKAGE),), defaultdict(list))
+        return [record["qualified"] for record in records.values()]
+
+    def test_expressions_do_not_swallow_the_surrounding_or_following_test(self):
+        for expression in (
+            r'"\"{"', r'"\\"', r'#"\"{"#', '"""\n"{\n"""', r'"\((1 + 2) * ("{".count))"',
+            r'"\(/[){]/)"', r'#"\#("{")"#',
+            r"#/\/#{/#", "##/{/#{/##", "#/a/#", "#/a/# + [1].count",
+            "/(a)[{]/", "/((a)b)[{]/", "/[)][{]/", "/[[a](]{/", r"/\([{]/", r"/\)[{]/", r"/[{]\ /",
+            "table[a/b]/c", "table[a /b] / c", "foo(/x)/2", "foo(/(x))/2", "foo(/(a)x)/2",
+            "1 // {", "1 /* { */", "1 /* /* { */ { */",
+        ):
+            with self.subTest(expression=expression):
+                self.assertEqual(
+                    self.names(f"@Test func before() {{ _ = {expression}\n}}\n@Test func after() {{}}\n"),
+                    ["before", "after"],
+                )
+
+    def test_conditional_branches_that_share_a_closing_brace_keep_later_tests(self):
+        self.assertEqual(self.names(
+            "#if DEBUG\n@Test func expiry() {\n#else\n@Test func expiry() async {\n#endif\n"
+            "    #expect(true)\n}\n@Test func after() {}\n@Suite struct Cards { @Test func last() {} }\n"
+        ), ["expiry", "after", "Cards.last"])
+
+    def test_modifiers_effects_and_raw_identifiers(self):
+        self.assertEqual(self.names(
+            "@Test package func access() {}\n"
+            "@MainActor @Test(.tags(.slow)) static func attributed() {}\n"
+            "@Test func `raw name`() {}\n"
+            "@Test.Other func unrelated() {}\n"
+            "class Cases: Base {\n"
+            "    func testTyped() async throws(CardError) -> Void {}\n"
+            "    func testTuple() rethrows -> () {}\n"
+            "    func testGeneric<T>() {}\n"
+            "    class func testClassMethod() {}\n"
+            "}\n"
+        ), ["access", "attributed", "raw name", "Cases.testTyped", "Cases.testTuple"])
+
+    def test_only_classes_with_a_superclass_contain_xctest_methods(self):
+        for header, inherits in (
+            ("class Cards: Base", True),
+            ("class Cards<T: Collection<Array<Int>>>: Support.Base", True),
+            ("class Cards<T: Transform<() -> Int>>", False),
+            ("class Cards", False),
+            ("struct Cards: Base", False),
+            ("actor Cards: Base", False),
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(self.names(f"{header} {{ func testExpiry() {{}} }}"),
+                                 ["Cards.testExpiry"] if inherits else [])
+
+
+class SwiftOutcomeTest(unittest.TestCase):
+    def outcome(self, *events, source="@MainActor\n@Test\nfunc expiry()\n{\n}\n",
+                line=3, parameterized=False, kind="function"):
+        record, = gate._swift_tests("T.swift", "\n" + source, (Path("."),), defaultdict(list)).values()
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory).resolve()
+            path = checkout / "events.jsonl"
+            rows = [{"kind": "test", "payload": {
+                "kind": kind, "id": "M.expiry()", "isParameterized": parameterized,
+                "sourceLocation": {"_filePath": str(checkout / "T.swift"), "line": line},
+            }}]
+            rows += [{"kind": "event", "payload": {"testID": "M.expiry()", **event}} for event in events]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return gate._swift_testing_outcome(path, record, checkout)
+
+    def test_evidence_must_be_located_inside_the_declaration(self):
+        passed = {"kind": "testStarted"}, {"kind": "testEnded"}
+        # The declaration spans lines 2 (@MainActor) through 5 (the opening brace).
+        self.assertEqual({line: self.outcome(*passed, line=line) for line in range(1, 7)},
+                         {1: None, 2: "passed", 3: "passed", 4: "passed", 5: "passed", 6: None})
+        self.assertIsNone(self.outcome(*passed, kind="suite"))
+
+    def test_issue_severity_decides_failure(self):
+        for issue, expected in (
+            ({}, "failed"), ({"isKnown": False}, "failed"), ({"isKnown": True}, "passed"),
+            ({"isFailure": True}, "failed"), ({"isFailure": False, "isKnown": False}, "passed"),
+        ):
+            with self.subTest(issue=issue):
+                self.assertEqual(self.outcome(
+                    {"kind": "testStarted"}, {"kind": "issueRecorded", "issue": issue},
+                    {"kind": "testEnded"}), expected)
+
+    def test_malformed_event_stream_is_not_evidence(self):
+        self.assertIsNone(self.outcome({"kind": "testStarted"}, {"kind": "issueRecorded"},
+                                       {"kind": "testEnded"}))
+
+
+class SwiftReproInfrastructureTest(unittest.TestCase):
+    def test_worktree_failure_is_not_red(self):
+        timed = gate.timed
+
+        def refuse_worktree(command, *args, **kwargs):
+            if command[:3] == ["git", "worktree", "add"]:
+                return subprocess.CompletedProcess(command, 128, "", "cannot create worktree")
+            return timed(command, *args, **kwargs)
+
+        python = "import unittest\nclass T(unittest.TestCase):\n    def test_red(self): pass\n"
+        for name, path, source in ((REPRO, TEST_PATH, SOURCE),
+                                   ("tests.test_red.T.test_red", "tests/test_red.py", python)):
+            with self.subTest(name=name), repository() as (repo, base):
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / path).write_text(source)
+                snapshot(repo, "introduce repro")
+                (repo / PACKAGE / "value.txt").write_text("green")
+                snapshot(repo, "fix")
+                with mock.patch.object(gate, "timed", side_effect=refuse_worktree):
+                    (check, status, detail), = gate.check_bug_reproduction(base, name, None)
+                self.assertEqual((check, status), ("bug-repro-before", "FAIL"))
+                self.assertIn("cannot create worktree", detail)
+
+    def test_repro_worktree_is_removed(self):
+        with repository() as (repo, base):
+            introduce_repro(repo)
+            self.assertEqual(verdicts(gate.check_bug_reproduction(base, REPRO, None)), REPRO_PASS)
+            self.assertEqual(len(git(repo, "worktree", "list").splitlines()), 1)
+
+    def test_exclusive_check_holds_the_host_lock_for_each_run(self):
+        with repository() as (repo, base):
+            introduce_repro(repo)
+            gate.GPU_CHECKS = {"swift-tests"}
+            calls = mock.Mock()
+            calls.acquire.side_effect = ["head lock", "red lock"]
+            with mock.patch.object(gate, "_acquire_exclusive", calls.acquire), \
+                    mock.patch.object(gate, "_release_exclusive", calls.release):
+                results = gate.check_bug_reproduction(base, REPRO, None, "execution")
+            self.assertEqual(verdicts(results), REPRO_PASS, results)
+            self.assertEqual(calls.mock_calls, [
+                mock.call.acquire("execution"), mock.call.release("execution", "head lock"),
+                mock.call.acquire("execution"), mock.call.release("execution", "red lock"),
+            ])
+
+    def test_head_failure_names_the_reason_check_and_exit_status(self):
+        for state, reason in (("red", "still fails at HEAD (swift-tests, exit 1)"),
+                              ("no-match", "did not pass in execution (swift-tests, exit 0)")):
+            with self.subTest(state=state), repository() as (repo, base):
+                introduce_repro(repo, after=state)
+                self.assertIn(reason, gate.check_bug_reproduction(base, REPRO, None)[0][2])
+        with repository() as (repo, base):
+            introduce_repro(repo)
+            gate.cfg.checks = [config.Check("missing", ["./no-such-launcher"], swift_package=Path(PACKAGE))]
+            self.assertIn("(missing, exit 127)", gate.check_bug_reproduction(base, REPRO, None)[0][2])
+
+    def test_red_verdict_needs_a_recorded_failure_and_a_failing_exit(self):
+        for code, outcome, status in (
+            (1, "failed", "EXPECTED FAIL"), (125, "failed", "EXPECTED FAIL"), (-6, "failed", "EXPECTED FAIL"),
+            (124, "failed", "FAIL"), (0, "failed", "FAIL"), (1, "passed", "FAIL"), (1, None, "FAIL"),
+        ):
+            with self.subTest(code=code, outcome=outcome), repository() as (repo, base):
+                introduce_repro(repo)
+                runs = [(subprocess.CompletedProcess([], 0, "", ""), "passed"),
+                        (subprocess.CompletedProcess([], code, "", ""), outcome)]
+                with mock.patch.object(gate, "_run_swift_repro", side_effect=runs):
+                    results = gate.check_bug_reproduction(base, REPRO, None)
+                self.assertEqual(verdicts(results)[0], ("bug-repro-before", status), results)
+
+    def test_missing_declaration_message_is_valid_toml_for_any_package_name(self):
+        package = 'packages/\U0001f48a"Kit'
+        record = {"package": package, "qualified": "Cards.expiry"}
+        with repository():
+            _, message = gate._select_swift_repro("Cards.expiry", record, None)
+        self.assertEqual(tomllib.loads(message.split("`")[3]), {"swift_package": package})
+
+    def test_swift_never_falls_back_to_the_rust_command(self):
+        with repository():
+            self.assertEqual(gate._repro_command("cards::expiry", {"language": "rust"}),
+                             (["cargo", "test", "cards::expiry"], False))
+            with self.assertRaises(ValueError):
+                gate._repro_command(REPRO, {"language": "swift"})
+
+
+class SwiftSuiteProtectionTest(unittest.TestCase):
+    def assert_header_change_is_caught(self, sources, edit, name):
+        with repository() as (repo, _):
+            for path, source in sources.items():
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / path).write_text(source)
+            snapshot(repo, "existing tests")
+            base = git(repo, "rev-parse", "HEAD")
+            self.assertEqual(gate.check_existing_tests(base), (True, ""))
+            path, original, replacement = edit
+            source = (repo / path).read_text()
+            self.assertIn(original, source)
+            (repo / path).write_text(source.replace(original, replacement))
+            snapshot(repo, "change an enclosing or inherited declaration")
+            self.assertEqual(gate.check_existing_tests(base), (False, f"{name}: modified"))
+
+    def test_superclass_headers_are_protected_however_they_are_named(self):
+        path = f"{PACKAGE}/Tests/KitTests/Cases.swift"
+        support = f"{PACKAGE}/Sources/Support/Base.swift"
+        method = "func testExpiry() { XCTAssertTrue(expired()) }"
+        for base, name, source in (
+            ("class Base: XCTestCase {}", "Cases.testExpiry",
+             f"class Cases: Support.Base {{ {method} }}\n"),
+            ("extension Outer.Middle { class Base: XCTestCase {} }", "Outer.Middle.Cases.testExpiry",
+             f"enum Outer {{ enum Middle {{ class Cases: Base {{ {method} }} }} }}\n"),
+            ("extension Outer { class Base: XCTestCase {} }", "Outer.Middle.Cases.testExpiry",
+             f"enum Outer {{ enum Middle {{ class Cases: Base {{ {method} }} }} }}\n"),
+            ("class Base: Cases {}", "Cases.testExpiry", f"class Cases: Base {{ {method} }}\n"),
+        ):
+            with self.subTest(base=base):
+                self.assert_header_change_is_caught(
+                    {path: source, support: base + "\n"},
+                    (support, "class Base", "@available(*, unavailable) class Base"), f"{path}:{name}")
+
+    def test_outer_package_suite_traits_protect_tests_below_a_nested_manifest(self):
+        nested = "Quality/Nested/Expiry.swift"
+        self.assert_header_change_is_caught(
+            {"Package.swift": "", "Quality/Nested/Package.swift": "",
+             "Quality/Cards.swift": "@Suite struct Cards {}\n",
+             nested: "extension Cards { @Test func expiry() { #expect(expired()) } }\n"},
+            ("Quality/Cards.swift", "@Suite", '@Suite(.disabled("retired"))'), f"{nested}:Cards.expiry")
+
+    def test_exempt_manifest_and_failed_manifest_comparison(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(SOURCE)
+            snapshot(repo, "existing tests")
+            base = git(repo, "rev-parse", "HEAD")
+            manifest = f"{PACKAGE}/Package.swift"
+            (repo / manifest).write_text("// swift-tools-version: 6.1\n")
+            snapshot(repo, "change manifest")
+            self.assertFalse(gate.check_existing_tests(base)[0])
+            self.assertEqual(gate.check_existing_tests(base, frozenset({manifest})), (True, ""))
+
+            timed = gate.timed
+
+            def fail_diff(command, *args, **kwargs):
+                if command[:2] == ["git", "diff"]:
+                    return subprocess.CompletedProcess(command, 128, "partial ", "diff failed")
+                return timed(command, *args, **kwargs)
+
+            with mock.patch.object(gate, "timed", side_effect=fail_diff):
+                self.assertEqual(gate.check_existing_tests(base, frozenset({manifest})),
+                                 (False, "partial diff failed"))
+
+
 class SwiftBugGateTest(unittest.TestCase):
     def test_discovers_swiftpm_xctest_and_testing_handoff_ids(self):
         with repository() as (repo, _):
@@ -433,16 +675,15 @@ class SwiftBugGateTest(unittest.TestCase):
                 self.assertEqual(log.read_text().splitlines(), attempts)
 
     def test_swift_timeout_and_worktree_failure_are_not_red(self):
-        for ran, code in ((True, 124), (False, 1)):
-            with self.subTest(ran=ran, code=code), repository() as (repo, base):
+        for outcome, code in (("failed", 124), (None, 1)):
+            with self.subTest(outcome=outcome, code=code), repository() as (repo, base):
                 introduce_repro(repo)
                 run = gate._run_swift_repro
 
-                def run_with_red_failure(check, record, execution, ref=None, *, run=run, ran=ran, code=code):
+                def run_with_red_failure(check, record, execution, ref=None, *, run=run, outcome=outcome, code=code):
                     if ref is None:
                         return run(check, record, execution)
-                    outcome = "failed" if ran else None
-                    return subprocess.CompletedProcess([], code, "failure", ""), ran, outcome
+                    return subprocess.CompletedProcess([], code, "failure", ""), outcome
 
                 with mock.patch.object(gate, "_run_swift_repro", side_effect=run_with_red_failure):
                     result = gate.check_bug_reproduction(base, REPRO, None)
