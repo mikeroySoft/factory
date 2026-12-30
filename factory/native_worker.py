@@ -356,6 +356,13 @@ class Harness:
         hidden = _ignored() - self.kept - self.written.keys()
         for path in [*hidden, *(path for path, state in status.items() if state == "??")]:
             _remove(self.root / path)
+        # A directory emptied here is the shell's too: a bare `.venv` stops the gate's `uv run`.
+        for path in hidden:
+            with suppress(OSError):  # Not empty: something kept lives there.
+                for parent in (self.root / path).parents:
+                    if parent == self.root:
+                        break
+                    parent.rmdir()
         tracked = [path for path, state in status.items() if state != "??"]
         if tracked:
             _git("checkout", "HEAD", "--", *tracked)
