@@ -604,6 +604,40 @@ class SwiftFileProtectionTest(unittest.TestCase):
                         snapshot(repo, operation)
                         self.assert_frozen(base, name)
 
+    def test_manifest_parent_matches_case_and_unicode_variants(self):
+        for package, variant in ((PACKAGE, "packages/kit"), ("packages/Café", "packages/Cafe\u0301")):
+            with self.subTest(package=package), repository() as (repo, _):
+                git(repo, "config", "core.precomposeUnicode", "false")
+                blob = git(repo, "rev-parse", f"HEAD:{PACKAGE}/Package.swift")
+                for path in (f"{package}/Package.swift", f"{package}/Tests/KitTests/CardTests.swift"):
+                    git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "record base test paths")
+                base = git(repo, "rev-parse", "HEAD")
+                name = f"{variant}/Package@swift-6.2.swift"
+                git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "add variant manifest path")
+                self.assert_frozen(base, name)
+
+                other = f"{package}/Package@swift-6.1.swift"
+                git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{other}")
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "add second manifest")
+                passed, detail = gate.check_existing_tests(base)
+                self.assertFalse(passed)
+                self.assertIn(name + ":", detail)
+                self.assertIn(other + ":", detail)
+                self.assertEqual(gate.check_existing_tests(base, frozenset({name, other})), (True, ""))
+
+    def test_test_parent_matches_case_variant_package_root(self):
+        with repository() as (repo, _):
+            blob = git(repo, "rev-parse", f"HEAD:{PACKAGE}/Package.swift")
+            path = "packages/kit/Tests/KitTests/CardTests.swift"
+            git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "record base test path")
+            base = git(repo, "rev-parse", "HEAD")
+            git(repo, "update-index", "--force-remove", "--", path)
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "delete existing test path")
+            self.assert_frozen(base, path)
+
     def test_new_files_and_edits_without_tests_still_pass(self):
         with repository() as (repo, _):
             (repo / TEST_PATH).write_text(SOURCE)

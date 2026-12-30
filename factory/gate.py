@@ -21,7 +21,8 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections import Counter
+import unicodedata
+from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -1133,6 +1134,10 @@ def _rust_tests(path: str, source: str) -> dict[str, dict]:
     return found
 
 
+def _swift_fold(path: str) -> Path:
+    return Path(unicodedata.normalize("NFC", path).casefold())
+
+
 def _swift_manifest(path: Path) -> bool:
     return re.fullmatch(r"Package(?:@swift-.*)?\.swift", path.name, re.IGNORECASE) is not None
 
@@ -1257,7 +1262,7 @@ def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool
     if listing.returncode:
         return False, listing.stdout + listing.stderr
     paths = listing.stdout.split("\0")
-    packages = _swift_packages(paths)
+    packages = {_swift_fold(str(root)) for root in _swift_packages(paths)}
     if not packages:
         return True, ""
     diff = timed(["git", "diff", "--name-status", "--no-renames", "-z", base, "HEAD"])
@@ -1265,18 +1270,26 @@ def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool
         return False, diff.stdout + diff.stderr
     fields = iter(diff.stdout.split("\0"))
     changes = {path: status for status, path in zip(fields, fields) if path not in exempt}
-    manifests = {Path(path).parent: path for path in changes if _swift_manifest(Path(path))}
+    manifests: dict[Path, list[str]] = defaultdict(list)
+    for path in changes:
+        if _swift_manifest(Path(path)):
+            manifests[_swift_fold(path).parent].append(path)
     protected_manifests = set()
     errors = []
     for path in paths:
         if not path.endswith(".swift"):
             continue
-        swift = Path(path)
-        affected = manifests.keys() & swift.parents if manifests else set()
         changed = path in changes and changes[path] != "A"
+        if not changed and not manifests:
+            continue
+        folded_parents = _swift_fold(path).parents
+        affected = manifests.keys() & folded_parents
         if not changed and not affected:
             continue
-        roots = _swift_roots(swift, packages)
+        swift = Path(path)
+        if _swift_manifest(swift):
+            continue
+        roots = [parent for parent, folded in zip(swift.parents, folded_parents) if folded in packages]
         if not roots:
             continue
         # The outermost root includes all path components considered by nested packages.
@@ -1292,8 +1305,8 @@ def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool
         protected_manifests.update(affected)
         if changed:
             errors.append(f"{path}: existing Swift test files are immutable on bug tickets; add new tests in a new file")
-    errors.extend(f"{manifests[parent]}: SwiftPM manifests at or above existing Swift tests are immutable on bug tickets"
-                  for parent in sorted(protected_manifests))
+    errors.extend(f"{path}: SwiftPM manifests at or above existing Swift tests are immutable on bug tickets"
+                  for parent in sorted(protected_manifests) for path in manifests[parent])
     return not errors, "\n".join(errors)
 
 
