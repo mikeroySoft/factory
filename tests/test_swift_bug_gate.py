@@ -403,6 +403,22 @@ class SwiftSourceScanTest(unittest.TestCase):
                                     "    class var limit = 1\n    func testExpiry() {}\n}\n"),
                          ["LegacyTests.testExpiry"])
 
+    def test_division_before_many_subscripts_scans_in_linear_time(self):
+        self.assertEqual(self.names("let total = a /b" + "[0]" * 500 + "\n@Test func expires() {}\n"), ["expires"])
+
+    def test_only_xctest_methods_and_their_objc_selectors_are_named(self):
+        helpers = "".join(f"{kind} Helper: Sendable {{ func testHelper() {{}} }}\n"
+                          for kind in ("actor", "enum", "protocol", "struct"))
+        source = helpers + (
+            "struct Outer {\n    class Inner: XCTestCase {\n        func testExpiry() {}\n"
+            "        @objc(testSelected) func selected() {}\n"
+            "        @MainActor(testBefore) func before() {}\n        @warning(testAfter) func after() {}\n    }\n}\n")
+        records = gate._swift_tests(TEST_PATH, source, (Path(PACKAGE),))
+        self.assertEqual([record["aliases"] for record in records.values()], [
+            {f"{prefix}Outer.Inner.{name}" for prefix in ("", f"{PACKAGE}::") for name in names}
+            for names in (("testExpiry",), ("selected", "testSelected"))
+        ])
+
     def test_member_named_import_does_not_hide_the_next_suite(self):
         self.assertEqual(self.names("let kind = Kind.import\nstruct Cards { @Test func expires() {} }\n"),
                          ["Cards.expires"])
@@ -731,6 +747,19 @@ class SwiftFileProtectionTest(unittest.TestCase):
             snapshot(repo, "edit both")
             self.assert_frozen(base, TEST_PATH)
 
+    def test_exempting_an_unchanged_test_file_does_not_report_it(self):
+        with repository() as (repo, _):
+            (repo / TEST_PATH).write_text(SOURCE)
+            snapshot(repo, "existing tests")
+            self.assertEqual(gate.check_existing_tests("HEAD", frozenset({TEST_PATH})), (True, ""))
+
+    def test_a_failed_test_listing_at_either_revision_is_not_a_pass(self):
+        with repository() as (_, base):
+            for errors in (("cannot list", ""), ("", "cannot list")):
+                with self.subTest(errors=errors), \
+                        mock.patch.object(gate, "_tests_at", side_effect=[({}, error) for error in errors]):
+                    self.assertEqual(gate.check_existing_tests(base), (False, "cannot list"))
+
     def test_sources_directory_is_relative_to_the_nearest_package(self):
         with repository() as (repo, _):
             path = "Sources/Kit/Custom/Legacy.swift"
@@ -1044,6 +1073,15 @@ class SwiftBugGateTest(unittest.TestCase):
                 results = gate.check_bug_reproduction(base, REPRO, None)
                 self.assertEqual(verdicts(results), BEFORE_FAIL, results)
                 self.assertIn("different declaration", results[0][2])
+        process = subprocess.CompletedProcess([], 0, "", "")
+        failure = subprocess.CompletedProcess([], 1, "", "")
+        for red, expected in (((3, 6), REPRO_PASS), ((2, 6), BEFORE_FAIL), ((4, 6), BEFORE_FAIL),
+                              ((3, 5), BEFORE_FAIL), ((3, 7), BEFORE_FAIL)):
+            with self.subTest(red=red), repository() as (repo, base):
+                introduce_repro(repo)
+                runs = [(process, "passed", (3, 6)), (failure, "failed", red)]
+                with mock.patch.object(gate, "_run_swift_repro", side_effect=runs):
+                    self.assertEqual(verdicts(gate.check_bug_reproduction(base, REPRO, None)), expected)
 
     def test_a_removed_package_prefix_still_excludes_rust_tests(self):
         with repository() as (repo, base):

@@ -1143,8 +1143,7 @@ def _swift_manifest(path: Path) -> bool:
 
 
 def _swift_packages(paths: list[str]) -> set[Path]:
-    return {path.parent for name in paths
-            if name[-6:].lower() == ".swift" and _swift_manifest(path := Path(name))}
+    return {path.parent for path in map(Path, paths) if _swift_manifest(path)}
 
 
 def _swift_roots(path: Path, packages: set[Path]) -> tuple[Path, ...]:
@@ -1156,18 +1155,17 @@ def _swift_roots(path: Path, packages: set[Path]) -> tuple[Path, ...]:
 _SWIFT_REPRO_UNICODE = r"[^\x00-\x7f\s]"
 _SWIFT_REPRO_NAME = rf"(?:`[^`\n]+`|(?:[^\W\d]|{_SWIFT_REPRO_UNICODE})(?:\w|{_SWIFT_REPRO_UNICODE})*)"
 _SWIFT_REPRO_ARGS = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
-_SWIFT_REPRO_LITERAL = (
-    r'(?P<hashes>\#*)(?P<quote>"""|")'
+_SWIFT_REPRO_TRIVIA = re.compile(
+    r'//[^\n]*|/\*(?:/\*.*?\*/|(?!/\*|\*/).)*\*/'
+    r'|(?P<hashes>\#*)(?P<quote>"""|")'
     rf'(?:\\(?P=hashes){_SWIFT_REPRO_ARGS}|\\.|(?!(?P=quote)(?P=hashes))[^\\])*'
     r'(?P=quote)(?P=hashes)'
     r'|(?P<regex_hashes>\#+)/.*?/(?P=regex_hashes)'
-    r'|(?<![\w)/])/(?![/*\s])(?:\\.|\[[^\]\n]*\]|[^/\n])+/'
+    r'|(?<![\w)/])/(?![/*\s])(?:\\.|\[[^\]\n]*\]|[^/\n\\\[])+/',
+    re.DOTALL,
 )
-_SWIFT_REPRO_COMMENT = re.compile(
-    rf'(?P<comment>//[^\n]*|/\*(?:/\*.*?\*/|(?!/\*|\*/).)*\*/)|{_SWIFT_REPRO_LITERAL}', re.DOTALL)
 _SWIFT_REPRO_TOKEN = re.compile(
-    rf'(?P<literal>{_SWIFT_REPRO_LITERAL})'
-    r'|(?<![\w.])\bimport[^\n;{}]*'
+    r'(?<![\w.])\bimport[^\n;{}]*'
     rf'|@(?P<attribute>[\w.]+)(?:<[^\n{{}}()]*>)?\s*(?:{_SWIFT_REPRO_ARGS})?'
     rf'|(?<![\w.])\b(?P<type>class|struct|enum|actor|extension|protocol)\s+'
     rf'(?P<scope>(?!func\b){_SWIFT_REPRO_NAME}(?:\s*\.\s*{_SWIFT_REPRO_NAME})*)\s*'
@@ -1175,7 +1173,7 @@ _SWIFT_REPRO_TOKEN = re.compile(
     rf'|(?<![\w.])\b(?P<method>(?:class|static)\s+(?:\w+\s+)*)?func\s+(?P<name>{_SWIFT_REPRO_NAME})'
     r'\s*(?P<empty>\(\s*\)(?:[ \t]+(?:async|(?:re)?throws)(?:\([^()\n]*\))?)*)?'
     r'(?:[ \t]*->[ \t]*(?P<return>[\w.]+|\(\s*\)|[^\s]))?'
-    r'|(?P<brace>[{};])',
+    r'|(?P<open>\{)|(?P<close>\})|;',
     re.DOTALL,
 )
 
@@ -1185,11 +1183,8 @@ def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, d
     found = {}
     scopes: list[tuple[str, bool] | None] = []
     testing, objc = False, None
-    source = _SWIFT_REPRO_COMMENT.sub(
-        lambda match: re.sub(r"[^\n]", " ", match[0]) if match["comment"] else match[0], source)
+    source = _SWIFT_REPRO_TRIVIA.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
     for token in _SWIFT_REPRO_TOKEN.finditer(source):
-        if token["literal"]:
-            continue
         if attribute := token["attribute"]:
             testing |= attribute in {"Test", "Testing.Test"}
             if attribute == "objc":
@@ -1200,9 +1195,9 @@ def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, d
             scope = ".".join(part.strip().strip("`") for part in token["scope"].split("."))
             xctest = kind == "extension" or (kind == "class" and ":" in token["header"])
             scopes.append((scope, xctest))
-        elif token["brace"] == "{":
+        elif token["open"]:
             scopes.append(None)
-        elif token["brace"] == "}" and scopes:
+        elif token["close"] and scopes:
             scopes.pop()
         elif (raw_name := token["name"]) and all(scope is not None for scope in scopes):
             name = raw_name.strip("`")
@@ -1215,8 +1210,7 @@ def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, d
                 names = {qualified}
                 if not testing and objc:
                     names.add(f"{parent}.{objc}")
-                framework = "testing" if testing else "xctest"
-                key = f"swift:{path}:{qualified}:{framework}"
+                key = f"swift:{path}:{qualified}:{testing}"
                 record = found.setdefault(key, {
                     "aliases": set(), "language": "swift", "path": path, "package": str(roots[0]),
                     "package_roots": roots, "qualified": qualified, "xctest": not testing,
@@ -1676,7 +1670,7 @@ def check_bug_reproduction(
     test_key, test_record = added[0]
     match test_record["language"]:
         case "swift":
-            if len(added) > 1:
+            if added[1:]:
                 return [("bug-repro", "FAIL", f"multiple Swift reproduction candidates match `{test_id}`; use a unique test ID")]
             return _check_swift_reproduction(
                 base, test_id, test_record, test_commit, head.get(test_key), execution)
