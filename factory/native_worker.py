@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -23,7 +24,7 @@ from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from factory import __version__, config, native_sandbox
+from factory import __version__, config, lifecycle, native_sandbox
 
 OUTPUT_LIMIT = 32_768
 READ_LIMIT = OUTPUT_LIMIT - 128  # Leaves room for the line that says what `read_file` showed.
@@ -43,6 +44,12 @@ separate commit.
 - `check` runs a single repository check quickly; `finish` runs the whole gate.
 - Call `finish` when done: it runs the gate and returns failures for you to fix. Call `blocked` \
 when the ticket cannot be done as scoped."""
+# Added for a worker the dispatcher launched, whose own gate runs the suite afterwards.
+DISPATCHED = """
+- The dispatcher runs the full test suite after you finish: never run it here. `finish` runs \
+every other gate check and the test modules matching the files you changed, and `check` with \
+the name `test` runs only those modules. Run any other test your change needs in the shell, \
+by name."""
 REMINDER = ("Call `finish` when the work is done, or `blocked` when the ticket cannot be done "
             "as scoped.")
 RUN = str(uuid.uuid4())  # One process is one run; requests sharing it reuse the prompt cache.
@@ -109,6 +116,17 @@ def _shell(argv: list[str]) -> str:
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
     return f"exit {code}\n{output.decode('utf-8', errors='replace')}"
+
+
+def _watched(proc: subprocess.Popen, what: str, limit: float = float("inf")) -> bool:
+    """Wait for `proc` with a log line every GATE_PROGRESS; False when `limit` seconds passed."""
+    deadline = time.monotonic() + limit
+    while (left := deadline - time.monotonic()) > 0:
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(min(GATE_PROGRESS, left))
+            return True
+        print(f"native worker: {what} still running", flush=True)
+    return False
 
 
 def _read(path: Path, start: str, end: str) -> str:
@@ -234,6 +252,12 @@ class Harness:
         self.sandbox: list[str] = []
         self.protected = self.add_only = ()
         self.checks: list[str] = []  # The attempt gate's configured checks.
+        # The dispatcher runs the full gate after this launch: the suite is left to it.
+        self.dispatched = os.environ.pop("FACTORY_DISPATCH_GATE", "") == "1"
+        self.focused: list[str] | None = None  # Dispatched: the `test` check's runner, if known.
+        self.check_timeout = 0
+        self.verification = "Focused checks" if self.dispatched else "Gate"
+        self.instructions = INSTRUCTIONS + (DISPATCHED if self.dispatched else "")
         self.signoff = False
         self.kept: set[str] | None = None  # Ignored files the shell did not make; set by setup.
         self.usage = dict.fromkeys(
@@ -257,6 +281,14 @@ class Harness:
         self.signoff = cfg.signoff
         self.kept = _ignored()
         self.checks = [check.name for check in cfg.checks if check.when == "attempt"]
+        self.check_timeout = cfg.check_timeout
+        # ponytail: the suite is the attempt check named `test`, and only unittest discovery
+        # is narrowed to modules; teach this other runners when a repository needs it. An
+        # exclusive suite is never narrowed: its modules would run outside the gate's lock.
+        for check in cfg.checks if self.dispatched else ():
+            if ((check.name, check.when, check.exclusive) == ("test", "attempt", False)
+                    and check.run[-5:] == ["-m", "unittest", "discover", "-s", "tests"]):
+                self.focused = check.run[:-3]
         base = f"origin/{cfg.main}"  # The gate's default --base; its globs come from that ref.
         # Unreadable base config: no globs here, and the gate refuses it.
         with suppress(ValueError, AttributeError):
@@ -374,11 +406,7 @@ class Harness:
         try:
             with subprocess.Popen([*cmd, *options], stdin=subprocess.DEVNULL) as proc:
                 try:
-                    while proc.poll() is None:
-                        with suppress(subprocess.TimeoutExpired):
-                            proc.wait(GATE_PROGRESS)
-                            break
-                        print(f"native worker: {what} still running", flush=True)
+                    _watched(proc, what)
                 finally:
                     proc.terminate()  # A stopped worker must not leave its gate behind.
         except OSError as exc:
@@ -391,23 +419,79 @@ class Harness:
         return proc.returncode, report.read_text(encoding="utf-8", errors="replace")
 
     def gate(self, run: int, runs: int) -> tuple[int, str]:
-        print(f"native worker: gate run {run} of {runs}", flush=True)
+        """The gate as the dispatcher runs it; dispatched, every check of it but the suite."""
+        print(f"native worker: gate run {run} of {runs}"
+              + (" (without the test suite)" if self.dispatched else ""), flush=True)
         try:
             return self.run_gate("gate", f"gate-report-{self.number}.md",
+                                 *(["--skip", "test"] if self.dispatched else []),
                                  *(["--bug", "--repro-test", self.repro] if self.repro else []))
         except OSError as exc:
             raise Stop("environment_failure", str(exc)) from None
 
+    def focused_tests(self) -> str:
+        """Dispatched: the test modules matching the changed files, as a gate report."""
+        if self.focused is None:
+            return "- focused-tests: SKIP (no unittest discovery `test` check to narrow)\n"
+        # Include earlier attempts' commits and not-yet-tracked file tool writes.
+        diff = _git("diff", "--name-only", "-z", self.fork)
+        changed = {os.fsdecode(path) for path in diff.stdout.split(b"\0") if path}
+        changed.update(self.written)
+        tests = {Path(path) if path.startswith("tests/test_")
+                 else Path("tests", f"test_{Path(path).stem}.py")
+                 for path in changed if path.endswith(".py")}
+        targets = sorted(str(path) for path in tests if path.is_file())
+        if not targets:
+            return "- focused-tests: SKIP (no matching test modules)\n"
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        env.pop(lifecycle.CONTEXT_ENV, None)  # As the gate: a check never inherits the context.
+        # Discovery imports top-level modules when tests/ is not a package.
+        # Don't let an installed package named `tests` shadow the checkout.
+        if not Path("tests/__init__.py").is_file():
+            targets = [Path(path).stem for path in targets]
+            env["PYTHONPATH"] = str(self.root / "tests")
+        print(f"native worker: focused tests: {' '.join(targets)}", flush=True)
+        paused = signal.alarm(0)  # As a gate run: bounded by the gate's per-check timeout.
+        try:
+            with tempfile.TemporaryFile() as log, subprocess.Popen(
+                [*self.focused, *targets], stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT, process_group=0, env=env,
+            ) as proc:
+                try:
+                    done = _watched(proc, "focused tests", self.check_timeout)
+                finally:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                passed = proc.wait() == 0 and done
+                log.seek(0)
+                output = log.read().decode("utf-8", errors="replace")
+        except OSError as exc:
+            passed, done, output = False, True, f"could not run the tests: {exc}"
+        finally:
+            signal.alarm(paused)
+            self.kept = _ignored()
+        if passed:
+            return "- focused-tests: PASS\n"
+        if not done:
+            output += f"\ncheck timed out after {self.check_timeout}s"
+        tail = "\n".join(output.splitlines()[-80:])  # The gate's report keeps as many.
+        return f"- focused-tests: FAIL\n\n## focused-tests failure\n```\n{tail}\n```\n"
+
     def check(self, name: str) -> str:
-        """One configured check, run by the gate with every other check skipped."""
+        """One configured check, run by the gate with every other check skipped.
+
+        Dispatched, `test` is the modules matching the changed files, never the suite."""
         if name not in self.checks:
             raise ValueError(f"unknown check `{name}`; the configured checks are: "
                              + (", ".join(self.checks) or "none"))
         self.reconcile()
-        others = ["conflict-markers", "mutation-equivalents", "leak-scan",
-                  *(other for other in self.checks if other != name)]
-        _, report = self.run_gate(f"check {name}", f"check-{self.number}.md",
-                                  "--skip", ",".join(others))
+        if self.dispatched and name == "test":
+            report = self.focused_tests()
+        else:
+            others = ["conflict-markers", "mutation-equivalents", "leak-scan",
+                      *(other for other in self.checks if other != name)]
+            _, report = self.run_gate(f"check {name}", f"check-{self.number}.md",
+                                      "--skip", ",".join(others))
         failed, feedback = _failures(report)
         result = f"check {name} (every other check skipped)\n{feedback}"
         self.failure = result if failed else ""
@@ -426,13 +510,17 @@ class Harness:
         run, runs = len(self.runs) + 1, self.args.gate_rounds + 1
         code, report = self.gate(run, runs)
         failed, feedback = _failures(report)
+        if self.dispatched:
+            more, focused = _failures(self.focused_tests())
+            code, failed, feedback = code or len(more), failed + more, f"{feedback}\n{focused}"
         self.runs.append({"run": run, "passed": code == 0, "failed": failed})
         if code == 0:
-            raise Stop("completed", f"gate passed (run {run} of {runs})")
+            raise Stop("completed", f"{self.verification.lower()} passed (run {run} of {runs})"
+                       + ("; the dispatcher's gate decides" if self.dispatched else ""))
+        reason = f"{self.verification.lower()} failed (run {run} of {runs})"
         if run == runs:
-            raise Stop("verification_failed",
-                       f"gate failed (run {run} of {runs}): {', '.join(failed)}")
-        self.failure = f"gate failed (run {run} of {runs})\n{feedback}"
+            raise Stop("verification_failed", f"{reason}: {', '.join(failed)}")
+        self.failure = f"{reason}\n{feedback}"
         return self.failure
 
     def execute(self, function: dict) -> str:
@@ -511,7 +599,7 @@ class Harness:
             + (", ".join(path for path in _status() if path in self.written) or "none"),
             "Lines added, lines removed and path of each file changed since the branch started:",
             listed("diff", "--numstat", self.fork),
-            f"Gate runs used: {len(self.runs)} of {self.args.gate_rounds + 1}.",
+            f"{self.verification} runs used: {len(self.runs)} of {self.args.gate_rounds + 1}.",
             *(["The latest check or gate run failed:", self.failure[:cap]
                + ("\n[cut]" if len(self.failure) > cap else "")] if self.failure else []),
         ])
@@ -544,7 +632,9 @@ class Harness:
 
         def start(prompt: str) -> list[dict]:
             user = {"role": "user", "content": prompt}
-            return [user] if self.args.codex else [{"role": "system", "content": INSTRUCTIONS}, user]
+            if self.args.codex:
+                return [user]
+            return [{"role": "system", "content": self.instructions}, user]
 
         history = start(self.prompt)
         self.message("user", content=_text(self.prompt))
@@ -555,7 +645,8 @@ class Harness:
             try:
                 if self.args.codex:
                     headers = headers or _codex_headers()
-                    text, calls, model, usage = _codex_turn(self.args, history, headers)
+                    text, calls, model, usage = _codex_turn(
+                        self.args, self.instructions, history, headers)
                 else:
                     text, calls, model, usage = _chat_turn(self.args, history)
             except PROVIDER_ERRORS as exc:
@@ -626,7 +717,9 @@ class Harness:
         result = json.dumps({
             "disposition": disposition, "detail": detail,
             "head": _git("rev-parse", "--verify", "-q", "HEAD").stdout.decode().strip(),
-            "gate": self.runs, "turns": self.turns, "restarts": self.restarts,
+            "gate": [] if self.dispatched else self.runs,
+            **({"focused_checks": self.runs} if self.dispatched else {}),
+            "turns": self.turns, "restarts": self.restarts,
             "remaining_work": self.unverified, "usage": self.usage,
             "identity": {
                 "factory": __version__, "route": "codex" if self.args.codex else "chat",
@@ -636,7 +729,7 @@ class Harness:
                 "limits": {"max_turns": self.args.max_turns, "timeout": self.args.timeout,
                            "gate_rounds": self.args.gate_rounds,
                            "context_tokens": self.args.context_tokens},
-                "instructions_sha256": sha256(INSTRUCTIONS.encode()).hexdigest(),
+                "instructions_sha256": sha256(self.instructions.encode()).hexdigest(),
                 "prompt_sha256": sha256(self.prompt.encode()).hexdigest(),
             },
         })
@@ -649,7 +742,7 @@ class Harness:
             *([f"Repro test: {self.repro}", ""] if self.repro else []),
             _quote(self.summary) or "(no summary)", "",
             "## Commits", *([f"- {line}" for line in self.commits] or ["none"]), "",
-            "## Gate",
+            f"## {self.verification}",
             *([f"- run {run['run']}: " + ("PASS" if run["passed"]
                                          else f"FAIL ({', '.join(run['failed'])})")
                for run in self.runs] or ["not run"]), "",
@@ -781,11 +874,11 @@ def _codex_output(stream) -> tuple[str, list[dict], object, dict | None]:
     raise ValueError("Codex stream ended before completion")
 
 
-def _codex_turn(args: argparse.Namespace, history: list[dict],
+def _codex_turn(args: argparse.Namespace, instructions: str, history: list[dict],
                 headers: dict) -> tuple[str, list, str, dict | None]:
     body = {
         "model": args.model.removeprefix("openai-codex/"),
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions,
         "input": history, "stream": True, "store": False, "prompt_cache_key": RUN,
         "include": ["reasoning.encrypted_content"],
         "tools": [{"type": "function", **tool["function"]} for tool in TOOLS],
@@ -844,7 +937,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=900,
                         help="seconds of model working time; gate runs do not count")
     parser.add_argument("--gate-rounds", type=int, default=2,
-                        help="feedback rounds after a failed gate")
+                        help="feedback rounds after a failed gate (dispatched: the gate without "
+                             "the test suite, plus the tests matching the changed files)")
     parser.add_argument("--context-tokens", type=int,
                         help="the endpoint's context size: tool results are cut so a request "
                              "stays under 80%% of it, and the conversation restarts once a "
