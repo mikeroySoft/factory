@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `factory watch` leaves quiet-fingerprint issues open while an `agent/<n>` PR is open or a PM resumed the issue within the last 24 hours, including requeues observed on another host. Failed activity reads leave the issue open (#1048).
 - A mutant whose test exception cannot be formatted, such as a chained argument-less `PackageNotFoundError` on Python 3.15, is scored as caught instead of making the mutation check incomplete. Crashed or interrupted test processes still count as incomplete (#1316).
 
 - Unchanged distilled lessons now finish the learn batch without a commit, branch, PR, or retry on the next pass. Real commit failures still leave the batch eligible for retry and include Git's error in the journal (#1260).
