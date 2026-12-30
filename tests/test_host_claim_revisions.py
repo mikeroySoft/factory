@@ -104,9 +104,12 @@ class HostClaimRevisionTest(unittest.TestCase):
     def test_foreign_label_without_comment_stays_held_during_stale_recovery(self):
         self.github.add_claim("ultron", datetime.now(UTC) - timedelta(hours=3))
         self.github.issue["labels"].append({"name": "host:thor"})
+        self.github.run("human", [
+            "gh", "issue", "edit", "7", "--remove-label", "host:ultron",
+        ])
         tank = self.dispatcher("tank")
         [issue] = tank.frontier()
-        self.assertEqual(issue.get("held"), "host label (thor, ultron)")
+        self.assertEqual(issue.get("held"), "host label (thor)")
         before = copy.deepcopy((self.github.issue, self.github.comments))
         tank.process_ticket(issue, 1, False)
         self.assertEqual((self.github.issue, self.github.comments), before)
@@ -279,6 +282,43 @@ class HostClaimRevisionTest(unittest.TestCase):
     def test_stale_assignment_survives_admission_refusal_with_recoverable_claim(self):
         from factory.binding import BindingError
 
+        tank, ultron = self.dispatcher("tank"), self.dispatcher("ultron")
+        old = self.github.add_claim("ultron", datetime.now(UTC) - timedelta(hours=3))
+        nonce = old["body"].split("nonce=", 1)[1].split()[0]
+        ultron.record("claimed", ticket=7, claim_nonce=nonce, execution_id="completed")
+        ultron.record("approved", ticket=7, execution_id="completed")
+        for refusal in ("state", "worker", "plan"):
+            with self.subTest(refusal=refusal):
+                issue = copy.deepcopy(self.github.issue)
+                with mock.patch.object(ultron.shutil, "which", return_value=None if refusal == "worker" else "worker"), \
+                        mock.patch.object(ultron, "admit_plan",
+                                          side_effect=BindingError("baseline changed") if refusal == "plan" else None):
+                    if refusal == "state":
+                        self.github.issue["state"] = "CLOSED"
+                    ultron.process_ticket(issue, 1, False)
+                self.github.issue["state"] = "OPEN"
+                self.assertEqual(self.launched, [])
+                self.assertEqual(self.github.comments, [old])
+                self.assertIn({"name": "host:ultron"}, self.github.issue["labels"])
+                # Tank can recover the claim whenever a human unpins the ticket.
+                self.github.run("human", [
+                    "gh", "issue", "edit", "7", "--remove-label", "host:ultron",
+                ])
+                self.assertNotIn("held", tank.frontier()[0])
+                self.github.run("human", [
+                    "gh", "issue", "edit", "7", "--add-label", "host:ultron",
+                ])
+        self.github.run("human", [
+            "gh", "issue", "edit", "7", "--remove-label", "host:ultron",
+        ])
+        tank.process_ticket(tank.frontier()[0], 1, False)
+        self.assertEqual(self.launched, ["tank"])
+        self.assertEqual([row["name"] for row in self.github.issue["labels"]],
+                         ["ready-for-agent", "host:tank"])
+
+    def test_unpinned_foreign_claim_survives_admission_refusal(self):
+        from factory.binding import BindingError
+
         tank = self.dispatcher("tank")
         old = self.github.add_claim("ultron", datetime.now(UTC) - timedelta(hours=3))
         self.github.run("human", [
@@ -296,12 +336,7 @@ class HostClaimRevisionTest(unittest.TestCase):
                 self.github.issue["state"] = "OPEN"
                 self.assertEqual(self.launched, [])
                 self.assertEqual(self.github.comments, [old])
-                self.assertNotIn({"name": "host:ultron"}, self.github.issue["labels"])
                 self.assertNotIn("held", tank.frontier()[0])
-        tank.process_ticket(tank.frontier()[0], 1, False)
-        self.assertEqual(self.launched, ["tank"])
-        self.assertEqual([row["name"] for row in self.github.issue["labels"]],
-                         ["ready-for-agent", "host:tank"])
 
     def test_stale_assignment_remains_recoverable_when_claim_creation_or_assignment_fails(self):
         tank = self.dispatcher("tank")
@@ -324,7 +359,6 @@ class HostClaimRevisionTest(unittest.TestCase):
                     else:
                         tank.process_ticket(tank.frontier()[0], 1, False)
                 self.assertEqual(self.launched, [])
-                self.assertNotIn({"name": "host:ultron"}, self.github.issue["labels"])
                 self.assertEqual(self.github.comments, [old])
                 self.assertNotIn("held", tank.frontier()[0])
         tank.process_ticket(tank.frontier()[0], 1, False)
@@ -441,16 +475,13 @@ class HostClaimRevisionTest(unittest.TestCase):
         ])
         self.assertIn("host claim", ultron.frontier()[0]["held"])
         after_ttl = datetime.now(UTC) + timedelta(hours=3)
-        for module in (tank, ultron):
-            clock = self.enterContext(mock.patch.object(module, "datetime", wraps=datetime))
-            clock.now.return_value = after_ttl
-            if module is tank:
-                self.assertNotIn("held", module.frontier()[0])
-            else:
-                self.assertEqual(module.frontier()[0].get("held"), "host label (tank)")
         self.github.run("human", [
             "gh", "issue", "edit", "7", "--remove-label", "host:tank",
         ])
+        for module in (tank, ultron):
+            clock = self.enterContext(mock.patch.object(module, "datetime", wraps=datetime))
+            clock.now.return_value = after_ttl
+            self.assertNotIn("held", module.frontier()[0])
         context = []
 
         def worker(*args, **kwargs):
@@ -462,10 +493,12 @@ class HostClaimRevisionTest(unittest.TestCase):
         tank.process_ticket(tank.frontier()[0], 1, False)
         self.assertEqual(self.launched, ["ultron"])
         self.assertIn("CI failed on PR #70", context[0])
+        self.github.run("human", [
+            "gh", "issue", "edit", "7", "--remove-label", "host:ultron",
+        ])
         for module in (tank, ultron):
             module.datetime.now.return_value += timedelta(hours=3)
-            self.assertEqual(module.frontier()[0].get("held"),
-                             "open PR" if module is ultron else "host label (ultron)")
+            self.assertEqual(module.frontier()[0].get("held"), "open PR")
 
     def test_pre_host_assignment_can_be_released_and_redispatched(self):
         tank = self.dispatcher("tank")
@@ -533,6 +566,17 @@ class HostClaimRevisionTest(unittest.TestCase):
             type(dispatch.refresh_requeue_context)(
                 dispatch.refresh_requeue_context.__code__, tank.__dict__),
         ))
+        github_json = self.github.json
+
+        def unpin_after_obsolete_requeue(host, args):
+            result = github_json(host, args)
+            if host == "thor":
+                self.github.run("human", [
+                    "gh", "issue", "edit", "7", "--remove-label", "host:thor",
+                ])
+            return result
+
+        self.enterContext(mock.patch.object(self.github, "json", side_effect=unpin_after_obsolete_requeue))
         for transition, prior_claim in (
             ("refresh", False), ("refresh", True), ("escalation", False), ("escalation", True),
         ):
@@ -545,9 +589,6 @@ class HostClaimRevisionTest(unittest.TestCase):
                     self.github.json("thor", [
                         "api", "repos/local/claims/issues/7/comments", "--method", "POST",
                         "-f", f"body=Factory requeue: nonce={nonce}\nObsolete refresh instructions",
-                    ])
-                    self.github.run("human", [
-                        "gh", "issue", "edit", "7", "--remove-label", "host:thor",
                     ])
                 self.github.add_claim("ultron", datetime.now(UTC) - timedelta(hours=3))
                 self.github.open_prs = [{"number": 70}]
@@ -670,6 +711,9 @@ class HostClaimRevisionTest(unittest.TestCase):
                 self.github.issue["labels"] = [{"name": "ready-for-agent"}]
                 tank._HOST_CLAIMS.clear()
                 old = self.github.add_claim("old", datetime.now(UTC) - timedelta(hours=3))
+                self.github.run("human", [
+                    "gh", "issue", "edit", "7", "--remove-label", "host:old",
+                ])
                 self.github.add_claim("tank", datetime.now(UTC))
                 self.github.open_prs = [{"number": 70}]
                 if transition == "requeue":
@@ -682,12 +726,7 @@ class HostClaimRevisionTest(unittest.TestCase):
                     ])
                 self.assertNotIn(old, self.github.comments)
                 self.assertEqual(self.github.issue["assignees"], [])
-                self.assertCountEqual(self.github.issue["labels"],
-                                      [{"name": "ready-for-agent"}, {"name": "host:old"}])
-                self.assertEqual(ultron.frontier()[0].get("held"), "host label (old)")
-                self.github.run("human", [
-                    "gh", "issue", "edit", "7", "--remove-label", "host:old",
-                ])
+                self.assertEqual(self.github.issue["labels"], [{"name": "ready-for-agent"}])
                 self.assertNotIn("held", ultron.frontier()[0])
                 ultron.process_ticket(ultron.frontier()[0], 1, False)
                 with mock.patch.object(ultron, "datetime", wraps=datetime) as clock:
@@ -785,6 +824,9 @@ class HostClaimOwnershipTest(unittest.TestCase):
         self.github.next_id = 1000
         replacement = self.github.add_claim("tank", datetime.now(UTC) - timedelta(hours=4))
         self.github.add_claim("old", datetime.now(UTC) - timedelta(hours=3))
+        self.github.run("human", [
+            "gh", "issue", "edit", "7", "--remove-label", "host:old",
+        ])
         read = tank.gh_json
         with mock.patch.object(tank, "gh_json", side_effect=lambda args: json.loads(json.dumps(read(args)))):
             tank.release_stale_claims(
@@ -795,7 +837,7 @@ class HostClaimOwnershipTest(unittest.TestCase):
         self.assertEqual(self.github.comments, [replacement])
         self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
         self.assertEqual(self.github.issue["labels"],
-                         [{"name": "ready-for-agent"}, {"name": "host:tank"}, {"name": "host:old"}])
+                         [{"name": "ready-for-agent"}, {"name": "host:tank"}])
 
     def test_ready_label_removed_during_election_prevents_worker_launch(self):
         tank = self.dispatcher("tank")

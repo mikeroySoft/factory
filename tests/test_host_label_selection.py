@@ -2,6 +2,7 @@
 import copy
 import unittest
 from datetime import UTC, datetime, timedelta
+from unittest import mock
 
 from tests.test_host_claims import HostClaimRaceTest as Harness
 
@@ -44,6 +45,26 @@ class HostLabelSelectionTest(unittest.TestCase):
         tank.process_ticket(ticket, 1, False)
         self.assertEqual(self.launched, [])
         self.assertNotIn("held", ultron.frontier()[0])
+
+    def test_foreign_label_holds_at_exact_ttl_boundary(self):
+        now = datetime.now(UTC)
+        claim = self.github.add_claim("ultron", now - timedelta(seconds=1))
+        tank = self.dispatcher("tank", claim_ttl="1s")
+        with mock.patch.object(tank, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            [ticket] = tank.frontier()
+            self.assertEqual(ticket.get("held"), "host label (ultron)")
+            tank.process_ticket(ticket, 1, False)
+        self.assertEqual(self.launched, [])
+        self.assertIn(claim, self.github.comments)
+        self.assertIn({"name": "host:ultron"}, self.github.issue["labels"])
+
+    def test_foreign_labels_hold_ahead_of_open_pr(self):
+        for host in ("thor", "ultron"):
+            self.github.add_claim(host, datetime.now(UTC) - timedelta(hours=3))
+        self.github.open_prs = [{"number": 952}]
+        tank = self.dispatcher("tank")
+        self.assertEqual(tank.frontier()[0].get("held"), "host label (thor, ultron)")
 
     def test_foreign_claim_cleanup_preserves_host_label(self):
         self.requeued_ticket()
