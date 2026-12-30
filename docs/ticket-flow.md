@@ -205,6 +205,7 @@ a transition indexed now and checked against its implementation once #488 lands.
 |------|---------|------|------|
 | `decisions._approve` | — | `factory-approved` | Human approve step; withdrawn again if the PR changed while labelling |
 | `decisions._plan_request` | `*` | `*` | Human action; labels limited to `decisions.ACT_LABELS`, `factory-approved` routed to `decisions._approve` |
+| `decisions._resume_unlabel` | `ready-for-agent` | — | When resuming an issue while lifting its PR hold, remove the label so re-adding it emits a fresh labeled event before the hold is lifted |
 | `decisions._withdraw_approval` | `factory-approved` | — | Human approve step found the PR changed |
 | `dispatch.acquire_host_claim` | — | `*` | Add this host's `host:<name>` label before the comment election |
 | `dispatch.approve_pr` | `factory-approved` | `factory-approved` | Approve; withdraw again if the PR changed while labelling |
@@ -239,6 +240,7 @@ model and run a new worker attempt.
 |------|--------|------|
 | `dispatch.escalate` | ``worker killed by {} (budget_exceeded) before gate; last gate passed; worktree kept at {}`` | Budget-killed worker after the current generation's last passing gate → escalate (`budget`, not `gate_failed`) |
 | `dispatch.observe_owner_requeue` | ``shared requeue decision unavailable: {}; refusing to resume`` | Shared owner intent could not be read or validated → escalate before starting work; preserve unreadable host claims |
+| `dispatch.process_ticket` | ``{}; worktree kept at {}`` | worker round or review bounce → escalate (`scope_conflict`: the native worker's own `blocked` reason, `worker blocked: …`; no gate, retry, push or PR; `factory watch` never files it) |
 | `dispatch.process_ticket` | ``worker edited protected paths`` | worker round → escalate |
 | `dispatch.process_ticket` | ``worker removed or changed existing tests`` | worker round → escalate (add-only or protected-tests check; the escalation detail names the check and clearing label) |
 | `dispatch.process_ticket` | ``wall-clock budget ({} min) exceeded`` | worker round → escalate |
@@ -290,6 +292,7 @@ model and run a new worker attempt.
 | `manage.frontier_pass` | ``PR #{}: approval evidence, head, or human review state changed before manager approval`` | manager PR frontier → escalate |
 | `manage.frontier_pass` | ``PR #{}: manager requires a human: {}`` | manager PR frontier → escalate |
 | `manage.apply` | ``gate failed after manager FIX`` | manager FIX → escalate |
+| `manage.apply` | ``{}; worktree kept at {}`` | manager FIX → escalate (`scope_conflict`: the native worker's own `blocked` reason, `worker blocked: …`; no gate, push or review) |
 | `manage.apply` | ``review requested changes after manager FIX`` | manager FIX → escalate |
 | `manage.apply` | ``reviewer unavailable after manager FIX`` | manager FIX review tooling retries exhausted → escalate (`reviewer_unavailable`) |
 | `manage.apply` | ``pr checks failed`` | manager FIX → escalate |

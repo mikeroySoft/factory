@@ -198,6 +198,9 @@
     const result=[];
     const add=(title,effect,next,requests,danger=false)=>result.push({title,effect,next,requests,danger});
     const named=(title,effect,next,action,args={},danger=false)=>result.push({title,effect,next,action,args:{number:ticket.number,...args},danger});
+    if (ticket.pr?.state === 'OPEN' && (ticket.pr.draft || array(ticket.pr.labels).includes('factory-held'))) {
+      named('Lift PR hold','Remove factory-held and mark the PR ready for review. For an eligible expired claim, record a resume decision and cycle ready-for-agent.','Normal exact-head approval still required.','lift_pr_hold',{number:ticket.pr.number});
+    }
     if (['escalated'].includes(kind)) {
       named('Re-queue agent','Add ready-for-agent, remove ready-for-human, and remove only the authenticated actor assignment. Other assignees remain. Upstream-sync issues are refused.','Dispatcher may claim once no assignees remain.','requeue_agent');
       add('I will take it','Assign the authenticated actor; keep labels and other assignees.','Authenticated maintainer.',[issue({assign:true})]);

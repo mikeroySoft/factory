@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from scripts import mutation
-from tests.test_mutation_proof import baseline_popen
+from tests.test_mutation_proof import baseline_popen, runner_clock
 
 
 class TestOutcome(Enum):
@@ -56,11 +56,7 @@ class MutationDeadlineTest(unittest.TestCase):
             "cosmic_ray.mutating": mutating,
             "cosmic_ray.work_item": work_item,
         }
-        timer = (
-            mock.patch.object(mutation.time, "monotonic", side_effect=clock)
-            if clock is not None
-            else mock.patch.object(mutation.time, "monotonic", return_value=0)
-        )
+        timer = runner_clock(clock if clock is not None else lambda: 0)
         baseline = mock.Mock(return_value=subprocess.CompletedProcess(
             [], baseline_returncode, "baseline output\n", "",
         ))

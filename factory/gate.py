@@ -133,9 +133,11 @@ def timed(
             execution.child_done(proc.pid)
 
 
-def run(cmd: list[str], unittest_path: Path | None = None) -> tuple[bool, str]:
+def run(
+    cmd: list[str], unittest_path: Path | None = None, *, timeout: float | None = None,
+) -> tuple[bool, str]:
     """Run a command, return (passed, combined output)."""
-    proc = timed(cmd, unittest_path=unittest_path)
+    proc = timed(cmd, unittest_path=unittest_path, timeout=timeout)
     execution = lifecycle.current()
     if execution and proc.returncode != 0 and execution.outcome == "completed":
         execution.outcome = "product_feedback"
@@ -1565,7 +1567,16 @@ def execute(args: argparse.Namespace, execution) -> int:
                 except (ValueError, OSError, KeyError, TypeError) as error:
                     return False, output + f"\nunittest result record unavailable: {error}"
                 return passed, output
-        fn = (lambda: run_proved(check)) if proved(check) else (lambda: run(command(check)))
+        duration = cfg.mutation_report_duration
+        if proved(check):
+            fn = lambda: run_proved(check)
+        elif (duration is not None and args.tier == "pr" and not args.blocking_mutation
+              and args.check_timeout is None and check.proof == config.MUTATION_PROOF
+              # The runner's argparse accepts every nonempty prefix of "blocking".
+              and not any(arg.startswith("--b") and "--blocking".startswith(arg) for arg in cmd)):
+            fn = lambda: run([*cmd, "--duration", str(duration)], timeout=duration)
+        else:
+            fn = lambda: run(cmd)
         mutation = (check.name == "mutation" or check.proof == config.MUTATION_PROOF
                     or "scripts/mutation.py" in check.run)
         if args.tier != "pr" or cfg.mutation_slots is None or not mutation:
