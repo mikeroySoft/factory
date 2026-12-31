@@ -308,14 +308,19 @@ _TRANSIENT_FETCH = re.compile(
     r"|Connection reset|unexpected disconnect",
     re.IGNORECASE,
 )
+# The server's status, or a proxy's: `Received HTTP code 502 from proxy after CONNECT`,
+# `CONNECT tunnel failed, response 503`.
+_FETCH_STATUS = re.compile(
+    r"(?:\bHTTP(?: code)?|returned error:|tunnel failed, response)\s+(\d{3})\b", re.IGNORECASE,
+)
 
 
 def _transient_fetch(exc: subprocess.CalledProcessError) -> bool:
     detail = exc.stderr or ""
     # A reported HTTP status decides: `RPC failed; HTTP 403` is an auth failure.
-    status = re.search(r"(?:\bHTTP|returned error:)\s+(\d{3})\b", detail, re.IGNORECASE)
+    status = _FETCH_STATUS.search(detail)
     return exc.returncode == 128 and (
-        500 <= int(status[1]) < 600 if status else _TRANSIENT_FETCH.search(detail) is not None
+        status[1].startswith("5") if status else _TRANSIENT_FETCH.search(detail) is not None
     )
 
 
@@ -323,7 +328,8 @@ def git_fetch(*args: str, cwd: Path, journal: Path | None = None) -> None:
     """`git fetch *args`, retried after a transient remote failure (#1335); any other failure,
     or the last attempt's, raises as `run` does. `journal` as in `record`."""
     cmd = ["git", "fetch", *args]
-    for attempt, delay in enumerate((*FETCH_RETRY_DELAYS, None), 1):
+    delays = (*FETCH_RETRY_DELAYS, None)
+    for attempt, delay in enumerate(delays, 1):
         try:
             run(cmd, cwd=cwd)
             return
@@ -331,7 +337,7 @@ def git_fetch(*args: str, cwd: Path, journal: Path | None = None) -> None:
             if not _transient_fetch(exc):
                 raise
             command = shlex.join(cmd)
-            log(f"{command}: transient failure on attempt {attempt} of {len(FETCH_RETRY_DELAYS) + 1}; "
+            log(f"{command}: transient failure on attempt {attempt} of {len(delays)}; "
                 + ("giving up" if delay is None else f"retrying in {delay}s"))
             record("git-fetch-transient", journal=journal, command=command, attempt=attempt,
                    delay=delay, reason=stderr_tail(exc.stderr))
