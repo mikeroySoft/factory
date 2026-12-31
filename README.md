@@ -893,14 +893,20 @@ A human who moves an escalated ticket back to `ready-for-agent` (by relabeling o
 the guarded `requeue_agent` action) opens a new **generation** for it, journaled as one
 `generation` row ([receipt fields](docs/ticket-flow.md#generation-receipt)). A live pass,
 including `--land-only`, opens it before landing starts. It considers tickets whose latest
-escalation has no recorded release and that GitHub lists as open and `ready-for-agent`,
-then reads each one's state, labels and assignees again under its ticket lock. Only that
-second read can open a generation. A closed, initiative, assigned, claim-held or
-`ready-for-human` ticket opens none. A ticket whose lock is held, or whose read fails, is
-skipped without stopping the pass, and so is the whole step while another dispatcher is
-landing. The land, manager and ticket stages still check each ticket before they read a
-round budget, so a skipped release is picked up there or in a later pass. Resumes bound
-to a host claim are opened at admission. A dry run opens nothing.
+escalation has no recorded release or outcome, looks them up by number (one request per
+100) and keeps the open `ready-for-agent` ones. It then reads each one's state, labels and
+assignees again under its ticket lock. Only that second read can open a generation. A
+closed, initiative, claim-held or `ready-for-human` ticket opens none, nor does one that
+admission would refuse for its assignee or for another login's host claim. A ticket whose
+lock is held, or whose read fails, is skipped without being escalated or stopping the
+pass, and so is the whole step while another dispatcher is landing. The land, manager and
+ticket stages still check each ticket before they read a round budget, so a skipped release
+is picked up there or in a later pass. Resumes bound to a host claim are opened at
+admission. A dry run opens nothing.
+
+A merge, or a manager CLOSE or RESOLVE, settles the escalation before it. Relabeling such a
+ticket `ready-for-agent` opens no generation until it escalates again, so it continues on
+its current budget. The guarded `requeue_agent` action still opens one.
 
 Every round budget counts only the rows from that receipt on. That covers the escalation
 and manager rounds, frontier manager rounds, review-bounce rounds and conflict, gate and
@@ -909,7 +915,7 @@ opens a generation. The dispatcher and
 manager journal each of their own releases before relabeling: `conflict-requeue`,
 `gate-requeue`, `risk-requeue`, `mutation-proof-wait`, deferred `review-rework`, and RETRY, REWRITE,
 AUTHORIZE or ROUTE `manage` rows. A ticket that is back in `ready-for-agent` and
-unassigned after its latest escalation, with none of those rows after it, was released
+unassigned after its latest unsettled escalation, with none of those rows after it, was released
 by a human. A journal with no `generation` row is generation 0 and counts exactly as
 before.
 

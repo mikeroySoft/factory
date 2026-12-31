@@ -175,7 +175,8 @@ tracked separately for runtime test inventory on Swift hosts. See
 ## Owner requeues
 
 The human `RFH` to `RFA` edge opens a ticket generation (`dispatch.observe_owner_requeue`,
-projected by `factory/generation.py`). `dispatch.observe_owner_requeues` checks released
+projected by `factory/generation.py`), unless the ticket merged or the manager closed or
+resolved it after its latest escalation. `dispatch.observe_owner_requeues` checks released
 tickets before `dispatch.land_pass`, on a direct read under the merge and ticket locks.
 The land, manager and ticket stages each check again at their first live read of the
 ticket, before they read a round budget. Factory `RFA` edges journal their release first
@@ -199,7 +200,7 @@ present except the last two.
 | `source` | `"label"` for a plain relabel, `"requeue_agent"` for the guarded action. |
 | `actor` | Login that applied the guarded action; null for a plain relabel. |
 | `decision` | ID of the guarded action's decision; null for a plain relabel. |
-| `escalation_at` | `at` of the released escalation; null when this host's journal has no unreleased escalation for the ticket, or its row has no `at`. |
+| `escalation_at` | `at` of the released escalation; null when this host's journal has no unreleased, unsettled escalation for the ticket, or its row has no `at`. |
 | `execution_id` | ID of the lifecycle execution that observed the release. Omitted outside an execution, never null. |
 | `dispatcher_run_id` | ID of the dispatcher pass; null when the execution is not part of one. Omitted together with `execution_id`. |
 

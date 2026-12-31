@@ -4647,12 +4647,13 @@ def _review_rounds_used(n: int) -> int:
     return sum(row.get("event") in {"review-rework", "risk-requeue"} for row in _generation_rows(n))
 
 
-def observe_owner_requeue(n: int, issue: dict) -> bool:
+def observe_owner_requeue(n: int, issue: dict, *, escalate_unreadable: bool = True) -> bool:
     """Open a generation when a human released `n`'s latest escalation.
 
     Called wherever a stage first reads the live ticket, before it reads a round budget, so
     the land, manager and ticket stages all see the fresh budget in the pass that observes it.
     A ticket still assigned may be a factory escalation whose relabel failed: not a release.
+    Unreadable shared intent escalates, or raises when the caller only looks ahead.
     """
     labels = {label["name"] for label in issue.get("labels", [])}
     # A read right after this pass's own escalation relabel may still show the old labels.
@@ -4677,6 +4678,8 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
                     "escalation_at": opened["escalation_at"] if opened else None,
                 }
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+            if not escalate_unreadable:
+                raise
             escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume", None,
                      code="dispatcher_error", release_claim=False)
             return False
@@ -4692,20 +4695,48 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
     return True
 
 
+def _ready_tickets(numbers: list[int]) -> list[int]:
+    """Those of `numbers` that are open and `ready-for-agent`, read by number, 100 per request.
+
+    Not a label listing: one that lags a relabel would hide a release. A deleted ticket is null
+    and makes gh exit 1, but the response still answers for the others.
+    """
+    owner, name = REPO.split("/")
+    ready = []
+    for start in range(0, len(numbers), 100):
+        reads = " ".join(
+            f"i{n}: issue(number: {n}) {{ number state labels(first: 100) {{ nodes {{ name }} }} }}"
+            for n in numbers[start:start + 100]
+        )
+        query = f'{{ repository(owner: "{owner}", name: "{name}") {{ {reads} }} }}'
+        result = _gh_read(["gh", "api", "graphql", "-f", f"query={query}"], check=False)
+        issues = json.loads(result.stdout)["data"]["repository"].values()
+        ready += [issue["number"] for issue in issues if issue and issue["state"] == "OPEN"
+                  and any(label["name"] == LABEL_AGENT for label in issue["labels"]["nodes"])]
+    return ready
+
+
 def observe_owner_requeues(dry_run: bool) -> None:
     """Open generations for owner-released tickets before landing can count their spent rounds.
 
-    The journal and the ready listing only narrow which tickets to read: each one is read
-    again under its ticket lock before anything opens. `merge.lock` is held as well, because a
-    concurrent landing escalates under it alone and journals `escalate` before it relabels,
-    which would otherwise look like a human release.
+    The journal and the first read only narrow the tickets: each one is read again under its
+    ticket lock before anything opens. `merge.lock` is held as well, because a concurrent
+    landing escalates under it alone and journals `escalate` before it relabels, which would
+    otherwise look like a human release.
     """
     if dry_run:
         return
     with lifecycle.journal_read_session(EVENTS):
-        events = lifecycle.read_events(EVENTS)
-        escalated = {row.get("ticket") for row in events if row.get("event") == "escalate"}
-        if not escalated:
+        history: dict[int | None, list[dict]] = {}
+        for row in lifecycle.read_events(EVENTS):
+            history.setdefault(row.get("ticket"), []).append(row)
+        unresolved = sorted(n for n, rows in history.items() if generation.owner_requeue(rows, n) is not None)
+        try:
+            ready = _ready_tickets(unresolved)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+            log(f"owner requeues: skipped (tickets unavailable: {exc})")
+            return
+        if not ready:
             return
         locks = FACTORY / "locks"
         locks.mkdir(exist_ok=True)
@@ -4713,17 +4744,8 @@ def observe_owner_requeues(dry_run: bool) -> None:
             if not free:
                 log("owner requeues: skipped (another dispatcher holds the merge lock)")
                 return
-            try:
-                # Not `list_issues`: its pass-wide copy must not predate landing's own relabels.
-                listed = gh_json(["issue", "list", "--repo", REPO, "--state", "open", "--label", LABEL_AGENT,
-                                  "--limit", str(sys.maxsize), "--json", "number"])
-                ready = sorted(escalated & {issue["number"] for issue in listed})
-            except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
-                log(f"owner requeues: skipped (ready listing unavailable: {exc})")
-                return
             for n in ready:
-                if generation.owner_requeue(events, n) is not None:
-                    _observe_released(n)
+                _observe_released(n)
 
 
 def _observe_released(n: int) -> None:
@@ -4738,15 +4760,15 @@ def _observe_released(n: int) -> None:
             }:
                 return
             if cfg.host_name:
-                claims = host_claims(n)
+                claims, _ = host_claim_state(n, require_shared_login=True)
                 if host_claim_hold(n, issue, claims) or (issue["assignees"] and not claims):
                     return
                 elected = elected_host_claim(claims) or {}
                 if ("owner_requeue" in elected or "owner_requeue_error" in elected
                         or interrupted_host_claim(n, claims) is not None):
                     return  # claim recovery belongs to admission, which journals its own receipt
-            observe_owner_requeue(n, issue)
-        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+            observe_owner_requeue(n, issue, escalate_unreadable=False)
+        except (HostSetupError, OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
             log(f"#{n}: owner requeue not observed before landing ({exc})")
 
 

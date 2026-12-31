@@ -246,14 +246,15 @@ class BeforeLandTest(Journal):
         lifecycle.append(dispatch.EVENTS, {"event": "claimed", "ticket": 8})  # never escalated
         lifecycle.append(dispatch.EVENTS, escalated(9))
         lifecycle.append(dispatch.EVENTS, {"event": "conflict-requeue", "ticket": 9})  # factory release
-        for n in (12, 10):
+        for n in (13, 12, 10):
             lifecycle.append(dispatch.EVENTS, escalated(n))
         lifecycle.append(dispatch.EVENTS, escalated(11, reason="manager_failed"))
         self.found |= {n: {**self.issue, "number": n} for n in (8, 9, 11)}
-        self.found |= {10: {**self.issue, "number": 10, "labels": [HUMAN]},
-                       12: {**self.issue, "number": 12, "state": "CLOSED"}}
+        self.found |= {10: {**self.issue, "number": 10, "labels": [{"name": "bug"}, HUMAN]},
+                       12: {**self.issue, "number": 12, "state": "CLOSED"},
+                       13: {**self.issue, "number": 13, "state": "UNKNOWN"}}
         self.assertEqual(self.scheduled(), [(7, 1)])
-        self.assertEqual((self.asked, self.views), ([[7, 10, 12]], [7]))
+        self.assertEqual((self.asked, self.views), ([[7, 10, 12, 13]], [7]))
 
     def test_many_unresolved_escalations_are_looked_up_a_hundred_at_a_time(self) -> None:
         for n in range(1001, 1101):
@@ -264,9 +265,8 @@ class BeforeLandTest(Journal):
 
     def test_nothing_released_leaves_the_landing_lock_alone(self) -> None:
         self.found = {7: {**self.issue, "labels": [HUMAN]}}
-        with mock.patch.object(dispatch, "_try_lock", wraps=dispatch._try_lock) as taken:
-            self.assertEqual(self.scheduled(), [])
-        self.assertEqual({call.args[1:] for call in taken.call_args_list}, {("r",)})  # probes only
+        self.assertEqual(self.scheduled(), [])
+        self.assertFalse(self.lock("merge").exists())
 
     def test_no_escalation_history_costs_no_github_read(self) -> None:
         dispatch.EVENTS.write_text("")

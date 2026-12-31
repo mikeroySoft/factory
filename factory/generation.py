@@ -8,8 +8,9 @@ whole journal, so budgets count exactly as they did before generations existed.
 
 A factory requeue never opens a generation. The factory journals each of its own releases
 before it relabels the ticket, so an escalation followed by none of those rows was
-released by a human. A worktree belongs to the generation's attempts; whether work starts
-fresh is the generation's `intent`, never whether a worktree or branch survived.
+released by a human, unless a merge or the manager settled it. A worktree belongs to the
+generation's attempts; whether work starts fresh is the generation's `intent`, never
+whether a worktree or branch survived.
 """
 from __future__ import annotations
 
@@ -80,12 +81,18 @@ def _owner_decision(row: dict) -> bool:
     )
 
 
+def _settled(row: dict) -> bool:
+    """The ticket merged, or the manager closed or resolved it: its earlier escalation is over."""
+    return row.get("event") == "merged" or (row.get("event") == "decision" and row.get("stage") == "wontfix")
+
+
 def owner_requeue(events: list[dict], n: int) -> dict | None:
     """Fields of the `generation` row a human release of the latest escalation opens, else None.
 
     The caller has observed the ticket back in `ready-for-agent`. The last release after the
-    escalation decides: a factory release or an already-open generation means none is due. A
-    guarded `requeue_agent` decision supplies its actor and intent; a plain relabel resumes.
+    escalation decides: a factory release, a settled ticket or an already-open generation means
+    none is due. A guarded `requeue_agent` decision supplies its actor and intent; a plain
+    relabel resumes.
     """
     now = current(events, n)
     rows = [row for row in events if row.get("ticket") == n]
@@ -98,7 +105,7 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
         return None
     release = None
     for row in rows[escalation + 1:]:
-        if row.get("event") == "generation" or _factory_release(row) or _owner_decision(row):
+        if row.get("event") == "generation" or _factory_release(row) or _settled(row) or _owner_decision(row):
             release = row
     if release is not None and not _owner_decision(release):
         return None
