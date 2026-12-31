@@ -160,10 +160,23 @@ class LiftPRHoldTest(unittest.TestCase):
                   ])):
                 claims, _ = dispatch.host_claim_state(7)
                 if host != "tank":
-                    self.assertEqual(dispatch.host_claim_hold(7, issue, claims), "host label (tank)")
-                    # Even once a human removes the pin, the open PR still holds other hosts.
+                    # Unpinned by a human, so only the open PR is left to hold other hosts.
                     issue["labels"].remove({"name": "host:tank"})
                 self.assertEqual(dispatch.host_claim_hold(7, issue, claims), None if host == "tank" else "open PR")
+
+    def test_released_claim_label_holds_other_hosts_after_lift(self):
+        self.route()
+        preview = self.via_dashboard("lift_pr_hold", {"number": 19})
+        self.assertEqual(self.apply_dashboard(preview)["status"], "success")
+        with (mock.patch.multiple(dispatch, create=True, cfg=replace(self.cfg, host_name="other"),
+                                  REPO=self.cfg.repo, EVENTS=self.cfg.factory / "events.jsonl"),
+              mock.patch.object(dispatch, "host_claim_login", return_value="factory"),
+              mock.patch.object(dispatch, "_shared_requeue_rows", side_effect=lambda _, endpoint:
+                                self.comments if endpoint == "comments" else self.timeline),
+              mock.patch.object(dispatch, "_open_ticket_prs", return_value=[{"number": 19}]),
+              mock.patch.object(dispatch.lifecycle, "read_events", return_value=[])):
+            claims, _ = dispatch.host_claim_state(7)
+            self.assertEqual(dispatch.host_claim_hold(7, self.issue, claims), "host label (tank)")
 
     def test_live_claim_is_not_released(self):
         self.route(live=True)

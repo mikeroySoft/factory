@@ -280,16 +280,21 @@ class RequeueHeldPRTest(unittest.TestCase):
     def test_foreign_host_sorting_after_owner_cannot_resume(self):
         self.requeue()
         foreign = self.dispatcher("zeta")
-        [issue] = foreign.frontier()
-        self.assertEqual(issue.get("held"), "host label (ultron)")
-        foreign.process_ticket(issue, 1, False)
-        self.assertEqual(self.launched, [])
-        # Even once a human removes the pin, the open PR still holds other hosts.
+        # Unpinned by a human, so only the open PR is left to hold other hosts.
         self.github.issue["labels"].remove({"name": "host:ultron"})
         [issue] = foreign.frontier()
         self.assertEqual(issue.get("held"), "open PR")
         foreign.process_ticket(issue, 1, False)
         self.assertEqual(self.launched, [])
+
+    def test_owner_label_holds_foreign_host_after_requeue(self):
+        self.requeue()
+        foreign = self.dispatcher("zeta")
+        [issue] = foreign.frontier()
+        self.assertEqual(issue.get("held"), "host label (ultron)")
+        foreign.process_ticket(issue, 1, False)
+        self.assertEqual(self.launched, [])
+        self.assertIn({"name": "host:ultron"}, self.github.issue["labels"])
 
     def test_foreign_host_label_holds_owner_recovery(self):
         self.requeue()
