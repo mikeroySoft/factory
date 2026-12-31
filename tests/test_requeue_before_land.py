@@ -79,6 +79,13 @@ class ReceiptShapeTest(Journal):
                             dispatcher_run_id=None, **label)
 
 
+    def test_only_generation_rows_are_stamped_with_the_receipt_kind(self) -> None:
+        for event in ("claimed", "risk", "".join(("gener", "ation"))):
+            dispatch.record(event, ticket=7)
+        kinds = {row["event"]: row.get("kind") for row in lifecycle.read_events(dispatch.EVENTS)}
+        self.assertEqual(kinds, {"escalate": None, "claimed": None, "risk": None, "generation": "generation"})
+
+
 class BeforeLandTest(Journal):
     """`dispatch.main` against a fake GitHub whose listing can disagree with its direct reads."""
 
@@ -160,7 +167,7 @@ class BeforeLandTest(Journal):
         self.assertEqual(self.receipts(), [])
 
     def test_closed_initiative_and_assigned_tickets_are_not_released(self) -> None:
-        for change in ({"state": "CLOSED"}, {"assignees": [{"login": "alice"}]},
+        for change in ({"state": "CLOSED"}, {"state": "UNKNOWN"}, {"assignees": [{"login": "alice"}]},
                        {"labels": [READY, {"name": config.LABEL_INITIATIVE}]}):
             with self.subTest(change=change):
                 self.fresh[7] = {**self.issue, **change}
@@ -192,6 +199,8 @@ class BeforeLandTest(Journal):
 
     def test_no_escalation_history_costs_no_github_read(self) -> None:
         dispatch.EVENTS.write_text("")
+        for event in ("claimed", "merged"):
+            lifecycle.append(dispatch.EVENTS, {"event": event, "ticket": 7})
         self.assertEqual(self.scheduled(), [])
         self.assertEqual((self.lists, self.views), (0, []))
 

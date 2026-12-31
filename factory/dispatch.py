@@ -628,17 +628,27 @@ def _review_retry_delay(output: str, attempt: int) -> float:
     return float(seconds.group(1)) if seconds else 2 ** (attempt - 1)
 
 
+@contextmanager
+def _try_lock(lockfile: Path, mode: str = "w"):
+    """Hold an flock on lockfile for the block without ever waiting; yields whether it was free."""
+    with lockfile.open(mode) as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            free = True
+        except OSError:
+            free = False
+        try:
+            yield free
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def lock_held(lockfile: Path) -> bool:
     """True if another process holds an flock on lockfile."""
     if not lockfile.exists():
         return False
-    with lockfile.open("r") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(f, fcntl.LOCK_UN)
-            return False
-        except OSError:
-            return True
+    with _try_lock(lockfile, "r") as free:
+        return not free
 
 
 def ticket_lock(n: int) -> Path:
@@ -4699,10 +4709,8 @@ def observe_owner_requeues(dry_run: bool) -> None:
             return
         locks = FACTORY / "locks"
         locks.mkdir(exist_ok=True)
-        with (locks / "merge.lock").open("w") as landing:
-            try:
-                fcntl.flock(landing, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
+        with _try_lock(locks / "merge.lock") as free:
+            if not free:
                 log("owner requeues: skipped (another dispatcher holds the merge lock)")
                 return
             try:
@@ -4720,16 +4728,14 @@ def observe_owner_requeues(dry_run: bool) -> None:
 
 def _observe_released(n: int) -> None:
     """`observe_owner_requeue` on a direct read under the ticket lock, for admissible tickets only."""
-    with ticket_lock(n).open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+    with _try_lock(ticket_lock(n)) as free:
+        if not free:
             return  # its pipeline is running; the next pass retries
         try:
             issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "state,labels,assignees"])
-            if issue["state"].upper() != "OPEN" or any(
-                label["name"] == config.LABEL_INITIATIVE for label in issue["labels"]
-            ):
+            if issue["state"].upper() != "OPEN" or config.LABEL_INITIATIVE in {
+                label["name"] for label in issue["labels"]
+            }:
                 return
             if cfg.host_name:
                 claims = host_claims(n)
