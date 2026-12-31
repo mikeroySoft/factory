@@ -11,6 +11,85 @@ from tests.test_swift_bug_gate import PACKAGE, git, repository, snapshot
 
 
 class BatchBugGateTests(unittest.TestCase):
+    def test_git_read_failure_without_output_reports_command_and_status(self):
+        result = subprocess.CompletedProcess(["git", "ls-tree", "-r", "-z", "base"], 128, b"", b"")
+        with mock.patch.object(gate, "timed", return_value=result):
+            self.assertEqual(gate._git_tree("base"), ({}, "git ls-tree -r -z base exited 128"))
+
+    def test_malformed_tree_entries_discard_preceding_valid_paths(self):
+        header = b"100644 blob " + b"a" * 40
+        valid = header + b"\ttest_first.py\0"
+        for name, entry in (
+            ("unrecognized mode", b"800644" + header[6:] + b"\ttest_second.py\0"),
+            ("no path separator", header + b"\0"),
+            ("empty path", header + b"\t\0"),
+            ("duplicate path", valid),
+        ):
+            with self.subTest(name=name):
+                result = subprocess.CompletedProcess(["git", "ls-tree"], 0, valid + entry, b"")
+                with mock.patch.object(gate, "timed", return_value=result):
+                    self.assertEqual(gate._git_tree("base"), ({}, "git ls-tree base: malformed tree listing"))
+
+    def test_malformed_batch_frames_report_the_affected_path_and_discard_sources(self):
+        first, oid = b"1" * 40, b"7" * 40
+        valid_first = first + b" blob 3\nabc\n"
+        valid_second = oid + b" blob 3\ndef\n"
+        unexpected_header = "test_second.py: git cat-file returned an unexpected batch header"
+        malformed_object = "test_second.py: git cat-file returned a truncated or malformed batch object"
+        for name, kind, frame, error in (
+            ("no newline", b"blob", oid + b" blob 3",
+             "test_second.py: git cat-file returned a truncated batch header"),
+            ("missing object", b"blob", oid + b" missing\n",
+             f"test_second.py: git cat-file object {oid.decode()} is missing"),
+            ("larger object ID", b"blob", b"f" * 40 + valid_second[len(oid):], unexpected_header),
+            ("commit instead of blob", b"blob", oid + b" commit 3\ndef\n", unexpected_header),
+            ("blob instead of commit", b"commit", valid_second, unexpected_header),
+            ("no terminator", b"blob", valid_second[:-1], malformed_object),
+            ("bad terminator", b"blob", valid_second[:-1] + b"\r", malformed_object),
+            ("trailing data", b"blob", valid_second + b"extra", "git cat-file returned trailing batch data"),
+        ):
+            with self.subTest(name=name):
+                entries = {"test_first.py": (first, b"blob"), "test_second.py": (oid, kind)}
+                result = subprocess.CompletedProcess(["git", "cat-file", "--batch"], 0, valid_first + frame, b"")
+                with mock.patch.object(gate, "timed", return_value=result):
+                    self.assertEqual(gate._git_sources(entries), ({}, error))
+
+    def test_blob_bodies_exclude_batch_headers_and_preserve_embedded_newlines(self):
+        first, second = b"1" * 40, b"2" * 40
+        entries = {"first.py": (first, b"blob"), "second.py": (second, b"blob")}
+        output = first + b" blob 3\nx\ny\n" + second + b" blob 4\nz\r\nw\n"
+        result = subprocess.CompletedProcess(["git", "cat-file", "--batch"], 0, output, b"")
+        with mock.patch.object(gate, "timed", return_value=result):
+            self.assertEqual(gate._git_sources(entries), ({first: "x\ny", second: "z\nw"}, ""))
+
+    def test_empty_first_batch_header_is_unexpected_not_truncated(self):
+        result = subprocess.CompletedProcess(["git", "cat-file", "--batch"], 0, b"\n", b"")
+        with mock.patch.object(gate, "timed", return_value=result):
+            self.assertEqual(
+                gate._git_sources({"test_first.py": (b"1" * 40, b"blob")}),
+                ({}, "test_first.py: git cat-file returned an unexpected batch header"),
+            )
+
+    def test_gitlink_batch_requires_ordered_headers_and_keeps_each_commit_separate(self):
+        oids = [f"{i:040x}".encode() for i in range(1, 258)]
+        entries = {f"Test{i}.swift": (oid, b"commit") for i, oid in enumerate(oids)}
+        batch = subprocess.CompletedProcess(
+            ["git", "cat-file", "--batch"], 0, b"".join(oid + b" commit 0\n\n" for oid in oids), b"",
+        )
+        rendered = [b"commit " + oid + b"\n\n    body " + oid[-3:] + b"\n" for oid in oids]
+        valid = b"".join(rendered)
+        malformed = ({}, "git show returned malformed gitlink output")
+        for name, output, expected in (
+            ("ordered headers", valid, (dict(zip(oids, (record.decode() for record in rendered))), "")),
+            ("extra preamble", b"preamble\n" + valid, malformed),
+            ("out of order", b"".join([rendered[1], rendered[0], *rendered[2:]]), malformed),
+            ("missing last header", b"".join(rendered[:-1]), malformed),
+        ):
+            with self.subTest(name=name):
+                show = subprocess.CompletedProcess(["git", "show", "--stdin"], 0, output, b"")
+                with mock.patch.object(gate, "timed", side_effect=[batch, show]):
+                    self.assertEqual(gate._git_sources(entries), expected)
+
     def test_binary_timeout_preserves_output_and_reports_timeout_on_stderr(self):
         cmd = ["git", "cat-file", "--batch"]
         child = mock.Mock(pid=123)

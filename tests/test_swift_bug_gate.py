@@ -518,6 +518,28 @@ class SwiftCrashReproTest(unittest.TestCase):
                 rows = self.repro(**options)
                 self.assertEqual(verdicts(rows), BEFORE_FAIL, rows)
 
+    def test_unknown_event_for_another_test_does_not_obscure_the_crash(self):
+        rows = self.repro(events=("testStarted", "valueAttached:other"))
+        self.assertEqual(verdicts(rows), REPRO_PASS, rows)
+
+    def test_skipped_test_without_a_start_does_not_obscure_the_crash(self):
+        rows = self.repro(events=("testSkipped:other", "testStarted"))
+        self.assertEqual(verdicts(rows), REPRO_PASS, rows)
+
+    def test_parameterized_repro_can_crash_after_entering_a_case_with_nested_arguments(self):
+        rows = self.repro(
+            events=("testStarted", "testCaseStarted"), parameterized=True,
+            source="@Test(arguments: ({ [1, 2] })()) func boundary(_ value: Int) {}",
+        )
+        self.assertEqual(verdicts(rows), REPRO_PASS, rows)
+
+    def test_issue_before_first_parameterized_case_is_not_a_test_body_crash(self):
+        rows = self.repro(
+            events=("testStarted", "issueRecorded"), parameterized=True,
+            source="@Test(arguments: Array((1...2))) func boundary(_ value: Int) {}",
+        )
+        self.assertEqual(verdicts(rows), BEFORE_FAIL, rows)
+
     def test_crash_must_be_at_the_head_declarations_location(self):
         rows = self.repro(column=2)
         self.assertEqual(verdicts(rows), BEFORE_FAIL, rows)
@@ -672,6 +694,22 @@ class SwiftReproInfrastructureTest(unittest.TestCase):
 
 
 class SwiftFileProtectionTest(unittest.TestCase):
+    def test_truncated_git_diff_fails_add_only_gate_even_without_a_test_change(self):
+        timed = gate.timed
+
+        def truncate_diff(command, *args, **kwargs):
+            result = timed(command, *args, **kwargs)
+            if command[:2] == ["git", "diff"] and "--name-only" in command:
+                result.stdout = result.stdout.rstrip(b"\0")
+            return result
+
+        with repository() as (repo, base):
+            (repo / PACKAGE / "value.txt").write_text("green")
+            snapshot(repo, "change production fixture")
+            with mock.patch.object(gate, "timed", side_effect=truncate_diff):
+                self.assertEqual(gate.check_existing_tests(base),
+                                 (False, "git diff returned a truncated path listing"))
+
     def test_first_manifest_cannot_hide_deletion_of_existing_tests(self):
         for has_other_package in (False, True):
             with self.subTest(has_other_package=has_other_package), repository() as (repo, _):
@@ -1225,6 +1263,53 @@ class SwiftBugGateTest(unittest.TestCase):
                 runs = [(process, "passed", (3, 6)), (failure, "failed", red)]
                 with mock.patch.object(gate, "_run_swift_repro", side_effect=runs):
                     self.assertEqual(verdicts(gate.check_bug_reproduction(base, REPRO, None)), expected)
+
+    def test_root_manifest_excludes_a_rust_repro_but_a_manifest_named_directory_does_not(self):
+        with repository() as (repo, base):
+            (repo / "Package@swift-6.0.swift").write_text("// swift-tools-version: 6.0\n")
+            punctuated = repo / "!Kit"
+            punctuated.mkdir()
+            (punctuated / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+            fake = repo / "Fake" / "Package.swift"
+            fake.mkdir(parents=True)
+            (fake / "README").write_text("not a manifest")
+            (repo / "card.rs").write_text("#[test]\nfn boundary() {}\n")
+            snapshot(repo, "add Rust test and package candidates")
+            (repo / "fix.txt").write_text("fix")
+            snapshot(repo, "fix")
+            for test_id, expected in (
+                (".::boundary", [("bug-repro", "FAIL",
+                                  "no bug-ticket commit adds declared reproduction test `.::boundary`")]),
+                ("!Kit::boundary", [("bug-repro", "FAIL",
+                                     "no bug-ticket commit adds declared reproduction test `!Kit::boundary`")]),
+                ("Fake::boundary", [("bug-repro-before", "FAIL", "Rust runner unavailable")]),
+            ):
+                with self.subTest(test_id=test_id), mock.patch.object(
+                    gate, "_run_at", return_value=(
+                        subprocess.CompletedProcess([], 127, "", "Rust runner unavailable"), False)
+                ):
+                    self.assertEqual(gate.check_bug_reproduction(base, test_id, None), expected)
+
+    def test_noncanonical_package_prefixes_do_not_require_a_git_lookup(self):
+        with repository() as (repo, base):
+            (repo / "card.rs").write_text("#[test]\nfn boundary() {}\n")
+            snapshot(repo, "add Rust repro")
+            (repo / "fix.txt").write_text("fix")
+            snapshot(repo, "fix")
+            with failing_git("--literal-pathspecs", "ls-tree"), mock.patch.object(
+                gate, "_run_at", return_value=(
+                    subprocess.CompletedProcess([], 127, "", "Rust runner unavailable"), False)
+            ):
+                for test_id in (
+                    "boundary", "::boundary", f"{PACKAGE}\0::boundary",
+                    f"{repo / PACKAGE}::boundary", f"{PACKAGE}/../Kit::boundary",
+                    f"./{PACKAGE}::boundary", f"{PACKAGE}/::boundary",
+                ):
+                    with self.subTest(test_id=test_id):
+                        self.assertEqual(gate.check_bug_reproduction(base, test_id, None),
+                                         [("bug-repro-before", "FAIL", "Rust runner unavailable")])
+                self.assertEqual(gate.check_bug_reproduction(base, f"{PACKAGE}::boundary", None),
+                                 [("bug-repro", "FAIL", f"cannot list {base}: partial failure")])
 
     def test_a_removed_package_prefix_still_excludes_rust_tests(self):
         with repository() as (repo, base):

@@ -14,6 +14,7 @@ import fnmatch
 import json
 import math
 import os
+import posixpath
 import re
 import signal
 import subprocess
@@ -25,6 +26,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
+from itertools import chain, pairwise
 from pathlib import Path
 
 from factory import config, lifecycle, mutation_scope, runner
@@ -1157,7 +1159,7 @@ def _swift_manifest(path: Path) -> bool:
 
 
 def _swift_packages(paths: Iterable[str]) -> set[Path]:
-    return {Path(path).parent for path in paths if _SWIFT_MANIFEST.fullmatch(path.rsplit("/", 1)[-1])}
+    return {Path(path).parent for path in paths if _SWIFT_MANIFEST.fullmatch(posixpath.basename(path))}
 
 
 def _swift_roots(path: Path, packages: set[Path]) -> tuple[Path, ...]:
@@ -1194,10 +1196,11 @@ _SWIFT_REPRO_TOKEN = re.compile(
 
 
 def _swift_args_end(source: str, start: int) -> int | None:
+    steps = {"(": 1, ")": -1}
     depth = 0
     for paren in _SWIFT_PAREN.finditer(source, start):
-        depth += 1 if paren[0] == "(" else -1
-        if depth == 0:
+        depth += steps[paren[0]]
+        if not depth:
             return paren.end()
     return None
 
@@ -1270,9 +1273,13 @@ def _git_read_error(result: subprocess.CompletedProcess) -> str:
 
 
 def _git_tree(ref: str, directory: str | None = None) -> tuple[dict[str, tuple[bytes, bytes]], str]:
-    cmd = (["git", "ls-tree", "-r", "-z", ref] if directory is None else
-           ["git", "--literal-pathspecs", "ls-tree", "-z", ref, "--",
-            *([] if directory == "." else [directory + "/"])])
+    match directory:
+        case None:
+            cmd = ["git", "ls-tree", "-r", "-z", ref]
+        case ".":
+            cmd = ["git", "--literal-pathspecs", "ls-tree", "-z", ref, "--"]
+        case _:
+            cmd = ["git", "--literal-pathspecs", "ls-tree", "-z", ref, "--", f"{directory}/"]
     result = timed(cmd, binary=True)
     if result.returncode:
         return {}, _git_read_error(result)
@@ -1282,10 +1289,10 @@ def _git_tree(ref: str, directory: str | None = None) -> tuple[dict[str, tuple[b
     if entries.pop():
         return {}, error
     for entry in entries:
-        header, tab, raw_path = entry.partition(b"\t")
+        header, _, raw_path = entry.partition(b"\t")
         match = re.fullmatch(rb"[0-7]{6} (blob|commit|tree) ([0-9a-f]{40}|[0-9a-f]{64})", header)
         path = os.fsdecode(raw_path)
-        if not match or not tab or not path or path in paths:
+        if not match or not path or path in paths:
             return {}, error
         paths[path] = match[2], match[1]
     return paths, ""
@@ -1316,12 +1323,13 @@ def _git_sources(entries: dict[str, tuple[bytes, bytes]]) -> tuple[dict[bytes, s
         end = newline + 1 + int(match[3])
         if data[end:end + 1] != b"\n":
             return {}, f"{path}: git cat-file returned a truncated or malformed batch object"
-        if kind == b"commit":
-            commits.append(oid)
-        else:
-            sources[oid] = _git_text(data[newline + 1:end])
+        match kind:
+            case b"commit":
+                commits.append(oid)
+            case _:
+                sources[oid] = _git_text(data[newline + 1:end])
         start = end + 1
-    if start != len(data):
+    if data[start:]:
         return {}, "git cat-file returned trailing batch data"
     if commits:
         # A gitlink with a locally available commit was rendered by git show, not read as a blob.
@@ -1332,9 +1340,9 @@ def _git_sources(entries: dict[str, tuple[bytes, bytes]]) -> tuple[dict[bytes, s
         headers = list(re.finditer(rb"^commit ([0-9a-f]+)(?=[ \n])", result.stdout, re.MULTILINE))
         if [header[1] for header in headers] != commits or headers[0].start():
             return {}, "git show returned malformed gitlink output"
-        for i, header in enumerate(headers):
-            end = headers[i + 1].start() if i + 1 < len(headers) else len(result.stdout)
-            sources[header[1]] = _git_text(result.stdout[header.start():end])
+        boundaries = chain(map(re.Match.start, headers), (len(result.stdout),))
+        for header, (start, end) in zip(headers, pairwise(boundaries)):
+            sources[header[1]] = _git_text(result.stdout[start:end])
     return sources, ""
 
 
@@ -1467,8 +1475,8 @@ def _matches_test_id(test_id: str, record: dict) -> bool:
 
 def _names_swift_package(test_id: str, base: str) -> tuple[bool, str]:
     """Whether the ID starts with a SwiftPM package that exists at `base` or HEAD."""
-    package, separator, _ = test_id.rpartition("::")
-    if not separator or not package or "\0" in package:
+    package, _, _ = test_id.rpartition("::")
+    if "\0" in package:
         return False, ""
     root = Path(package)
     if root.is_absolute() or ".." in root.parts or package != str(root):
@@ -1479,7 +1487,7 @@ def _names_swift_package(test_id: str, base: str) -> tuple[bool, str]:
         if error:
             return False, f"cannot list {ref}: {error}"
         named |= root in _swift_packages(
-            path for path, (_, kind) in paths.items() if kind != b"tree")
+            path for path, (_, kind) in paths.items() if kind in (b"blob", b"commit"))
     return named, ""
 
 

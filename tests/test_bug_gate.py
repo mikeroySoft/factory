@@ -93,6 +93,21 @@ def run_gate(repo: Path, *args: str) -> tuple[int, str]:
     return proc.returncode, report.read_text() if report.exists() else proc.stdout + proc.stderr
 
 
+class GateCommandJournalTest(unittest.TestCase):
+    def test_completed_command_records_surrogate_path_without_reporting_a_timeout(self):
+        filename = os.fsdecode(b"test_\xff.swift")
+        command = [sys.executable, "-c", "pass", filename]
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Path(directory) / "events.jsonl"
+            with lifecycle.scope(journal, "gate"):
+                result = gate_module.timed(command, timeout=5)
+            (row,) = [row for row in lifecycle.read_events(journal) if row["kind"] == "result"]
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(row["command"], [*command[:-1], r"test_\udcff.swift"])
+        self.assertFalse(row["timed_out"])
+
+
 class BugReproductionGateTest(unittest.TestCase):
     def test_bug_ticket_records_failing_test_before_and_passing_test_at_head(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
