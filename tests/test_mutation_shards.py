@@ -21,6 +21,7 @@ from unittest import mock
 
 from scripts import mutation
 from tests import test_mutation_proof
+from tests._process_wait import wait_for_child_exit
 from tests.test_mutation_proof import baseline_popen, runner_clock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -375,7 +376,7 @@ class MutationShardRunnerTest(unittest.TestCase):
         command = shlex.split(self.command())
         launcher = command.index("-c") + 1
         with subprocess.Popen(["/usr/bin/true"]) as peer:
-            os.waitid(os.P_PID, peer.pid, os.WEXITED | os.WNOWAIT)
+            wait_for_child_exit(peer.pid)
             # Recreate a peer captured live by ps but already dead by the lookup.
             # Stop replay after two snapshots so a regression fails without hanging.
             command[launcher] = (
