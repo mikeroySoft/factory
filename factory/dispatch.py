@@ -4699,20 +4699,26 @@ def _ready_tickets(numbers: list[int]) -> list[int]:
     """Those of `numbers` that are open and `ready-for-agent`, read by number, 100 per request.
 
     Not a label listing: one that lags a relabel would hide a release. A deleted ticket is null
-    and makes gh exit 1, but the response still answers for the others.
+    and makes gh exit 1, but the response still answers for the others. An unusable response
+    skips only its own batch.
     """
-    owner, name = REPO.split("/")
+    owner, _, name = REPO.partition("/")
     ready = []
     for start in range(0, len(numbers), 100):
+        batch = numbers[start:start + 100]
         reads = " ".join(
             f"i{n}: issue(number: {n}) {{ number state labels(first: 100) {{ nodes {{ name }} }} }}"
-            for n in numbers[start:start + 100]
+            for n in batch
         )
         query = f'{{ repository(owner: "{owner}", name: "{name}") {{ {reads} }} }}'
-        result = _gh_read(["gh", "api", "graphql", "-f", f"query={query}"], check=False)
-        issues = json.loads(result.stdout)["data"]["repository"].values()
-        ready += [issue["number"] for issue in issues if issue and issue["state"] == "OPEN"
-                  and any(label["name"] == LABEL_AGENT for label in issue["labels"]["nodes"])]
+        try:
+            result = _gh_read(["gh", "api", "graphql", "-f", f"query={query}"], check=False)
+            answers = json.loads(result.stdout)["data"]["repository"]
+            issues = [answers[f"i{n}"] for n in batch]
+            ready += [issue["number"] for issue in issues if issue and issue["state"] == "OPEN"
+                      and any(label["name"] == LABEL_AGENT for label in issue["labels"]["nodes"])]
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+            log(f"owner requeues: {len(batch)} ticket(s) skipped (unavailable: {exc!r})")
     return ready
 
 
@@ -4731,11 +4737,9 @@ def observe_owner_requeues(dry_run: bool) -> None:
         for row in lifecycle.read_events(EVENTS):
             history.setdefault(row.get("ticket"), []).append(row)
         unresolved = sorted(n for n, rows in history.items() if generation.owner_requeue(rows, n) is not None)
-        try:
-            ready = _ready_tickets(unresolved)
-        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
-            log(f"owner requeues: skipped (tickets unavailable: {exc})")
+        if not unresolved:
             return
+        ready = _ready_tickets(unresolved)
         if not ready:
             return
         locks = FACTORY / "locks"

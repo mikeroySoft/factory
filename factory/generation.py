@@ -82,8 +82,13 @@ def _owner_decision(row: dict) -> bool:
 
 
 def _settled(row: dict) -> bool:
-    """The ticket merged, or the manager closed or resolved it: its earlier escalation is over."""
-    return row.get("event") == "merged" or (row.get("event") == "decision" and row.get("stage") == "wontfix")
+    """The ticket merged, or the manager closed or resolved it: its earlier escalation is over.
+
+    Triage journals its `wontfix-proposal` in the same stage, but that settles nothing.
+    """
+    return row.get("event") == "merged" or (
+        row.get("event") == "decision" and row.get("stage") == "wontfix" and row.get("chosen") in {"CLOSE", "RESOLVE"}
+    )
 
 
 def owner_requeue(events: list[dict], n: int) -> dict | None:
@@ -92,7 +97,7 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
     The caller has observed the ticket back in `ready-for-agent`. The last release after the
     escalation decides: a factory release, a settled ticket or an already-open generation means
     none is due. A guarded `requeue_agent` decision supplies its actor and intent; a plain
-    relabel resumes.
+    relabel resumes. `escalation_at` is null when a guarded decision follows such a release.
     """
     now = current(events, n)
     rows = [row for row in events if row.get("ticket") == n]
@@ -103,10 +108,12 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
     )
     if escalation is None:
         return None
-    release = None
+    release, escalation_at = None, rows[escalation].get("at")
     for row in rows[escalation + 1:]:
-        if row.get("event") == "generation" or _factory_release(row) or _settled(row) or _owner_decision(row):
+        if _owner_decision(row):
             release = row
+        elif row.get("event") == "generation" or _factory_release(row) or _settled(row):
+            release, escalation_at = row, None
     if release is not None and not _owner_decision(release):
         return None
     args = (release or {}).get("action", {}).get("args") or {}
@@ -117,7 +124,7 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
         "source": "requeue_agent" if release else "label",
         "actor": release.get("actor") if release else None,
         "decision": release.get("proposal_id") if release else None,
-        "escalation_at": rows[escalation].get("at"),
+        "escalation_at": escalation_at,
     }
 
 

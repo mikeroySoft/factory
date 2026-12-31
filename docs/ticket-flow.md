@@ -200,7 +200,7 @@ present except the last two.
 | `source` | `"label"` for a plain relabel, `"requeue_agent"` for the guarded action. |
 | `actor` | Login that applied the guarded action; null for a plain relabel. |
 | `decision` | ID of the guarded action's decision; null for a plain relabel. |
-| `escalation_at` | `at` of the released escalation; null when this host's journal has no unreleased, unsettled escalation for the ticket, or its row has no `at`. |
+| `escalation_at` | `at` of the released escalation; null when this host's journal has no unreleased, unsettled escalation for the ticket (a guarded requeue after a factory release or a manager CLOSE, for example), or its row has no `at`. |
 | `execution_id` | ID of the lifecycle execution that observed the release. Omitted outside an execution, never null. |
 | `dispatcher_run_id` | ID of the dispatcher pass; null when the execution is not part of one. Omitted together with `execution_id`. |
 

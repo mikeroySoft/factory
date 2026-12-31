@@ -899,14 +899,17 @@ assignees again under its ticket lock. Only that second read can open a generati
 closed, initiative, claim-held or `ready-for-human` ticket opens none, nor does one that
 admission would refuse for its assignee or for another login's host claim. A ticket whose
 lock is held, or whose read fails, is skipped without being escalated or stopping the
-pass, and so is the whole step while another dispatcher is landing. The land, manager and
+pass; a failed lookup request skips only the tickets in it. The whole step is skipped while
+another dispatcher is landing. The land, manager and
 ticket stages still check each ticket before they read a round budget, so a skipped release
 is picked up there or in a later pass. Resumes bound to a host claim are opened at
 admission. A dry run opens nothing.
 
 A merge, or a manager CLOSE or RESOLVE, settles the escalation before it. Relabeling such a
 ticket `ready-for-agent` opens no generation until it escalates again, so it continues on
-its current budget. The guarded `requeue_agent` action still opens one.
+its current budget. The guarded `requeue_agent` action still opens one, with a null
+`escalation_at`. A triage `wontfix-proposal` settles nothing: overriding it by relabeling
+opens a generation as usual.
 
 Every round budget counts only the rows from that receipt on. That covers the escalation
 and manager rounds, frontier manager rounds, review-bounce rounds and conflict, gate and
