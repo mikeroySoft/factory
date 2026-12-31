@@ -628,6 +628,14 @@ def _review_retry_delay(output: str, attempt: int) -> float:
     return float(seconds.group(1)) if seconds else 2 ** (attempt - 1)
 
 
+def lock_held(lockfile: Path) -> bool:
+    """True if another process holds an flock on lockfile."""
+    if not lockfile.exists():
+        return False
+    with _try_lock(lockfile, "r") as free:
+        return not free
+
+
 @contextmanager
 def _try_lock(lockfile: Path, mode: str = "w"):
     """Hold an flock on lockfile for the block without ever waiting; yields whether it was free."""
@@ -641,14 +649,6 @@ def _try_lock(lockfile: Path, mode: str = "w"):
             yield free
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
-
-
-def lock_held(lockfile: Path) -> bool:
-    """True if another process holds an flock on lockfile."""
-    if not lockfile.exists():
-        return False
-    with _try_lock(lockfile, "r") as free:
-        return not free
 
 
 def ticket_lock(n: int) -> Path:

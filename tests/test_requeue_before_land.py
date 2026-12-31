@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import fcntl
+import json
 import os
 import subprocess
 import tempfile
@@ -78,9 +79,8 @@ class ReceiptShapeTest(Journal):
         self.assert_receipt(standalone, generation=2, execution_id=execution.execution_id,
                             dispatcher_run_id=None, **label)
 
-
     def test_only_generation_rows_are_stamped_with_the_receipt_kind(self) -> None:
-        for event in ("claimed", "risk", "".join(("gener", "ation"))):
+        for event in ("claimed", "risk", json.loads('"generation"')):
             dispatch.record(event, ticket=7)
         kinds = {row["event"]: row.get("kind") for row in lifecycle.read_events(dispatch.EVENTS)}
         self.assertEqual(kinds, {"escalate": None, "claimed": None, "risk": None, "generation": "generation"})
