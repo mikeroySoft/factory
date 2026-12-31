@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A ticket whose dispatcher was killed after claiming it (SIGTERM, host shutdown, OOM) is no longer skipped as `assigned` forever. The next pass unassigns it, journals `reclaim` and ranks it again, or escalates it as `orphaned_claim` when its worktree has uncommitted changes or is mid-merge. This host's own expired host claims get the same checks. Tickets with a live lock, a worker not confirmed dead, another assignee or a finished attempt stay held. `factory watch` files claims that stay orphaned for more than one pass (#389).
 - The bug gate reads Python, Rust, and Swift test sources in Git batches, so adding files no longer adds one subprocess and journal entry per file (#1185).
 
 - The native worker removes the directories of a venv or cache that the model's shell created, not only their files. The leftover empty `.venv` made the gate's `uv run` fail with "not a valid Python environment", so `test` failed whatever the change was.

@@ -628,17 +628,25 @@ def _review_retry_delay(output: str, attempt: int) -> float:
     return float(seconds.group(1)) if seconds else 2 ** (attempt - 1)
 
 
+@contextmanager
+def try_lock(lockfile: Path):
+    """Hold an flock on lockfile unless another process does; yields whether it is held here."""
+    with lockfile.open("r") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError:
+            acquired = False
+        yield acquired
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def lock_held(lockfile: Path) -> bool:
     """True if another process holds an flock on lockfile."""
     if not lockfile.exists():
         return False
-    with lockfile.open("r") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(f, fcntl.LOCK_UN)
-            return False
-        except OSError:
-            return True
+    with try_lock(lockfile) as acquired:
+        return not acquired
 
 
 def ticket_lock(n: int) -> Path:
@@ -1049,9 +1057,162 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
         delete_host_claim(n, owned)
 
 
+def _only_ours(assignees: list[dict]) -> bool:
+    """True when nobody but this dispatcher's account is assigned; an unreadable login proves nothing."""
+    try:
+        return all(row["login"].casefold() == host_claim_login() for row in assignees)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+        log(f"cannot read the dispatcher's login ({exc}); assigned tickets stay held")
+        return False
+
+
+_RELEASABLE = frozenset({"interrupted"})  # the `orphaned_claim` states a pass may act on
+
+
+def orphaned_claim(n: int, events: list[dict], claim: dict | None = None) -> str | None:
+    """Why a claimed ticket whose lock is free has no pipeline behind it, else None.
+
+    A free ticket lock alone proves nothing: an approved ticket stays assigned with its lock
+    free until its PR merges. The journal separates the two. `interrupted`: the newest local
+    claim never finished, so it can be released. `escalated`: the handoff to a human never
+    reached GitHub. `unproven`: no local claim explains the assignment. A worker runs in its
+    own session and can outlive a killed dispatcher: `running` while a recorded one is alive,
+    `unverified` while one cannot be confirmed dead. Neither may be released.
+
+    `claim` is this host's own `interrupted_host_claim`, already proven unfinished; its
+    `reclaim` row names the nonce, so one election is checked and journaled once.
+    """
+    state, execution = "unproven", None
+    own = []
+    for row in events:
+        event = row.get("event")
+        if row.get("ticket") != n:
+            continue
+        if event == "lifecycle":
+            own.append(row)
+            if ((row.get("kind"), row.get("execution_id")) == ("exit", execution)
+                    and row.get("outcome") not in {"unknown", "interrupted", "mechanism_failure"}):
+                state = None
+        elif event == "claimed" or (event, row.get("stage"), row.get("chosen")) == ("decision", "claim", "claimed"):
+            state, execution = "interrupted", row.get("execution_id")
+        elif event in {"approved", "merged"}:
+            state = None
+        elif event == "escalate":
+            # The handoff may still be missing on GitHub when this execution exits.
+            state, execution = "escalated", None
+        elif event == "reclaim":
+            state, execution = "unproven", None
+            if claim and row.get("claim_nonce") == claim["nonce"]:
+                return None
+    if claim:
+        state = "interrupted"
+    if state is None:
+        return None
+    workers = {lifecycle._process_state(child) for child in lifecycle._open_children(own)}
+    if "alive" in workers:
+        return "running"
+    if workers - {"dead"}:
+        return "unverified"
+    return state
+
+
+def _unfinished_work(n: int) -> str | None:
+    """What makes a kept ticket worktree unsafe to hand to another worker."""
+    wt = FACTORY / f"wt-{n}"
+    if not wt.exists():
+        return None
+    if not (wt / ".git").exists():
+        return "is not a git worktree"
+    if not run(["git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD"], cwd=wt, check=False).returncode:
+        return "is mid-merge"
+    status = run(_WORKTREE_STATUS, cwd=wt, check=False)
+    if status.returncode:
+        return "is unreadable"
+    return "has uncommitted changes" if status.stdout else None
+
+
+def reclaim_orphan(n: int) -> str | None:
+    """Release a killed dispatcher's claim under the ticket lock; return the hold when it stays."""
+    lockfile = ticket_lock(n)
+    lockfile.touch()
+    with try_lock(lockfile) as acquired:
+        if not acquired:
+            return "assigned"
+        # Assignees before claims: another host posts its claim comment before it assigns.
+        fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "state,labels,assignees"])
+        claims = host_claims(n) if cfg.host_name else []
+        claim = interrupted_host_claim(n, claims)
+        if (fresh["state"].upper() != "OPEN"
+                or LABEL_AGENT not in {label["name"] for label in fresh["labels"]}
+                or (host_claim_hold(n, fresh, claims) or claim is None if claims else not fresh["assignees"])
+                or not _only_ours(fresh["assignees"])
+                or orphaned_claim(n, lifecycle.read_events(EVENTS), claim) not in _RELEASABLE):
+            return "assigned"
+        if unsafe := _unfinished_work(n):
+            escalate(n, f"dispatcher killed during its claim; worktree {FACTORY / f'wt-{n}'} {unsafe}",
+                     None, code="orphaned_claim")
+            return "orphaned claim escalated"
+        if claim is None:
+            run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-assignee", "@me"])
+        # All hosts share @me: an expired host claim keeps it until admission elects a replacement.
+        record("reclaim", ticket=n, reason="dispatcher killed during its claim",
+               **({"claim_nonce": claim["nonce"]} if claim else {}))
+        log(f"#{n}: reclaimed (dispatcher killed during its claim)")
+    return None
+
+
+def orphan_sightings(events: list[dict]) -> dict[int, list[dict]]:
+    """Each ticket's `claim-orphaned` rows since it last moved on or a pass saw it clear."""
+    seen: dict[int, list[dict]] = {}
+    for row in events:
+        if row.get("event") == "claim-orphaned":
+            seen.setdefault(row.get("ticket"), []).append(row)
+        elif row.get("event") in {"claimed", "reclaim", "escalate", "claim-cleared"}:
+            seen.pop(row.get("ticket"), None)
+    return seen
+
+
+def clear_sightings(events: list[dict], orphans: set[int]) -> None:
+    """Journal that a frontier read no longer found an earlier sighting among its `orphans`."""
+    for n in sorted(orphan_sightings(events).keys() - orphans):
+        record("claim-cleared", ticket=n)
+
+
+def reclaim_orphans(issues: list[dict], dry_run: bool) -> set[int]:
+    """Act on the orphans `frontier` found and return them; journal each one still stuck, for `factory watch`."""
+    orphans = set()
+    for issue in issues:
+        if not (state := issue.pop("orphaned", None)):
+            continue
+        n = issue["number"]
+        orphans.add(n)
+        if dry_run:
+            if state in _RELEASABLE:
+                if unsafe := _unfinished_work(n):
+                    issue["held"] = f"orphaned claim; worktree {unsafe}"
+                log(f"#{n}: would {'escalate' if unsafe else 'reclaim'} (dispatcher killed during its claim)")
+            continue
+        if state in _RELEASABLE:
+            try:
+                held = reclaim_orphan(n)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                log(f"#{n}: reclaim failed ({exc}); retry next pass")
+                held = "assigned"
+            else:
+                state = None
+            if held:
+                issue["held"] = held
+        if state and _only_ours(issue["assignees"]):
+            record("claim-orphaned", ticket=n, state=state)
+    return orphans
+
+
 def frontier() -> list[dict]:
-    """Open `ready-for-agent` issues; an ineligible one carries `held` naming why, never ranked."""
+    """Open `ready-for-agent` issues; an ineligible one carries `held` naming why, never ranked.
+
+    Read-only: `orphaned` marks an assignment with no pipeline behind it for `reclaim_orphans`."""
     issues = list_issues(LABEL_AGENT, "number,title,labels,assignees,createdAt")
+    events = None
     for issue in issues:
         n = issue["number"]
         if any(label.get("name") == config.LABEL_INITIATIVE for label in issue.get("labels", [])):
@@ -1066,10 +1227,22 @@ def frontier() -> list[dict]:
                 issue["held"] = f"host claims unavailable: {exc}"
                 log(f"#{n}: skipped ({issue['held']})")
                 continue
-            if cfg.host_name and (held := host_claim_hold(n, issue, claims)):
-                issue["held"] = held
-            elif issue["assignees"] and not (cfg.host_name and claims):
-                issue["held"] = "assigned"
+            hold = host_claim_hold(n, issue, claims) if cfg.host_name else None
+            claim = None if hold else interrupted_host_claim(n, claims)
+            assigned = issue["assignees"] and not claims
+            state = None
+            if (claim or assigned) and not lock_held(cfg.factory / "locks" / f"{n}.lock"):
+                # One read serves every ticket: `reclaim_orphan` decides again under the lock.
+                if events is None:
+                    events = lifecycle.read_events(cfg.factory / "events.jsonl")
+                state = orphaned_claim(n, events, claim)
+                # Only a releasable claim needs the login here; the rest stay held either way.
+                if state not in {None, "running"} and (state not in _RELEASABLE or _only_ours(issue["assignees"])):
+                    issue["orphaned"] = state
+            if hold:
+                issue["held"] = hold
+            elif (assigned or state) and issue.get("orphaned") not in _RELEASABLE:
+                issue["held"] = "assigned" if assigned else f"interrupted host claim; worker {state}"
             else:
                 # Only candidates surviving metadata admission need blockers and Plan bindings.
                 issue["body"] = selection_body(issue)
@@ -2355,6 +2528,13 @@ def _worker_result(command: list[str], logfile: Path, offset: int) -> tuple[str,
     return row["disposition"], stderr_tail(" ".join(str(row.get("detail")).split())[:300])
 
 
+# Everything a worker left uncommitted, minus the dispatcher's own files.
+_WORKTREE_STATUS = [
+    "git", "status", "--porcelain", "--untracked-files=all", "--", ".",
+    ":(exclude).factory-prompt.md", ":(exclude).factory",
+]
+
+
 class WorktreeRefused(RuntimeError):
     """A reused ticket worktree cannot safely continue from the fetched branch."""
 
@@ -2377,10 +2557,7 @@ def ensure_worktree(n: int, *, preserved: str | None = None) -> Path:
             run(["git", "worktree", "add", str(wt), "-b", branch, start], cwd=ROOT)
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     context = f"{branch}: kept HEAD {head}, origin/{branch} {remote or '(none)'}; worktree kept at {wt}"
-    if run([
-        "git", "status", "--porcelain", "--untracked-files=all", "--", ".",
-        ":(exclude).factory-prompt.md", ":(exclude).factory",
-    ], cwd=wt).stdout:
+    if run(_WORKTREE_STATUS, cwd=wt).stdout:
         raise WorktreeRefused(f"uncommitted changes; {context}")
     # A fresh generation may replace exactly the head its restart preserved, not adopt it.
     if not remote or head == remote or remote == preserved:
@@ -2712,7 +2889,7 @@ ESCALATION_CODES = frozenset({
     "refresh_empty", "gh_failed", "review_intake", "manager_failed",
     "manager_exhausted", "manager_human", "pr_feedback", "pr_stale",
     "lease_refused", "dispatcher_error", "no_change", "risk_disagreement", "missing_worker_provenance",
-    "scope_conflict",
+    "scope_conflict", "orphaned_claim",
 })
 
 
@@ -6420,6 +6597,9 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         if capacity <= 0:
             log("at capacity, nothing to do")
             if execution:
+                # No frontier read this pass, but a live lock already disproves an earlier sighting.
+                for n in sorted(orphan_sightings(lifecycle.read_events(EVENTS)).keys() & set(active)):
+                    record("claim-cleared", ticket=n)
                 execution.wait("capacity_reached", mode="admission", active=len(active), max_active=MAX_ACTIVE)
             return
         events = lifecycle.read_events(EVENTS)
@@ -6432,6 +6612,9 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
         streak = schedule.explicit_streak(events, session=session)
         experiments = schedule.active_experiments(events, set(active))
         frontier_rows = frontier()
+        orphans = reclaim_orphans(frontier_rows, dry_run)
+        if not dry_run:
+            clear_sightings(events, orphans)
     previous_active = set(active)
     refresh_after = time.monotonic() + 60 * WATCH_POLL  # five minutes at the normal worker poll
     picked = set()  # a skipped or dry-run pick can still be in the frontier
@@ -6461,15 +6644,19 @@ def ticket_pass(budget_min: int, dry_run: bool) -> None:
             refresh = refresh or bool(released) or time.monotonic() >= refresh_after
             if refresh:
                 frontier_rows = frontier()
+                orphans = reclaim_orphans(frontier_rows, dry_run)
                 refresh_after = time.monotonic() + 60 * WATCH_POLL
             if (deadline := _REFILL_DEADLINE.get()) is not None and time.monotonic() >= deadline:
                 raise TimeoutError("refill admission deadline exceeded")
             if refresh:
                 # Either external claims or local reservations can occupy the single experiment slot.
+                events = lifecycle.read_events(EVENTS)
                 experiments = max(
-                    schedule.active_experiments(lifecycle.read_events(EVENTS), occupied - local_experiments),
+                    schedule.active_experiments(events, occupied - local_experiments),
                     len(local_experiments & occupied),
                 )
+                if not dry_run:
+                    clear_sightings(events, orphans)
                 if deadline is not None:
                     _REFILL_DEADLINE.set(time.monotonic() + REFILL_TIMEOUT)
             rows = [issue for issue in frontier_rows if issue["number"] not in picked
