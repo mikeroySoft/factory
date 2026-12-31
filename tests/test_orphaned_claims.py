@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -166,6 +168,8 @@ class OrphanedClaimTest(unittest.TestCase):
         self.log = self.enterContext(mock.patch.object(dispatch, "log"))
 
     def gh_json(self, args):
+        if args[:2] == ["pr", "list"]:
+            return []
         self.assertIn(args[:2], (["issue", "list"], ["issue", "view"]), args)
         row = json.loads(json.dumps(self.issue))
         return [row] if args[1] == "list" else row
@@ -273,10 +277,124 @@ class OrphanedClaimTest(unittest.TestCase):
         for change in ({"state": "CLOSED"}, {"labels": []}, {"assignees": [{"login": "alice"}]}):
             with self.subTest(change=change), mock.patch.dict(self.issue, change):
                 self.assertEqual(dispatch.reclaim_orphan(7), "assigned")
+        with mock.patch.dict(self.issue, {"assignees": []}):
+            self.assertEqual(dispatch.reclaim_orphan(7), "assigned")
         self.cfg.host_name = "tank"
-        self.claims = [{"host": "ultron"}]
-        self.assertEqual(dispatch.reclaim_orphan(7), "assigned")
-        self.assertEqual(self.edits, [])
+        for host, hours in (("ultron", 0), ("ultron", 9), ("tank", 0)):
+            with self.subTest(host=host, hours=hours):
+                self.host_claim(host, hours)
+                self.assertEqual(dispatch.reclaim_orphan(7), "assigned")
+        # A foreign claim or label that lands after the frontier read still wins.
+        self.host_claim("tank", 9)
+        with mock.patch.dict(self.issue, {"labels": [{"name": config.LABEL_AGENT}, {"name": "host:ultron"}]}):
+            self.assertEqual(dispatch.reclaim_orphan(7), "assigned")
+        with mock.patch.dict(self.issue, {"assignees": [{"login": "alice"}]}):
+            self.assertEqual(dispatch.reclaim_orphan(7), "assigned")
+        self.assertEqual((self.edits, self.rows("reclaim")), ([], []))
+
+    def host_claim(self, host, hours, nonce="n1"):
+        at = datetime.now(UTC) - timedelta(hours=hours)
+        self.claims = [{"id": 1, "host": host, "nonce": nonce, "at": at.isoformat(), "heartbeat": at, "created": at}]
+
+    def child(self):
+        lifecycle.append(dispatch.EVENTS, {
+            "event": "lifecycle", "kind": "child_start", "ticket": 7, "execution_id": "killed",
+            "at": lifecycle._now(), "child_process": {"pid": 4242},
+        })
+
+    def test_worker_not_confirmed_dead_holds_the_claim_and_is_reported(self):
+        self.claimed()
+        self.child()
+        for _ in range(2):
+            self.assert_held()  # `{"pid": 4242}` carries no identity, so its state is unknown
+        self.assertEqual([row["state"] for row in self.rows("claim-orphaned")], ["unverified"] * 2)
+        self.assertEqual(len(self.watch_keys()), 1)
+        with mock.patch.object(lifecycle, "_process_state", return_value="alive"):
+            self.assert_held()
+        self.assertEqual(self.watch_keys(), [], "a live worker is not an orphan")
+        with mock.patch.object(lifecycle, "_process_state", return_value="dead"):
+            self.one_pass()
+        self.assertEqual(self.picked, [7])
+
+    def test_own_expired_host_claim_is_checked_and_journaled_once_per_election(self):
+        self.cfg.host_name = "tank"
+        self.host_claim("tank", 9)
+        for assignees in ([{"login": "bot"}], []):  # killed after, or before, it assigned
+            with self.subTest(assignees=assignees):
+                self.issue["assignees"] = assignees
+                self.host_claim("tank", 9, nonce=f"n{len(assignees)}")
+                dispatch.record("claimed", ticket=7, execution_id="killed", claim_nonce=self.claims[0]["nonce"])
+                for _ in range(2):
+                    self.one_pass()
+                    self.assertEqual(self.picked, [7])
+                self.assertEqual([row["claim_nonce"] for row in self.rows("reclaim")].count(self.claims[0]["nonce"]), 1)
+        self.assertEqual(self.edits, [], "the shared assignee stays until a replacement is elected")
+
+    def test_own_expired_host_claim_holds_while_its_worker_may_run(self):
+        self.cfg.host_name = "tank"
+        self.host_claim("tank", 9)
+        self.issue["assignees"] = []
+        self.claimed()
+        self.child()
+        self.assert_held()
+        self.assertEqual([row["state"] for row in self.rows("claim-orphaned")], ["unverified"])
+        with mock.patch.object(lifecycle, "_process_state", return_value="alive"):
+            self.assert_held()
+            self.assertEqual(dispatch.frontier()[0]["held"], "interrupted host claim; worker running")
+        self.assertEqual(len(self.rows("claim-orphaned")), 1)
+
+    def test_own_expired_host_claim_mid_merge_escalates(self):
+        self.cfg.host_name = "tank"
+        self.host_claim("tank", 9)
+        self.claimed()
+        wt = self.worktree()
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True)
+        (wt / ".git" / "MERGE_HEAD").write_text(head.stdout)
+        with mock.patch.object(dispatch, "escalate") as escalate:
+            self.one_pass()
+        self.assertEqual((self.picked, self.rows("reclaim")), ([], []))
+        self.assertEqual(escalate.call_args.kwargs, {"code": "orphaned_claim"})
+        self.assertIn("is mid-merge", escalate.call_args.args[1])
+
+    def test_a_clear_pass_between_sightings_resets_the_watch_signal(self):
+        def unassigned():
+            return mock.patch.dict(self.issue, {"assignees": []})
+
+        def unlabeled():
+            return mock.patch.object(dispatch, "list_issues", return_value=[])
+
+        @contextmanager
+        def live_lock(slots):
+            with mock.patch.object(dispatch, "MAX_ACTIVE", slots), dispatch.ticket_lock(7).open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                yield
+
+        self.assert_held()
+        for clear in (unassigned, unlabeled, lambda: live_lock(2), lambda: live_lock(1)):
+            with self.subTest(clear=clear):
+                self.assert_held()
+                self.assertEqual(len(self.watch_keys()), 1)
+                cleared = len(self.rows("claim-cleared"))
+                with clear():
+                    self.one_pass()
+                    self.one_pass()
+                self.assertEqual(self.watch_keys(), [], "resolved, so no longer reportable")
+                self.assertEqual(len(self.rows("claim-cleared")), cleared + 1)
+                self.assert_held()
+                self.assertEqual(self.watch_keys(), [], "separated sightings are not a persistent orphan")
+
+    def test_mid_pass_refresh_clears_a_resolved_sighting(self):
+        self.assert_held()
+        found = dispatch.frontier()
+        with mock.patch.dict(self.issue, {"assignees": []}):
+            self.one_pass(dry_run=True)
+            self.assertEqual(self.rows("claim-cleared"), [], "a dry run writes nothing")
+        with mock.patch.object(dispatch, "WATCH_POLL", 0), \
+                mock.patch.object(dispatch, "frontier", side_effect=[found, []]):
+            self.one_pass()
+        self.assertEqual(len(self.rows("claim-orphaned")), 2)
+        self.assertEqual([row["ticket"] for row in self.rows("claim-cleared")], [7])
+        self.assertEqual(self.watch_keys(), [])
 
     def test_named_host_without_a_claim_comment_recovers_only_its_own_claim(self):
         self.cfg.host_name = "tank"

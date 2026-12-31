@@ -223,13 +223,8 @@ def repeated_escalations(events: list[dict]) -> dict[str, list[dict]]:
 
 def stuck_claims(events: list[dict]) -> list[dict]:
     """Orphaned-claim sightings of tickets that stayed stuck across more than one dispatcher pass."""
-    seen: dict[object, list[dict]] = {}
-    for row in events:
-        if row.get("event") == "claim-orphaned":
-            seen.setdefault(row.get("ticket"), []).append(row)
-        elif row.get("event") in {"claimed", "reclaim", "escalate"}:
-            seen.pop(row.get("ticket"), None)
-    return [row for rows in seen.values() if len({r.get("dispatcher_run_id") for r in rows}) > 1 for row in rows]
+    return [row for rows in dispatch.orphan_sightings(events).values()
+            if len({r.get("dispatcher_run_id") for r in rows}) > 1 for row in rows]
 
 
 def _dispatcher_cause(row: dict) -> str:
