@@ -23,6 +23,7 @@ import time
 import tomllib
 import unicodedata
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -77,6 +78,7 @@ def timed(
     cmd: list[str], cwd: Path | None = None, pythonpath: Path | None = None,
     proof_path: Path | None = None, proof_base: str | None = None,
     timeout: float | None = None, unittest_path: Path | None = None,
+    *, binary: bool = False, input_data: bytes | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a command with the per-check timeout (`timeout`, when given, for this call only).
 
@@ -103,32 +105,38 @@ def timed(
     if pythonpath is not None:
         env["PYTHONPATH"] = str(pythonpath)
     proc = subprocess.Popen(
-        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        encoding="utf-8", errors="replace", start_new_session=True, env=env,
-        pass_fds=_MUTATION_SLOT_FDS.get(),
+        cmd, cwd=cwd, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if binary else subprocess.STDOUT,
+        stdin=subprocess.PIPE if input_data is not None else None,
+        encoding=None if binary else "utf-8", errors=None if binary else "replace",
+        start_new_session=True, env=env, pass_fds=_MUTATION_SLOT_FDS.get(),
     )
     if execution:
         execution.child(proc.pid)
+        # Git paths can carry filesystem surrogate escapes; journal rows must be UTF-8.
+        command = [arg if arg.isascii() else arg.encode("utf-8", "backslashreplace").decode("utf-8")
+                   for arg in cmd]
     try:
-        out, _ = proc.communicate(timeout=limit)
+        out, err = proc.communicate(input_data, timeout=limit)
         if execution:
-            execution.emit("result", command=cmd, returncode=proc.returncode, timed_out=False)
+            execution.emit("result", command=command, returncode=proc.returncode, timed_out=False)
             if proc.returncode < 0:
                 execution.outcome = "unknown"
                 execution.reason = "check_terminated_by_signal"
-        return subprocess.CompletedProcess(cmd, proc.returncode, out, "")
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err if binary else "")
     except subprocess.TimeoutExpired:
         if execution:
             execution.outcome = "unknown"
             execution.reason = "check_timeout"
-            execution.emit("timeout", command=cmd, timeout_seconds=limit)
+            execution.emit("timeout", command=command, timeout_seconds=limit)
         os.killpg(proc.pid, signal.SIGKILL)
-        out, _ = proc.communicate()
+        out, err = proc.communicate()
         if execution:
-            execution.emit("result", command=cmd, returncode=proc.returncode, timed_out=True)
-        return subprocess.CompletedProcess(
-            cmd, 124, f"{out}\ncheck timed out after {limit}s", ""
-        )
+            execution.emit("result", command=command, returncode=proc.returncode, timed_out=True)
+        message = f"\ncheck timed out after {limit}s"
+        if binary:
+            return subprocess.CompletedProcess(cmd, 124, out, err + message.encode())
+        return subprocess.CompletedProcess(cmd, 124, out + message, "")
     finally:
         if execution and proc.poll() is not None:
             execution.child_done(proc.pid)
@@ -1138,12 +1146,15 @@ def _swift_fold(path: str) -> Path:
     return Path(unicodedata.normalize("NFC", path).casefold())
 
 
+_SWIFT_MANIFEST = re.compile(r"Package(?:@swift-.*)?\.swift", re.IGNORECASE)
+
+
 def _swift_manifest(path: Path) -> bool:
-    return re.fullmatch(r"Package(?:@swift-.*)?\.swift", path.name, re.IGNORECASE) is not None
+    return _SWIFT_MANIFEST.fullmatch(path.name) is not None
 
 
-def _swift_packages(paths: list[str]) -> set[Path]:
-    return {path.parent for path in map(Path, paths) if _swift_manifest(path)}
+def _swift_packages(paths: Iterable[str]) -> set[Path]:
+    return {Path(path).parent for path in paths if _SWIFT_MANIFEST.fullmatch(path.rsplit("/", 1)[-1])}
 
 
 def _swift_roots(path: Path, packages: set[Path]) -> tuple[Path, ...]:
@@ -1245,27 +1256,108 @@ def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, d
     return found
 
 
+def _git_text(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _git_read_error(result: subprocess.CompletedProcess) -> str:
+    detail = "".join(_git_text(stream) if isinstance(stream, bytes) else stream
+                     for stream in (result.stdout, result.stderr))
+    return detail or f"git {' '.join(result.args[1:])} exited {result.returncode}"
+
+
+def _git_tree(ref: str, directory: str | None = None) -> tuple[dict[str, tuple[bytes, bytes]], str]:
+    cmd = (["git", "ls-tree", "-r", "-z", ref] if directory is None else
+           ["git", "--literal-pathspecs", "ls-tree", "-z", ref, "--",
+            *([] if directory == "." else [directory + "/"])])
+    result = timed(cmd, binary=True)
+    if result.returncode:
+        return {}, _git_read_error(result)
+    entries = result.stdout.split(b"\0")
+    paths = {}
+    error = f"git ls-tree {ref}: malformed tree listing"
+    if entries.pop():
+        return {}, error
+    for entry in entries:
+        header, tab, raw_path = entry.partition(b"\t")
+        match = re.fullmatch(rb"[0-7]{6} (blob|commit|tree) ([0-9a-f]{40}|[0-9a-f]{64})", header)
+        path = os.fsdecode(raw_path)
+        if not match or not tab or not path or path in paths:
+            return {}, error
+        paths[path] = match[2], match[1]
+    return paths, ""
+
+
+def _git_sources(entries: dict[str, tuple[bytes, bytes]]) -> tuple[dict[bytes, str], str]:
+    if not entries:
+        return {}, ""
+    objects = {oid: (kind, path) for path, (oid, kind) in entries.items()}
+    result = timed(["git", "cat-file", "--batch"], binary=True,
+                   input_data=b"\n".join(objects) + b"\n")
+    if result.returncode:
+        return {}, _git_read_error(result)
+    data = result.stdout
+    sources = {}
+    commits = []
+    start = 0
+    for oid, (kind, path) in objects.items():
+        newline = data.find(b"\n", start)
+        if newline < 0:
+            return {}, f"{path}: git cat-file returned a truncated batch header"
+        header = data[start:newline]
+        if header == oid + b" missing":
+            return {}, f"{path}: git cat-file object {oid.decode()} is missing"
+        match = re.fullmatch(rb"([0-9a-f]+) (blob|commit) (0|[1-9][0-9]{0,19})", header)
+        if not match or match[1] != oid or match[2] != kind:
+            return {}, f"{path}: git cat-file returned an unexpected batch header"
+        end = newline + 1 + int(match[3])
+        if data[end:end + 1] != b"\n":
+            return {}, f"{path}: git cat-file returned a truncated or malformed batch object"
+        if kind == b"commit":
+            commits.append(oid)
+        else:
+            sources[oid] = _git_text(data[newline + 1:end])
+        start = end + 1
+    if start != len(data):
+        return {}, "git cat-file returned trailing batch data"
+    if commits:
+        # A gitlink with a locally available commit was rendered by git show, not read as a blob.
+        result = timed(["git", "show", "--stdin", "--no-walk=unsorted", "--no-abbrev-commit",
+                        "--format=medium"], binary=True, input_data=b"\n".join(commits) + b"\n")
+        if result.returncode:
+            return {}, _git_read_error(result)
+        headers = list(re.finditer(rb"^commit ([0-9a-f]+)(?=[ \n])", result.stdout, re.MULTILINE))
+        if [header[1] for header in headers] != commits or headers[0].start():
+            return {}, "git show returned malformed gitlink output"
+        for i, header in enumerate(headers):
+            end = headers[i + 1].start() if i + 1 < len(headers) else len(result.stdout)
+            sources[header[1]] = _git_text(result.stdout[header.start():end])
+    return sources, ""
+
+
 def _tests_at(ref: str, include_swift: bool = True) -> tuple[dict[str, dict], str]:
-    listing = timed(["git", "ls-tree", "-r", "--name-only", "-z", ref])
-    if listing.returncode:
-        return {}, listing.stdout + listing.stderr
-    found = {}
-    paths = listing.stdout.split("\0")
+    paths, error = _git_tree(ref)
+    if error:
+        return {}, error
     packages = _swift_packages(paths) if include_swift else set()
+    selected = {}
     for path in paths:
-        roots = _swift_roots(Path(path), packages) if path.endswith(".swift") else ()
-        if not roots and not path.endswith((".py", ".rs")):
-            continue
-        blob = timed(["git", "show", f"{ref}:{path}"])
-        if blob.returncode:
-            return {}, blob.stdout + blob.stderr
+        roots = _swift_roots(Path(path), packages) if packages and path.endswith(".swift") else ()
+        if roots or path.endswith((".py", ".rs")):
+            selected[path] = roots
+    sources, error = _git_sources({path: paths[path] for path in selected})
+    if error:
+        return {}, error
+    found = {}
+    for path, roots in selected.items():
+        source = sources[paths[path][0]]
         try:
             if path.endswith(".py"):
-                tests = _python_tests(path, blob.stdout)
+                tests = _python_tests(path, source)
             elif roots:
-                tests = _swift_tests(path, blob.stdout, roots)
+                tests = _swift_tests(path, source, roots)
             else:
-                tests = _rust_tests(path, blob.stdout)
+                tests = _rust_tests(path, source)
         except SyntaxError:
             continue
         found.update(tests)
@@ -1289,24 +1381,27 @@ _SWIFT_TEST_METHOD = re.compile(rf"\bfunc\b{_SWIFT_GAP}test", re.DOTALL)
 
 
 def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool, str]:
-    listing = timed(["git", "ls-tree", "-r", "--name-only", "-z", base])
-    if listing.returncode:
-        return False, listing.stdout + listing.stderr
-    paths = listing.stdout.split("\0")
-    packages = {_swift_fold(str(root)) for root in _swift_packages(paths)}
-    diff = timed(["git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD"])
+    paths, error = _git_tree(base)
+    if error:
+        return False, error
+    diff = timed(["git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD"], binary=True)
     if diff.returncode:
-        return False, diff.stdout + diff.stderr
-    changes = set(diff.stdout.split("\0")) - exempt
+        return False, _git_read_error(diff)
+    if diff.stdout and not diff.stdout.endswith(b"\0"):
+        return False, "git diff returned a truncated path listing"
+    swift_paths = [path for path in paths if path.endswith(".swift")]
+    if not swift_paths:
+        return True, ""
+    packages = {_swift_fold(str(root)) for root in _swift_packages(paths)}
+    changes = set(os.fsdecode(diff.stdout).split("\0")) - exempt
     manifests: dict[Path, list[str]] = defaultdict(list)
     for path in changes:
         if _swift_manifest(Path(path)):
             manifests[_swift_fold(path).parent].append(path)
     protected_manifests = set()
     errors = []
-    for path in paths:
-        if not path.endswith(".swift"):
-            continue
+    candidates = []
+    for path in swift_paths:
         changed = path in changes
         if not changed and not manifests:
             continue
@@ -1317,16 +1412,21 @@ def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool
         swift = Path(path)
         if _swift_manifest(swift):
             continue
+        candidates.append((path, changed, folded_path, affected))
+    sources, error = _git_sources({path: paths[path] for path, _, folded, _ in candidates
+                                  if "tests" not in folded.parts})
+    if error:
+        return False, error
+    for path, changed, folded_path, affected in candidates:
         if "tests" not in folded_path.parts:
-            blob = timed(["git", "show", f"{base}:{path}"])
-            if blob.returncode:
-                return False, blob.stdout + blob.stderr
+            source = sources[paths[path][0]]
+            swift = Path(path)
             nearest = next((parent for parent, folded in zip(swift.parents, folded_path.parents)
                             if folded in packages), None)
             relative = swift.relative_to(nearest) if nearest is not None else swift
             outside_sources = "Sources" not in relative.parts
-            if not (_SWIFT_TEST_MARKER.search(blob.stdout)
-                    or (outside_sources and _SWIFT_TEST_METHOD.search(blob.stdout))):
+            if not (_SWIFT_TEST_MARKER.search(source)
+                    or (outside_sources and _SWIFT_TEST_METHOD.search(source))):
                 continue
         protected_manifests.update(affected)
         if changed:
@@ -1364,13 +1464,20 @@ def _matches_test_id(test_id: str, record: dict) -> bool:
 
 def _names_swift_package(test_id: str, base: str) -> tuple[bool, str]:
     """Whether the ID starts with a SwiftPM package that exists at `base` or HEAD."""
-    packages = set()
+    package, separator, _ = test_id.rpartition("::")
+    if not separator or not package or "\0" in package:
+        return False, ""
+    root = Path(package)
+    if root.is_absolute() or ".." in root.parts or package != str(root):
+        return False, ""
+    named = False
     for ref in (base, "HEAD"):
-        listing = timed(["git", "ls-tree", "-r", "--name-only", "-z", ref])
-        if listing.returncode:
-            return False, f"cannot list {ref}: {listing.stdout}{listing.stderr}"
-        packages.update(map(str, _swift_packages(listing.stdout.split("\0"))))
-    return test_id.rpartition("::")[0] in packages, ""
+        paths, error = _git_tree(ref, directory=package)
+        if error:
+            return False, f"cannot list {ref}: {error}"
+        named |= root in _swift_packages(
+            path for path, (_, kind) in paths.items() if kind != b"tree")
+    return named, ""
 
 
 def _added_tests(
@@ -1896,7 +2003,8 @@ def execute(args: argparse.Namespace, execution) -> int:
                 report.write_text(
                     "# Gate report\n\n"
                     "- protected-tests: FAIL (existing test deleted or modified, or SwiftPM manifest changed)\n\n"
-                    "## protected-tests failure\n\n```\n" + detail + "\n```\n"
+                    "## protected-tests failure\n\n```\n" + detail + "\n```\n",
+                    encoding="utf-8", errors="backslashreplace",
                 )
                 print(f"report: {report}\ngate FAIL: protected-tests")
                 return 1
@@ -2090,7 +2198,7 @@ def execute(args: argparse.Namespace, execution) -> int:
             lines += ["", f"## {name} {'failure' if status == 'FAIL' else 'output'}", "```", tail, "```"]
     report = Path(args.report)
     report.parent.mkdir(parents=True, exist_ok=True)
-    report.write_text("\n".join(lines) + "\n")
+    report.write_text("\n".join(lines) + "\n", encoding="utf-8", errors="backslashreplace")
 
     failed = [name for name, status, _ in results if status == "FAIL"]
     summary = "gate FAIL: " + ", ".join(failed) if failed else "gate PASS"

@@ -872,7 +872,7 @@ class SwiftFileProtectionTest(unittest.TestCase):
             production.write_text("let view = 2\n")
             snapshot(repo, "edit production source")
             self.assertEqual(gate._check_swift_existing_tests(base, frozenset()), (True, ""))
-            for command in ("ls-tree", "diff", "show"):
+            for command in ("ls-tree", "diff", "cat-file"):
                 with self.subTest(command=command), failing_git(command):
                     self.assertEqual(gate._check_swift_existing_tests(base, frozenset()), (False, "partial failure"))
 
@@ -1176,7 +1176,7 @@ class SwiftBugGateTest(unittest.TestCase):
                     results = gate._check_swift_reproduction(base, REPRO, record, "HEAD~1", record, None)
                     launch.assert_not_called()
                     self.assertEqual(results, [("bug-repro-head", "FAIL", "partial failure")])
-            with failing_git("ls-tree"):
+            with failing_git("--literal-pathspecs", "ls-tree"):
                 self.assertEqual(gate._names_swift_package(f"{PACKAGE}::{REPRO}", base),
                                  (False, f"cannot list {base}: partial failure"))
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The bug gate reads Python, Rust, and Swift test sources in Git batches, so adding files no longer adds one subprocess and journal entry per file (#1185).
+
 - The native worker removes the directories of a venv or cache that the model's shell created, not only their files. The leftover empty `.venv` made the gate's `uv run` fail with "not a valid Python environment", so `test` failed whatever the change was.
 
 - A mutant whose test exception cannot be formatted, such as a chained argument-less `PackageNotFoundError` on Python 3.15, is scored as caught instead of making the mutation check incomplete. Crashed or interrupted test processes still count as incomplete (#1316).
