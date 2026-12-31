@@ -1269,14 +1269,14 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    The add-only override does not authorize `[gate].protected_paths`. On `bug`
    tickets the attempt gate also compares every existing Python test function
    and Rust `#[test]` function (including tests inside `src/*.rs`) with the base.
-   For SwiftPM, existing test files are immutable on bug tickets: add new
-   tests in new files. The gate freezes tracked Swift files under `Tests/`,
-   files with XCTest or Swift Testing markers, and files outside `Sources/`
-   with `func test…` declarations. It also rejects adding, modifying, or
-   deleting `Package.swift` or `Package@swift-*.swift` at or above those files.
-   This check needs no Swift toolchain. Semantic shadowing from another file
-   is outside the static guarantee and tracked separately for runtime test
-   inventory on Swift hosts.
+   Existing Swift test files are immutable on bug tickets: add new tests in
+   new files. The gate freezes tracked Swift files under `Tests/` (ignoring
+   case), files with XCTest or Swift Testing markers, and files outside
+   `Sources/` with `func test…` declarations. It rejects adding, modifying, or
+   deleting `Package.swift` or `Package@swift-*.swift` at or above those files,
+   even if no manifest existed at the merge-base. This is file-level protection,
+   not a runtime inventory: cross-file shadowing and unmarked helpers outside
+   `Tests/` are not covered ([#1329](https://github.com/mikeroySoft/factory/issues/1329)).
    Deleting or changing a protected test fails as `protected-tests`; other
    languages retain the configured path-based add-only policy.
    On bug tickets, `factory-add-only-override` bypasses the entire existing-test
@@ -1319,6 +1319,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    write the repro as a Swift Testing `@Test` instead. Put it in a file absent
    at the merge-base and leave that file unchanged after the test commit.
    Put any later tests in a separate file.
+   A crash counts as red only if the same declaration that passes at HEAD
+   entered its body, was the only test still running at exit, and the run
+   exited unsuccessfully without timing out.
 
    Set `swift_package` on each SwiftPM test check the gate should use for
    reproduction. It is the repository-relative package directory (`"."` for

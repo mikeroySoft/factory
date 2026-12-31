@@ -1154,11 +1154,12 @@ def _swift_roots(path: Path, packages: set[Path]) -> tuple[Path, ...]:
 
 _SWIFT_REPRO_UNICODE = r"[^\x00-\x7f\s]"
 _SWIFT_REPRO_NAME = rf"(?:`[^`\n]+`|(?:[^\W\d]|{_SWIFT_REPRO_UNICODE})(?:\w|{_SWIFT_REPRO_UNICODE})*)"
-_SWIFT_REPRO_ARGS = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
+_SWIFT_INTERPOLATION_ARGS = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
+_SWIFT_PAREN = re.compile(r"[()]")
 _SWIFT_REPRO_TRIVIA = re.compile(
     r'//[^\n]*|/\*(?:/\*.*?\*/|(?!/\*|\*/).)*\*/'
     r'|(?P<hashes>\#*)(?P<quote>"""|")'
-    rf'(?:\\(?P=hashes){_SWIFT_REPRO_ARGS}|\\.|(?!(?P=quote)(?P=hashes))[^\\])*'
+    rf'(?:\\(?P=hashes){_SWIFT_INTERPOLATION_ARGS}|\\.|(?!(?P=quote)(?P=hashes))[^\\])*'
     r'(?P=quote)(?P=hashes)'
     r'|(?P<regex_hashes>\#+)/.*?/(?P=regex_hashes)'
     r'|(?<![\w)/])/(?![/*\s])(?:\\.|\[[^\]\n]*\]|[^/\n\\\[])+/',
@@ -1166,7 +1167,7 @@ _SWIFT_REPRO_TRIVIA = re.compile(
 )
 _SWIFT_REPRO_TOKEN = re.compile(
     r'(?<![\w.])\bimport[^\n;{}]*'
-    rf'|@(?P<attribute>[\w.]+)(?:<[^\n{{}}()]*>)?\s*(?:{_SWIFT_REPRO_ARGS})?'
+    r'|@(?P<attribute>[\w.]+)(?:<[^\n{}()]*>)?\s*'
     rf'|(?<![\w.])\b(?P<type>class|struct|enum|actor|extension|protocol)\s+'
     rf'(?P<scope>(?!func\b){_SWIFT_REPRO_NAME}(?:\s*\.\s*{_SWIFT_REPRO_NAME})*)\s*'
     r'(?P<header>(?:(?:[<:]|where\b)[^{};]*)?)\{'
@@ -1178,17 +1179,37 @@ _SWIFT_REPRO_TOKEN = re.compile(
 )
 
 
+def _swift_args_end(source: str, start: int) -> int | None:
+    depth = 0
+    for paren in _SWIFT_PAREN.finditer(source, start):
+        depth += 1 if paren[0] == "(" else -1
+        if depth == 0:
+            return paren.end()
+    return None
+
+
 def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, dict]:
     """Suggest repro names, not target membership or test protection. Execution confirms the match."""
     found = {}
     scopes: list[tuple[str, bool] | None] = []
-    testing, objc = False, None
+    test_line, objc = None, None
     source = _SWIFT_REPRO_TRIVIA.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
-    for token in _SWIFT_REPRO_TOKEN.finditer(source):
+    pos = line_offset = 0
+    line = 1
+    while token := _SWIFT_REPRO_TOKEN.search(source, pos):
+        pos = token.end()
         if attribute := token["attribute"]:
-            testing |= attribute in {"Test", "Testing.Test"}
+            if source.startswith("(", pos):
+                end = _swift_args_end(source, pos)
+                if end is None:
+                    break
+                pos = end
+            if attribute in {"Test", "Testing.Test"} and test_line is None:
+                line += source.count("\n", line_offset, token.start())
+                line_offset = token.start()
+                test_line = line
             if attribute == "objc":
-                selector = re.search(r"\(\s*(test\w*)\s*\)", token[0])
+                selector = re.fullmatch(r"\(\s*(test\w*)\s*\)", source[token.end():pos])
                 objc = selector[1] if selector else None
             continue
         if kind := token["type"]:
@@ -1205,6 +1226,7 @@ def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, d
             xctest = (scopes and scopes[-1][1] and not token["method"] and token["empty"]
                       and (name.startswith("test") or objc)
                       and (token["return"] in {None, "Void", "Swift.Void"} or re.fullmatch(r"\(\s*\)", token["return"])))
+            testing = test_line is not None
             if testing or xctest:
                 qualified = f"{parent}.{name}" if parent else name
                 names = {qualified}
@@ -1214,9 +1236,12 @@ def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, d
                 record = found.setdefault(key, {
                     "aliases": set(), "language": "swift", "path": path, "package": str(roots[0]),
                     "package_roots": roots, "qualified": qualified, "xctest": not testing,
+                    "lines": set(),
                 })
+                if testing:
+                    record["lines"].add(test_line)
                 record["aliases"].update(names, (f"{root}::{name}" for root in roots for name in names))
-        testing, objc = False, None
+        test_line, objc = None, None
     return found
 
 
@@ -1269,8 +1294,6 @@ def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool
         return False, listing.stdout + listing.stderr
     paths = listing.stdout.split("\0")
     packages = {_swift_fold(str(root)) for root in _swift_packages(paths)}
-    if not packages:
-        return True, ""
     diff = timed(["git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD"])
     if diff.returncode:
         return False, diff.stdout + diff.stderr
@@ -1287,23 +1310,21 @@ def _check_swift_existing_tests(base: str, exempt: frozenset[str]) -> tuple[bool
         changed = path in changes
         if not changed and not manifests:
             continue
-        folded_parents = _swift_fold(path).parents
-        affected = manifests.keys() & folded_parents
+        folded_path = _swift_fold(path)
+        affected = manifests.keys() & folded_path.parents
         if not changed and not affected:
             continue
         swift = Path(path)
         if _swift_manifest(swift):
             continue
-        roots = [parent for parent, folded in zip(swift.parents, folded_parents) if folded in packages]
-        if not roots:
-            continue
-        # The outermost root includes all path components considered by nested packages.
-        parts = swift.relative_to(roots[-1]).parts
-        if "Tests" not in parts:
+        if "tests" not in folded_path.parts:
             blob = timed(["git", "show", f"{base}:{path}"])
             if blob.returncode:
                 return False, blob.stdout + blob.stderr
-            outside_sources = "Sources" not in swift.relative_to(roots[0]).parts
+            nearest = next((parent for parent, folded in zip(swift.parents, folded_path.parents)
+                            if folded in packages), None)
+            relative = swift.relative_to(nearest) if nearest is not None else swift
+            outside_sources = "Sources" not in relative.parts
             if not (_SWIFT_TEST_MARKER.search(blob.stdout)
                     or (outside_sources and _SWIFT_TEST_METHOD.search(blob.stdout))):
                 continue
@@ -1457,12 +1478,13 @@ _SWIFT_BUILD_ERROR = re.compile(r"(?m)^(?:error: .+\.swift:\d+:\d+ |.+\.swift:\d
 
 
 def _swift_testing_outcome(
-    events: Path, record: dict, checkout: Path,
+    events: Path, record: dict, checkout: Path, exit_code: int,
 ) -> tuple[str | None, tuple[int, int] | None]:
     """The selected test's result, and the line and column of the declaration that ran."""
     selector = re.compile(_swift_selector(record))
     source_path = checkout.resolve() / record["path"]
     tests, ran, failed, ended, failures = {}, set(), set(), set(), set()
+    functions, started, stopped, entered = set(), set(), set(), set()
     declaration = None
     try:
         with events.open(encoding="utf-8") as stream:
@@ -1471,10 +1493,19 @@ def _swift_testing_outcome(
                 match row["kind"], row["payload"]:
                     case "test", {"kind": "function", "id": test, "sourceLocation": location} as function:
                         path = Path(location.get("_filePath", location.get("filePath", "")))
-                        if path == source_path and selector.search(test):
+                        functions.add(test)
+                        if path == source_path and selector.search(test) and location["line"] in record["lines"]:
                             tests[test] = function["isParameterized"]
                             declaration = location["line"], location["column"]
-                    case "event", {"kind": kind, "testID": test} as event if test in tests:
+                    case "event", {"kind": kind, "testID": test} as event if test in functions:
+                        if kind == "testStarted":
+                            started.add(test)
+                        elif kind in {"testEnded", "testSkipped", "testCancelled"}:
+                            stopped.add(test)
+                        if test not in tests:
+                            continue
+                        if kind == ("testCaseStarted" if tests[test] else "testStarted"):
+                            entered.add(test)
                         match kind:
                             case "testStarted" if not tests[test]:
                                 # ABI v0 omits case events for non-parameterized tests.
@@ -1497,6 +1528,8 @@ def _swift_testing_outcome(
         return "ambiguous", None
     if failures:
         return "failed", declaration
+    if exit_code not in (0, 124) and entered and started - stopped == entered:
+        return "crashed", declaration
     return "passed" if ended else None, declaration
 
 
@@ -1514,7 +1547,7 @@ def _run_swift_repro(
                 events = Path(directory).resolve() / "events.jsonl"
                 command.extend(["--event-stream-output-path", str(events), "--event-stream-version", "0"])
                 process = timed(command, cwd=checkout, pythonpath=checkout)
-                return process, *_swift_testing_outcome(events, record, checkout)
+                return process, *_swift_testing_outcome(events, record, checkout, process.returncode)
     except OSError as exc:
         return subprocess.CompletedProcess(command, 127, "", str(exc)), None, None
     finally:
@@ -1537,7 +1570,7 @@ def _swift_head_failure(
     test_id: str, check: config.Check, process: subprocess.CompletedProcess, outcome: str | None,
 ) -> str:
     match outcome:
-        case "failed":
+        case "failed" | "crashed":
             reason = "reproduction test still fails at HEAD"
         case "ambiguous":
             reason = f"multiple Swift test functions match `{test_id}` at HEAD"
@@ -1604,7 +1637,7 @@ def _check_swift_reproduction(
             return [("bug-repro-before", "FAIL", f"selected Swift test `{test_id}` did not run\n{output}")]
         case (0, _) | (_, "passed"):
             return [("bug-repro-before", "FAIL", "test does not reproduce the bug: it passes at the test commit")]
-        case _, "failed" if declaration != head_declaration:
+        case _, "failed" | "crashed" if declaration != head_declaration:
             return [("bug-repro-before", "FAIL",
                      f"a different declaration of `{test_id}` ran at the test commit than at HEAD\n{output}")]
     return [("bug-repro-before", "EXPECTED FAIL", output), ("bug-repro-head", "PASS", "")]

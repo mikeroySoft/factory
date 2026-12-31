@@ -434,11 +434,113 @@ class SwiftSourceScanTest(unittest.TestCase):
             "@Test @Built<Array<Int>> func built() {}\n"
             "@Test.Other func unrelated() {}\n"
         ), ["access", "attributed", "repeat", "🧪", "KitTests.Cards.expiry🧪", "sending", "built"])
+ 
+    def test_nested_test_arguments_can_contain_closures(self):
+        source = "@Test(arguments: [1, 2].map { String(abs(Int($0))) }) func boundary(_ value: String) {}"
+        self.assertEqual(self.names(source), ["boundary"])
+
+    def test_unbalanced_test_arguments_do_not_declare_a_repro(self):
+        self.assertEqual(self.names("@Test(arguments: [1] func boundary(_ value: Int) {}"), [])
+
+
+class SwiftCrashReproTest(unittest.TestCase):
+    def repro(
+        self, *, events=("testStarted",), code=1, parameterized=False, at_head=False,
+        source="@Test func boundary() {}", name="boundary", event_line=1, column=1, truncated=False,
+    ):
+        timed = gate.timed
+
+        def run(command, *args, **kwargs):
+            if "--event-stream-output-path" not in command:
+                return timed(command, *args, **kwargs)
+            checkout = kwargs["cwd"]
+            is_head = checkout == Path.cwd()
+            abnormal = is_head == at_head
+            stream = Path(command[command.index("--event-stream-output-path") + 1])
+            selected = "AppTests.boundary()"
+            other = "AppTests.other()"
+            self.assertRegex(selected, command[command.index("--filter") + 1])
+            location = {"_filePath": str(checkout.resolve() / TEST_PATH), "line": event_line,
+                        "column": column if abnormal else 1}
+            rows = [{"kind": "test", "payload": {
+                "kind": "function", "id": selected, "isParameterized": parameterized,
+                "sourceLocation": location,
+            }}, {"kind": "test", "payload": {
+                "kind": "function", "id": other, "isParameterized": False,
+                "sourceLocation": {**location, "line": event_line + 1},
+            }}]
+            completed = ("testStarted",)
+            if parameterized:
+                completed += ("testCaseStarted", "testCaseEnded")
+            completed += ("testEnded",)
+            for event in events if abnormal else completed:
+                kind, _, target = event.partition(":")
+                payload = {"kind": kind, "testID": other if target else selected}
+                if kind == "issueRecorded":
+                    payload["issue"] = {"isFailure": True}
+                rows.append({"kind": "event", "payload": payload})
+            stream.write_text("".join(json.dumps(row) + "\n" for row in rows)
+                              + ('{"kind":' if truncated and abnormal else ""))
+            return subprocess.CompletedProcess(command, code if abnormal else 0, "", "")
+
+        with repository() as (repo, base):
+            (repo / TEST_PATH).write_text(source)
+            snapshot(repo, "introduce reproduction test")
+            (repo / "fix.txt").write_text("fix")
+            snapshot(repo, "fix")
+            with mock.patch.object(gate, "timed", side_effect=run):
+                return gate.check_bug_reproduction(base, name, None)
+
+    def test_entered_test_can_crash_red(self):
+        for parameterized, events, source in (
+            (False, ("testStarted", "testStarted:other", "testEnded:other"),
+             "@Test func boundary() {}"),
+            (True, ("testStarted", "testCaseStarted"),
+             "@Test(arguments: [1]) func boundary(_ value: Int) {}"),
+        ):
+            with self.subTest(parameterized=parameterized):
+                rows = self.repro(events=events, parameterized=parameterized, source=source)
+                self.assertEqual(verdicts(rows), REPRO_PASS, rows)
+
+    def test_incomplete_execution_is_not_always_a_crash(self):
+        for label, options in (
+            ("exit zero", {"code": 0}),
+            ("timeout", {"code": 124}),
+            ("skipped", {"events": ("testStarted", "testSkipped")}),
+            ("cancelled", {"events": ("testStarted", "testCancelled")}),
+            ("ended", {"events": ("testStarted", "testEnded")}),
+            ("zero cases", {"parameterized": True,
+                            "source": "@Test(arguments: [Int]()) func boundary(_ value: Int) {}"}),
+            ("second test in flight", {"events": ("testStarted", "testStarted:other")}),
+            ("truncated stream", {"truncated": True}),
+        ):
+            with self.subTest(label=label):
+                rows = self.repro(**options)
+                self.assertEqual(verdicts(rows), BEFORE_FAIL, rows)
+
+    def test_crash_must_be_at_the_head_declarations_location(self):
+        rows = self.repro(column=2)
+        self.assertEqual(verdicts(rows), BEFORE_FAIL, rows)
+        self.assertIn("different declaration", rows[0][2])
+
+    def test_crash_at_head_still_fails(self):
+        rows = self.repro(at_head=True)
+        self.assertEqual(verdicts(rows), HEAD_FAIL, rows)
+        self.assertIn("still fails at HEAD", rows[0][2])
+
+    def test_top_level_function_does_not_prove_same_named_suite_ran(self):
+        source = (
+            "import Testing\n#if NEVER_DEFINED\nstruct AppTests {\n"
+            "    @Test func boundary() {}\n}\n#endif\n@Test func boundary() {}\n"
+        )
+        rows = self.repro(source=source, name="AppTests.boundary", event_line=7,
+                          events=("testStarted", "issueRecorded", "testEnded"))
+        self.assertEqual(verdicts(rows), HEAD_FAIL, rows)
 
 
 class SwiftOutcomeTest(unittest.TestCase):
     def outcome(self, *events, kind="function", second_match=False):
-        record = {"path": "T.swift", "qualified": "expiry"}
+        record = {"path": "T.swift", "qualified": "expiry", "lines": {3}}
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory).resolve()
             path = checkout / "events.jsonl"
@@ -450,7 +552,7 @@ class SwiftOutcomeTest(unittest.TestCase):
             if second_match:
                 rows.append({"kind": "test", "payload": {**rows[0]["payload"], "id": "M.expiry(other:)"}})
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            outcome, declaration = gate._swift_testing_outcome(path, record, checkout)
+            outcome, declaration = gate._swift_testing_outcome(path, record, checkout, 1)
             self.assertEqual(declaration, (3, 5) if outcome in {"passed", "failed"} else None)
             return outcome
 
@@ -561,6 +663,36 @@ class SwiftReproInfrastructureTest(unittest.TestCase):
 
 
 class SwiftFileProtectionTest(unittest.TestCase):
+    def test_first_manifest_cannot_hide_deletion_of_existing_tests(self):
+        for has_other_package in (False, True):
+            with self.subTest(has_other_package=has_other_package), repository() as (repo, _):
+                if not has_other_package:
+                    (repo / PACKAGE / "Package.swift").unlink()
+                path = "Legacy/Tests/Legacy.swift"
+                (repo / path).parent.mkdir(parents=True)
+                (repo / path).write_text("import XCTest\nclass Legacy: XCTestCase {}\n")
+                snapshot(repo, "existing tests outside any package")
+                base = git(repo, "rev-parse", "HEAD")
+                (repo / path).unlink()
+                manifest = "Legacy/Package.swift"
+                (repo / manifest).write_text("// swift-tools-version: 6.0\n")
+                snapshot(repo, "add manifest and delete tests")
+                passed, detail = gate.check_existing_tests(base)
+                self.assertFalse(passed, detail)
+                self.assertIn(f"{path}:", detail)
+                self.assertIn(f"{manifest}:", detail)
+
+    def test_lowercase_tests_directory_freezes_unmarked_helpers(self):
+        with repository() as (repo, _):
+            path = f"{PACKAGE}/Custom/tests/Helper.swift"
+            (repo / path).parent.mkdir(parents=True)
+            (repo / path).write_text("let fixture = 1\n")
+            snapshot(repo, "existing lowercase tests directory")
+            base = git(repo, "rev-parse", "HEAD")
+            (repo / path).write_text("let fixture = 2\n")
+            snapshot(repo, "edit a test helper")
+            self.assert_frozen(base, path)
+
     def assert_frozen(self, base, path):
         passed, detail = gate.check_existing_tests(base)
         self.assertFalse(passed, detail)
@@ -1066,13 +1198,15 @@ class SwiftBugGateTest(unittest.TestCase):
         self.assertNotRegex("KitTests.Outer.Inner/boundary()", selector)
 
     def test_red_and_head_must_run_the_same_declaration(self):
-        # One file can declare the test in both branches of `#if`; the fix can switch branches.
-        for after in ("other-line", "other-column"):
+        for after, expected, message in (
+            ("other-line", HEAD_FAIL, "did not pass in execution"),
+            ("other-column", BEFORE_FAIL, "different declaration"),
+        ):
             with self.subTest(after=after), repository() as (repo, base):
                 introduce_repro(repo, after=after)
                 results = gate.check_bug_reproduction(base, REPRO, None)
-                self.assertEqual(verdicts(results), BEFORE_FAIL, results)
-                self.assertIn("different declaration", results[0][2])
+                self.assertEqual(verdicts(results), expected, results)
+                self.assertIn(message, results[0][2])
         process = subprocess.CompletedProcess([], 0, "", "")
         failure = subprocess.CompletedProcess([], 1, "", "")
         for red, expected in (((3, 6), REPRO_PASS), ((2, 6), BEFORE_FAIL), ((4, 6), BEFORE_FAIL),

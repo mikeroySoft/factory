@@ -245,6 +245,31 @@ when = "pr"
 
             self.assertIn("Expectation failed", self.assert_reproduced(base, "customPath"))
 
+    def test_fatal_error_is_a_red_repro(self):
+        with repository() as (repo, _):
+            manifest(repo, '.testTarget(name: "NativeTests")')
+            configure(repo)
+            flag = "Tests/NativeTests/Flag.swift"
+            write(repo, flag, "let fixed = false\n")
+            snapshot(repo, "base with a crashing bug")
+            base = git(repo, "rev-parse", "HEAD")
+            write(
+                repo,
+                "Tests/NativeTests/Repro.swift",
+                "import Testing\n"
+                '@Test func plainCrash() { if !fixed { fatalError("repro trap") } }\n'
+                "@Test(arguments: [1]) func parameterizedCrash(_ value: Int) {\n"
+                '    if !fixed { fatalError("repro trap: \\(value)") }\n'
+                "}\n",
+            )
+            snapshot(repo, "introduce fatalError repros")
+            write(repo, flag, "let fixed = true\n")
+            snapshot(repo, "fix the bug")
+
+            for name in ("plainCrash", "parameterizedCrash"):
+                with self.subTest(name=name):
+                    self.assertIn("Fatal error: repro trap", self.assert_reproduced(base, name))
+
     def test_module_qualified_extension_repro_runs_red_and_green(self):
         with repository() as (repo, _):
             manifest(repo, '.testTarget(name: "NativeTests")')
