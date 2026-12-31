@@ -539,7 +539,8 @@ class SwiftCrashReproTest(unittest.TestCase):
 
 
 class SwiftOutcomeTest(unittest.TestCase):
-    def outcome(self, *events, kind="function", second_match=False):
+    def outcome(self, *events, kind="function", second_match=False, exit_code=1,
+                expected_declaration=(3, 5)):
         record = {"path": "T.swift", "qualified": "expiry", "lines": {3}}
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory).resolve()
@@ -552,17 +553,25 @@ class SwiftOutcomeTest(unittest.TestCase):
             if second_match:
                 rows.append({"kind": "test", "payload": {**rows[0]["payload"], "id": "M.expiry(other:)"}})
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            outcome, declaration = gate._swift_testing_outcome(path, record, checkout, 1)
-            self.assertEqual(declaration, (3, 5) if outcome in {"passed", "failed"} else None)
+            outcome, declaration = gate._swift_testing_outcome(path, record, checkout, exit_code)
+            self.assertEqual(declaration, expected_declaration)
             return outcome
 
     def test_evidence_must_name_a_unique_function_in_the_file(self):
         passed = {"kind": "testStarted"}, {"kind": "testEnded"}
         self.assertEqual(self.outcome(*passed), "passed")
-        self.assertIsNone(self.outcome(*passed, kind="suite"))
-        self.assertEqual(self.outcome(*passed, second_match=True), "ambiguous")
+        self.assertIsNone(self.outcome(*passed, kind="suite", expected_declaration=None))
+        self.assertEqual(self.outcome(*passed, second_match=True, expected_declaration=None),
+                         "ambiguous")
         failed = {"kind": "testStarted"}, {"kind": "issueRecorded", "issue": {"isKnown": False}}
-        self.assertEqual(self.outcome(*failed, second_match=True), "ambiguous")
+        self.assertEqual(self.outcome(*failed, second_match=True, expected_declaration=None),
+                         "ambiguous")
+
+    def test_unfinished_selected_test_crash_depends_on_exit_code(self):
+        for exit_code, expected in ((1, "crashed"), (134, "crashed"), (0, None), (124, None)):
+            with self.subTest(exit_code=exit_code):
+                self.assertEqual(self.outcome({"kind": "testStarted"}, exit_code=exit_code),
+                                 expected)
 
     def test_issue_severity_decides_failure(self):
         for issue, expected in (
@@ -576,7 +585,7 @@ class SwiftOutcomeTest(unittest.TestCase):
 
     def test_malformed_event_stream_is_not_evidence(self):
         self.assertIsNone(self.outcome({"kind": "testStarted"}, {"kind": "issueRecorded"},
-                                       {"kind": "testEnded"}))
+                                       {"kind": "testEnded"}, expected_declaration=None))
 
 
 class SwiftReproInfrastructureTest(unittest.TestCase):
