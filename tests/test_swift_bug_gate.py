@@ -442,6 +442,23 @@ class SwiftSourceScanTest(unittest.TestCase):
     def test_unbalanced_test_arguments_do_not_declare_a_repro(self):
         self.assertEqual(self.names("@Test(arguments: [1] func boundary(_ value: Int) {}"), [])
 
+    def test_unbalanced_attribute_arguments_stop_scanning_later_declarations(self):
+        before = """@Test func before() {}
+class LegacyTests: XCTestCase { func testLegacy() {} }
+"""
+        after = """
+@Test func later() {}
+class OtherTests: XCTestCase { func testOther() {} }
+"""
+        self.assertEqual(
+            self.names(before + "@Custom(value: 1)" + after),
+            ["before", "LegacyTests.testLegacy", "later", "OtherTests.testOther"],
+        )
+        self.assertEqual(
+            self.names(before + "@Custom(value: 1" + after),
+            ["before", "LegacyTests.testLegacy"],
+        )
+
 
 class SwiftCrashReproTest(unittest.TestCase):
     def repro(
