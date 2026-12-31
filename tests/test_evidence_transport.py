@@ -40,6 +40,8 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
+from tests._process_wait import wait_for_child_exit
+
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "example/evidence"
 AT = "2026-01-02T03:04:05Z"
@@ -462,7 +464,7 @@ class ClippedLogCleanupTest(unittest.TestCase):
         def kill_group(pid, sig):
             if pid not in denied:
                 # Reproduce Darwin's EPERM for a group with an unreaped zombie.
-                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                wait_for_child_exit(pid)
                 denied.add(pid)
                 raise PermissionError
             killpg(pid, sig)
