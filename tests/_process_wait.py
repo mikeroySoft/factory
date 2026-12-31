@@ -4,6 +4,7 @@ import os
 import select
 import sys
 import time
+from contextlib import closing
 from subprocess import PIPE, Popen, TimeoutExpired
 
 
@@ -18,7 +19,7 @@ def wait_for_child_exit(pid: int) -> None:
     deadline = time.monotonic() + 5
     event = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
                           fflags=select.KQ_NOTE_EXIT)
-    with select.kqueue() as queue:
+    with closing(select.kqueue()) as queue:
         try:
             queue.control([event], 0, 0)
         except ProcessLookupError:
