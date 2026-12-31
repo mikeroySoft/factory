@@ -236,12 +236,47 @@ class OrphanedClaimTest(unittest.TestCase):
                 self.claimed()
                 lifecycle.append(dispatch.EVENTS, exited(outcome))
                 self.assertEqual(dispatch.orphaned_claim(7, lifecycle.read_events(dispatch.EVENTS)), "interrupted")
-        # Another execution's exit says nothing about this claim.
-        lifecycle.append(dispatch.EVENTS, {**exited("completed"), "execution_id": "other"})
+        # Another execution's exit, or any other row, says nothing about this claim.
+        for execution in ("an-other", "other"):
+            lifecycle.append(dispatch.EVENTS, {**exited("completed"), "execution_id": execution})
+        for kind in ("child_exit", "lock_acquired"):
+            lifecycle.append(dispatch.EVENTS, {**exited(None), "kind": kind})
+        dispatch.record("scheduling", ticket=7)
         self.assertEqual(dispatch.orphaned_claim(7, lifecycle.read_events(dispatch.EVENTS)), "interrupted")
         lifecycle.append(dispatch.EVENTS, exited("completed"))
         self.assert_held()
         self.assertEqual(self.rows("claim-orphaned"), [])
+
+    def test_only_a_won_claim_decision_proves_a_local_claim(self):
+        for stage, chosen in (("admit", "claimed"), ("review", "claimed"), ("claim", "blocked"), ("claim", "lost")):
+            lifecycle.append(dispatch.EVENTS, {"event": "decision", "ticket": 7, "stage": stage, "chosen": chosen})
+        self.assertEqual(dispatch.orphaned_claim(7, lifecycle.read_events(dispatch.EVENTS)), "unproven")
+
+    def test_every_listed_orphan_is_handled(self):
+        numbers = (6, 7001, 7002)  # 6 is not an orphan
+        for n in numbers[1:]:
+            dispatch.record("claimed", ticket=n, execution_id="killed")
+        rows = [{**self.issue, "number": n, "assignees": [{"login": "bot"}] if n > 6 else []} for n in numbers]
+        gh = self.gh_json
+
+        def gh_json(args):
+            return json.loads(json.dumps(rows)) if args[1] == "list" else {**gh(args), "assignees": [{"login": "bot"}]}
+
+        with mock.patch.object(dispatch, "gh_json", side_effect=gh_json):
+            dispatch.reclaim_orphans(dispatch.frontier(), True)
+            for n in numbers[1:]:
+                self.log.assert_any_call(f"#{n}: would reclaim (dispatcher killed during its claim)")
+            self.assertEqual(dispatch.reclaim_orphans(dispatch.frontier(), False), set(numbers[1:]))
+        self.assertEqual([row["ticket"] for row in self.rows("reclaim")], list(numbers[1:]))
+
+    def test_dry_run_leaves_an_unreleasable_orphan_unplanned(self):
+        for event in ({"event": "escalate"}, {"event": "reclaim"}):
+            with self.subTest(event=event):
+                self.claimed()
+                dispatch.record(event["event"], ticket=7)
+                self.one_pass(dry_run=True)
+                self.assertEqual(self.picked, [])
+        self.assertFalse([call for call in self.log.call_args_list if "would" in call.args[0]])
 
     def test_approved_ticket_waiting_for_its_merge_stays_assigned(self):
         self.claimed()
@@ -251,7 +286,7 @@ class OrphanedClaimTest(unittest.TestCase):
 
     def test_other_assignees_are_never_released(self):
         self.claimed()
-        for logins in (["alice"], ["bot", "alice"]):
+        for logins in (["alice"], ["zoe"], ["bot", "alice"]):
             with self.subTest(logins=logins):
                 self.issue["assignees"] = [{"login": login} for login in logins]
                 self.assert_held()
@@ -274,7 +309,7 @@ class OrphanedClaimTest(unittest.TestCase):
 
     def test_state_changed_since_the_frontier_read_is_left_alone(self):
         self.claimed()
-        for change in ({"state": "CLOSED"}, {"labels": []}, {"assignees": [{"login": "alice"}]}):
+        for change in ({"state": "CLOSED"}, {"state": "UNKNOWN"}, {"labels": []}, {"assignees": [{"login": "alice"}]}):
             with self.subTest(change=change), mock.patch.dict(self.issue, change):
                 self.assertEqual(dispatch.reclaim_orphan(7), "assigned")
         with mock.patch.dict(self.issue, {"assignees": []}):
@@ -319,10 +354,11 @@ class OrphanedClaimTest(unittest.TestCase):
     def test_own_expired_host_claim_is_checked_and_journaled_once_per_election(self):
         self.cfg.host_name = "tank"
         self.host_claim("tank", 9)
-        for assignees in ([{"login": "bot"}], []):  # killed after, or before, it assigned
-            with self.subTest(assignees=assignees):
+        # Killed after, or before, it assigned.
+        for nonce, assignees in (("n2", [{"login": "bot"}]), ("n1", []), ("n3", [])):
+            with self.subTest(nonce=nonce):
                 self.issue["assignees"] = assignees
-                self.host_claim("tank", 9, nonce=f"n{len(assignees)}")
+                self.host_claim("tank", 9, nonce=nonce)
                 dispatch.record("claimed", ticket=7, execution_id="killed", claim_nonce=self.claims[0]["nonce"])
                 for _ in range(2):
                     self.one_pass()
@@ -488,6 +524,8 @@ class OrphanedClaimTest(unittest.TestCase):
     def test_escalation_that_never_reached_github_is_reported_not_reworked(self):
         self.claimed()
         dispatch.record("escalate", ticket=7, code="gate_failed", reason="gate failed")
+        lifecycle.append(dispatch.EVENTS, {"event": "lifecycle", "kind": "exit", "ticket": 7, "outcome": "escalated",
+                                           "execution_id": "killed", "at": lifecycle._now()})
         for _ in range(2):
             self.assert_held()
         self.assertEqual([row["state"] for row in self.rows("claim-orphaned")], ["escalated"] * 2)
@@ -498,6 +536,10 @@ class OrphanedClaimTest(unittest.TestCase):
             dispatch.record("claim-orphaned", ticket=7, state="unproven", dispatcher_run_id="one")
         dispatch.record("claim-orphaned", ticket=8, state="unproven", dispatcher_run_id="two")
         self.assertEqual(self.watch_keys(), [])
+        dispatch.record("claim-orphaned", ticket=7, state="unproven", dispatcher_run_id="two")
+        dispatch.record("claim-orphaned", ticket=8, state="unproven", dispatcher_run_id="one")
+        [signal] = self.watch_keys()
+        self.assertIn("#7, #8", signal["excerpt"])
 
 
 if __name__ == "__main__":
