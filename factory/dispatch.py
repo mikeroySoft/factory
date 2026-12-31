@@ -4647,7 +4647,7 @@ def _review_rounds_used(n: int) -> int:
     return sum(row.get("event") in {"review-rework", "risk-requeue"} for row in _generation_rows(n))
 
 
-def observe_owner_requeue(n: int, issue: dict, *, escalate_unreadable: bool = True) -> bool:
+def observe_owner_requeue(n: int, issue: dict, escalate_unreadable: bool = True) -> bool:
     """Open a generation when a human released `n`'s latest escalation.
 
     Called wherever a stage first reads the live ticket, before it reads a round budget, so

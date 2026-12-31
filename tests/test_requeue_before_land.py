@@ -119,9 +119,12 @@ class BeforeLandTest(Journal):
                 rows[key] = {"number": row["number"], "state": row["state"], "labels": {"nodes": row["labels"]}}
         return subprocess.CompletedProcess([], int(None in rows.values()), json.dumps({"data": {"repository": rows}}), "")
 
-    def github(self, cmd: list[str], **_kwargs) -> subprocess.CompletedProcess:
+    def github(self, cmd: list[str], check: bool = True, **_kwargs) -> subprocess.CompletedProcess:
         if cmd[:3] == ["gh", "api", "graphql"]:
-            return self.by_number(cmd[-1])
+            result = self.by_number(cmd[-1])
+            if check:
+                result.check_returncode()
+            return result
         if cmd[:3] == ["gh", "issue", "list"]:
             answer = self.listed
         elif cmd[:2] == ["gh", "api"] and cmd[-1].endswith("/issues/7/comments"):
