@@ -127,7 +127,7 @@ class BeforeLandTest(Journal):
             return result
         if cmd[:3] == ["gh", "issue", "list"]:
             answer = self.listed
-        elif cmd[:2] == ["gh", "api"] and cmd[-1].endswith("/issues/7/comments"):
+        elif cmd[:2] == ["gh", "api"] and re.search(r"/issues/\d+/comments$", cmd[-1]):
             answer = self.comments.pop(0) if len(self.comments) > 1 else self.comments[0]
             answer = answer if isinstance(answer, Exception) else [answer]
         else:
@@ -367,12 +367,31 @@ class BeforeLandTest(Journal):
     def test_unclaimed_unassigned_ticket_is_eligible_on_a_named_host(self) -> None:
         self.assertEqual(self.hosted([]), [(7, 1)])
 
+    @staticmethod
+    def claim_comment(association: str) -> dict:
+        now = datetime.now(UTC).isoformat()
+        return {"id": 1, "created_at": now, "user": {"login": "mallory"}, "author_association": association,
+                "body": f"Factory claim: host=other nonce=n1 at={now}"}
+
+    def test_host_evidence_newer_than_preflight_refuses_release_on_an_unnamed_host(self) -> None:
+        self.assertIsNone(self.cfg.host_name)
+        for name, labels, comments in (
+            ("host label", [{"name": "host:other"}], []),
+            ("trusted claim", [], [self.claim_comment("COLLABORATOR")]),
+            ("unreadable claims", [], subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 502")),
+        ):
+            with self.subTest(name):
+                self.fresh[7] = {**self.issue, "labels": [READY, *labels]}
+                self.comments = [comments]
+                self.assertEqual(self.scheduled(), [])  # preflight passed; the locked read must refuse
+                self.assertEqual(self.views, [7])
+        self.fresh[7] = self.issue
+        self.comments = [[self.claim_comment("NONE")]]  # an outsider's comment holds nothing
+        self.assertEqual(self.scheduled(), [(7, 1)])
+
     def test_another_logins_trusted_claim_refuses_release_as_admission_does(self) -> None:
         self.cfg.host_name = "local"
-        now = datetime.now(UTC).isoformat()
-        self.comments = [[{"id": 1, "created_at": now, "user": {"login": "mallory"},
-                           "author_association": "COLLABORATOR",
-                           "body": f"Factory claim: host=other nonce=n1 at={now}"}]]
+        self.comments = [[self.claim_comment("COLLABORATOR")]]
         with mock.patch.object(dispatch, "host_claim_login", return_value="factory"):
             self.assertEqual(self.scheduled(), [])
             self.assertEqual(self.views, [7])
