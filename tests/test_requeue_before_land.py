@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from factory import config, dispatch, generation, lifecycle
+from factory import config, dispatch, lifecycle
 from tests import test_requeue_held_pr as held
 
 AT = "2026-11-05T00:00:00Z"
@@ -43,7 +43,9 @@ class Journal(unittest.TestCase):
 
 
 class ReceiptShapeTest(Journal):
-    ready = {"labels": [READY], "assignees": []}
+    def setUp(self) -> None:
+        super().setUp()
+        self.ready = {"labels": [READY], "assignees": []}
 
     def assert_receipt(self, receipt: dict, **expected) -> None:
         self.assertRegex(receipt["at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")

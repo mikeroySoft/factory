@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Dispatcher passes, including `--land-only`, open the generation of an owner-requeued ticket before landing starts, so landing never counts rounds spent before the requeue. The ticket is read again under its lock first, so a stale listing or another dispatcher's unfinished escalation cannot pass for a requeue. Every `generation` receipt now has `kind="generation"` and `escalation_at`, and its fields are documented in `docs/ticket-flow.md` (#671).
+
 - The bug gate reads Python, Rust, and Swift test sources in Git batches, so adding files no longer adds one subprocess and journal entry per file (#1185).
 
 - The native worker removes the directories of a venv or cache that the model's shell created, not only their files. The leftover empty `.venv` made the gate's `uv run` fail with "not a valid Python environment", so `test` failed whatever the change was.

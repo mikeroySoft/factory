@@ -890,13 +890,22 @@ because a partial rewrite or split may already have changed GitHub.
 ### Owner requeues and ticket generations
 
 A human who moves an escalated ticket back to `ready-for-agent` (by relabeling or with
-the guarded `requeue_agent` action) opens a new **generation** for it. Whichever stage
-first reads the live ticket in that state (land, manager or ticket) in a pass after the
-escalation's own journals one `generation` row with `generation`, `intent`, `source` (`label` or `requeue_agent`),
-`actor`, `decision` and `escalation_at`. Every round budget counts only the rows after
-it. That covers the escalation and manager rounds, frontier manager rounds,
-review-bounce rounds and conflict, gate and risk requeue rounds, so the ticket gets its
-full budget again. A factory release never opens a generation. The dispatcher and
+the guarded `requeue_agent` action) opens a new **generation** for it, journaled as one
+`generation` row ([receipt fields](docs/ticket-flow.md#generation-receipt)). A live pass,
+including `--land-only`, opens it before landing starts. It considers tickets whose latest
+escalation has no recorded release and that GitHub lists as open and `ready-for-agent`,
+then reads each one's state, labels and assignees again under its ticket lock. Only that
+second read can open a generation. A closed, initiative, assigned, claim-held or
+`ready-for-human` ticket opens none. A ticket whose lock is held, or whose read fails, is
+skipped without stopping the pass, and so is the whole step while another dispatcher is
+landing. The land, manager and ticket stages still check each ticket before they read a
+round budget, so a skipped release is picked up there or in a later pass. Resumes bound
+to a host claim are opened at admission. A dry run opens nothing.
+
+Every round budget counts only the rows from that receipt on. That covers the escalation
+and manager rounds, frontier manager rounds, review-bounce rounds and conflict, gate and
+risk requeue rounds, so the ticket gets its full budget again. A factory release never
+opens a generation. The dispatcher and
 manager journal each of their own releases before relabeling: `conflict-requeue`,
 `gate-requeue`, `risk-requeue`, `mutation-proof-wait`, deferred `review-rework`, and RETRY, REWRITE,
 AUTHORIZE or ROUTE `manage` rows. A ticket that is back in `ready-for-agent` and

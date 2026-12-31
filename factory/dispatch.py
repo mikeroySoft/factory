@@ -1545,6 +1545,8 @@ def record(event: str, **fields: object) -> None:
     can be computed from traces rather than reconstructed.
     """
     row = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event, **fields}
+    if event == "generation":
+        row["kind"] = "generation"  # one documented receipt shape, whichever stage opens it
     execution = lifecycle.current()
     if execution is not None:
         row.update(execution_id=execution.execution_id,
@@ -4680,6 +4682,68 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
     return True
 
 
+def observe_owner_requeues(dry_run: bool) -> None:
+    """Open generations for owner-released tickets before landing can count their spent rounds.
+
+    The journal and the ready listing only narrow which tickets to read: each one is read
+    again under its ticket lock before anything opens. `merge.lock` is held as well, because a
+    concurrent landing escalates under it alone and journals `escalate` before it relabels,
+    which would otherwise look like a human release.
+    """
+    if dry_run:
+        return
+    with lifecycle.journal_read_session(EVENTS):
+        events = lifecycle.read_events(EVENTS)
+        escalated = {row.get("ticket") for row in events if row.get("event") == "escalate"}
+        if not escalated:
+            return
+        locks = FACTORY / "locks"
+        locks.mkdir(exist_ok=True)
+        with (locks / "merge.lock").open("w") as landing:
+            try:
+                fcntl.flock(landing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                log("owner requeues: skipped (another dispatcher holds the merge lock)")
+                return
+            try:
+                # Not `list_issues`: its pass-wide copy must not predate landing's own relabels.
+                listed = gh_json(["issue", "list", "--repo", REPO, "--state", "open", "--label", LABEL_AGENT,
+                                  "--limit", str(sys.maxsize), "--json", "number"])
+                ready = sorted(escalated & {issue["number"] for issue in listed})
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+                log(f"owner requeues: skipped (ready listing unavailable: {exc})")
+                return
+            for n in ready:
+                if generation.owner_requeue(events, n) is not None:
+                    _observe_released(n)
+
+
+def _observe_released(n: int) -> None:
+    """`observe_owner_requeue` on a direct read under the ticket lock, for admissible tickets only."""
+    with ticket_lock(n).open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return  # its pipeline is running; the next pass retries
+        try:
+            issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "state,labels,assignees"])
+            if issue["state"].upper() != "OPEN" or any(
+                label["name"] == config.LABEL_INITIATIVE for label in issue["labels"]
+            ):
+                return
+            if cfg.host_name:
+                claims = host_claims(n)
+                if host_claim_hold(n, issue, claims) or (issue["assignees"] and not claims):
+                    return
+                elected = elected_host_claim(claims) or {}
+                if ("owner_requeue" in elected or "owner_requeue_error" in elected
+                        or interrupted_host_claim(n, claims) is not None):
+                    return  # claim recovery belongs to admission, which journals its own receipt
+            observe_owner_requeue(n, issue)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+            log(f"#{n}: owner requeue not observed before landing ({exc})")
+
+
 def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
     record(
         "review-rework", ticket=n, head=head, round=_review_rounds_used(n) + 1,
@@ -6090,7 +6154,8 @@ def process_ticket(
                 events = lifecycle.read_events(EVENTS)
                 record("generation", ticket=n, cause="owner_requeue", source="requeue_agent",
                        generation=generation.current(events, n).number + 1, intent="resume",
-                       decision=owner_requeue["decision"], actor=owner_requeue["actor"])
+                       decision=owner_requeue["decision"], actor=owner_requeue["actor"],
+                       escalation_at=(generation.owner_requeue(events, n) or {}).get("escalation_at"))
             if host_claim is not None:
                 fresh = release_stale_claims(n, fresh, claims, replacement=host_claim.comment["id"])
             record_claim_decision(n, True, admission_id)
@@ -6722,6 +6787,7 @@ def main(argv: list[str]) -> int:
 
         if args.land_only:
             release_step(open_pr=False)
+            observe_owner_requeues(args.dry_run)
             land_pass(args.dry_run)
             return 0
         if not args.dry_run:
@@ -6755,6 +6821,7 @@ def main(argv: list[str]) -> int:
         # A release PR merges before this pass lands a ticket (every ticket edits CHANGELOG.md,
         # which GitHub cannot union-merge), and a new one opens only after landing.
         release_step(open_pr=False)
+        observe_owner_requeues(args.dry_run)
         land_pass(args.dry_run)
         review_intake_pass(args.dry_run)
         if yield_for_update:
