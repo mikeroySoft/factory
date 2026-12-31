@@ -1202,7 +1202,7 @@ def reclaim_orphans(issues: list[dict], dry_run: bool) -> set[int]:
                 state = None
             if held:
                 issue["held"] = held
-        if state:
+        if state and _only_ours(issue["assignees"]):
             record("claim-orphaned", ticket=n, state=state)
     return orphans
 
@@ -1236,7 +1236,8 @@ def frontier() -> list[dict]:
                 if events is None:
                     events = lifecycle.read_events(cfg.factory / "events.jsonl")
                 state = orphaned_claim(n, events, claim)
-                if state not in {None, "running"} and _only_ours(issue["assignees"]):
+                # Only a releasable claim needs the login here; the rest stay held either way.
+                if state not in {None, "running"} and (state not in _RELEASABLE or _only_ours(issue["assignees"])):
                     issue["orphaned"] = state
             if hold:
                 issue["held"] = hold
