@@ -117,7 +117,10 @@ def timed(
         command = [arg if arg.isascii() else arg.encode("utf-8", "backslashreplace").decode("utf-8")
                    for arg in cmd]
     try:
-        out, err = proc.communicate(input_data, timeout=limit)
+        if input_data is None:
+            out, err = proc.communicate(timeout=limit)
+        else:
+            out, err = proc.communicate(input_data, timeout=limit)
         if execution:
             execution.emit("result", command=command, returncode=proc.returncode, timed_out=False)
             if proc.returncode < 0:

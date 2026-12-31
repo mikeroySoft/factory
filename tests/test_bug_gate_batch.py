@@ -11,6 +11,27 @@ from tests.test_swift_bug_gate import PACKAGE, git, repository, snapshot
 
 
 class BatchBugGateTests(unittest.TestCase):
+    def test_binary_timeout_preserves_output_and_reports_timeout_on_stderr(self):
+        cmd = ["git", "cat-file", "--batch"]
+        child = mock.Mock(pid=123)
+        child.communicate.side_effect = [
+            subprocess.TimeoutExpired(cmd, 1),
+            (b"\xffstdout", b"\xfestderr"),
+        ]
+        with (
+            mock.patch.object(gate.subprocess, "Popen", return_value=child),
+            mock.patch.object(gate.os, "killpg") as kill,
+        ):
+            result = gate.timed(cmd, binary=True, input_data=b"object\n", timeout=1)
+
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(result.stdout, b"\xffstdout")
+        self.assertEqual(result.stderr, b"\xfestderr\ncheck timed out after 1s")
+        self.assertEqual(child.communicate.call_args_list, [
+            mock.call(b"object\n", timeout=1), mock.call(),
+        ])
+        kill.assert_called_once_with(child.pid, gate.signal.SIGKILL)
+
     def test_discovery_and_protection_use_bounded_git_calls(self):
         for suffix, source in (
             ("py", "def test_kept():\n    assert True\n"),
