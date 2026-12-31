@@ -208,15 +208,27 @@ class BeforeLandTest(Journal):
                 lifecycle.append(dispatch.EVENTS, escalated())
                 self.assertEqual(self.scheduled(), [*before, (7, number)])
 
-    def test_guarded_requeue_after_a_manager_close_still_opens_a_generation(self) -> None:
-        lifecycle.append(dispatch.EVENTS, {"event": "decision", "stage": "wontfix", "ticket": 7})
-        lifecycle.append(dispatch.EVENTS, guarded())
-        self.assertEqual(self.scheduled(), [(7, 1)])
+    def test_guarded_requeue_names_only_an_escalation_nothing_else_ended(self) -> None:
+        close = {"event": "decision", "stage": "wontfix", "chosen": "CLOSE", "ticket": 7}
+        release = {"event": "conflict-requeue", "ticket": 7}
+        for number, (between, at) in enumerate((([], AT), ([guarded()], AT), ([close], None), ([release], None),
+                                                ([close, guarded()], None)), 1):
+            with self.subTest(between=between):
+                for row in (escalated(), *between, guarded()):
+                    lifecycle.append(dispatch.EVENTS, row)
+                self.assertEqual(self.scheduled()[-1], (7, number))
+                self.assertEqual(self.receipts()[-1]["escalation_at"], at)
+        lifecycle.append(dispatch.EVENTS, guarded())  # the last receipt already released that escalation
+        self.assertEqual(self.scheduled()[-1], (7, 6))
+        self.assertIsNone(self.receipts()[-1]["escalation_at"])
 
     def test_other_rows_after_an_escalation_do_not_settle_it(self) -> None:
         for number, row in enumerate(({"event": "manage", "decision": "HUMAN"}, {"event": "review"},
-                                      {"event": "decision", "stage": "manager"}, {"event": "decision", "stage": "zone"},
-                                      {"event": "attempt", "stage": "wontfix"}, {"event": "review", "stage": "wontfix"}), 1):
+                                      {"event": "decision", "stage": "wontfix", "chosen": config.LABEL_WONTFIX},  # triage
+                                      {"event": "decision", "stage": "manager", "chosen": "CLOSE"},
+                                      {"event": "decision", "stage": "zone", "chosen": "CLOSE"},
+                                      {"event": "attempt", "stage": "wontfix", "chosen": "CLOSE"},
+                                      {"event": "review", "stage": "wontfix", "chosen": "CLOSE"}), 1):
             with self.subTest(row=row):
                 lifecycle.append(dispatch.EVENTS, escalated())
                 lifecycle.append(dispatch.EVENTS, {**row, "ticket": 7})
@@ -266,6 +278,25 @@ class BeforeLandTest(Journal):
         self.assertEqual(self.scheduled(), [(7, 1), (1100, 1)])
         self.assertEqual(self.asked, [[7, *range(1001, 1100)], [1100]])
 
+    def test_an_unusable_batch_does_not_discard_the_others_or_stop_the_pass(self) -> None:
+        for n in range(1001, 1201):
+            lifecycle.append(dispatch.EVENTS, escalated(n))
+        self.found[1200] = self.fresh[1200] = {**self.issue, "number": 1200}
+        answer = self.by_number
+        unusable = ('{"data": {"repository": null}}', '{"data": null}', "", '{"data": {"repository": {}}}')
+        for body in unusable:
+            def middle(query: str, body: str = body) -> subprocess.CompletedProcess:
+                result = answer(query)
+                return subprocess.CompletedProcess([], 1, body, "") if len(self.asked) == 2 else result
+
+            with self.subTest(body=body), mock.patch.object(self, "by_number", side_effect=middle):
+                lifecycle.append(dispatch.EVENTS, escalated())
+                lifecycle.append(dispatch.EVENTS, escalated(1200))
+                opened = self.scheduled()
+                self.assertEqual([len(batch) for batch in self.asked], [100, 100, 1])
+                self.assertEqual([n for n, _ in opened[-2:]], [7, 1200])
+        self.assertEqual(len(self.receipts()), 2 * len(unusable))
+
     def test_nothing_released_leaves_the_landing_lock_alone(self) -> None:
         self.found = {7: {**self.issue, "labels": [HUMAN]}}
         self.assertEqual(self.scheduled(), [])
@@ -277,6 +308,8 @@ class BeforeLandTest(Journal):
             lifecycle.append(dispatch.EVENTS, {"event": event, "ticket": 7})
         self.assertEqual(self.scheduled(), [])
         self.assertEqual((self.asked, self.views), ([], []))
+        del dispatch.__dict__["REPO"]  # callers that stub `configure` leave it unset
+        dispatch.observe_owner_requeues(False)
 
     def test_failed_reads_do_not_block_other_tickets_or_landing(self) -> None:
         unavailable = subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 502")
