@@ -1,10 +1,10 @@
 """#671: owner requeues are journaled before landing, as one documented receipt shape."""
 from __future__ import annotations
 
-import copy
 import fcntl
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -80,6 +80,7 @@ class ReceiptShapeTest(Journal):
                             dispatcher_run_id=None, **label)
 
     def test_only_generation_rows_are_stamped_with_the_receipt_kind(self) -> None:
+        # Decoded, not a literal: the stamp must compare the event's value, not its identity.
         for event in ("claimed", "risk", json.loads('"generation"')):
             dispatch.record(event, ticket=7)
         kinds = {row["event"]: row.get("kind") for row in lifecycle.read_events(dispatch.EVENTS)}
@@ -87,14 +88,17 @@ class ReceiptShapeTest(Journal):
 
 
 class BeforeLandTest(Journal):
-    """`dispatch.main` against a fake GitHub whose listing can disagree with its direct reads."""
+    """`dispatch.main` against a fake GitHub whose listing, by-number and locked reads can disagree."""
 
     def setUp(self) -> None:
         super().setUp()
         self.issue = {"number": 7, "state": "OPEN", "labels": [READY], "assignees": []}
-        self.listed: list[dict] | Exception = [self.issue]  # what `issue list` says
-        self.fresh: dict[int, dict | Exception] = {7: self.issue}  # what `issue view` says
-        self.lists, self.views = 0, []
+        self.listed: list[dict] = [self.issue]  # what a label listing says
+        self.found: dict[int, dict] | Exception = {7: self.issue}  # what the by-number read says, unlocked
+        self.fresh: dict[int, dict | Exception] = {7: self.issue}  # what the locked `issue view` says
+        self.comments: list[list[dict] | Exception] = [[]]  # successive comment reads; the last repeats
+        self.asked, self.views = [], []
+        self.landing_elsewhere = False
         self.at_land: list[dict] | None = None
 
     def lock(self, name: str) -> Path:
@@ -102,21 +106,38 @@ class BeforeLandTest(Journal):
         path.parent.mkdir(exist_ok=True)
         return path
 
-    def github(self, args: list[str], **_kwargs) -> object:
-        if args[:2] == ["issue", "list"]:
-            self.lists += 1
+    def by_number(self, query: str) -> subprocess.CompletedProcess:
+        """GraphQL answers a missing issue with null, and gh then exits 1 but still prints the rest."""
+        self.assertIn('repository(owner: "acme", name: "widgets")', query)
+        self.assertEqual(dispatch.lock_held(self.lock("merge")), self.landing_elsewhere, "discovery needs no lock")
+        self.asked.append([int(n) for n in re.findall(r"issue\(number: (\d+)\)", query)])
+        if isinstance(self.found, Exception):
+            return subprocess.CompletedProcess([], 1, "", str(self.found))
+        rows = {f"i{n}": self.found.get(n) for n in self.asked[-1]}
+        for key, row in rows.items():
+            if row is not None:
+                rows[key] = {"number": row["number"], "state": row["state"], "labels": {"nodes": row["labels"]}}
+        return subprocess.CompletedProcess([], int(None in rows.values()), json.dumps({"data": {"repository": rows}}), "")
+
+    def github(self, cmd: list[str], **_kwargs) -> subprocess.CompletedProcess:
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            return self.by_number(cmd[-1])
+        if cmd[:3] == ["gh", "issue", "list"]:
             answer = self.listed
+        elif cmd[:2] == ["gh", "api"] and cmd[-1].endswith("/issues/7/comments"):
+            answer = self.comments.pop(0) if len(self.comments) > 1 else self.comments[0]
+            answer = answer if isinstance(answer, Exception) else [answer]
         else:
-            self.assertEqual(args[:2], ["issue", "view"])
-            self.assertEqual(set(args[-1].split(",")), {"state", "labels", "assignees"})
-            n = int(args[2])
+            self.assertEqual(cmd[:3], ["gh", "issue", "view"])
+            self.assertEqual(set(cmd[-1].split(",")), {"state", "labels", "assignees"})
+            n = int(cmd[3])
             self.assertTrue(dispatch.lock_held(dispatch.ticket_lock(n)), "read without the ticket lock")
             self.assertTrue(dispatch.lock_held(self.lock("merge")), "read while a landing could escalate")
             self.views.append(n)
             answer = self.fresh[n]
         if isinstance(answer, Exception):
             raise answer
-        return copy.deepcopy(answer)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(answer), "")
 
     def land(self, _dry_run: bool) -> None:
         self.at_land = self.receipts()
@@ -127,14 +148,14 @@ class BeforeLandTest(Journal):
     def scheduled(self, *argv: str) -> list[tuple[int, int]]:
         """One pass; returns (ticket, generation) of every receipt already journaled at `land_pass` entry."""
         dispatch.configure(self.cfg)
-        self.lists, self.views, self.at_land = 0, [], None
+        self.asked, self.views, self.at_land = [], [], None
         with mock.patch.object(dispatch, "pin_root", return_value=[]), \
                 mock.patch.object(config, "load", return_value=self.cfg), \
                 mock.patch.object(config, "engine_commit", return_value=None), \
                 mock.patch.object(dispatch, "github_preflight", return_value=None), \
                 mock.patch.object(dispatch, "_sweep_stale_factory_tempdirs"), \
                 mock.patch.object(dispatch, "worker_health_pass"), \
-                mock.patch.object(dispatch, "gh_json", side_effect=self.github), \
+                mock.patch.object(dispatch, "_gh_read", side_effect=self.github), \
                 mock.patch.object(dispatch, "land_pass", side_effect=self.land), \
                 mock.patch.object(dispatch, "review_intake_pass"), \
                 mock.patch("factory.manage.manage_pass"), \
@@ -166,6 +187,38 @@ class BeforeLandTest(Journal):
                 self.assertEqual(self.views, [7])
         self.assertEqual(self.receipts(), [])
 
+    def test_listing_that_omits_a_released_ticket_cannot_hide_it(self) -> None:
+        self.listed = []
+        self.assertEqual(self.scheduled(), [(7, 1)])
+
+    def test_merged_closed_and_resolved_tickets_stay_settled_until_they_escalate_again(self) -> None:
+        for number, settled in enumerate(({"event": "merged"}, {"event": "decision", "stage": "wontfix", "chosen": "CLOSE"},
+                                          {"event": "decision", "stage": "wontfix", "chosen": "RESOLVE"}), 1):
+            with self.subTest(settled=settled):
+                before = [(7, count) for count in range(1, number)]
+                lifecycle.append(dispatch.EVENTS, escalated())
+                lifecycle.append(dispatch.EVENTS, {**settled, "ticket": 7})
+                self.assertEqual(self.scheduled(), before)
+                self.assertEqual((self.asked, self.views), ([], []))
+                dispatch.observe_owner_requeue(7, self.issue)  # the other stages agree
+                self.assertEqual(len(self.receipts()), number - 1)
+                lifecycle.append(dispatch.EVENTS, escalated())
+                self.assertEqual(self.scheduled(), [*before, (7, number)])
+
+    def test_guarded_requeue_after_a_manager_close_still_opens_a_generation(self) -> None:
+        lifecycle.append(dispatch.EVENTS, {"event": "decision", "stage": "wontfix", "ticket": 7})
+        lifecycle.append(dispatch.EVENTS, guarded())
+        self.assertEqual(self.scheduled(), [(7, 1)])
+
+    def test_other_rows_after_an_escalation_do_not_settle_it(self) -> None:
+        for number, row in enumerate(({"event": "manage", "decision": "HUMAN"}, {"event": "review"},
+                                      {"event": "decision", "stage": "manager"}, {"event": "decision", "stage": "zone"},
+                                      {"event": "attempt", "stage": "wontfix"}, {"event": "review", "stage": "wontfix"}), 1):
+            with self.subTest(row=row):
+                lifecycle.append(dispatch.EVENTS, escalated())
+                lifecycle.append(dispatch.EVENTS, {**row, "ticket": 7})
+                self.assertEqual(self.scheduled()[-1], (7, number))
+
     def test_closed_initiative_and_assigned_tickets_are_not_released(self) -> None:
         for change in ({"state": "CLOSED"}, {"state": "UNKNOWN"}, {"assignees": [{"login": "alice"}]},
                        {"labels": [READY, {"name": config.LABEL_INITIATIVE}]}):
@@ -177,40 +230,59 @@ class BeforeLandTest(Journal):
     def test_dry_run_and_held_locks_change_nothing(self) -> None:
         before = dispatch.EVENTS.read_bytes()
         self.assertEqual(self.scheduled("--dry-run"), [])
-        self.assertEqual((self.lists, self.views), (0, []))
+        self.assertEqual((self.asked, self.views), ([], []))
         for name in ("7", "merge"):
+            self.landing_elsewhere = name == "merge"
             with self.subTest(lock=name), self.lock(name).open("w") as holder, \
                     mock.patch.object(self, "land", side_effect=lambda _: setattr(self, "at_land", self.receipts())):
                 fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.assertEqual(self.scheduled(), [])
                 self.assertEqual(self.views, [])
+        self.landing_elsewhere = False
         self.assertEqual(dispatch.EVENTS.read_bytes(), before)
         self.assertEqual(self.scheduled(), [(7, 1)])  # the next free pass retries
 
-    def test_only_listed_tickets_with_an_unresolved_escalation_are_read(self) -> None:
+    def test_only_released_tickets_with_an_unresolved_escalation_are_read_again(self) -> None:
         lifecycle.append(dispatch.EVENTS, {"event": "claimed", "ticket": 8})  # never escalated
         lifecycle.append(dispatch.EVENTS, escalated(9))
         lifecycle.append(dispatch.EVENTS, {"event": "conflict-requeue", "ticket": 9})  # factory release
-        lifecycle.append(dispatch.EVENTS, escalated(10))  # parked or closed: not listed as ready
+        for n in (12, 10):
+            lifecycle.append(dispatch.EVENTS, escalated(n))
         lifecycle.append(dispatch.EVENTS, escalated(11, reason="manager_failed"))
-        self.listed = [{"number": n} for n in (11, 9, 8, 7)]
+        self.found |= {n: {**self.issue, "number": n} for n in (8, 9, 11)}
+        self.found |= {10: {**self.issue, "number": 10, "labels": [HUMAN]},
+                       12: {**self.issue, "number": 12, "state": "CLOSED"}}
         self.assertEqual(self.scheduled(), [(7, 1)])
-        self.assertEqual((self.lists, self.views), (1, [7]))
+        self.assertEqual((self.asked, self.views), ([[7, 10, 12]], [7]))
+
+    def test_many_unresolved_escalations_are_looked_up_a_hundred_at_a_time(self) -> None:
+        for n in range(1001, 1101):
+            lifecycle.append(dispatch.EVENTS, escalated(n))
+        self.found[1100] = self.fresh[1100] = {**self.issue, "number": 1100}
+        self.assertEqual(self.scheduled(), [(7, 1), (1100, 1)])
+        self.assertEqual(self.asked, [[7, *range(1001, 1100)], [1100]])
+
+    def test_nothing_released_leaves_the_landing_lock_alone(self) -> None:
+        self.found = {7: {**self.issue, "labels": [HUMAN]}}
+        with mock.patch.object(dispatch, "_try_lock", wraps=dispatch._try_lock) as taken:
+            self.assertEqual(self.scheduled(), [])
+        self.assertEqual({call.args[1:] for call in taken.call_args_list}, {("r",)})  # probes only
 
     def test_no_escalation_history_costs_no_github_read(self) -> None:
         dispatch.EVENTS.write_text("")
         for event in ("claimed", "merged"):
             lifecycle.append(dispatch.EVENTS, {"event": event, "ticket": 7})
         self.assertEqual(self.scheduled(), [])
-        self.assertEqual((self.lists, self.views), (0, []))
+        self.assertEqual((self.asked, self.views), ([], []))
 
     def test_failed_reads_do_not_block_other_tickets_or_landing(self) -> None:
         unavailable = subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 502")
         lifecycle.append(dispatch.EVENTS, escalated(8))
-        self.listed = unavailable
+        lifecycle.append(dispatch.EVENTS, escalated(9))  # deleted or transferred since
+        self.found = unavailable
         self.assertEqual(self.scheduled(), [])
-        self.listed = [{"number": 7}, {"number": 8}]
-        self.fresh = {7: unavailable, 8: {**self.issue, "number": 8}}
+        self.found = {7: self.issue, 8: {**self.issue, "number": 8}}
+        self.fresh = {7: unavailable, 8: self.found[8]}
         self.assertEqual(self.scheduled(), [(8, 1)])
         self.assertEqual(self.views, [7, 8])
 
@@ -222,7 +294,7 @@ class BeforeLandTest(Journal):
         self.cfg.host_name = "local"
         self.fresh[7] = {**self.issue, "labels": [READY, *({"name": name} for name in labels)],
                          "assignees": [{"login": login} for login in assignees]}
-        with mock.patch.object(dispatch, "host_claims", side_effect=lambda _n: self.answer(claims)), \
+        with mock.patch.object(dispatch, "host_claim_state", side_effect=lambda _n, **_kw: (self.answer(claims), "")), \
                 mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]), \
                 mock.patch.object(dispatch, "host_claim_login", return_value="factory"):
             opened = self.scheduled()
@@ -259,6 +331,32 @@ class BeforeLandTest(Journal):
     def test_unclaimed_unassigned_ticket_is_eligible_on_a_named_host(self) -> None:
         self.assertEqual(self.hosted([]), [(7, 1)])
 
+    def test_another_logins_trusted_claim_refuses_release_as_admission_does(self) -> None:
+        self.cfg.host_name = "local"
+        now = datetime.now(UTC).isoformat()
+        self.comments = [[{"id": 1, "created_at": now, "user": {"login": "mallory"},
+                           "author_association": "COLLABORATOR",
+                           "body": f"Factory claim: host=other nonce=n1 at={now}"}]]
+        with mock.patch.object(dispatch, "host_claim_login", return_value="factory"):
+            self.assertEqual(self.scheduled(), [])
+            self.assertEqual(self.views, [7])
+            self.comments[0][0]["author_association"] = "NONE"  # an outsider's comment holds nothing
+            self.assertEqual(self.scheduled(), [(7, 1)])
+
+    def test_unreadable_shared_intent_is_skipped_without_escalating(self) -> None:
+        self.cfg.host_name = "local"
+        self.fresh[7] = {**self.issue, "labels": [READY, {"name": "host:local"}]}
+        for argv in ([], ["--land-only"]):
+            with self.subTest(argv=argv), mock.patch.object(dispatch, "escalate") as escalate, \
+                    mock.patch.object(dispatch, "host_claim_login", return_value="factory"):
+                self.comments = [[], subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 502")]
+                self.assertEqual(self.scheduled(*argv), [])
+                self.assertEqual((self.views, len(self.comments)), ([7], 1))  # claims read, intent did not
+                escalate.assert_not_called()
+        self.comments = [[]]
+        with mock.patch.object(dispatch, "host_claim_login", return_value="factory"):
+            self.assertEqual(self.scheduled(), [(7, 1)])
+
 
 class ElectionBoundResumeTest(unittest.TestCase):
     """The held-PR recovery fixture of `test_requeue_held_pr`, borrowed without its tests."""
@@ -269,7 +367,8 @@ class ElectionBoundResumeTest(unittest.TestCase):
 
     def resume(self) -> dict:
         self.requeue()
-        self.module.observe_owner_requeues(False)
+        with mock.patch.object(self.module, "_ready_tickets", return_value=[7]):
+            self.module.observe_owner_requeues(False)
         rows = lifecycle.read_events(self.module.EVENTS)
         self.assertFalse([row for row in rows if row["event"] == "generation"], "admission owns this resume")
         [issue] = self.module.frontier()
