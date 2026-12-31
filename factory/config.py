@@ -113,7 +113,7 @@ KNOWN_KEYS = {
 }
 # Normalized numeric fields of an `llm-usage` event; a worker profile maps each to JSON paths.
 USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cost")
-CHECK_KEYS = ("name", "run", "exclusive", "when", "proof")
+CHECK_KEYS = ("name", "run", "exclusive", "when", "proof", "swift_package")
 CHECK_TIERS = ("attempt", "pr", "release")
 # Repository-owned opt-in (`proof = "mutation-v1"` on a `when = "pr"` check): High-risk PR
 # gates then accept that check only from the runner's own completion record, never from
@@ -150,6 +150,7 @@ class Check:
     so two worktrees never run them at once. `when = "pr"` checks skip the
     attempt gate and run once per PR head, before review; `when = "release"`
     checks run only from `factory gate --tier release` (CI, on a `v*` tag).
+    Set `swift_package` for SwiftPM checks that accept appended repro options.
     """
 
     name: str
@@ -157,6 +158,7 @@ class Check:
     exclusive: bool = False
     when: str = "attempt"
     proof: str | None = None
+    swift_package: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -999,7 +1001,16 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
         if proof is not None and (proof != MUTATION_PROOF or when != "pr"):
             raise ConfigError(f'{path}: gate.check[{i}].proof ({c.get("name")!r}) must be '
                               f'"{MUTATION_PROOF}" on a when = "pr" check, got {proof!r}')
-        cfg.checks.append(Check(c["name"], list(c["run"]), bool(c.get("exclusive", False)), when, proof))
+        swift_package = c.get("swift_package")
+        if swift_package is not None:
+            where = f'{path}: gate.check[{i}] ({c.get("name")!r})'
+            if (not isinstance(swift_package, str) or not swift_package.strip()
+                    or "\0" in swift_package or Path(swift_package).is_absolute()
+                    or ".." in Path(swift_package).parts):
+                raise ConfigError(f"{where}: swift_package must be a repository-relative path")
+            swift_package = Path(swift_package)
+        cfg.checks.append(Check(c["name"], list(c["run"]), bool(c.get("exclusive", False)),
+                                when, proof, swift_package))
     names = [c.name for c in cfg.checks]
     if len(set(names)) != len(names) or {"conflict-markers", "leak-scan", "protected-paths"} & set(names):
         raise ConfigError(f"{path}: gate check names must be unique and not conflict-markers/leak-scan/protected-paths")

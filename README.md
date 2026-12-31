@@ -1267,15 +1267,24 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    label instead. If `factory-add-only-override` is already present and protection
    still fails, the escalation explicitly rules out repeated manager `AUTHORIZE`.
    The add-only override does not authorize `[gate].protected_paths`. On `bug`
-   tickets the attempt gate also compares every existing Python test function and
-   every Rust `#[test]` function (including tests inside `src/*.rs`) with the base. Deleting
-   or changing one, including adding `@unittest.skip`, pytest skip/xfail, or
-   Rust `#[ignore]`, fails as `protected-tests`; other languages retain the
-   configured path-based add-only policy. `factory-add-only-override` bypasses
-   that function check as well, so manager authorization also works on bug
-   tickets. It still requires every pre-existing assertion in modified add-only
-   Python test files to remain present in the same test function (including
-   duplicate occurrences, mock `assert*` calls, and pytest assertion helpers).
+   tickets the attempt gate also compares every existing Python test function
+   and Rust `#[test]` function (including tests inside `src/*.rs`) with the base.
+   Existing Swift test files are immutable on bug tickets: add new tests in
+   new files. The gate freezes tracked Swift files under `Tests/` (ignoring
+   case), files with XCTest or Swift Testing markers, and files outside
+   `Sources/` with `func test…` declarations. It rejects adding, modifying, or
+   deleting `Package.swift` or `Package@swift-*.swift` at or above those files,
+   even if no manifest existed at the merge-base. This is file-level protection,
+   not a runtime inventory: cross-file shadowing and unmarked helpers outside
+   `Tests/` are not covered ([#1329](https://github.com/mikeroySoft/factory/issues/1329)).
+   Deleting or changing a protected test fails as `protected-tests`; other
+   languages retain the configured path-based add-only policy.
+   On bug tickets, `factory-add-only-override` bypasses the entire existing-test
+   check, including the Swift test-file and manifest freeze. Only
+   `--add-only-allow` exempts individual paths. The label still requires every
+   pre-existing assertion in modified add-only Python test files to remain
+   present in the same test function (including duplicate occurrences, mock
+   `assert*` calls, and pytest assertion helpers).
    Non-test helper assertions are protected too. Renaming or deleting tests,
    adding skip/xfail markers, changing enclosing conditions or loops, wrapping
    assertions in conditional/loop/exception handlers, or adding early exits
@@ -1299,9 +1308,59 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    a later retry, review bounce, or manager FIX, not just the first branch commit.
    The dispatcher finds the earliest first-parent commit after base that adds
    the declared test and requires a subsequent commit. It runs the test at its
-   introduction commit (it must fail) and at HEAD (it must pass);
-   both results are written to the gate report and the gate
-   decision trace. A `No repro test: <reason>` line in the ticket body or an
+   introduction commit (it must fail) and at HEAD (it must pass); both results
+   are written to the gate report and decision trace.
+   Supported repro languages are Python (pytest/unittest), Rust, and Swift
+   Testing `@Test` functions in SwiftPM (including parameterized tests and
+   `@Suite` members). Swift IDs use `Suite.function` (or `function` for
+   top-level tests), with a package-qualified alias such as
+   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. XCTest repros
+   are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
+   write the repro as a Swift Testing `@Test` instead. Put it in a file absent
+   at the merge-base and leave that file unchanged after the test commit.
+   Put any later tests in a separate file.
+   A crash counts as red only if the same declaration that passes at HEAD
+   entered its body, was the only test still running at exit, and the run
+   exited unsuccessfully without timing out.
+
+   Set `swift_package` on each SwiftPM test check the gate should use for
+   reproduction. It is the repository-relative package directory (`"."` for
+   the root), not a target or manifest path. For example:
+
+   ```toml
+   [[gate.check]]
+   name = "benitokit-tests"
+   run = ["scripts/gate-env.sh", "packages/BenitoKit", "swift", "test"]
+   swift_package = "packages/BenitoKit"
+   ```
+
+   The gate passes `run` verbatim and appends the repro filter and reporting
+   options, which any wrapper must forward to `swift test` for that package.
+   It does not remove existing options, so avoid filters or reporting options
+   that conflict. Omit `swift_package` on unrelated checks. Only attempt-tier
+   checks run repros (`when = "pr"` and `"release"` ones don't). If no such check
+   declares the repro's package, the gate fails and tells you which `swift_package`
+   setting to add; it never substitutes a default command. Keep `.factory.toml`
+   and any wrappers in `protected_paths`.
+
+   A target can compile sources below another package's nested manifest. Such a
+   test can use a check for any enclosing package; a package-qualified ID allows
+   only that package's checks, and names the package's own test first.
+
+   For Swift, the gate tries the nearest package's checks first, each package's
+   in declaration order, at HEAD. A launcher
+   failure or no evidence of the selected test lets the next check try; a
+   recorded test failure stops selection. Only a check that records the test
+   passing and exits successfully is rerun at the test-introduction commit,
+   where the test must fail or the Swift build must fail to compile. A skipped
+   test, zero or multiple matching functions in the repro file, or zero
+   executed parameter cases do not establish a pass. If the test runs and fails
+   at the test commit, it must be the declaration that passes at HEAD, not
+   another one with the same name in a different `#if` branch.
+   A package-qualified Swift ID never selects a Rust test. An unqualified ID
+   fails as ambiguous if the branch adds both a Swift test and another
+   language's test with that name.
+   A `No repro test: <reason>` line in the ticket body or an
    authenticated triage account's `Triage:` comment records the nonempty reason
    and skips only this fail-before/pass-after check. Other commenters and worker
    handoffs cannot grant this exemption; triage comments grant no protected-path

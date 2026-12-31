@@ -213,6 +213,14 @@ exclusive = false
 # name = "lint"
 # run = ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
 #
+# Swift Testing @Test repros require an attempt-tier check declaring its repository-relative package ("." for root).
+# Wrappers must forward the appended filter and reporting options to swift test.
+# XCTest repros are rejected pending #1320. Existing-test protection covers both frameworks.
+# [[gate.check]]
+# name = "swift-tests"
+# run = ["scripts/test-kit.sh"]
+# swift_package = "packages/Kit"
+
 # [[gate.check]]
 # name = "e2e"
 # run = ["make", "e2e"]

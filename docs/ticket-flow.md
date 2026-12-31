@@ -148,6 +148,30 @@ flowchart TB
   class REPORTER,HUMAN,CI,UPSTREAM,EXTPR out
 ```
 
+## Bug reproduction
+
+`bug-repro` supports Python (pytest/unittest), Rust, and Swift Testing `@Test`
+functions in SwiftPM, including custom target paths, parameterized functions,
+and `@Suite` members.
+The handoff's `Repro test:` names the test, such as
+`HomeMedicineCardTests.hiddenAfter24h` or
+`packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`.
+A Swift repro requires an attempt-tier test check declaring `swift_package = "packages/BenitoKit"`
+(or `"."` for a root package). For a test below a nested manifest, any enclosing
+package counts. With no matching declaration, the gate fails and
+names the setting to add; unrelated checks need no declaration. The gate appends
+the filter and reporting options to `run` without rewriting it. Swift selects by
+execution at HEAD and uses only the selected check at the test commit. The gate
+requires red at the test-introduction commit and green at HEAD. XCTest repros
+are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
+write a Swift Testing `@Test` repro instead. Introduce it in a new file and
+leave that file unchanged after the test commit; put later tests in a separate
+file. Existing Swift test files and SwiftPM manifests at or above them are
+immutable on bug tickets, independently of the configured checks and SwiftPM.
+Semantic shadowing from another file is outside this static guarantee and
+tracked separately for runtime test inventory on Swift hosts. See
+[the gate contract](../README.md).
+
 ## Owner requeues
 
 The human `RFH` to `RFA` edge opens a ticket generation (`dispatch.observe_owner_requeue`,
