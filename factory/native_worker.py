@@ -356,6 +356,13 @@ class Harness:
         hidden = _ignored() - self.kept - self.written.keys()
         for path in [*hidden, *(path for path, state in status.items() if state == "??")]:
             _remove(self.root / path)
+        # A directory emptied here is the shell's too: a bare `.venv` stops the gate's `uv run`.
+        for path in hidden:
+            with suppress(OSError):  # Not empty: something kept lives there.
+                for parent in (self.root / path).parents:
+                    if parent == self.root:
+                        break
+                    parent.rmdir()
         tracked = [path for path, state in status.items() if state != "??"]
         if tracked:
             _git("checkout", "HEAD", "--", *tracked)
@@ -453,16 +460,24 @@ class Harness:
         print(f"native worker: focused tests: {' '.join(targets)}", flush=True)
         paused = signal.alarm(0)  # As a gate run: bounded by the gate's per-check timeout.
         try:
-            with tempfile.TemporaryFile() as log, subprocess.Popen(
-                [*self.focused, *targets], stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, process_group=0, env=env,
-            ) as proc:
-                try:
-                    done = _watched(proc, "focused tests", self.check_timeout)
-                finally:
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                passed = proc.wait() == 0 and done
+            # The worker owns cleanup: a killed test cannot remove its own temp files.
+            with (
+                tempfile.TemporaryDirectory(
+                    prefix="factory-focused-tests-", ignore_cleanup_errors=True,
+                ) as scratch,
+                tempfile.TemporaryFile(dir=scratch) as log,
+            ):
+                env.update(TMPDIR=scratch, TMP=scratch, TEMP=scratch)
+                with subprocess.Popen(
+                    [*self.focused, *targets], stdin=subprocess.DEVNULL, stdout=log,
+                    stderr=subprocess.STDOUT, process_group=0, env=env,
+                ) as proc:
+                    try:
+                        done = _watched(proc, "focused tests", self.check_timeout)
+                    finally:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    passed = proc.wait() == 0 and done
                 log.seek(0)
                 output = log.read().decode("utf-8", errors="replace")
         except OSError as exc:

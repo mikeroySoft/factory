@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The native worker removes the directories of a venv or cache that the model's shell created, not only their files. The leftover empty `.venv` made the gate's `uv run` fail with "not a valid Python environment", so `test` failed whatever the change was.
+
 - A mutant whose test exception cannot be formatted, such as a chained argument-less `PackageNotFoundError` on Python 3.15, is scored as caught instead of making the mutation check incomplete. Crashed or interrupted test processes still count as incomplete (#1316).
 
 - Unchanged distilled lessons now finish the learn batch without a commit, branch, PR, or retry on the next pass. Real commit failures still leave the batch eligible for retry and include Git's error in the journal (#1260).

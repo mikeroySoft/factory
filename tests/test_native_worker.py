@@ -392,6 +392,28 @@ class ChatWorkerTest(WorkerTest):
         self.assertIn("check timed out after 3s", feedback)
         self.assertIn("native worker: focused tests still running\n", result.stdout)
 
+    def test_dispatched_focused_tests_clean_up_tempdirs_on_timeout(self):
+        self.config(GLOBS + "timeout = 3\n")
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        test = (
+            "import tempfile, time, unittest\n\nclass Slow(unittest.TestCase):\n"
+            "    def test_slow(self):\n"
+            "        with tempfile.TemporaryDirectory(prefix='factory-test-home-') as home:\n"
+            "            print('created', home, flush=True)\n"
+            "            time.sleep(300)\n"
+        )
+        self.turn(call("write_file", path="tests/test_slow.py", content=test),
+                  call("check", name="test"))
+        self.turn(call("blocked", detail="stop after the check"))
+        with mock.patch.dict(self.git_env, FACTORY_DISPATCH_GATE="1", TMPDIR=str(tmp)):
+            result = self.worker()
+        self.outcome(result, "scope_conflict")
+        feedback = self.tool_results(1)[-1]
+        self.assertRegex(feedback, r"created .*/factory-test-home-\w+")
+        self.assertIn("check timed out after 3s", feedback)
+        self.assertEqual(list(tmp.iterdir()), [])
+
     def test_gate_time_does_not_count_against_the_timeout(self):
         slow = "import time, unittest\n\nclass Slow(unittest.TestCase):\n" \
                "    def test_slow(self):\n        time.sleep(3)\n"
@@ -765,6 +787,18 @@ class ChatWorkerTest(WorkerTest):
                          "?? .factory-prompt.md\n?? .factory/\n!! cache/")
         self.assertEqual(sorted(path.name for path in (self.repo / "cache").iterdir()), ["kept"])
         self.assertEqual(list(outside.iterdir()), [])
+
+    def test_shell_made_venv_leaves_no_empty_directories(self):
+        # `uv run` refuses a `.venv` that has its directories but none of its files.
+        (self.repo / ".git" / "info" / "exclude").write_text("venv/\n")
+        self.turn(
+            call("write_file", path="value.py", content=FIXED),
+            call("shell", command="mkdir -p venv/lib/site; echo made > venv/lib/site/module.py"),
+            call("commit", message="Fix the value"),
+        )
+        self.turn(finish("Fixed value()"))
+        self.outcome(self.worker(), "completed")
+        self.assertFalse((self.repo / "venv").exists())
 
     def test_failures_before_and_at_the_endpoint(self):
         result = self.worker(sandbox="unavailable")
