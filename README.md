@@ -1225,6 +1225,14 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    its lock is released, then the pass exits. Ticket `git fetch` and `git push`
    commands run one at a time, and every dispatcher log line from a ticket is
    tagged `#<n>` after the `[dispatch]` prefix.
+   Every dispatcher `git fetch`, including the one that pins the root, gets up
+   to three attempts, 2s and 8s apart, when git exits 128 with a transient
+   remote failure: a cut-off ref listing, `early EOF`, `RPC failed`, a DNS
+   failure, a reset or dropped connection, or HTTP 5xx. Each such failure is
+   logged and records `git-fetch-transient` with `command`, `attempt` (1 to 3),
+   `delay` in seconds (null when giving up), and the redacted stderr `reason`.
+   Other failures, such as authentication, another HTTP status or a missing
+   ref, are not retried; those and a failed third attempt still raise.
 3. **Work.** The worker gets the issue, its comments, standing instructions
    (commit incrementally, never touch `main`, never `git stash`, finish with
    `factory gate`), and — on retries — the previous gate report or the
