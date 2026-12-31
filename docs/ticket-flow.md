@@ -265,6 +265,7 @@ model and run a new worker attempt.
 | `dispatch.escalate` | ``worker killed by {} (budget_exceeded) before gate; last gate passed; worktree kept at {}`` | Budget-killed worker after the current generation's last passing gate → escalate (`budget`, not `gate_failed`) |
 | `dispatch.observe_owner_requeue` | ``shared requeue decision unavailable: {}; refusing to resume`` | Shared owner intent could not be read or validated → escalate before starting work; preserve unreadable host claims |
 | `dispatch.process_ticket` | ``{}; worktree kept at {}`` | worker round or review bounce → escalate (`scope_conflict`: the native worker's own `blocked` reason, `worker blocked: …`; no gate, retry, push or PR; `factory watch` never files it) |
+| `dispatch.reclaim_orphan` | ``dispatcher killed during its claim; worktree {} {}`` | Orphaned claim whose worktree has uncommitted changes, is mid-merge or is unreadable → escalate (`orphaned_claim`), worktree kept |
 | `dispatch.process_ticket` | ``worker edited protected paths`` | worker round → escalate |
 | `dispatch.process_ticket` | ``worker removed or changed existing tests`` | worker round → escalate (add-only or protected-tests check; the escalation detail names the check and clearing label) |
 | `dispatch.process_ticket` | ``wall-clock budget ({} min) exceeded`` | worker round → escalate |

@@ -7,10 +7,13 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from factory import lifecycle
+from factory import config, dispatch, lifecycle, watch
 from tests import test_dispatch_lifecycle as smoke
 
 # Issue assignment is the state under test; everything else goes to the shared stand-in.
@@ -131,6 +134,252 @@ class KilledDispatcherTest(unittest.TestCase):
         self.assertEqual(story, ["claimed", "reclaim", "claimed"])
         self.assertEqual(self.edits(8), [])
         self.assertIn("#8: skipped (assigned)", result.stdout + result.stderr)
+
+
+class OrphanedClaimTest(unittest.TestCase):
+    """The same recovery in process, one hazard at a time, with real git worktrees and locks."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {
+            lifecycle.CONTEXT_ENV: "", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        }))
+        self.cfg = config.Config(root, "acme/widgets", signoff=False)
+        self.enterContext(mock.patch.multiple(
+            dispatch, create=True, cfg=self.cfg, ROOT=root, REPO=self.cfg.repo, FACTORY=self.cfg.factory,
+            EVENTS=self.cfg.factory / "events.jsonl", MAX_ACTIVE=1,
+        ))
+        self.enterContext(mock.patch.object(dispatch, "_ESCALATED", set()))
+        self.issue = {
+            "number": 7, "title": "ready ticket", "labels": [{"name": config.LABEL_AGENT}], "state": "OPEN",
+            "assignees": [{"login": "Bot"}], "createdAt": "2026-01-01T00:00:00Z", "body": "",
+        }
+        self.claims, self.edits, self.picked = [], [], []
+        self.edit_fails = False
+        self.real_run = dispatch.run
+        for name, value in {
+            "gh_json": self.gh_json, "run": self.run_command, "host_claim_login": lambda: "bot",
+            "host_claims": lambda n: self.claims, "open_blockers": lambda *a: [], "fairness_session": dict,
+            "process_ticket": lambda issue, *a: self.picked.append(issue["number"]),
+        }.items():
+            self.enterContext(mock.patch.object(dispatch, name, value))
+        self.log = self.enterContext(mock.patch.object(dispatch, "log"))
+
+    def gh_json(self, args):
+        self.assertIn(args[:2], (["issue", "list"], ["issue", "view"]), args)
+        row = json.loads(json.dumps(self.issue))
+        return [row] if args[1] == "list" else row
+
+    def run_command(self, cmd, *args, **kwargs):
+        if cmd[0] == "git":
+            return self.real_run(cmd, *args, **kwargs)
+        if cmd[:3] == ["gh", "issue", "edit"]:
+            if self.edit_fails:
+                raise subprocess.CalledProcessError(1, cmd)
+            self.edits.append(cmd[cmd.index("--repo") + 2:])
+            if "--remove-assignee" in cmd:
+                self.issue["assignees"] = []
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def claimed(self, execution="killed"):
+        dispatch.record("claimed", ticket=7, execution_id=execution)
+
+    def one_pass(self, dry_run=False):
+        self.picked.clear()
+        if dry_run:
+            dispatch.ticket_pass(1, True)
+        else:
+            with lifecycle.scope(dispatch.EVENTS, "dispatcher", dispatcher=True, lazy=True):
+                dispatch.ticket_pass(1, False)
+
+    def rows(self, event):
+        return [row for row in lifecycle.read_events(dispatch.EVENTS) if row.get("event") == event]
+
+    def worktree(self):
+        wt = self.cfg.factory / "wt-7"
+        wt.mkdir(parents=True)
+        for args in (["init", "-q", "-b", "agent/7"], ["config", "user.name", "t"], ["config", "user.email", "t@t"],
+                     ["commit", "-q", "--allow-empty", "-m", "base"]):
+            subprocess.run(["git", *args], cwd=wt, check=True)
+        return wt
+
+    def assert_held(self):
+        self.one_pass()
+        self.assertEqual((self.edits, self.picked, self.rows("reclaim")), ([], [], []))
+
+    def test_clean_orphan_is_released_journaled_and_ranked_in_the_same_pass(self):
+        self.claimed()
+        wt = self.worktree()
+        (wt / ".factory-prompt.md").write_text("the dispatcher's own file is not unfinished work")
+        self.one_pass()
+        self.assertEqual(self.edits, [["--remove-assignee", "@me"]])
+        self.assertEqual([row["ticket"] for row in self.rows("reclaim")], [7])
+        self.assertEqual(self.picked, [7])
+        self.assertEqual(self.rows("claim-orphaned"), [])
+
+    def test_kill_before_the_claimed_row_is_recovered_from_the_claim_decision(self):
+        dispatch.record_claim_decision(7, True, None)
+        self.one_pass()
+        self.assertEqual(self.picked, [7])
+
+    def test_reconciled_interruption_is_an_orphan_but_a_finished_attempt_is_not(self):
+        def exited(outcome):
+            return {"event": "lifecycle", "kind": "exit", "ticket": 7, "execution_id": "killed",
+                    "outcome": outcome, "at": lifecycle._now()}
+
+        for outcome in ("interrupted", "unknown", "mechanism_failure"):
+            with self.subTest(outcome=outcome):
+                self.claimed()
+                lifecycle.append(dispatch.EVENTS, exited(outcome))
+                self.assertEqual(dispatch.orphaned_claim(7, lifecycle.read_events(dispatch.EVENTS)), "interrupted")
+        # Another execution's exit says nothing about this claim.
+        lifecycle.append(dispatch.EVENTS, {**exited("completed"), "execution_id": "other"})
+        self.assertEqual(dispatch.orphaned_claim(7, lifecycle.read_events(dispatch.EVENTS)), "interrupted")
+        lifecycle.append(dispatch.EVENTS, exited("completed"))
+        self.assert_held()
+        self.assertEqual(self.rows("claim-orphaned"), [])
+
+    def test_approved_ticket_waiting_for_its_merge_stays_assigned(self):
+        self.claimed()
+        dispatch.record("approved", ticket=7)
+        self.assert_held()
+        self.assertEqual(self.rows("claim-orphaned"), [])
+
+    def test_other_assignees_are_never_released(self):
+        self.claimed()
+        for logins in (["alice"], ["bot", "alice"]):
+            with self.subTest(logins=logins):
+                self.issue["assignees"] = [{"login": login} for login in logins]
+                self.assert_held()
+        self.assertEqual(self.rows("claim-orphaned"), [])
+
+    def test_unreadable_login_holds_the_ticket_without_failing_the_pass(self):
+        self.claimed()
+        with mock.patch.object(dispatch, "host_claim_login", side_effect=subprocess.CalledProcessError(1, "gh")):
+            self.assert_held()
+
+    def test_live_lock_holds_the_ticket(self):
+        self.claimed()
+        with dispatch.ticket_lock(7).open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(dispatch.reclaim_orphan(7), "assigned")
+            [issue] = dispatch.frontier()
+        self.assertEqual(issue["held"], "assigned")
+        self.assertNotIn("orphaned", issue)
+        self.assertEqual(self.edits, [])
+
+    def test_state_changed_since_the_frontier_read_is_left_alone(self):
+        self.claimed()
+        for change in ({"state": "CLOSED"}, {"labels": []}, {"assignees": [{"login": "alice"}]}):
+            with self.subTest(change=change), mock.patch.dict(self.issue, change):
+                self.assertEqual(dispatch.reclaim_orphan(7), "assigned")
+        self.cfg.host_name = "tank"
+        self.claims = [{"host": "ultron"}]
+        self.assertEqual(dispatch.reclaim_orphan(7), "assigned")
+        self.assertEqual(self.edits, [])
+
+    def test_named_host_without_a_claim_comment_recovers_only_its_own_claim(self):
+        self.cfg.host_name = "tank"
+        self.assert_held()
+        self.assertEqual([row["state"] for row in self.rows("claim-orphaned")], ["unproven"])
+        self.claimed()
+        self.one_pass()
+        self.assertEqual(self.picked, [7])
+
+    def test_unfinished_worktree_escalates_and_is_kept(self):
+        def dirty(wt):
+            (wt / "half.txt").write_text("half")
+
+        def merging(wt):
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True)
+            (wt / ".git" / "MERGE_HEAD").write_text(head.stdout)
+
+        def broken(wt):
+            (wt / ".git" / "HEAD").unlink()
+
+        def no_git(wt):
+            (wt / ".git").rename(wt / "git")
+
+        for damage, reason in ((dirty, "has uncommitted changes"), (merging, "is mid-merge"),
+                               (broken, "is unreadable"), (no_git, "is not a git worktree")):
+            with self.subTest(reason=reason):
+                wt = self.worktree()
+                damage(wt)
+                self.edits.clear()
+                self.issue["assignees"] = [{"login": "bot"}]
+                self.claimed()
+                self.one_pass(dry_run=True)
+                self.assertEqual((self.edits, self.picked), ([], []))
+                self.one_pass()
+                self.assertEqual(self.picked, [])
+                self.assertEqual(self.edits, [["--remove-assignee", "@me", "--remove-label", config.LABEL_AGENT,
+                                               "--add-label", config.LABEL_HUMAN]])
+                row = self.rows("escalate")[-1]
+                self.assertEqual(row["code"], "orphaned_claim")
+                self.assertIn(reason, row["reason"])
+                self.assertTrue(wt.is_dir())
+                self.assertEqual(self.rows("reclaim"), [])
+                wt.rename(self.cfg.factory / f"kept-{damage.__name__}")
+
+    def test_blocked_orphan_is_released_but_not_ranked(self):
+        self.claimed()
+        with mock.patch.object(dispatch, "open_blockers", return_value=[3]):
+            self.one_pass()
+        self.assertEqual(self.edits, [["--remove-assignee", "@me"]])
+        self.assertEqual(self.picked, [])
+
+    def test_orphan_found_by_a_mid_pass_refresh_is_reclaimed(self):
+        self.claimed()
+        found = dispatch.frontier()
+        with mock.patch.object(dispatch, "WATCH_POLL", 0), \
+                mock.patch.object(dispatch, "frontier", side_effect=[[], found]):
+            self.one_pass()
+        self.assertEqual(self.edits, [["--remove-assignee", "@me"]])
+        self.assertEqual(self.picked, [7])
+
+    def test_dry_run_plans_the_reclaim_without_writing(self):
+        self.claimed()
+        before = lifecycle.read_events(dispatch.EVENTS)
+        self.one_pass(dry_run=True)
+        self.assertEqual((self.edits, self.picked), ([], [7]))
+        self.assertEqual(lifecycle.read_events(dispatch.EVENTS), before)
+        self.log.assert_any_call("#7: would reclaim (dispatcher killed during its claim)")
+
+    def watch_keys(self):
+        with mock.patch.object(watch, "failed_units", return_value=[]), \
+                mock.patch.object(watch, "runtime_errors", return_value=[]):
+            found = watch.signals(self.cfg, lifecycle.read_events(dispatch.EVENTS))
+        return [signal for signal in found if signal["kind"] == "orphaned-claim"]
+
+    def test_watch_files_a_claim_stuck_for_more_than_one_pass_until_it_is_recovered(self):
+        self.claimed()
+        self.edit_fails = True
+        self.one_pass()
+        self.assertEqual(self.picked, [])
+        self.assertEqual(self.watch_keys(), [], "one pass may still recover it")
+        self.one_pass()
+        [signal] = self.watch_keys()
+        self.assertIn("#7", signal["excerpt"])
+        self.assertEqual(signal["latest"], self.rows("claim-orphaned")[-1]["at"])
+        self.assertIn("orphaned-claim", watch.body(signal, self.cfg.repo))
+        self.edit_fails = False
+        self.one_pass()
+        self.assertEqual(self.picked, [7])
+        self.assertEqual(self.watch_keys(), [])
+
+    def test_escalation_that_never_reached_github_is_reported_not_reworked(self):
+        self.claimed()
+        dispatch.record("escalate", ticket=7, code="gate_failed", reason="gate failed")
+        for _ in range(2):
+            self.assert_held()
+        self.assertEqual([row["state"] for row in self.rows("claim-orphaned")], ["escalated"] * 2)
+        self.assertEqual(len(self.watch_keys()), 1)
+
+    def test_repeated_sightings_within_one_pass_are_not_filed(self):
+        for _ in range(3):
+            dispatch.record("claim-orphaned", ticket=7, state="unproven", dispatcher_run_id="one")
+        dispatch.record("claim-orphaned", ticket=8, state="unproven", dispatcher_run_id="two")
+        self.assertEqual(self.watch_keys(), [])
 
 
 if __name__ == "__main__":

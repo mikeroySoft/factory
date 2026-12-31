@@ -1,8 +1,9 @@
 """`factory watch`: file engine failures and persistent host conditions in the engine repo.
 
 One pass reads lifecycle failures, host-condition streaks, failed `factory-*` systemd
-units, `dashboard --runtime-json` failures, and escalation codes repeating across
-REPEAT_MIN tickets within REPEAT_DAYS days. It fingerprints each by reason, unit,
+units, `dashboard --runtime-json` failures, claims still orphaned after more than one
+dispatcher pass, and escalation codes repeating across REPEAT_MIN tickets within
+REPEAT_DAYS days. It fingerprints each by reason, unit,
 journal source or code, not by stage, reader code or install. Engine failures file as
 `bug`; host conditions file as `bug,host` only after their uninterrupted streak reaches
 `[watch].host_failure_minutes`. An open engine issue with the same fingerprint gets this
@@ -218,6 +219,17 @@ def repeated_escalations(events: list[dict]) -> dict[str, list[dict]]:
             by_code.setdefault(row["code"], []).append(row)  # rows without a code are `unknown`: never filed
     return {code: rows for code, rows in by_code.items()
             if len({r.get("ticket") for r in rows}) >= REPEAT_MIN}
+
+
+def stuck_claims(events: list[dict]) -> list[dict]:
+    """Orphaned-claim sightings of tickets that stayed stuck across more than one dispatcher pass."""
+    seen: dict[object, list[dict]] = {}
+    for row in events:
+        if row.get("event") == "claim-orphaned":
+            seen.setdefault(row.get("ticket"), []).append(row)
+        elif row.get("event") in {"claimed", "reclaim", "escalate"}:
+            seen.pop(row.get("ticket"), None)
+    return [row for rows in seen.values() if len({r.get("dispatcher_run_id") for r in rows}) > 1 for row in rows]
 
 
 def _dispatcher_cause(row: dict) -> str:
@@ -718,6 +730,16 @@ def signals(
                       "excerpt": "\n".join(f"- #{r.get('ticket')}: {r.get('reason')} ({r.get('packet')})" for r in rows),
                       "command": "zcat -f .factory/events.jsonl* | grep -F "
                       f"{shlex.quote(json.dumps({'code': code}, separators=(',', ':'))[1:-1])}"}
+    if rows := stuck_claims(events):
+        key = fingerprint("orphaned-claim", "assigned")
+        tickets = sorted({r["ticket"] for r in rows})
+        found[key] = {
+            "fingerprint": key, "kind": "orphaned-claim", "stage": "frontier", "key": "assigned",
+            "rows": rows, "log": None, "latest": max(str(r["at"]) for r in rows),
+            "excerpt": "Assigned to the dispatcher and ready-for-agent with no live ticket lock across "
+                       f"more than one pass: {', '.join(f'#{n}' for n in tickets)}",
+            "command": "zcat -f .factory/events.jsonl* | grep -F '\"event\":\"claim-orphaned\"'",
+        }
     for alarm in band_signals(cfg, events, now):
         found[alarm["fingerprint"]] = alarm
     for signal in found.values():
