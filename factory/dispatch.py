@@ -4771,6 +4771,10 @@ def _observe_released(n: int) -> None:
                 if ("owner_requeue" in elected or "owner_requeue_error" in elected
                         or interrupted_host_claim(n, claims) is not None):
                     return  # claim recovery belongs to admission, which journals its own receipt
+            elif problem := host_setup_problem(
+                None, "", issue["labels"], _shared_requeue_rows(n, "comments"),
+            ):
+                raise HostSetupError(problem)  # newer than preflight; admission refuses it too
             observe_owner_requeue(n, issue, escalate_unreadable=False)
         except (HostSetupError, OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
             log(f"#{n}: owner requeue not observed before landing ({exc})")

@@ -897,7 +897,9 @@ escalation has no recorded release or outcome, looks them up by number (one requ
 100) and keeps the open `ready-for-agent` ones. It then reads each one's state, labels and
 assignees again under its ticket lock. Only that second read can open a generation. A
 closed, initiative, claim-held or `ready-for-human` ticket opens none, nor does one that
-admission would refuse for its assignee or for another login's host claim. A ticket whose
+admission would refuse for its assignee or for another login's host claim. With
+`host_name` unset, any `host:` label or trusted claim comment on the ticket refuses it,
+even one that appeared after the pass's repository check. A ticket whose
 lock is held, or whose read fails, is skipped without being escalated or stopping the
 pass; a failed lookup request skips only the tickets in it. The whole step is skipped while
 another dispatcher is landing. The land, manager and
