@@ -3081,6 +3081,10 @@ class DispatchTest(unittest.TestCase):
 
         from factory import binding, dispatch, results
 
+        # The fixture's dates are fixed, so its 365-day retention window must not follow the real clock.
+        now = results.datetime(2026, 12, 1, tzinfo=UTC)
+        clock = self.enterContext(mock.patch.object(results, "_now", return_value=now))
+
         def make_baseline(initiative: int, marker: str) -> dict:
             sections = {name: f"{name} {marker}" for name in binding.SECTIONS}
             return {
@@ -3235,6 +3239,7 @@ class DispatchTest(unittest.TestCase):
             # Accepted within the 90-day payload window, unlike the expired fixtures above.
             from datetime import datetime, timedelta
             recent = datetime.now(UTC) - timedelta(hours=3)
+            clock.return_value = datetime.now(UTC)
             at = lambda hours: (recent + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
             events = [
                 {"event": "plan-bound", "ticket": n, "schema_version": 1, "baseline": prior_baseline, "issue": issue},
