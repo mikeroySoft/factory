@@ -17,7 +17,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from factory import lifecycle
@@ -52,11 +52,13 @@ def _gate_seconds(journal: Path, offset: int, wanted: Callable[[dict], bool]) ->
     rows = [row for row in lifecycle.read_tail(journal, offset) if row.get("event") == "lifecycle"]
     ids = {row["execution_id"] for row in rows if wanted(row)}
     started, ended = (
-        {row["execution_id"]: datetime.fromisoformat(row["at"]).timestamp()
+        {row["execution_id"]: datetime.fromisoformat(row["at"])
          for row in rows if row["kind"] == kind}
         for kind in ("enter", "exit")
     )
-    return sum(ended.get(execution, time.time()) - started[execution] for execution in ids & started.keys())
+    now = datetime.fromtimestamp(time.time(), UTC)
+    return sum((ended.get(execution, now) - started[execution]).total_seconds()
+               for execution in ids & started.keys())
 
 
 class Budget:

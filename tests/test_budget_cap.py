@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from contextlib import chdir
 from datetime import UTC, datetime
 from pathlib import Path
@@ -300,6 +301,26 @@ class BudgetTest(unittest.TestCase):
             self.now += 5
         self.assertEqual(allowance.measured["worker_gate"], 124)
 
+    def test_gate_running_when_the_deadline_strikes_moves_it(self):
+        allowance = self.budget()
+        polls = []
+
+        class Process:
+            def wait(_self, timeout):
+                self.now += 60  # exactly the deadline, again and again
+                polls.append(self.now)
+                if len(polls) < 4:
+                    raise subprocess.TimeoutExpired("worker", timeout)
+
+        cfg = SimpleNamespace(exit_grace=0, idle_timeout=0)
+        with budget.active(allowance), allowance.worker("w"), \
+                mock.patch.object(dispatch, "cfg", cfg, create=True), \
+                mock.patch.object(dispatch, "_activity", return_value=(None,) * 4):
+            self.gate("enter")
+            self.assertIsNone(
+                dispatch._watch(Process(), self.root, self.root, self.root, allowance.deadline(), (None,) * 4))
+        self.assertEqual(polls, [60, 120, 180, 240])
+
     def test_gates_a_worker_runs_side_by_side_count_once(self):
         self.now = 500.0
         allowance = self.budget()
@@ -443,6 +464,10 @@ class DeadlineTest(TicketTest):
         self.assertEqual(self.passes(gates_fail=1), 2)
         self.assertEqual(self.journaled("escalate"), [])
 
+    def test_a_failed_gate_with_time_left_is_retried(self):
+        self.assertEqual(self.passes(gates_fail=1, worker_minutes=10), 2)
+        self.assertEqual(self.journaled("escalate"), [])
+
     def test_a_deadline_reached_exactly_still_allows_a_review_bounce(self):
         self.assertEqual(self.passes(reviews=0), 2)
         self.assertEqual(self.journaled("escalate"), [])
@@ -490,9 +515,11 @@ class ManagerFixTest(unittest.TestCase):
         escalate = self.fix([])
         escalate.assert_called_once_with(9, reason, None, code="budget")
         self.fix([], owned=False).assert_not_called()
-        self.fix([config.LABEL_HUMAN]).assert_not_called()
+        cause = str(uuid.uuid4())
+        with mock.patch.object(dispatch, "_latest_decision_id", return_value=cause):
+            self.fix([config.LABEL_HUMAN]).assert_not_called()
         receipt = self.events("decision")[-1]
-        self.assertEqual(receipt["causes"], [])
+        self.assertEqual(receipt["causes"], [{"decision_id": cause, "relation": "follows"}])
         self.assertEqual(receipt["options"],
                          [{"option": "FIX_FAILED", "eligible": True, "reason": f"budget: {reason}"}])
         self.assertEqual((receipt["chosen"], receipt["rationale"]), ("FIX_FAILED", f"budget: {reason}"))
