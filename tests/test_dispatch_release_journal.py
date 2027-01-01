@@ -1,6 +1,7 @@
 """Assignment-release receipts name the requeue path, and the requeued open PR stays eligible."""
 from __future__ import annotations
 
+import subprocess
 import unittest
 from unittest import mock
 
@@ -58,6 +59,20 @@ class RefreshReleaseJournalTest(unittest.TestCase):
             self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
             self.assertEqual([row["exit_path"] for row in self.events("assignee-cleared")], ["conflict-requeue"])
             self.assertNotIn("held", dispatch.frontier()[0])
+
+    def test_refused_conflict_requeue_does_not_stop_the_land_pass(self):
+        run = self.github.run
+
+        def refuse(cmd, *args, check=True, **kwargs):
+            if cmd[:3] == ["gh", "issue", "edit"]:
+                if check:
+                    raise subprocess.CalledProcessError(1, cmd, stderr="refused")
+                return subprocess.CompletedProcess(cmd, 1, "", "refused")
+            return run(cmd, *args, check=check, **kwargs)
+
+        with mock.patch.multiple(dispatch, gh_json=self.github.gh_json, run=refuse):
+            self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
+        self.assertEqual(self.events("assignee-cleared"), [])
 
 
 class WatchClosureTest(unittest.TestCase):

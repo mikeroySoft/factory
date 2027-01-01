@@ -1161,6 +1161,12 @@ def unclaim(
         delete_host_claim(n, owned)
 
 
+def requeue(n: int, exit_path: str, *, check: bool = False) -> None:
+    """Hand the ticket back to a worker; the caller journals its own requeue row first."""
+    unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
+            assignee_last=True, check=check, exit_path=exit_path)
+
+
 def frontier() -> list[dict]:
     """Open `ready-for-agent` issues; an ineligible one carries `held` naming why, never ranked."""
     issues = list_issues(LABEL_AGENT, "number,title,labels,assignees,createdAt")
@@ -4149,10 +4155,7 @@ def sync_staged(n: int, wt: Path) -> tuple[str, str] | None:
 def defer_mutation_proof(n: int, head: str, source: str) -> None:
     """Requeue a raced base proof without charging worker or review budgets."""
     record("mutation-proof-wait", ticket=n, head=head, source=source)
-    unclaim(
-        n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-        assignee_last=True, check=True, exit_path="mutation-proof-wait",
-    )
+    requeue(n, "mutation-proof-wait", check=True)
     log(f"#{n}: mutation proof base moved during {source}; retrying next pass")
 
 
@@ -4801,8 +4804,7 @@ def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
         findings=findings, deferred=deferred,
     )
     if deferred:
-        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-                assignee_last=True, check=True, exit_path="review-rework")
+        requeue(n, "review-rework", check=True)
 
 
 def _actionable_review(n: int, head: str, verdict: str | None, findings: str, pr_failed: bool) -> bool:
@@ -5002,8 +5004,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
             remote_head, remote_head, [],
         )
         record("conflict-requeue", ticket=n, pr=pr, head=remote_head, verb=verb, files=conflicts, round=rounds + 1)
-        unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-                assignee_last=True, exit_path="conflict-requeue")
+        requeue(n, "conflict-requeue")
         log(f"#{n}: PR #{pr} {verb} onto {cfg.main} conflicts in {', '.join(conflicts)}; requeued to a worker")
         return False
     head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
@@ -5132,8 +5133,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
                 reports=reports, changed_files=changed_files, unrelated=unrelated, round=rounds + 1,
                 refreshed_head=head, evidence_ref=evidence_ref,
             )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-                    assignee_last=True, exit_path="gate-requeue")
+            requeue(n, "gate-requeue")
             log(f"#{n}: PR #{pr} gate failed twice after {verb} onto {cfg.main}; requeued to a worker")
             return False
     if not ok:
@@ -5203,8 +5203,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
                 "risk-requeue", ticket=n, pr=pr, head=head,
                 packet=state["packet"], round=rounds + 1,
             )
-            unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
-                    assignee_last=True, exit_path="risk-requeue")
+            requeue(n, "risk-requeue")
             log(f"#{n}: PR #{pr} High-risk checks disagreed after refresh; requeued to a worker")
             return False
         withdraw(
