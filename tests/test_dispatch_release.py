@@ -10,7 +10,7 @@ from contextlib import nullcontext, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
-from factory import lifecycle, schedule
+from factory import generation, lifecycle, schedule
 from tests import test_host_claims
 
 
@@ -100,6 +100,34 @@ class DispatchRelease(unittest.TestCase):
         self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
         self.assertEqual(module.frontier()[0].get("held"), "assigned")
         self.assertEqual(self.cleared(module), [])
+        # The next pass settles it once, and never under a live run's lock.
+        with module.ticket_lock(7).open("w") as lock:
+            module.fcntl.flock(lock, module.fcntl.LOCK_EX)
+            module.settle_assignments()
+        self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
+        self.github.open_prs = [{"number": 70}]
+        module.settle_assignments()
+        self.assertEqual(self.github.issue["assignees"], [])
+        self.assertEqual(self.cleared(module), [(7, "@me", "settled")])
+        self.assertEqual(module.frontier()[0].get("held"), "open agent PR #70")
+        calls = len(self.github.calls)
+        module.settle_assignments()
+        self.assertEqual(len(self.github.calls), calls)
+
+    def test_pr_closed_between_approval_and_cleanup_leaves_no_assignment(self):
+        for host in (None, "tank"):
+            with self.subTest(host=host):
+                self.setUp()
+                module = self.dispatcher(host)
+                read = module.gh_json
+                with mock.patch.object(module, "gh_json", side_effect=lambda args, read=read: (
+                        [{"number": 70, "labels": []}] if args[:2] == ["pr", "list"] and "all" in args
+                        else read(args))):
+                    module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+                self.assertEqual(self.github.issue["assignees"], [])
+                self.assertEqual(self.cleared(module), [(7, "@me", "done")])
+                self.after_ttl(module)
+                self.assertNotIn("held", module.frontier()[0])
 
     def exit_through(self, module, path):
         """Run ticket 7 to one exit while a human also assigns themselves mid-run."""
@@ -209,7 +237,7 @@ class DispatchRelease(unittest.TestCase):
         self.github.issue["assignees"] = [{"login": "0aa"}, {"login": "zzz"}]
         module = self.publishing(self.dispatcher("tank"))
         module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
-        self.assertNotIn("Factory assignment", self.github.comments[0]["body"])
+        self.assertNotIn("Factory assignment: human", self.github.comments[0]["body"])
         self.assertEqual(self.github.issue["assignees"], [{"login": "0aa"}, {"login": "zzz"}])
 
     def failing_unassign(self, module):
@@ -244,20 +272,135 @@ class DispatchRelease(unittest.TestCase):
         self.assertIn("#7: assignment cleanup failed", output.getvalue())
         self.assertFalse(module.lock_held(module.ticket_lock(7)))
 
-    def test_failed_cleanup_of_a_failed_claim_still_returns_the_host_claim(self):
-        module = self.dispatcher("tank")
+    def test_failed_cleanup_of_a_failed_claim_surfaces_and_the_next_pass_recovers(self):
+        for host in (None, "tank"):
+            with self.subTest(host=host):
+                self.setUp()
+                module = self.dispatcher(host)
+                run = module.run
+
+                def github(cmd, *args, run=run, **kwargs):
+                    if "--add-assignee" in cmd:
+                        run(cmd, *args, **kwargs)
+                    if "--add-assignee" in cmd or "--remove-assignee" in cmd:
+                        raise subprocess.CalledProcessError(1, cmd, stderr="offline")
+                    return run(cmd, *args, **kwargs)
+
+                output = io.StringIO()
+                with mock.patch.object(module, "run", side_effect=github), redirect_stdout(output):
+                    with self.assertRaises(subprocess.CalledProcessError) as raised:
+                        module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+                    module.settle_assignments()
+                self.assertIn("--remove-assignee", raised.exception.cmd)
+                self.assertIn("retry next pass", output.getvalue())
+                self.assertIn("claim-failed", [row["event"] for row in lifecycle.read_events(module.EVENTS)])
+                self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
+                self.assertEqual(len(self.github.comments), int(host is not None))
+                self.assertEqual((module._ASSIGNMENTS, self.cleared(module)), ({}, []))
+                if host:  # another host can take the assignment over once the claim expires
+                    other = self.dispatcher("ultron")
+                    self.after_ttl(other)
+                    self.assertNotIn("held", other.frontier()[0])
+                later = self.dispatcher_state(host)
+                later.settle_assignments()
+                self.assertEqual(self.github.issue["assignees"], [])
+                self.assertEqual(self.cleared(later), [(7, "@me", "settled")])
+                self.after_ttl(later)
+                self.assertNotIn("held", later.frontier()[0])
+                self.assertEqual(self.launched, [])
+
+    def dispatcher_state(self, host):
+        """A new dispatcher process over the same checkout and journal."""
+        (self.root / (host or "single") / ".factory" / "wt-7").rmdir()
+        return self.dispatcher(host)
+
+    def test_human_assignment_to_the_shared_login_survives_later_processes(self):
+        for host in (None, "tank"):
+            for predates in (True, False):
+                with self.subTest(host=host, predates=predates):
+                    self.setUp()
+                    human = [{"login": "@me"}]
+                    if predates:
+                        self.github.issue["assignees"] = list(human)
+                    module = self.publishing(self.dispatcher(host))
+                    module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
+                    self.assertEqual(self.github.issue["assignees"], human if predates else [])
+                    self.github.issue["assignees"] = list(human)
+                    self.github.open_prs = []
+                    # Every host reads the reassignment as a person's hold, not a stale claim's.
+                    readers = [self.dispatcher_state(host)] + ([self.dispatcher("ultron")] if host else [])
+                    for reader in readers:
+                        self.after_ttl(reader)
+                        self.assertEqual(reader.frontier()[0].get("held"), "assigned")
+                    later = readers[0]
+                    later.settle_assignments()
+                    before = self.cleared(later)
+                    with mock.patch.object(later, "escalation_packet",
+                                           return_value=(later.FACTORY / "packet.md", 1)), \
+                            self.accepting_comments(later):
+                        later.escalate(7, "CI failed", None, code="ci_failed")
+                    self.assertEqual(self.github.issue["assignees"], human)
+                    self.assertIn({"name": "ready-for-human"}, self.github.issue["labels"])
+                    self.assertEqual(self.cleared(later), before)
+
+    def accepting_comments(self, module, refuse=()):
         run = module.run
 
         def github(cmd, *args, **kwargs):
-            if "--add-assignee" in cmd:
-                run(cmd, *args, **kwargs)
-            if "--add-assignee" in cmd or "--remove-assignee" in cmd:
-                raise subprocess.CalledProcessError(1, cmd, stderr="offline")
+            if cmd[:3] == ["gh", "issue", "comment"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if any(flag in cmd for flag in refuse):
+                return subprocess.CompletedProcess(cmd, 1, "", "refused")
             return run(cmd, *args, **kwargs)
 
-        with mock.patch.object(module, "run", side_effect=github):
-            self.assertIsNone(module.process_ticket(copy.deepcopy(self.github.issue), 1, False))
-        self.assertEqual((self.github.comments, self.launched), ([], []))
+        return mock.patch.object(module, "run", side_effect=github)
+
+    def test_escalation_alone_does_not_release_the_open_pr_to_a_forced_run(self):
+        module = self.dispatcher(None)
+        self.github.open_prs = [{"number": 70}]
+        module.record("approved", ticket=7)
+        with mock.patch.object(module, "escalation_packet", return_value=(module.FACTORY / "packet.md", 1)), \
+                self.accepting_comments(module):
+            module.escalate(7, "approval withdrawal failed", None, code="gh_failed")
+        self.github.issue["assignees"] = []
+        for labels in (["ready-for-human"], [], ["ready-for-agent", "ready-for-human"]):
+            with self.subTest(labels=labels):
+                self.github.issue["labels"] = [{"name": name} for name in labels]
+                module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
+                self.assertEqual(self.launched, [])
+        self.github.issue["labels"] = [{"name": "ready-for-agent"}]
+        self.github.open_prs = [{"number": 70, "labels": [{"name": "factory-approved"}]}]
+        self.assert_not_dispatched(module, "open agent PR #70")
+        for labels in ([{"name": "aaa"}, {"name": "zzz"}], []):
+            self.github.open_prs = [{"number": 70, "labels": labels}]
+            self.assertNotIn("held", module.frontier()[0])
+        module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
+        self.assertEqual(self.launched, [None])
+
+    def test_escalation_github_refused_holds_the_ticket_until_the_next_pass_applies_it(self):
+        for host in (None, "tank"):
+            with self.subTest(host=host):
+                self.setUp()
+                module = self.publishing(self.dispatcher(host))
+                with self.accepting_comments(module, refuse=["ready-for-human"]), \
+                        mock.patch.object(module, "pr_gate_and_review", return_value=("REJECT", "", False)):
+                    module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+                self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
+                self.github.issue["assignees"] = []  # even without it, the escalation never took effect
+                self.assertTrue(module.frontier()[0]["held"])
+                self.github.issue["assignees"] = [{"login": "@me"}]
+                later = self.dispatcher_state(host)
+                self.assertIsNone(generation.owner_requeue(lifecycle.read_events(later.EVENTS), 7))
+                self.assertNotIn(7, later._ESCALATED)
+                later.settle_assignments()
+                self.assertEqual(self.github.issue["assignees"], [])
+                self.assertEqual([row for row in self.github.issue["labels"]
+                                  if not row["name"].startswith("host:")], [{"name": "ready-for-human"}])
+                self.assertEqual(self.cleared(later), [(7, "@me", "review_revise")])
+                self.assertIsNotNone(generation.owner_requeue(lifecycle.read_events(later.EVENTS), 7))
+                calls = len(self.github.calls)
+                later.settle_assignments()
+                self.assertEqual(len(self.github.calls), calls)
 
     def test_later_skipped_pass_does_not_touch_the_assignment_an_earlier_run_kept(self):
         module = self.dispatcher(None)
@@ -319,8 +462,6 @@ class DispatchRelease(unittest.TestCase):
         self.assertEqual(self.launched, [None])
 
     def test_journaled_release_matches_ticket_numbers_by_value(self):
-        from factory import generation
-
         rows = json.loads('[{"ticket": 1269, "event": "claimed", "at": "x"}]')
         self.assertEqual(generation.unreleased_since(rows, json.loads("1269")), "x")
         self.assertEqual(generation.unreleased_since(rows, 1268), "")

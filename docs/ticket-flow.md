@@ -234,7 +234,7 @@ a transition indexed now and checked against its implementation once #488 lands.
 | `dispatch.acquire_host_claim` | — | `*` | Add this host's `host:<name>` label before the comment election |
 | `dispatch.approve_pr` | `factory-approved` | `factory-approved` | Approve; withdraw again if the PR changed while labelling |
 | `dispatch.delete_host_claim` | `*` | `*` | Remove the host label before deleting its last claim; restore it if comment deletion fails and the claim remains |
-| `dispatch.escalate` | `ready-for-agent` | `ready-for-human` | Every escalation |
+| `dispatch.escalate` | `ready-for-agent` | `ready-for-human` | Every escalation; `settle_assignments` retries one GitHub refused on the next pass |
 | `dispatch.merge_pass_locked` | `factory-approved` | — | CI fail, or cancel after steps ran; missing approval evidence; journaled REQUEST_CHANGES or REVISE |
 | `dispatch.push_and_pr` | — | `*` | Caller's PR label; ticket PRs pass none |
 | `dispatch.refresh_pr_branch` | `factory-approved` | — | Behind main: approval withdrawn before refresh |

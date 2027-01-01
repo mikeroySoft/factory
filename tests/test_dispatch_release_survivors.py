@@ -7,7 +7,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
-from factory import lifecycle
+from factory import generation, lifecycle
 from tests import test_host_claims
 
 
@@ -74,15 +74,23 @@ class DispatchReleaseSurvivors(unittest.TestCase):
         self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
         self.assertEqual(self.cleared(tank), [])
 
-    def test_transition_outside_a_run_names_the_login_only_when_the_claim_proves_it(self):
-        tank = self.dispatcher("tank")
-        with mock.patch.object(tank, "host_claim_login", return_value="factory-bot") as login:
-            tank.unclaim(7)
-            login.assert_not_called()
-            claim = self.github.add_claim("tank", datetime.now(UTC))
-            claim["user"] = {"login": "factory-bot"}
-            tank.unclaim(7, exit_path="ci_failed")
-        self.assertEqual(self.cleared(tank), [("@me", "unclaim"), ("factory-bot", "ci_failed")])
+    def test_only_a_real_removal_is_journaled_as_cleared(self):
+        cases = ((["factory-bot"], [("factory-bot", "ci_failed")]), (["Factory-Bot", "mia"], [("factory-bot", "ci_failed")]),
+                 ([], []), (["aaa", "zzz"], []))
+        for host in (None, "tank"):
+            for assigned, cleared in cases:
+                with self.subTest(host=host, assigned=assigned):
+                    self.setUp()
+                    module = self.dispatcher(host)
+                    with mock.patch.object(module, "host_claim_login", return_value="factory-bot"):
+                        if host:
+                            self.github.add_claim(host, datetime.now(UTC))["user"] = {"login": "factory-bot"}
+                        else:
+                            module.record("assignment", ticket=7, owner="factory")
+                        self.github.issue["assignees"] = [{"login": login} for login in assigned]
+                        module.unclaim(7, exit_path="ci_failed")
+                    self.assertEqual(self.cleared(module), cleared)
+                    self.assertEqual(generation.unsettled_assignments(lifecycle.read_events(module.EVENTS)), {})
 
     def test_run_journals_the_authenticated_login_and_keeps_other_assignees(self):
         for login in ("aa-factory-bot", "zz-factory-bot"):

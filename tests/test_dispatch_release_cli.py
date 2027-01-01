@@ -61,6 +61,22 @@ class DispatchReleaseCLI(unittest.TestCase):
                     for journal in (rows, lifecycle.read_events(self.events))]
         self.assertEqual(attempts[0], attempts[1])
 
+    def test_next_pass_settles_a_killed_runs_assignment_but_a_dry_run_only_reports(self):
+        self.events.parent.mkdir(exist_ok=True)
+        lifecycle.append(self.events, {"at": "2026-12-01T00:00:00Z", "event": "assignment",
+                                       "ticket": 7, "owner": "factory"})
+        state = json.loads(self.state.read_text())
+        self.state.write_text(json.dumps({**state, "assignees": ["runner"]}))
+        for args in (("--dry-run", "--ticket", "7"), ("--land-only",)):
+            result = self.cli("dispatch", *args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(self.state.read_text())["assignees"], ["runner"])
+        result = self.cli("dispatch", "--ticket", "7")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.state.read_text())["assignees"], [])
+        self.assertEqual([(row["login"], row["exit_path"]) for row in lifecycle.read_events(self.events)
+                          if row.get("event") == "assignee-cleared"], [("runner", "settled"), ("runner", "done")])
+
 
 if __name__ == "__main__":
     unittest.main()

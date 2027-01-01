@@ -52,12 +52,14 @@ class RefreshReleaseJournalTest(unittest.TestCase):
     patched, events = refresh.RefreshConflictTest.patched, refresh.RefreshConflictTest.events
 
     def test_conflict_requeue_names_its_path_and_hands_the_open_pr_back(self):
+        dispatch.record("assignment", ticket=9, owner="factory")
         dispatch.record("approved", ticket=9, pr=102, head=self.approved_head)
-        self.github.assignees = []
         with self.patched():
-            self.assertEqual(dispatch.frontier()[0]["held"], "open agent PR #102")
+            self.assertEqual(dispatch.frontier()[0]["held"], "assigned")
             self.assertFalse(dispatch.refresh_pr_branch(9, 102, False))
-            self.assertEqual([row["exit_path"] for row in self.events("assignee-cleared")], ["conflict-requeue"])
+            self.assertEqual([(row["login"], row["exit_path"]) for row in self.events("assignee-cleared")],
+                             [("factory", "conflict-requeue")])
+            self.assertEqual(self.github.assignees, [])
             self.assertNotIn("held", dispatch.frontier()[0])
 
     def test_refused_conflict_requeue_does_not_stop_the_land_pass(self):

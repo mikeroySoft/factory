@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Every dispatch exit, approval and `--ticket` runs included, clears the `@me` assignment that run set and journals `assignee-cleared` with the ticket, login and exit path, so finished tickets are no longer stranded as `assigned`. Assignments a person made are kept, including one to the dispatcher's own login. A ticket with an open `agent/<n>` PR is held with a reason naming the PR, even for `--ticket`, until the PR closes or merges or the ticket is requeued. `factory watch` no longer closes its own unassigned filings while their PR is open (#555).
+- Every dispatch exit, approval and `--ticket` runs included, clears the `@me` assignment that run set and journals `assignee-cleared` with the ticket, login and exit path, so finished tickets are no longer stranded as `assigned`. Assignments a person made are kept, including one to the dispatcher's own login. Cleanup that failed, or that a killed run never reached, is finished by the next pass, as is an escalation whose label change GitHub refused. A ticket with an open `agent/<n>` PR is held with a reason naming the PR, even for `--ticket`, until the PR closes or merges or an unapproved one's ticket is requeued. `lift_pr_hold` and `requeue_agent` still resume a finished ticket that is no longer assigned. `factory watch` no longer closes its own unassigned filings while their PR is open (#555).
 
 - Dispatcher `git fetch` calls retry transient remote failures (such as `expected flush after ref listing`, dropped connections and HTTP 5xx) up to twice, after 2 s and 8 s, instead of failing the pass or escalating the ticket. Each failed attempt is logged and journaled as `git-fetch-transient`; authentication and missing-ref failures still fail at once (#1335).
 

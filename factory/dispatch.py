@@ -71,7 +71,7 @@ _PENDING_SECOND_REVIEWS: dict[int, dict] = {}
 _PENDING_RISK: dict[int, dict] = {}
 _LOW_FALLBACK: set[int] = set()
 _HOST_CLAIMS: dict[int, HostClaim] = {}
-# Whether this run set the ticket's `@me` assignment; False keeps one a human set to the same login.
+# Whether the run in progress set its ticket's `@me` assignment; False when a human already had.
 _ASSIGNMENTS: dict[int, bool] = {}
 # Worker profile -> why it cannot launch this pass (failed check, or a launch failure not yet recovered).
 UNAVAILABLE_WORKERS: dict[str, str] = {}
@@ -769,8 +769,10 @@ def shared_requeue_rows(pages: object, endpoint: str) -> list[dict]:
 
 # Exits that leave the ticket waiting on its open PR.
 PR_WAITS = frozenset({"done", "held", "manager_review", "recovered"})
-# Second line of a claim taken over a human's assignment to the shared login; outlives this process.
+# Second line of a claim comment, so that every host and later process reads any assignment to the
+# shared login as a human's: one predates the claim, or the claim's own was already cleared.
 _HUMAN_ASSIGNMENT = "Factory assignment: human"
+RELEASED_ASSIGNMENT = "Factory assignment: released"
 _CLAIM_PREFIXES = ("Factory claim:", "Factory requeue:", "Factory dispatcher escalating:")
 
 
@@ -809,7 +811,8 @@ def parse_host_claims(comments: list[dict], login: str) -> tuple[list[dict], str
             raise ValueError("invalid claim comment ID")  # noqa: TRY004 - invalid provider data
         claims.append({**comment, "host": host, "nonce": nonce, "at": at,
                        "heartbeat": heartbeat, "created": created,
-                       "preserve_assignment": _HUMAN_ASSIGNMENT in comment["body"].splitlines()})
+                       "preserve_assignment": not {_HUMAN_ASSIGNMENT, RELEASED_ASSIGNMENT}.isdisjoint(
+                           comment["body"].splitlines())})
     for claim in claims:
         if claim["nonce"] in requeues:
             claim["requeue"] = requeues[claim["nonce"]]
@@ -904,9 +907,9 @@ def interrupted_host_claim(n: int, claims: list[dict]) -> dict | None:
     return elected
 
 
-def _open_ticket_prs(n: int, repo: str | None = None) -> list[dict]:
-    return gh_json(["pr", "list", "--repo", repo or REPO, "--state", "open",
-                    "--head", f"agent/{n}", "--json", "number"])
+def _open_ticket_prs(n: int, repo: str | None = None, state: str = "open") -> list[dict]:
+    return gh_json(["pr", "list", "--repo", repo or REPO, "--state", state,
+                    "--head", f"agent/{n}", "--json", "number,labels"])
 
 
 def _pr_names(prs: list[dict]) -> str:
@@ -923,17 +926,22 @@ def _requeue_published_after(n: int, since: str) -> bool:
     )
 
 
-def open_agent_pr_hold(n: int, claims: list[dict]) -> str | None:
-    """Hold a ticket whose agent PR is still open unless its last run handed the work back.
+def open_agent_pr_hold(n: int, issue: dict, claims: list[dict]) -> str | None:
+    """Hold a ticket whose agent PR is still open unless it was handed back to a worker.
 
+    An approved PR always holds. Otherwise the journal must show a release, and the ticket must be
+    back in `ready-for-agent`: an escalation alone only moves it to a human.
     `host_claim_hold` decides while a claim comment remains; this covers its absence.
     """
     # ponytail: one PR read per candidate, like its blocker read; list once per pass if that gets slow.
     if claims or not (prs := _open_ticket_prs(n)):
         return None
-    since = generation.unreleased_since(lifecycle.read_events(EVENTS), n)
-    if since is None or (cfg.host_name and _requeue_published_after(n, since)):
-        return None
+    approved = any(label["name"] == FACTORY_APPROVED for pr in prs for label in pr.get("labels", []))
+    labels = {label["name"] for label in issue.get("labels", [])}
+    if not approved and LABEL_AGENT in labels and LABEL_HUMAN not in labels:
+        since = generation.unreleased_since(lifecycle.read_events(EVENTS), n)
+        if since is None or (cfg.host_name and _requeue_published_after(n, since)):
+            return None
     return f"open agent {_pr_names(prs)}"
 
 
@@ -1111,23 +1119,65 @@ def owned_host_claim(n: int, claims: list[dict] | None = None) -> dict | None:
     return None
 
 
-def release_assignment(n: int, exit_path: str) -> None:
-    """Clear the assignment this run set; a host claim comment stays as its completion evidence."""
-    if not _ASSIGNMENTS.get(n):
-        return
-    del _ASSIGNMENTS[n]
-    if exit_path in PR_WAITS and not _open_ticket_prs(n):
-        # Nothing would hold the finished ticket: GitHub's PR list lags, or the PR just closed.
-        log(f"#{n}: assignment kept ({exit_path}, but its PR is not listed as open)")
-        return
+def _assignment_owner(n: int, owned: dict | None) -> str | None:
+    """Who made the ticket's `@me` assignment: `factory`, `human` or `nobody`; None without a record."""
+    if n in _ASSIGNMENTS:
+        return "factory" if _ASSIGNMENTS[n] else "human"
+    if cfg.host_name:  # the claim comment is the record every host shares
+        return owned and ("human" if owned["preserve_assignment"] else "factory")
+    return generation.assignment_owner(lifecycle.read_events(EVENTS), n)
+
+
+def _assigned_login(issue: dict) -> str | None:
+    """The dispatcher's login when it is among the issue's assignees."""
     login = host_claim_login()
-    fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"])
-    if any(row["login"].casefold() == login for row in fresh["assignees"]) and (
-        # All hosts share the login: a replacement owns the assignment it set.
-        not cfg.host_name or owned_host_claim(n) is not None
-    ):
+    return login if any(row["login"].casefold() == login for row in issue["assignees"]) else None
+
+
+def release_assignment(n: int, exit_path: str) -> None:
+    """Clear the assignment a run set; a host claim comment stays as its completion evidence.
+
+    Whatever fails here leaves the `assignment` row open for `settle_assignments`.
+    """
+    if exit_path in PR_WAITS and not _open_ticket_prs(n, state="all"):
+        # Approval just read this PR, so GitHub's list lags; clearing now would admit the ticket again.
+        log(f"#{n}: assignment kept until the next pass ({exit_path}, but GitHub lists no PR yet)")
+        return
+    if (local := _HOST_CLAIMS.get(n)) is not None:
+        local.stop()  # a heartbeat must not overwrite the released marker
+    login = _assigned_login(gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"]))
+    owned = owned_host_claim(n)
+    # All hosts share the login: a replacement owns the assignment it set.
+    if login and (owned is not None or not cfg.host_name):
         run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-assignee", "@me"])
         record("assignee-cleared", ticket=n, login=login, exit_path=exit_path)
+    else:
+        record("assignment", ticket=n, owner="nobody", exit_path=exit_path)
+    _ASSIGNMENTS.pop(n, None)
+    if owned is not None:
+        # Only once it is cleared: until then an expired claim lets any host take the assignment over.
+        run(["gh", "api", f"repos/{REPO}/issues/comments/{owned['id']}", "--method", "PATCH",
+             "-f", f"body={owned['body']}\n{RELEASED_ASSIGNMENT}"])
+
+
+def settle_assignments() -> None:
+    """Finish the unassignments and label transitions that earlier runs could not."""
+    for n in generation.unsettled_assignments(lifecycle.read_events(EVENTS)):
+        with ticket_lock(n).open("w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue  # its run is still going
+            row = generation.unsettled_assignments(lifecycle.read_events(EVENTS)).get(n)
+            if row is None:
+                continue  # settled before this pass took the lock
+            try:
+                if row.get("labels"):
+                    unclaim(n, *row["labels"], exit_path=row["code"])
+                else:
+                    release_assignment(n, "settled")
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+                log(f"#{n}: assignment cleanup failed ({exc}); retry next pass")
 
 
 def unclaim(
@@ -1143,21 +1193,27 @@ def unclaim(
         context = refresh_requeue_context(n)
         gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                  "-f", f"body=Factory requeue: nonce={elected['nonce']}\n{context}"])
-    if owned is not None:
+    owner = _assignment_owner(n, owned) if owned is not None or not claims else "nobody"
+    if owned is not None or owner == "factory":
         fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels,assignees"])
+    if owned is not None:
         release_stale_claims(n, fresh, claims, replacement=owned["id"])
         if (local := _HOST_CLAIMS.get(n)) is not None:
             local.stop()
-    human = not _ASSIGNMENTS.get(n, True) or (owned or {}).get("preserve_assignment")
-    assignee = ["--remove-assignee", "@me"] if not human and (not claims or owned is not None) else []
+    login = _assigned_login(fresh) if owner == "factory" else None
+    # Without any record the assignment predates these rows, when every run assigned `@me`.
+    assignee = ["--remove-assignee", "@me"] if owner in {"factory", None} else []
     args = [*label_args, *assignee] if assignee_last else [*assignee, *label_args]
     if args and run(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
+        if label_args:
+            _ASSIGNMENTS.pop(n, None)  # it holds the ticket until `settle_assignments` retries
         return
-    if assignee:
-        # Nothing outside a run or an owned claim read the login; the edit itself names `@me`.
-        login = host_claim_login() if owned is not None or n in _ASSIGNMENTS else "@me"
+    if login:
         record("assignee-cleared", ticket=n, login=login, exit_path=exit_path)
-        _ASSIGNMENTS.pop(n, None)
+    else:
+        # Nobody was assigned after all, or this settles the labels and learns nothing of the owner.
+        record("assignment", ticket=n, owner="nobody" if owner == "factory" else owner, exit_path=exit_path)
+    _ASSIGNMENTS.pop(n, None)
     if owned is not None:
         delete_host_claim(n, owned)
 
@@ -1189,7 +1245,7 @@ def frontier() -> list[dict]:
                 issue["held"] = held
             elif issue["assignees"] and not (cfg.host_name and claims):
                 issue["held"] = "assigned"
-            elif held := open_agent_pr_hold(n, claims):
+            elif held := open_agent_pr_hold(n, issue, claims):
                 issue["held"] = held
             else:
                 # Only candidates surviving metadata admission need blockers and Plan bindings.
@@ -2905,20 +2961,20 @@ def escalate(
         if refreshed_head is not None
         else {}
     )
+    labels = ["--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN]
     record(
         "escalate", ticket=n, code=code, reason=reason,
         log=str(log_path) if log_path else None, packet=str(packet), round=round_number,
-        **evidence,
+        **({"labels": labels} if release_claim else {}), **evidence,
     )
     _ESCALATED.add(n)
     claims = host_claims(n) if cfg.host_name and release_claim else []
     elected = elected_host_claim(claims)
     if release_claim:
-        unclaim(n, "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN, exit_path=code)
+        unclaim(n, *labels, exit_path=code)
     else:
         # Admission failed before ownership was readable: route to a human, retain claims.
-        run(["gh", "issue", "edit", str(n), "--repo", REPO,
-             "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN])
+        run(["gh", "issue", "edit", str(n), "--repo", REPO, *labels])
     body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
     if elected:
         first, _, rest = body.partition("\n")
@@ -6013,7 +6069,7 @@ def process_ticket(
             return
         claims = host_claims(n) if cfg.host_name else []
         held = host_claim_hold(n, issue, claims) if cfg.host_name else None
-        if held := held or open_agent_pr_hold(n, claims):
+        if held := held or open_agent_pr_hold(n, issue, claims):
             log(f"#{n}: skipped ({held})")
             return
         from factory import binding
@@ -6138,7 +6194,7 @@ def process_ticket(
             recovering_open_pr = bool(owner_requeue and _open_ticket_prs(n))
             if owner_requeue is None and not observe_owner_requeue(n, fresh):
                 return
-            if held := open_agent_pr_hold(n, claims):
+            if held := open_agent_pr_hold(n, fresh, claims):
                 # Even `--ticket`: a worker would replace the head its PR was reviewed at.
                 log(f"#{n}: skipped ({held})")
                 execution.outcome, execution.reason = "not_admitted", "open_agent_pr"
@@ -6199,21 +6255,24 @@ def process_ticket(
                 host_claim.comment.get("preserve_assignment") if host_claim is not None
                 else any(row["login"].casefold() == host_claim_login() for row in fresh["assignees"])
             )
+            # Written before the edit: a lost response or a killed run still leaves evidence.
+            record("assignment", ticket=n, owner="factory" if _ASSIGNMENTS[n] else "human")
             try:
                 run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-assignee", "@me"])
             except subprocess.CalledProcessError as exc:
-                try:
-                    release_assignment(n, "claim_failed")  # the edit may have landed without its response
-                except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as failure:
-                    log(f"#{n}: assignment cleanup failed ({failure})")
-                if host_claim is not None:
-                    host_claim.release()
                 # Nothing was claimed: skip this pass; the ticket stays claimable.
                 log(f"#{n}: skipped (claim failed, exit {exc.returncode}); retry next pass")
                 record_claim_decision(n, False, admission_id, returncode=exc.returncode)
                 record("claim-failed", ticket=n, returncode=exc.returncode,
                        stderr_tail=stderr_tail(exc.stderr))
                 execution.wait("claim_failed", mode="retry_next_pass")
+                if _ASSIGNMENTS[n]:
+                    # The edit may have landed without its response. A failure here surfaces and
+                    # keeps the host claim, which is the evidence other hosts recover from.
+                    exit_path = "claim_failed"
+                    release_assignment(n, exit_path)
+                if host_claim is not None:
+                    host_claim.release()
                 return
             claimed = True
             if owner_requeue:
@@ -6507,12 +6566,14 @@ def process_ticket(
         finally:
             failure = sys.exception()
             try:
-                release_assignment(n, exit_path)
+                if _ASSIGNMENTS.get(n):
+                    release_assignment(n, exit_path)
             except Exception as exc:
                 log(f"#{n}: assignment cleanup failed ({exc})")
                 if failure is None:
                     raise
             finally:
+                _ASSIGNMENTS.pop(n, None)
                 if host_claim is not None:
                     host_claim.stop()
                     _HOST_CLAIMS.pop(n, None)
@@ -6874,6 +6935,7 @@ def main(argv: list[str]) -> int:
                 log(f"Accepted-result expiry incomplete ({maintenance.get('reason')}); archive left for inspection")
             if not args.ticket:  # `--ticket` is an operator's explicit ask: it launches and fails loudly
                 worker_health_pass()
+            settle_assignments()
         if args.ticket and not yield_for_update:
             if not issue_is_open(args.ticket):
                 log(f"#{args.ticket}: not open, nothing to do")

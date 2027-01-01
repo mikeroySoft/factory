@@ -410,6 +410,8 @@ class RequeueHeldPRTest(unittest.TestCase):
         provider = module.gh_json
 
         def read(args):
+            if args[:2] == ["pr", "list"] and "agent/8" in args:
+                return [other_pr]  # GitHub filters by --head; the approved PR belongs to ticket 7
             if args[:2] == ["pr", "list"]:
                 return [approved, other_pr]
             if any(arg.endswith("/issues/7/comments") for arg in args):
