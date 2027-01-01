@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Dispatcher `git fetch` calls retry transient remote failures (such as `expected flush after ref listing`, dropped connections and HTTP 5xx) up to twice, after 2 s and 8 s, instead of failing the pass or escalating the ticket. Each failed attempt is logged and journaled as `git-fetch-transient`; authentication and missing-ref failures still fail at once (#1335).
+
 - The bug gate reads Python, Rust, and Swift test sources in Git batches, so adding files no longer adds one subprocess and journal entry per file (#1185).
 
 - The native worker removes the directories of a venv or cache that the model's shell created, not only their files. The leftover empty `.venv` made the gate's `uv run` fail with "not a valid Python environment", so `test` failed whatever the change was.
