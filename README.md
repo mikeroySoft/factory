@@ -1229,8 +1229,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Every exit clears the `@me` assignment its run set, including approval and
    `--ticket` runs, and journals `assignee-cleared` with `ticket`, `login` and
    `exit_path`. A transition made outside a run journals the login as `@me`
-   unless an owned host claim proves it. Assignments a person made are never
-   cleared, nor is one to the dispatcher's own login that predates the run. A
+   unless an owned host claim proves it. Assignments to anyone else are never
+   cleared. One to the dispatcher's own login counts as a person's when it
+   predates the run and no host claim explains it. A
    finished run keeps its assignment when GitHub lists no open PR for it,
    because nothing else would hold the ticket. Failed cleanup fails the pass
    after releasing the lock. Filing an issue never assigns it.

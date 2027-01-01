@@ -928,6 +928,7 @@ def open_agent_pr_hold(n: int, claims: list[dict]) -> str | None:
 
     `host_claim_hold` decides while a claim comment remains; this covers its absence.
     """
+    # ponytail: one PR read per candidate, like its blocker read; list once per pass if that gets slow.
     if claims or not (prs := _open_ticket_prs(n)):
         return None
     since = generation.unreleased_since(lifecycle.read_events(EVENTS), n)
@@ -6203,7 +6204,7 @@ def process_ticket(
             except subprocess.CalledProcessError as exc:
                 try:
                     release_assignment(n, "claim_failed")  # the edit may have landed without its response
-                except (OSError, subprocess.SubprocessError) as failure:
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as failure:
                     log(f"#{n}: assignment cleanup failed ({failure})")
                 if host_claim is not None:
                     host_claim.release()
