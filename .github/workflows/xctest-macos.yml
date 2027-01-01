@@ -10,10 +10,11 @@ permissions:
   contents: read
 jobs:
   native-xctest:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 20
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      # SwiftPM 6.2's Swift Build does not instrument --enable-code-coverage builds.
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       FACTORY_XCTEST_VERBOSE: '1'
     steps:
       - uses: actions/checkout@v4

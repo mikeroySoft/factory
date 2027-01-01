@@ -1376,8 +1376,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    different method sharing counted lines invalidates the proof.
    On Linux, the declared module must be a test target, and if XCTest omits the
    module from its completion, an executed same-named method from another module
-   invalidates the proof. With Swift Build, the gate requires exactly one
-   identifiable `.xctest` bundle; packages that emit multiple bundles are rejected.
+   invalidates the proof. Swift Build needs a toolchain that instruments
+   `--enable-code-coverage` (SwiftPM 6.3 or later) and exactly one identifiable
+   `.xctest` bundle; packages that emit multiple bundles are rejected.
    A package-qualified Swift ID never selects a Rust test. An unqualified ID
    fails as ambiguous if the branch adds both a Swift test and another
    language's test with that name.
