@@ -5,9 +5,8 @@ import types
 import unittest
 from unittest import mock
 
-import test_risk_merge as risk_tests
-
 from factory import config, dispatch, generation, lifecycle, manage
+from tests import test_risk_merge as risk_tests
 
 _SYNC_STAGED = dispatch.sync_staged
 _WAIT = ("WAIT", "base moved during mutation proof", False)
@@ -36,10 +35,8 @@ class MutationProofWaitCallerTest(unittest.TestCase):
         self.escalate.assert_not_called()
         self.assertEqual(len(self.events("mutation-proof-wait")), 1)
         commands = [call.args[0] for call in self.command.call_args_list]
-        self.assertEqual(self.issue["assignees"], [])
         self.assertTrue(any(command[:3] == ["gh", "issue", "edit"]
-                            and "--add-label" in command
-                            and config.LABEL_AGENT in command for command in commands))
+                            and "--remove-assignee" in command for command in commands))
         self.assertEqual(self.events("review-rework"), [])
 
     def resume(self, worker_calls: int) -> None:

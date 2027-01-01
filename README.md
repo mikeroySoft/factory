@@ -58,7 +58,7 @@ factory init            # .factory.toml, .gitignore, issue template, labels
 $EDITOR .factory.toml   # put your real test/lint commands in [[gate.check]]
 git add .factory.toml .gitignore .github/ISSUE_TEMPLATE && git commit
 factory doctor          # tools, auth, remotes, model, dashboard port and .factory safety
-factory install --dashboard   # systemd user timer every 10 min + dashboard on :8765
+factory install --dashboard   # ticket timer every 10 min, land timer every 2 min + dashboard
 ```
 
 `factory install` enables and starts new units. On reinstall it snapshots each
@@ -73,11 +73,44 @@ If `is-enabled` fails without stdout (as on older systemd versions), install
 checks `LoadState` to confirm a missing unit. An inconclusive query aborts before
 unit files are changed, rather than treating a query failure as a fresh install.
 
+Landing also has its own `factory-<repo>-land.service` and two-minute timer.
+It runs `factory dispatch --land-only`: upstream sync, merge and behind-main
+refresh through the same landing checks and nonblocking merge lock as a normal
+dispatch. A long-running ticket worker or gate does not hold up this service.
+The land service uses the dispatcher identity and drain admission; reinstall
+preserves its timer's paused state independently of the ticket timer.
+Normal dispatch still lands first. Before landing, `--land-only` advances or merges
+a pending release and can tag, advance `stable` and publish a GitHub Release, but
+never opens a new release PR. It does not run ticket admission, worker probes,
+review intake, manager or learning, and cannot be combined with `--ticket`.
+No landing approval, exact-head CI, freshness or host ownership requirement changes.
+
+Landing and automatic merges refuse draft PRs and PRs carrying `factory-held`,
+including ticket, lessons/CURATE, and release PRs. Labels and draft state are
+re-read before merging; lessons PRs are checked before adding `factory-approved`.
+GitHub has no atomic label-conditioned merge, so a hold applied after the final
+read can still race the merge.
+
 `doctor` checks the configured dashboard bind address and port; `install --dashboard`
 refuses a foreign or unidentified holder before writing units. Each factory needs
 its own `[repo."owner/name".dashboard] port` in the host config. The preflight cannot
 reserve the port until systemd starts the service: a later bind failure exits 1
 with a one-line diagnostic, and the existing systemd restart policy still applies.
+
+**Per-host concurrency cap.** In `~/.config/factory/config.toml` (or
+`$XDG_CONFIG_HOME/factory/config.toml`), set a positive integer:
+
+```toml
+[repo."owner/name".dispatch]
+max_active_cap = 2
+```
+
+`[defaults.dispatch] max_active_cap` supplies a host-wide default; the matching
+per-repository host value overrides it. Effective `dispatch.max_active` is the
+minimum of the repository limit (built-in default: 2) and the host cap. An absent
+or higher cap leaves the repository limit unchanged. The cap is host-only;
+`factory doctor` reports the effective `dispatch.max_active`. Already-running
+tickets are not stopped when the cap is lowered.
 
 **District drain (host-wide scheduled-pass admission).** `factory install` puts
 `ExecCondition=<python> -P -m factory drain-check` first in each pass service,
@@ -192,7 +225,7 @@ To act on GitHub under a separate machine account, set host-owned
 `[install].dispatch_env` (same shape as `[install].env`), for example
 `GH_CONFIG_DIR` pointing at a gh config logged in as that account, plus
 `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`.
-Its lines are rendered only into the triage+dispatcher unit, after `[install].env`;
+Its lines are rendered into the triage+dispatcher and landing units, after `[install].env`;
 the dashboard unit keeps the human identity. The token stays in gh's store and is
 never written into a unit. `doctor` then reports both logins (`gh api user`) and
 fails when they are equal; unset, nothing changes. Worker and reviewer agents never
@@ -309,12 +342,17 @@ context budget. The complete accepted evidence remains in the journal.
 `factory plan baseline N` is read-only and returns a proposed object under the
 schema-1 response's top-level `baseline` key. `factory plan drift TICKET` is
 also read-only: it loads the latest accepted `plan-bound` evidence before
-querying the live initiative and writes `status`, `baseline`, `observed`,
-`changed_sections`, `proposed_question`, and `attribution` under the top-level
-`drift` key. Status is `unchanged`, `changed`, or `unavailable`; changed results
-name only the relevant sections, while unavailable results retain the accepted
-snapshot and set `observed` to null. Attribution is always `unknown`, never
-guessed from the current issue author when plan history is unavailable.
+querying the live initiative. Without a retained admission, it reads and validates
+the complete ticket body's pinned Plan baseline instead; this does not admit work
+or write an acceptance event. Missing or malformed baselines still fail. Merely
+appearing in an initiative's links or Plan does not create an immutable baseline.
+Retained admissions take precedence over later ticket edits.
+The command writes `status`, `baseline`, `observed`, `changed_sections`,
+`proposed_question`, and `attribution` under the top-level `drift` key. Status is
+`unchanged`, `changed`, or `unavailable`; changed results name only the relevant
+sections, while unavailable results retain the baseline and set `observed` to null.
+Attribution is always `unknown`, never guessed from the current issue author when
+plan history is unavailable.
 
 To rebaseline, generate a fresh proposal after the initiative edit, have a
 human review and replace the ticket's fenced baseline, then send that ticket
@@ -370,13 +408,14 @@ landed on its own, and partial progress needs its own reviewed PR.
 | Command | What one invocation does |
 |---|---|
 | `factory claims --supported` | Prints exactly `host-claims 1` and exits 0 for District's multi-host capability check. Works offline outside a repository; bare or other arguments exit 2. |
+| `factory drain-check` | Admit a scheduled pass unless District is draining the host: exits 0 to run, 1 to skip. Installed as `ExecCondition` ahead of `factory triage` in pass timers; no GitHub or journal writes. |
 | `factory triage` | Labels every `needs-triage` issue via the local model: `ready-for-agent` (with an agent brief), `needs-info` (with the question), `ready-for-human`, or `wontfix-proposal` (proposal comment and label; a human closes). An issue unchanged since its last triage comment is skipped. After two consecutive unparseable model decisions, it comments once, records `triage_stalled`, and keeps the issue for retry. `--dry-run`, `--issue N`, `--replay a,b,c`. |
 | `factory triage-probe` | Sends `GET <triage base>/models` with a three-second timeout. A 503 `Loading model` response is alive. After three consecutive failures it restarts `[triage].service` at most once per 15 minutes; failures and restarts are lifecycle-journaled. With no service configured it reports only. |
 | `factory dispatch` | One stateless pass: fetch and detach the main checkout at `origin/<main>` before `.factory.toml` is read (a root with tracked or untracked changes outside `.factory/` exits 1 with a `root_dirty` dispatcher exit row naming the paths and does nothing, even when its config does not load) → upstream sync (stage a sync ticket) → merge stage (at most one PR) → review-only PR intake → manager → claim up to `max_active` tickets, worked concurrently → worker plan → worker → gate → PR → review → up to `review_rounds` bounces. `--ticket N` forces one issue; `--dry-run` prints the plan from the checkout as it is. |
 | `factory explain N [--json] [--since ISO]` | Reads the live `.factory/events.jsonl` and retained `events.jsonl.N.gz` segments without writing. JSON mode returns `{ticket,nodes,edges,loops,cost,frontier,frontier_stage,coverage}`; `cost` totals the ticket and each retry loop has its own total. `frontier_stage` distinguishes gate, review, manager, human, merge eligibility, and blocker waits; merged and wontfix tickets have a null frontier. Text mode prints a compact decision tree. Legacy `claimed`, `attempt`, `review`, `approved`, `merged`, and `escalate` rows become `synthesized: true` nodes, while `coverage` names part-1 stages with no structured record. Output is bounded to the runtime projection's 1 MiB limit. |
 | `factory manage` | First recommends directions for `needs-review` PRs, then `needs-viability` issues; then resolves untouched `ready-for-human` escalation packets within `[manager].rounds`; finally publishes one routed human handoff request per escalation whose automatic recovery is terminal (also without a manager). `--dry-run` lists eligible requests without inference or writes. |
 | `factory gate` | Runs the deterministic gate in the current worktree and writes a Markdown report. Workers run it themselves; the dispatcher re-runs it as the evidence of record. |
-| `factory watch` | Post-ship monitor from local evidence only: lifecycle exit rows with `mechanism_failure` (or `unknown` with a `check_timeout` reason, plus `unparseable_decision` after triage records its two-pass `triage_stalled` streak), failed `factory-*` user units for this repository, `factory dashboard --runtime-json` **failures** (only the reader's failure-severity journal defects, `runtime_events.FAILURES`; every other reader code is coverage and never filed, see [runtime contract](#bounded-runtime-json-schema-1)), and one escalation `code` repeating on ≥3 distinct tickets in the trailing 7 days (except ticket outcomes: `budget`, when a ticket exhausts its configured overall runtime; `gate_failed`, when a ticket's project gate fails; `ci_failed`, when a ticket PR's checks fail; `pr_feedback`, when a ticket PR has unresolved feedback on its head; `no_change`, when a worker committed nothing and wrote its handoff because its ticket was already fixed or a duplicate; and `review_revise`, when review still requests changes after bounded review rounds, a manager `FIX`, or a merge-stage refresh/rebase). A no-commit worker without a handoff stays `pr_unpublished` and counts. Host conditions (`worker_exit:*`, `triage_endpoint_*`, `github_command_failed`) remain ignored until their current uninterrupted streak spans `[watch].host_failure_minutes` (default 60), then file as `host`; a later successful pass clears the streak. A gap between failures longer than that threshold starts a new streak, since idle successes may leave no journal row. Every signal files into one engine repository, `[watch].engine_repo` (default `mikeroySoft/factory`), never into the repository it runs in. Each distinct fingerprint (sha256 of kind and reason/unit role/source, 12 hex, so one reason hitting several stages, one journal source reporting several codes, or the same host condition or unit failure in several installs is one issue; `escalation:<code>` for repeats) files one `bug,needs-triage` issue, plus `host` for a host condition, carrying the fingerprint, an `Observed by` list of installs, the triggering journal rows, the newest attempt log tail, the unit status or the runtime failures with what they point at (the offending journal line, the conflicting execution's rows, the reader's stderr; for repeats: each ticket, its prose `reason` and escalation packet path), the reproducing command and an "Expected behavior" section; the filing is journaled as a `watch` row. Before filing it lists the engine repository's open `bug` issues: when one already carries the fingerprint (another install filed it), the install comments its newest evidence there, at most once per 24 hours per install, and adds itself to `Observed by` instead of opening a duplicate. `escalate` rows without a `code` are `unknown` and never filed. Never refiles while that issue is open; refiles once it is closed and the signal recurs. An unassigned filing still at `needs-triage` or `ready-for-agent` closes after 24 hours without newer evidence, including after a successful pass clears a host condition. At most 5 filings or comments and 5 closures per pass. `--dry-run` prints what would be filed or closed without `gh`. `factory install` runs it from the pass unit's `ExecStopPost=`, after every `dispatch`, crashed or not. |
+| `factory watch` | Post-ship monitor from local evidence only: lifecycle exit rows with `mechanism_failure` (or `unknown` with a `check_timeout` reason, plus `unparseable_decision` after triage records its two-pass `triage_stalled` streak), failed `factory-*` user units for this repository, `factory dashboard --runtime-json` **failures** (only the reader's failure-severity journal defects, `runtime_events.FAILURES`; every other reader code is coverage and never filed, see [runtime contract](#bounded-runtime-json-schema-1)), and one escalation `code` repeating on ≥3 distinct tickets in the trailing 7 days (except ticket outcomes: `budget`, when a ticket exhausts its configured overall runtime; `gate_failed`, when a ticket's project gate fails; `ci_failed`, when a ticket PR's checks fail; `pr_feedback`, when a ticket PR has unresolved feedback on its head; `no_change`, when a worker committed nothing and wrote its handoff because its ticket was already fixed or a duplicate; and `review_revise`, when review still requests changes after bounded review rounds, a manager `FIX`, or a merge-stage refresh/rebase). A no-commit worker without a handoff stays `pr_unpublished` and counts. Host conditions (`worker_exit:*`, `triage_endpoint_*`, `github_command_failed`) remain ignored until their current uninterrupted streak spans `[watch].host_failure_minutes` (default 60), then file as `host`; a later successful pass clears the streak. A gap between failures longer than that threshold starts a new streak, since idle successes may leave no journal row. Every signal files into one engine repository, `[watch].engine_repo` (default `mikeroySoft/factory`), never into the repository it runs in. Each distinct fingerprint (sha256 of kind and reason/unit role/source, 12 hex, so one reason hitting several stages, one journal source reporting several codes, or the same host condition or unit failure in several installs is one issue; `escalation:<code>` for repeats, except that `dispatcher_error` repeats split into `escalation:dispatcher_error:<12 hex>` by exception class, command verb and failure cause, or claim-expiry reason; the three-ticket threshold still counts the whole code) files one `bug,needs-triage` issue, plus `host` for a host condition, carrying the fingerprint, an `Observed by` list of installs, the triggering journal rows, the newest attempt log tail, the unit status or the runtime failures with what they point at (the offending journal line, the conflicting execution's rows, the reader's stderr; for repeats: each ticket, its prose `reason` and escalation packet path), the reproducing command and an "Expected behavior" section; the filing is journaled as a `watch` row. Before filing it lists the engine repository's open `bug` issues: when one already carries the fingerprint (another install filed it), the install comments its newest evidence there, at most once per 24 hours per install, and adds itself to `Observed by` instead of opening a duplicate. `escalate` rows without a `code` are `unknown` and never filed. Never refiles while that issue is open; refiles once it is closed and the signal recurs. An unassigned filing still at `needs-triage` or `ready-for-agent` closes after 24 hours without newer evidence, including after a successful pass clears a host condition. At most 5 filings or comments and 5 closures per pass. `--dry-run` prints what would be filed or closed without `gh`. `factory install` runs it from the pass unit's `ExecStopPost=`, after every `dispatch`, crashed or not. |
 | `factory stats` | Ticket table: attempts, review rounds, hours to merge, escalation count, resolver attribution, minutes in `ready-for-human`, re-queues, and triage/review/worker prompt and completion token sums (reported prefix-cache rates listed separately). Worker tokens come from the worker's `[workers.<label>.usage]` log paths or, for OMP workers, the session transcript totals; a ticket whose worker reported none reads `n/a (not reported)`, and the footer sums worker tokens over the tickets that reported them. Dollar columns appear only when some ticket has a cost; with no `[prices]` table the footer says so once. Reads GitHub plus `events.jsonl` from the dispatcher's root: the host config's `[repo."owner/name"].path` for `--repo owner/name` or the current checkout's repository, else the current checkout itself; a root without `.factory/events.jsonl` fails naming that path instead of printing empty rows (`--escapes` reads only git and GitHub). Per-ticket GitHub reads run 8 at a time with `stats: N/M tickets` progress on stderr (`--quiet` hides it). `--by-worker` reads only events and shows every configured worker label: first-attempt gate pass rate, all attempts (including review bounces), and known cost. Attribution uses claim labels with current worker precedence; unclaimed attempts are excluded, missing rates/cost are `n/a`. The dashboard Ops view shows the same worker metrics. `--escapes` lists candidate escaped defects, one row per closed `bug` issue: its fix commits (first-parent `agent/<bug>:` commits on `origin/<main>`, else the merge commit of a merged PR whose closing references include the bug), and the candidate tickets whose `agent/<m>:` commits `git blame` names for the lines the fix modified or deleted, with blamed line counts. Rows without candidates read `unlinked` (no fix commit), `no_blamed_lines` (the fix only adds lines) or `no_candidates` (blamed lines are not from agent commits). A fix commit missing from the clone is fetched with `git fetch origin <sha>`; one still missing is skipped with a stderr warning, listed in the row's `skipped`, makes the row `skipped` when every fix was, and is counted in a `Skipped fixes: N` footer. `Regressed-by: #N` lines in the bug body replace blame (`source` is `declared`, else `blame`). The footer reads `Candidate escapes: X of Y merged agent tickets (Z%)`. Blame is SZZ-style and noisy: refactors give false candidates and add-only fixes give none. Read-only. `--json`. |
 | `factory stats --week [--json]` | Reads the live and rotated journals over the trailing seven days and reports distinct merges, human touches, escalations by code, pooled rate numerators/denominators, and tokens by stage/model. Human touches match the release bar: each nonempty `human-decision` decision ID counts once across statuses and targets (including prepared-only decisions), each legacy row without an ID counts separately, and every manager `HUMAN` row counts. Legacy usage locality falls back only to the configured triage model id. One separate 10-second `gh issue list` finds `ready-for-human` tickets unchanged for seven days; failure leaves `stuck_over_days` unavailable and the command successful. |
 | `factory stats --promotions` | Lists every merged lessons/CURATE PR (`promotion-open`) with its baseline and after-window `efficiency_mean`, `compliance_mean`, `gate_first_pass_rate`, and `n`, decision (`open`, `keep`, or `revert`), and revert branch, from `events.jsonl` alone. `--json`. |
@@ -393,6 +432,8 @@ landed on its own, and partial progress needs its own reviewed PR.
 | `factory plan route N --reason <requirements\|implementation\|ci\|unknown> [--path P]... --json` | Read-only schema 1 JSON naming the human who owns a decision on ticket N; nothing is assigned, labelled or commented. JSON is also the default when `--json` is omitted. Priority: a `**Decision owner**` section in the ticket body (human override, wins on every recomputation), the canonical `Initiative: #N` (or legacy `Programme: #N`) initiative's Owner, or the initiative's own Owner when routing that initiative (requirements only), `[collaboration.reasons]`, `[collaboration.components]` exact repo-relative path prefixes against the given `--path`s (implementation only; `src/auth` matches `src/auth/x.py`, never `src/authentication/`), then `[collaboration].fallback`. `route.status` is `selected`, `candidates` (paths span prefixes with different owners), `unassigned` (reason `unknown`, no `--path` for implementation, or nothing configured) or `invalid` (malformed declared owner; `@org/team` on a user-owned repository). `route.revision` ties the answer to the `.factory.toml` commit and issue `updated_at`; `route.provenance` lists every step. Owner syntax is checked, membership is not: an unreadable repository record leaves `verification: unknown`. Without a `[collaboration]` section only ticket sources apply. |
 | `factory plan baseline N` / `factory plan drift TICKET` | Read-only schema 1 JSON for proposing a complete immutable initiative baseline or comparing a ticket's latest accepted baseline with the live complete source. Results are under top-level `baseline` or `drift`; neither command edits issues, rebaselines work, or grants execution authority. |
 | `factory doctor` / `init` / `install` | Onboarding, above. |
+| `factory chat` | Read-only Factory Manager console, [below](#read-only-factory-manager-console-factory-chat). |
+| `factory codebase` | Builds the commit-pinned history behind the dashboard's Codebase view, [below](#codebase-history). |
 
 Skill health comes from the same persisted worker transcripts: `factory score`
 journals each `read` of `skill://<name>` or `*/SKILL.md` as an idempotent
@@ -403,6 +444,11 @@ compare the next 10 tool results with the same call positions in sessions that d
 not load that skill. `factory learn` always includes load failures and adds at most
 three 3,000-character tagged excerpts when a skill exceeds that matched baseline's
 noise.
+
+If the manager's lessons already match the base, `factory learn` records
+`unchanged` and counts the batch as complete without creating a lessons branch
+or PR. A separate CURATE proposal can still proceed. On automatic runs, failed
+commits record Git's error in the learn journal and leave the batch eligible for retry.
 
 Lessons files generated by `factory learn` start with an SPDX header inferred from
 the repository's package metadata or conventional licence file (`NOASSERTION` when
@@ -640,8 +686,10 @@ row until the bar value changes.
 
 Routing distinguishes absent optional information from invalid declarations. A missing
 ticket `Decision owner` section permits fallback; an empty or malformed section stops
-with `invalid`. A missing initiative `Owner` section permits configured requirements
-ownership and fallback, but an explicitly empty or malformed Owner stops routing.
+with `invalid`. Host-configured bot roles are resolved before login validation; unknown
+role names use the host bot fallback (see [Routed human handoffs](#routed-human-handoffs)).
+A missing initiative `Owner` section permits configured requirements ownership and
+fallback, but an explicitly empty or malformed Owner stops routing.
 On user-owned repositories, mixed team/login destinations remain invalid with no
 selection; provenance retains the original destinations and rejected teams for
 diagnosis. Unavailable verification remains unknown, never authorization.
@@ -655,8 +703,9 @@ inside one of its worktrees. A dispatch pass first pins that checkout to
 uncommitted edit; keep the root clean and land config through PRs.
 
 Worker and manager commands receive `{prompt}` as a prompt-file path and `{cwd}`
-as the worktree (or repository root); reviewers receive `{prompt}` as inline
-text. OMP loads a prompt file only when it is prefixed with `@`, so use
+as the worktree (or repository root). OMP reviewers receive `{prompt}` as an
+`@`-prefixed file in the isolated review directory, removed after each attempt;
+other reviewers receive inline text. OMP loads a prompt file only when it is prefixed with `@`, so use
 `@{prompt}`: bare `omp {prompt}` passes the path as prompt text. Factory rejects
 that bare argument for manager commands, not worker commands.
 
@@ -667,10 +716,15 @@ Ticket review gets `./review.diff` (merge base to gated head, or the explicit
 re-review base) and a read-only `git archive` snapshot of the gated head in
 `./snapshot`; PR review gets the diff inline. `GIT_*` and
 GitHub credentials are stripped from the reviewer's environment.
-The dispatcher supplies the issue title, body, and every comment inline as untrusted
-data: the worker's accepted snapshot for plan-bound tickets, otherwise its own
-`gh issue view --json title,body,comments` read. Reviewers use that supplied issue
-section, not GitHub or the worker's transcript. Learning-proposal reviews are unchanged.
+The dispatcher supplies the issue title, body, and comments inline as untrusted data.
+At worker launch it retains a local ticket copy with fetch times and source comment
+IDs; OMP `issue://<n>` and repository-qualified reads use that copy even with an
+empty GitHub config. Comments are fetched through the paginated REST endpoint.
+Before ticket review the dispatcher refreshes this evidence, preserving the launch
+copy and flagging added, edited, or deleted comments and ticket-body changes in
+the review input and saved gate reports. Accepted plan scope stays pinned; the
+live copy is evidence, not permission to widen it. GitHub credentials remain
+unavailable to workers and reviewers. Learning-proposal reviews are unchanged.
 Ticket review retries snapshot, diff, launch, and unparseable-output failures up
 to three times, using exponential backoff unless the provider reports
 `retry-after` or `retry-after-ms`. A nonzero exit with a validated verdict is
@@ -738,11 +792,41 @@ without a timeout, makes no commit and leaves a clean worktree is an
 infrastructure outcome when it logs an authentication failure (`auth_failed`)
 or exits 127, the POSIX code a wrapper or launcher returns when the worker it
 runs is missing (`executable_missing`); so is a launch whose executable vanished
-after the pre-pass check. Factory records a `worker-infra` row, not an `attempt`,
-so it is not a strike, never reaches the gate and does not count toward
+after the pre-pass check, and so is a native worker that stops with
+`provider_failure` or `environment_failure` (the row's `reason`), whatever it
+committed first: its commits stay unpublished on the kept `agent/<n>` branch and
+the next launch continues from them. Factory records a `worker-infra` row, not an
+`attempt`, so it is not a strike, never reaches the gate and does not count toward
 `max_attempts`. It then marks the profile unavailable and relaunches the same
-attempt on the fallback. With no fallback the claim is given back. Availability
-changes, and a launch failure on a profile already down for another reason,
+attempt on the fallback. With no fallback the claim is given back. A native
+worker's `scope_conflict` (the model called `blocked`) is the opposite case, a
+ticket outcome: its attempt is journaled without a gate run and the ticket
+escalates at once with the worker's reason and code `scope_conflict`, with no
+further attempt and no push or PR even when it committed. The worker's other
+results are ordinary attempts. A manager FIX round reports a blocked worker the
+same way, as `scope_conflict` with the worker's reason, not as `gate_failed`.
+Factory takes the result only from a profile whose command runs
+`factory-native-worker` (or `python -m factory.native_worker`), only from the
+last line of that launch's worker log (within its last 64 KiB), and only when the
+worker exited 1 by itself: any other worker's output, a worker that a timeout
+stopped, or a `.factory/result-<n>.json` in the worktree, decides nothing.
+
+A native worker the dispatcher launched (eval replays included) never runs the
+full test suite: the dispatcher's gate runs after the launch and decides. Its
+`finish` runs the gate with the check named `test` skipped, which is every other
+attempt check: the built-in ones (protected paths, bug reproduction, leak scan)
+and `exclusive` ones, under the gate's lock. It then runs the changed
+`tests/test_*.py` modules and the `tests/test_<module>.py` of each changed
+`<module>.py`, when `test` is not `exclusive` and its command ends in
+`-m unittest discover -s tests`; the model runs any other test it needs in its
+sandboxed shell. Failures of either go back to the model for up to `--gate-rounds`
+rounds within the launch. The worker's `completed` then means its own checks
+passed: its result record lists them under `focused_checks` and leaves `gate`
+empty. A failed dispatcher gate goes to the next attempt under `max_attempts` and
+the ticket deadline. A worker started by hand still runs the full gate itself.
+
+Availability changes, and a launch failure on a profile already down
+for another reason,
 are journaled once each as `worker-health` rows with `worker`,
 `available`, `reason`, `fallback`, `source` (`probe` or `launch`) and `check`
 (`probe`, `executable` or `launch`: the evidence; `executable` never proves a
@@ -820,6 +904,23 @@ unassigned after its latest escalation, with none of those rows after it, was re
 by a human. A journal with no `generation` row is generation 0 and counts exactly as
 before.
 
+`requeue_agent` restores the host labels present at the latest `ready-for-human`
+transition, unless the ticket already has a host pin. It reads GitHub's shared label
+events one projected, bounded page at a time, so either host can requeue, large event
+payloads do not block preparation, and later manager failures do not hide the pin.
+Unpinned tickets stay unpinned; unavailable history refuses preparation.
+
+Host-pinned requeues, requeues that leave another account assigned, and resumes
+bound to a host claim publish a `Factory requeue decision:` comment before changing
+labels. The bound host matches the decision to its author's `ready-for-agent`
+transition in the issue timeline. Each decision opens at most one local generation;
+later label transitions do not replay it. Unreadable or malformed shared intent
+never authorizes open-PR recovery. A completed, lapsed election can release an open
+PR only on its owning host, with a confirmed `resume` naming that election. This
+keeps the existing branch and checkout and leaves the PR's draft, hold and approval
+unchanged. For ordinary host-pinned admission, unreadable shared intent escalates
+before launch if claim ownership has already been verified.
+
 `requeue_agent` takes an optional `intent`. With `resume` (the default, and what a
 plain relabel means), the branch, worktree and refresh context are kept. Before
 reusing a worktree (or its local branch), dispatch fetches origin and explicitly
@@ -878,6 +979,39 @@ delivery of a mention is not asserted.
 Explanatory text escapes mention syntax, including rejected destinations, routing
 provenance and previous owners; only the current validated owner or candidates receive
 native mentions.
+
+Named bot owners are configured only in `$XDG_CONFIG_HOME/factory/config.toml`:
+
+```toml
+[defaults.bot_owners]
+fallback = "mikeroysoft-grok"
+[defaults.bot_owners.roles]
+"Factory PM" = "mikeroysoft-grok"
+```
+
+Per-repository host overrides use `[repo."owner/name".bot_owners]` and its
+`roles` subtable. Tickets accept the two-line `**Decision owner**` followed by
+the owner, or the inline `**Decision owner**: X`, with or without bot settings.
+`**Decision owner**:` followed by the owner on the next line is also accepted.
+Use `Factory PM` as the owner for the host-configured role above.
+The unbolded `Decision owner: Factory PM` on its own line is accepted only when
+bot settings are configured; malformed unbolded inline values are ignored.
+Role names are case-sensitive.
+The mapping is checked before login syntax. With bot settings, unknown bare role
+names (letters, digits, spaces and hyphens, starting with a letter) log a warning
+and route to the required bot `fallback`, even if the name could be a login.
+Use `@login` or `@org/team` for explicit destinations on these hosts. Unknown names
+are recorded in public routing provenance. Empty, multiline or malformed bold
+sections remain invalid. Without host bot settings, unbolded inline declarations
+are ignored; bold-section and bold inline explicit-login/team routing remain available.
+
+Role targets and the fallback accept only the vetted non-human account
+`mikeroysoft-grok`; adding another account requires extending
+`factory.config.BOT_OWNER_LOGINS` after verifying bot ownership. Arbitrary human
+logins, teams and repository-supplied bot mappings are refused. This bot-only
+constraint applies to role mappings and their fallback; existing explicit
+login/team overrides and collaboration owners retain their contracts. Mapping
+does not edit ticket bodies, labels or assignees.
 
 Human-takeover detection uses only the factory's own recorded comment ids: the
 escalation comment, manager comments and handoff requests are journaled as `comment`
@@ -969,7 +1103,7 @@ JSON and dashboard ticket `human_touch` data, and as `manager failures` in the
 stats table. They do not add an escalation or consume another manager round.
 Every `escalate` row carries a `code` from `dispatch.ESCALATION_CODES` (the
 mechanical origin: `gate_failed`, `worker_stuck`, `budget`, `ci_failed`,
-`review_revise`, `reviewer_unavailable`, `approval_drift`, …) beside the prose
+`review_revise`, `reviewer_unavailable`, `approval_drift`, `scope_conflict`, …) beside the prose
 `reason`; the stats footer and `human_touch_metrics` report the trailing week
 `escalations_by_code`.
 
@@ -1020,8 +1154,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    A failed GitHub login lookup instead refuses with outcome `mechanism_failure`
    and reason `github_command_failed`; connection failures are not identity mismatches.
 2. **Schedule and claim.** Eligibility first: open `ready-for-agent` issues that
-   are not initiatives, not assigned, have no open `agent/<ticket>` PR and have
-   no open `Blocked by` edge; then capacity (`max_active` minus held ticket locks) and the experiment slot (at
+   are not initiatives, not assigned, not waiting on an open `agent/<ticket>`
+   PR and have no open `Blocked by` edge; then
+   capacity (`max_active` minus held ticket locks) and the experiment slot (at
    most one `experiment`-labelled ticket active; production delivery gets the
    rest). A ticket whose Plan binding admission would refuse (ambiguous or
    malformed, or linked without a baseline) is held with that reason, never
@@ -1029,7 +1164,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    `NOW`/`NEXT`/`THEN`/`LATER` line of the ticket's own pinned Plan baseline that
    names it, tiers in that order, then unknown priority (no baseline or no tier
    line), oldest ticket first within a class. After three consecutive
-   explicit-priority claims (`claimed` rows carry `priority`), the oldest
+   explicit-priority claims (`claimed` rows carry `priority` and `admission_id`), the oldest
    eligible unknown-priority ticket is admitted instead only when no eligible,
    unclaimed NOW ticket remains. The streak carries across ordinary passes of
    the same active timer and engine revision, but resets after timer pause/resume
@@ -1038,39 +1173,84 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    engine version/commit; a transition to or from an observable timer also resets it.
    Journals predating session tracking are not reused. Each `scheduling` row
    records its `fairness_session`. Triage briefs, manager recommendations and
-   experiment results never set priority. A pass re-reads
-   and re-ranks the frontier before each pick, so a Plan baseline re-bound while
-   an earlier pick was claimed is honored. Each pick with eligible work and spare
-   capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
+   experiment results never set priority. Initial picks share one frontier
+   snapshot, re-ranked in memory before each pick. While any pipeline remains
+   running, freed capacity is refilled from cached rows. Manager, handoff,
+   frontier and open-issue stats discovery share one metadata-only listing
+   per dispatch pass. gh paginates it to completion; saturation fails loudly.
+   Standalone commands list independently; historical closed-bug evidence is
+   a separate query. Bodies are read only where selection or action needs them.
+   Frontier refreshes on pipeline completion, ticket-lock release, or every
+   five minutes with spare capacity, rechecking body revisions and blockers
+   without relisting. New issues and discovery-label changes appear next pass.
+   Multiple picks share each refreshed snapshot. A ticket is picked at most
+   once per pass; every picked issue is still read fresh before claiming.
+   Each pick with spare capacity logs one line per frontier ticket (`selected`, `deferred`, `held`,
    each with its reason) and journals them as a `scheduling` row whose
    `capacity` is the slots left for that pick; its admission `decision` row
    names the Plan baseline sha256 it was ranked against.
+   Free-capacity attempts with no pick also journal `remaining`, `active`,
+   `explained` and `reason` (`frontier_empty` or `no_selection`).
    `--dry-run` logs the same plan and writes nothing.
    Capacity, locks and
    dependencies are never overridden. The dispatcher then re-reads the issue
    (search-backed listings lag), assigns itself, takes a per-ticket `flock`,
    and creates the worktree `.factory/wt-<n>` on branch `agent/<n>`. Picks are
-   ranked and claimed one at a time, in order, so `claimed` rows follow pick
-   order; once a pick's `claimed` row is written the next pick is ranked while
-   it works. Each ticket runs its pipeline in its own thread with its own
-   worktree and lock, so up to `max_active` tickets (counting ones already in
-   flight when the pass started) work at once. The pass waits for all of them;
-   a failing ticket does not stop the others, and a ranking error for the next
-   pick does not stop tickets already claimed. Every ticket failure is logged at
-   the end; the pass then raises its own ranking error, else the first failed
-   pick's. On Ctrl-C each in-flight ticket runs nothing further: within one
+   ranked one at a time, normally waiting for each pick's `claimed` row before
+   ranking again. If that wait expires, later picks can claim first; persisted
+   fairness counts actual claims in their linked admission-decision order,
+   not completion order. Legacy claims without that link retain journal order.
+   Initial admissions and later refills bound each GitHub read and
+   claim wait to 60 seconds; successful reads renew the deadline, so a frontier
+   with many slow but individually bounded dependency reads can still finish.
+   A claim wait that expires journals `claim_pending`; its unfinished pipeline
+   retains its capacity and experiment reservation until it exits.
+   Each ticket runs its pipeline in its own thread with its own
+   worktree and lock, so up to `max_active` tickets (counting external live locks
+   and unfinished local pipelines once each) work at once. Refill checks run
+   when a pipeline finishes or on the worker poll (5 s); once all pipelines
+   finish, the pass ends. Dry runs plan only the initial capacity.
+   Admission failures log immediately while siblings keep running, journal
+   `refill_failed` with a redacted `detail`, and retry on the first refill tick
+   after one worker-poll backoff. Rate-limit failures instead journal
+   `github_rate_limit`, the Unix reset time `reset_at` (null if unavailable),
+   and wait until both that reset and the poll backoff have elapsed.
+   Failure rows carry `remaining` and `active`; `retry_at` is a monotonic-clock
+   deadline, not a Unix timestamp. Free-capacity ticks during the wait journal
+   `refill_backoff` and `retry_at`. Retries refresh the frontier and consume no
+   ticket strike. Worker and gate limits are unchanged.
+   A failing ticket does not stop the others. Every ticket failure is logged at
+   the end; the pass then raises the first failed pick's exception.
+   On Ctrl-C each in-flight ticket runs nothing further: within one
    worker poll (5 s) its worker process group gets SIGTERM (SIGKILL after 10 s),
    its lock is released, then the pass exits. Ticket `git fetch` and `git push`
    commands run one at a time, and every dispatcher log line from a ticket is
    tagged `#<n>` after the `[dispatch]` prefix.
-   Every open agent PR is an explicit hold naming its number, even without an
-   assignee, live process or host claim. `--ticket` cannot bypass this hold.
-   Closing or merging the PR lifts it. All exits, including approval and hand
-   runs, release the assignment this run set and journal `assignee-cleared`
-   with `ticket`, authenticated `login` and `exit_path`. Human assignments,
-   including pre-existing assignments to the dispatcher login without host
-   ownership evidence, are preserved. Failed cleanup surfaces an error; local
-   locks and heartbeat threads are still released. Filing issues never assigns.
+   Every exit clears the `@me` assignment its run set, including approval and
+   `--ticket` runs, and journals `assignee-cleared` with `ticket`, `login` and
+   `exit_path`. A transition made outside a run journals the login as `@me`
+   unless an owned host claim proves it. Assignments a person made are never
+   cleared, nor is one to the dispatcher's own login that predates the run. A
+   finished run keeps its assignment when GitHub lists no open PR for it,
+   because nothing else would hold the ticket. Failed cleanup fails the pass
+   after releasing the lock. Filing an issue never assigns it.
+   From then on the open PR is the hold, and its reason names the PR
+   (`open agent PR #70`; while a host claim comment remains the reason is
+   `open PR` and the log names it). `--ticket` does not bypass it. Merging or closing the
+   PR lifts it, and so does a release journaled after the last claim or
+   approval: an escalation a person relabeled, a refresh, rework or proof
+   requeue, a manager release, or a `requeue_agent` decision. With `host_name`
+   set, a newer `Factory requeue` comment from another host counts too. The
+   worker then resumes the same PR.
+   Every dispatcher `git fetch`, including the one that pins the root, gets up
+   to three attempts, 2s and 8s apart, when git exits 128 with a transient
+   remote failure: a cut-off ref listing, `early EOF`, `RPC failed`, a DNS
+   failure, a reset or dropped connection, or HTTP 5xx from the server or a
+   proxy. Each such failure is logged and records `git-fetch-transient` with
+   `command`, `attempt` (1 to 3), `delay` in seconds (null when giving up), and
+   the redacted stderr `reason`.
+   Other failures, such as authentication, another HTTP status or a missing
+   ref, are not retried; those and a failed third attempt still raise.
 3. **Work.** The worker gets the issue, its comments, standing instructions
    (commit incrementally, never touch `main`, never `git stash`, finish with
    `factory gate`), and — on retries — the previous gate report or the
@@ -1113,13 +1293,30 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    label instead. If `factory-add-only-override` is already present and protection
    still fails, the escalation explicitly rules out repeated manager `AUTHORIZE`.
    The add-only override does not authorize `[gate].protected_paths`. On `bug`
-   tickets the attempt gate also compares every existing Python test function and
-   every Rust `#[test]` function (including tests inside `src/*.rs`) with the base. Deleting
-   or changing one, including adding `@unittest.skip`, pytest skip/xfail, or
-   Rust `#[ignore]`, fails as `protected-tests`; other languages retain the
-   configured path-based add-only policy. `factory-add-only-override` bypasses
-   that function check as well, so manager authorization also works on bug
-   tickets. The `factory-protected-override` label bypasses both path and
+   tickets the attempt gate also compares every existing Python test function
+   and Rust `#[test]` function (including tests inside `src/*.rs`) with the base.
+   Existing Swift test files are immutable on bug tickets: add new tests in
+   new files. The gate freezes tracked Swift files under `Tests/` (ignoring
+   case), files with XCTest or Swift Testing markers, and files outside
+   `Sources/` with `func test…` declarations. It rejects adding, modifying, or
+   deleting `Package.swift` or `Package@swift-*.swift` at or above those files,
+   even if no manifest existed at the merge-base. This is file-level protection,
+   not a runtime inventory: cross-file shadowing and unmarked helpers outside
+   `Tests/` are not covered ([#1329](https://github.com/mikeroySoft/factory/issues/1329)).
+   Deleting or changing a protected test fails as `protected-tests`; other
+   languages retain the configured path-based add-only policy.
+   On bug tickets, `factory-add-only-override` bypasses the entire existing-test
+   check, including the Swift test-file and manifest freeze. Only
+   `--add-only-allow` exempts individual paths. The label still requires every
+   pre-existing assertion in modified add-only Python test files to remain
+   present in the same test function (including duplicate occurrences, mock
+   `assert*` calls, and pytest assertion helpers).
+   Non-test helper assertions are protected too. Renaming or deleting tests,
+   adding skip/xfail markers, changing enclosing conditions or loops, wrapping
+   assertions in conditional/loop/exception handlers, or adding early exits
+   before them fails `protected-paths`. New assertions, formatting, reordering,
+   and wrapping in `with` blocks are allowed.
+   The `factory-protected-override` label bypasses both path and
    function protection; a ticket line `factory-protected-override: <reason>`
    bypasses only function protection on bug tickets. An `upstream sync:`
    ticket's worker otherwise gets no override; only upstream-authored content
@@ -1137,9 +1334,59 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    a later retry, review bounce, or manager FIX, not just the first branch commit.
    The dispatcher finds the earliest first-parent commit after base that adds
    the declared test and requires a subsequent commit. It runs the test at its
-   introduction commit (it must fail) and at HEAD (it must pass);
-   both results are written to the gate report and the gate
-   decision trace. A `No repro test: <reason>` line in the ticket body or an
+   introduction commit (it must fail) and at HEAD (it must pass); both results
+   are written to the gate report and decision trace.
+   Supported repro languages are Python (pytest/unittest), Rust, and Swift
+   Testing `@Test` functions in SwiftPM (including parameterized tests and
+   `@Suite` members). Swift IDs use `Suite.function` (or `function` for
+   top-level tests), with a package-qualified alias such as
+   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. XCTest repros
+   are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
+   write the repro as a Swift Testing `@Test` instead. Put it in a file absent
+   at the merge-base and leave that file unchanged after the test commit.
+   Put any later tests in a separate file.
+   A crash counts as red only if the same declaration that passes at HEAD
+   entered its body, was the only test still running at exit, and the run
+   exited unsuccessfully without timing out.
+
+   Set `swift_package` on each SwiftPM test check the gate should use for
+   reproduction. It is the repository-relative package directory (`"."` for
+   the root), not a target or manifest path. For example:
+
+   ```toml
+   [[gate.check]]
+   name = "benitokit-tests"
+   run = ["scripts/gate-env.sh", "packages/BenitoKit", "swift", "test"]
+   swift_package = "packages/BenitoKit"
+   ```
+
+   The gate passes `run` verbatim and appends the repro filter and reporting
+   options, which any wrapper must forward to `swift test` for that package.
+   It does not remove existing options, so avoid filters or reporting options
+   that conflict. Omit `swift_package` on unrelated checks. Only attempt-tier
+   checks run repros (`when = "pr"` and `"release"` ones don't). If no such check
+   declares the repro's package, the gate fails and tells you which `swift_package`
+   setting to add; it never substitutes a default command. Keep `.factory.toml`
+   and any wrappers in `protected_paths`.
+
+   A target can compile sources below another package's nested manifest. Such a
+   test can use a check for any enclosing package; a package-qualified ID allows
+   only that package's checks, and names the package's own test first.
+
+   For Swift, the gate tries the nearest package's checks first, each package's
+   in declaration order, at HEAD. A launcher
+   failure or no evidence of the selected test lets the next check try; a
+   recorded test failure stops selection. Only a check that records the test
+   passing and exits successfully is rerun at the test-introduction commit,
+   where the test must fail or the Swift build must fail to compile. A skipped
+   test, zero or multiple matching functions in the repro file, or zero
+   executed parameter cases do not establish a pass. If the test runs and fails
+   at the test commit, it must be the declaration that passes at HEAD, not
+   another one with the same name in a different `#if` branch.
+   A package-qualified Swift ID never selects a Rust test. An unqualified ID
+   fails as ambiguous if the branch adds both a Swift test and another
+   language's test with that name.
+   A `No repro test: <reason>` line in the ticket body or an
    authenticated triage account's `Triage:` comment records the nonempty reason
    and skips only this fail-before/pass-after check. Other commenters and worker
    handoffs cannot grant this exemption; triage comments grant no protected-path
@@ -1239,12 +1486,12 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    failure leaves an already-`ready-for-human` ticket on its existing escalation
    instead of posting another escalation comment or consuming another manager
    round.
-   `APPROVE` skips PRs carrying `factory-held`, draft or not, without adding
-   `factory-approved` or recording approval. After a hold is removed, approval
-   still requires the exact remote commit that passed the gate and review.
-   A hold observed in the post-label check withdraws the label without recording
-   approval. Successful label operations and gate/review commits are recorded
-   in `.factory/events.jsonl`.
+   `APPROVE` skips drafts and PRs carrying `factory-held`, without adding
+   `factory-approved` or recording approval. After a PR is made ready and any
+   hold is removed, approval still requires the exact remote commit that passed
+   the gate and review. A draft or hold observed in the post-label check withdraws
+   the label without recording approval. Successful label operations and
+   gate/review commits are recorded in `.factory/events.jsonl`.
    The optional `[review].policy` path defaults to `REVIEW.md`. Factory reads it
    from the base ref, never the worker head, so add that path to
    `[gate].protected_paths`. The policy can define bug/security/spec passes,
@@ -1266,11 +1513,21 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    |---|---|---|
    | Low | `docs/**`; Markdown except `AGENTS.md`/`REVIEW.md`; additions-only `tests/**`; `.factory-lessons.md`; note files under `experiments/**`; additions guarded by a newly added default-off flag | Skip `when = "pr"` checks and run one review. A `REVISE` switches the PR to the Medium loop. |
    | Medium | Every path not matched by Low or High | Normal pr-tier checks and bounded review loop. |
-   | High | `.github/**`; `factory/release.py`, `promotion.py`, `onboard.py`, `templates/ci.yml`; `factory/dispatch.py`, `gate.py`, `manage.py`, `decisions.py`, `config.py`, `risk.py`; `.factory.toml`; `factory-bands.toml` | Normal gate and primary review, a second reviewer on a model distinct from both the primary reviewer and worker, and blocking mutation checks on changed `factory/*.py` lines. |
+   | High | `.github/**`; `factory/release.py`, `promotion.py`, `onboard.py`, `templates/ci.yml`; `factory/dispatch.py`, `gate.py`, `manage.py`, `decisions.py`, `config.py`, `risk.py`, `mutation_scope.py`; `scripts/mutation.py`; `mutation-equivalents.json`; `.factory.toml`; `factory-bands.toml` | Normal gate and primary review, a second reviewer on a model distinct from both the primary reviewer and worker, and blocking mutation checks on changed `factory/*.py` lines. |
 
    Default-off code qualifies as Low only for wholly added Python module-level
    guards and new literal-false flag declarations, with no unguarded executable
    additions or existing flag bindings. Uncertain cases stay Medium.
+
+   Worker identity comes from the recorded launch spec (`attempt.worker_model`),
+   never the current worker configuration. Both High review packets and the
+   published result name the worker and reviewer models; the same journal lookup
+   governs review and merge eligibility, including requeues, owner claims and
+   refreshed heads. The built-in chore worker pins Droid's `gpt-6-sol`.
+   Missing worker provenance stops review before either reviewer launches and
+   machine-escalates as `missing_worker_provenance`, naming the missing
+   `worker_model` and requesting an explicit model plus a new worker attempt.
+   This is not an additional approval gate for runs with recorded identity.
 
    A High PR merges without human approval when the full current-head gate
    (including all PR-tier checks) passes, both reviewers approve, and mutation
@@ -1290,20 +1547,49 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    Non-actionable High disagreements retain the bounded disagreement path.
    `[review].second_command` is a host-only override of the code default.
    Non-mutation PR-check failures use the ordinary gate-failure loop, not the
-   disagreement path. Mutation runs related tests first and stops after the first
-   failure; a surviving mutant still has to pass every discovered test. The
-   deterministic 200-mutant sample uses the gate timeout minus 60 seconds for
-   preparation, baseline, and mutants together. After baseline completes, each
-   mutant gets `min(max(60, 3 * baseline), remaining / 4)` seconds, with `remaining`
-   fixed at baseline completion. Per-mutant timeouts count as killed, with their
-   timeout count shown separately in summaries and gate reports, unless the cap
-   is below baseline duration: those runs stay incomplete and cannot disprove
-   reviewed equivalents. Workers continue with remaining mutants after such cuts.
+   disagreement path. Mutation schedules risk and related test modules first in
+   balanced parallel shards, stopping at the first failure within each module.
+   Every module runs in its own process. A verified mutant failure stops the
+   remaining shards. The baseline runs every module even on failure, and a
+   surviving mutant must pass every module. Missing, interrupted or invalid
+   results observed before cancellation exit 3 (tool-broken evidence), not a kill
+   or survival.
+   Every changed-line mutant runs; deterministic unchanged-line fill brings smaller
+   samples up to 200. The report and completion record carry the full changed-line
+   total; a complete proof must have run at least that many mutants.
+   The gate timeout minus 60 seconds covers preparation, baseline, and mutants
+   together. `[gate].mutation_report_duration` optionally sets a separate total
+   for the report-only `mutation-v1` PR check; it does not change other checks
+   or the High-tier mutation budget. After baseline completes, each mutant gets
+   `min(max(60, 3 * baseline), max(baseline, remaining / 4))` seconds, with
+   `remaining` fixed at baseline completion. No mutant starts unless the remaining
+   deadline budget can cover the measured baseline; otherwise the run explains the
+   insufficient baseline budget and exits nonzero with incomplete proof, even in
+   report-only mode. This also applies when verification or earlier mutants consume
+   the affordable window.
+   Per-mutant timeouts count as killed; their count and each mutant's file, line and
+   operator appear in the report and completion record.
    Unstarted mutants, deadline-shortened runs and timeout results returned at or
-   after the absolute deadline are also incomplete, not survivors or blocking failures;
-   a baseline that never passes within the deadline and tool failures still fail.
+   after the absolute deadline are incomplete, not survivors. Apart from the
+   insufficient-baseline-budget exception above, they do not cause a nonzero exit;
+   blocking proof still rejects every incomplete record. A baseline that never
+   passes within the deadline and tool failures still fail.
    Scratch workers use local shared clones with independent Git metadata and the
    current working files overlaid, so Git-dependent tests run without skips.
+   Baseline and every mutant use the same test-shard count, defaulting to
+   four shards (or fewer on hosts with fewer CPUs). Outer mutation workers are
+   bounded by CPU count divided by that shard count and the sampled mutant
+   count (at least one worker).
+   Set the runtime environment variable
+   `FACTORY_MUTATION_MAX_WORKERS=8` to lower concurrency without changing repository
+   configuration. Caps above CPU count do not raise it; empty or invalid values
+   fall back to the CPU-share bound, and integer values below 1 clamp to 1. The report prints
+   the effective worker count, CPU default, any supplied cap, and mutant-count bound.
+   Test-module shards use measured Ultron durations for known slow modules and
+   test-case counts otherwise. `FACTORY_MUTATION_TEST_SHARDS` can change the shared
+   shard count within the CPU budget (invalid values use the default; integers
+   clamp to the range from one to the CPU count).
+   The reported baseline duration is the sharded wall time.
    Baseline and mutant subprocesses disable bytecode writes, preventing cached
    baseline code from masking same-size mutations in reused scratch copies.
    On `proof = "mutation-v1"` checks, the gate recomputes committed scope from raw
@@ -1345,17 +1631,18 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    identity has not changed. Matching survivors remain in the report as
    **accepted equivalent**, with the argument and reviewer, but do not block.
    Invalid entries fail in both blocking and report-only modes. Before selecting
-   mutants, committed registries resolve every entry using its complete `original`
-   text plus the three source lines before and after it, from the registry's last
-   committed revision. That protected registry revision is the review snapshot
-   for all entries; updating it reanchors their contexts. At file boundaries,
-   missing neighbours must remain BOF/EOF. Exactly one identical window must exist
-   in the current file: zero or multiple matches, changed context, rewritten or
-   deleted source, unreadable files, and shallow history fail closed. Pure line
-   drift uses the resolved line in every identity comparison without editing the
-   registry; each relocation reports old/new lines, operator, source and context
-   revision. Ad-hoc uncommitted registries remain strictly line-pinned and cannot
-   relocate without a committed review snapshot.
+   mutants, committed registries resolve each entry from the registry's last
+   committed revision, the protected review snapshot. Within a function or class,
+   matching uses the complete `original` text and qualified lexical owner
+   (including enclosing classes and outer functions). Inserting code above a
+   mutant or changing neighbouring lines does not invalidate that identity.
+   Exactly one source match must remain in the same owner; renamed owners,
+   rewritten/deleted source and ambiguous matches fail closed. Module-level
+   entries retain exact three-line before/after context and BOF/EOF boundaries.
+   Unreadable or invalid Python files and shallow history also fail closed.
+   Resolved lines govern every exact operator/original/mutated identity comparison
+   without editing the registry. Each relocation reports old/new lines, operator,
+   source and context revision. Ad-hoc uncommitted registries remain line-pinned.
    The attempt gate runs `mutation-equivalents` validation for configured
    `scripts/mutation.py --equivalents FILE` commands, even when mutation itself
    belongs to the PR tier. Relocations are journaled as `equivalent-relocation`
@@ -1372,10 +1659,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    an ordinary worker diff. The registry ships empty (`[]`); #541 adds its own
    reviewed entries pinned to its gated head. No survivor is pre-approved by this
    mechanism.
-   The built-in OMP worker pins `openai-codex/gpt-5.6-sol`; custom worker
-   profiles must also name a model. `factory doctor` warns when any of the
-   worker, primary-reviewer, or second-reviewer models is missing or not
-   distinct, or when the second reviewer cannot launch.
+   The built-in OMP worker pins `openai-codex/gpt-6.1-sol`; custom worker
+   profiles must also name a model. `factory doctor` FAILs missing worker models
+   and warns when primary/second-reviewer models are missing or not distinct,
+   or when the second reviewer cannot launch.
    `factory stats --by-risk` and the dashboard report human interventions,
    human-wait minutes, rounds, disagreement rate, and escape rate per tier.
 
@@ -1387,6 +1674,13 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    head, target branch, label, and veto are then re-read immediately before
    `gh pr merge --match-head-commit <sha>`. Missing,
    unbound, legacy, or stale approval evidence never merges.
+   Landing's open-PR list and watch's existing-filing `state,closedAt,body`
+   lookup retry HTTP 5xx and connection failures twice, after 1s and 2s.
+   Each retry records `github-read-retry` with `command`, `attempt` (1 or 2),
+   `delay` in seconds, and the redacted stderr `reason`; dry runs only log.
+   Other HTTP errors and invalid JSON are not retried. Exhausted failures
+   still raise and retain the pass's existing lifecycle failure evidence.
+   Budgets, command timeouts, and other GitHub reads are unchanged.
    With `[eval] schedule = true`, a PR changing worker configuration/routing,
    standing prompts, lessons, or skills also needs an `eval-summary` `keep`
    verdict bound to that exact head; a missing or `revert` claim waits without
@@ -1407,7 +1701,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    conflict escalates as `refresh_conflict`, with the conflicting files in the
    packet, when it touches `gate.protected_paths` without
    `factory-protected-override`, when `review_rounds` conflict requeues are
-   already used up, or when the ticket is not open.
+   already used up, or when the ticket is not open. An empty or failed unmerged-path
+   query also escalates as `refresh_conflict`, retaining refresh and query exit codes,
+   output and pre-abort Git status rather than issuing an unnamed-conflict brief.
+   This includes remembered resolutions auto-staged by Git's `rerere.autoupdate`.
    Conflicts in `add_only_paths` go to the worker; the gate's add-only check
    judges the resolution (`factory-add-only-override` or manager `AUTHORIZE`
    to rewrite existing lines).
@@ -1511,13 +1808,13 @@ review_rounds = 1                # REVISE -> worker -> re-review cycles
 # cost_pattern = 'Total cost:\s*\$([0-9.]+)'   # $ from the worker log (Claude Code prints this)
 
 [workers]                        # ticket label/profile -> argv; {prompt} file, {cwd} worktree
-default = ["omp", "-p", "--model", "openai-codex/gpt-5.6-sol", "--cwd", "{cwd}", "@{prompt}"]
-chore   = ["droid", "exec", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
+default = ["omp", "-p", "--model", "openai-codex/gpt-6.1-sol", "--cwd", "{cwd}", "@{prompt}"]
+chore   = ["droid", "exec", "--model", "gpt-6-sol", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
 
 # A differently named OMP-compatible worker selected by a separate pilot label:
 # [workers.prime]
 # when = { label = "harness-pilot" }
-# command = ["factory-prime-agent", "-p", "--cwd", "{cwd}", "@{prompt}", "--mode", "json"]
+# command = ["factory-prime-agent", "-p", "--model", "openai-codex/gpt-6.1-sol", "--cwd", "{cwd}", "@{prompt}", "--mode", "json"]
 # transcript = "omp-session"
 # version = "0.10.0"
 # env = { DO_NOT_TRACK = "1", PRIME_AGENT_TELEMETRY = "0", PRIME_AGENT_CODING_AGENT_DIR = "{root}/.factory/prime-agent" }
@@ -1733,8 +2030,12 @@ and removes its own comment and label without assigning or launching a worker.
 The winner assigns `@me` and refreshes its comment every TTL/4 while the ticket
 pipeline runs. Unclaim always applies escalation/requeue labels; only the owning
 host can remove an existing claim's `@me`, host label and comment, even after expiry.
-An in-process claim must also match the elected nonce before cleanup. A
-pre-existing assignment without run/host ownership evidence is never cleared.
+An in-process claim must also match the elected nonce before cleanup. Tickets
+assigned before host claims were enabled retain the original `@me` release path.
+Approval clears only the assignment: the claim comment and host label stay as the
+completion evidence behind the open-PR hold. A claim taken by a `--ticket` run over
+a person's assignment to the shared login carries a second line,
+`Factory assignment: human`, so no host or later process clears that assignment.
 If the label/assignee edit fails, unclaim retains its comment and host label so
 another host can recover the assignment after TTL expiry. Successful host-label
 removals journal `claim-label-removed` receipts. The manager ignores those exact
@@ -1742,32 +2043,34 @@ labels from the authenticated dispatcher only before the recorded escalation
 comment; human removals and later edits still hold automatic management.
 
 Expired claims are admitted through the frontier only when no other hold exists.
-A human assignee remains a hold. Every open `agent/<ticket>` PR is a named hold,
-including an unfinished or approved PR with no live claim or lock; no requeue
-marker bypasses that rule. To keep retries automatic, refresh conflicts,
-repeated refresh gate failures, risk disagreements, deferred review rework,
-stale mutation proof, manager releases and confirmed `requeue_agent` actions
-close the PR before restoring worker eligibility. Publication removes stale
-approval and reopens the retained PR before pushing, preserving its human
-reviews even when history is rewritten. Publication discovers the closed PR
-from GitHub before consulting local receipts, which may be absent or obsolete
-on another host. A failed close prevents release.
+A human assignee remains a hold. An open `agent/<ticket>` PR also remains a hold
+for foreign claims or completed attempts, except when the owning host sees a newer
+confirmed owner `resume` decision for the completed election. This keeps the existing
+branch and worktree and does not lift a PR hold or grant approval. The manager does
+not process a PR while its ticket claim is live. When the elected own-host claim expires
+without completion or escalation, the next pass instead escalates to `ready-for-human`
+under the ticket lock and posts a nonce-bearing `Factory requeue` comment.
+Missing local attempt evidence is recoverable, including a kill before `claimed`
+is journaled. New `claimed` receipts bind to the claim nonce, not GitHub creation
+time; legacy completion receipts use the owner's local heartbeat clock.
+Recovery rechecks heartbeat/election, keeps the PR and worktree intact, and reports
+the local HEAD, remote branch head and unpushed commit SHAs when readable (otherwise
+explicitly unavailable). It never resets or recreates the worktree. The next owner
+must merge main before resuming gate/review and publishing the retained commits.
 Each heartbeat revalidates the elected host and nonce. A displaced owner stops
 renewing rather than reviving an expired claim ahead of its replacement.
 Every refresh requeue publishes an authenticated `Factory requeue: nonce=<uuid>`
 issue comment with the refresh instructions, including when the owner releases
 its claim. The next host can consume that context even after the claim is deleted.
 Deferred actionable review rework uses the same ownership-aware release and shares
-its findings, so another host can resume the retained branch and reopen its PR.
+its findings, so another host can resume the existing PR after the lease expires.
 Shared instructions take precedence over this host's local requeue journal. Local
 risk-disagreement history carries forward only when its instructions match the
 selected context; an intervening foreign requeue cannot trigger early escalation.
 Escalation comments carry the same nonce marker on their second line, preserving
-the escalation prefix. A manager release or confirmed human requeue closes the
-retained PR; a bare label edit does not bypass the open-PR hold. A live heartbeat
-still holds admission. Displaced pipelines cannot close their replacement's PR
-or publish requeue instructions. Assignment provenance survives failed host-claim
-cleanup so its retry cannot erase a pre-existing human assignment.
+the escalation prefix. A later manager/human `ready-for-agent` relabel can resume
+the expired claim's existing PR; its live heartbeat still holds admission.
+Neither transition can release a later worker's claim or its completed-PR hold.
 Expired ownership follows election order, not the newest raw comment: a contender
 created during the winner's last live lease cannot supersede its requeue marker
 just because loser cleanup failed. A claim created at or after that lease expires
@@ -1822,6 +2125,30 @@ failure lists each hit as `path:line: [matched term] line`.
 extra = ["\\bbluefin\\b", "\\.example-corp\\.com\\b"]
 ```
 
+Every worker profile pins `--model` in argv, including non-OMP workers;
+`factory doctor` FAILs implicit profiles even when `usage.model` is configured.
+`claimed`, `attempt` and worker `llm-usage` rows record this admission-time
+identity as `worker_model`. Runtime `usage.model` is only a cross-check:
+disagreement emits `worker-model-mismatch` with the pinned and reported IDs.
+OMP transcript providers qualify that comparison but do not rewrite the raw
+`model` used for pricing, token grouping or local-token attribution. Without
+a reported provider, an unqualified model may match the pinned model's suffix.
+Missing runtime usage leaves pinned identity intact; history is never amended.
+
+`factory stats --week [--json]` reports post-FIX outcomes by `worker_model`:
+merged, re-escalated, pending and merged/resolved. The cohort is manager FIX
+decisions in the seven-day window, followed through the available journal end.
+The first worker usage/attempt identifies execution (including fallback or a
+direct manager FIX without a claim); otherwise the first claim supplies identity.
+Later retries never replace it or fill missing historical models. A new FIX
+leaves an unresolved earlier round pending. Missing-model and no-worker cohorts
+remain separate. This is observational, not controlled: case mix can differ;
+the historical default-worker baseline is 6/35 merged (17%).
+Terminal FIX failures count as re-escalated. On already-human tickets, a
+`decision` receipt (`stage = "manager"`, `chosen = "FIX_FAILED"`) supplies that
+outcome without repeating escalation or spending another manager round.
+Older log-only failures lack this evidence and remain unresolved in the journal.
+
 Each worker attempt journals one `llm-usage` event (`stage = "worker"`) with
 `model`, `prompt_tokens` (cached included), `completion_tokens`,
 `cached_tokens`, `cost`, and `local`; anything the worker does not report is
@@ -1838,7 +2165,7 @@ those totals to the worker's claim label; workers with neither source remain
 
 ```toml
 [workers.claude]   # Claude Code `-p --output-format json` prints one result object (paths checked on 2.1.292)
-command = ["claude-worker", "--output-format", "json", "{prompt}"]
+command = ["claude-worker", "--model", "claude-opus-5-5", "--output-format", "json", "{prompt}"]
 
 [workers.claude.usage]
 match = { type = "result" }
@@ -1870,8 +2197,9 @@ completion = 0.0
 ```
 
 Labels (`needs-review`, `needs-viability`, `needs-triage`, `needs-info`,
-`ready-for-agent`, `ready-for-human`, `factory-approved`, `chore`, `initiative`,
-`experiment`)
+`ready-for-agent`, `ready-for-human`, `factory-approved`, `chore`,
+`factory-protected-override`, `factory-add-only-override`, `wontfix-proposal`,
+`initiative`, `experiment`, `host`)
 and the `agent/<n>` branch scheme are fixed conventions; `factory init` creates
 the labels. `needs-review` opts a PR into direction viability and dispatch's review-only intake;
 `needs-viability` opts an issue into viability before triage.
@@ -1977,8 +2305,7 @@ branches, or merge state.
 
   Theme choices persist in this browser: Cyberpunk, GPUFlo, District, Factory,
   ROCm, Porcelain, Sandstone, Slate and Forest. Motion respects reduced-motion
-  preferences. The [completion plan](docs/outcome-control-plan.md) records
-  qualification and cutover separately from source implementation.
+  preferences.
 - **Spend**: the *Spend* KPI and each ticket's attempts tab total worker+gate
   wall clock from `events.jsonl`, plus dollars when the worker reports them
   (a `[workers.<label>] usage` profile or `cost_pattern`).
@@ -2037,7 +2364,8 @@ branches, or merge state.
   no higher, and at least one metric improves. Reported usage counts toward
   `max_tokens`; reviewers that do
   not report usage still run, remain bounded by `max_tickets` and `budget_min`,
-  and show `tokens not reported` in the evidence. An unavailable replay or budget
+  and show `tokens not reported` in the evidence. A worker that finishes as
+  `budget_min` expires is still gated, but gets no retry or review. An unavailable replay or budget
   exhaustion records `learn-evaluation` as `not_tested`, opens no PR and never
   escalates. Kept PR bodies include the ticket/base set, both arms, and
   token/dollar/wall-time cost. Both arms' reviewer prompts receive the same
@@ -2093,10 +2421,13 @@ branches, or merge state.
   ignored; an uninterrupted streak spanning `[watch].host_failure_minutes`
   files with the `host` label rather than as a Factory lifecycle defect.
   Reviewer, gate, and isolated GitHub-config roots hold directory flocks for their
-  owner's lifetime. After normal exit or a crash, only confirmed live process use
+  owner's lifetime. After normal exit or a crash, confirmed live process use
   (cwd, open files, or inherited scratch environment) retains an unlocked root.
-  Unknown/unreadable process visibility alone never protects it. Linux process
-  state is parsed as bytes so non-UTF-8 process names do not interrupt cleanup.
+  On non-Linux hosts, non-recursive lsof and ps probes each have a 10-second
+  timeout; timeout, launch failure, nonzero exit, or diagnostic stderr also
+  retains the root. On Linux, unknown/unreadable process visibility alone does
+  not protect it; process state is parsed as bytes so non-UTF-8 process names do
+  not interrupt cleanup.
   Read-only review snapshots are removable, and legacy one-day temp sweeping
   remains in place.
 - **Audit trail**: `.factory/events.jsonl` retains the ticket outcome events
@@ -2128,8 +2459,9 @@ branches, or merge state.
   `journalctl --user -u factory-<repo>.service` for dispatcher passes.
 - **Re-run one ticket by hand**: `factory dispatch --ticket N` (bypasses the
   frontier and its label checks; respects the in-flight lock).
-- **Stop everything**: `systemctl --user disable --now factory-<repo>.timer`.
-  In-flight tickets finish their current pass; nothing new is claimed.
+- **Stop everything**: disable both the ticket and landing timers:
+  `systemctl --user disable --now factory-<repo>.timer factory-<repo>-land.timer`.
+  In-flight tickets and landing work finish their current pass; nothing new is claimed.
 - **Tear down a ticket**: verify any accepted handoff is retained before manually
   removing `.factory/wt-<n>` with `git worktree remove --force`, deleting `agent/<n>`,
   and re-labelling the issue. Manual removal bypasses the dispatcher's retention guard.
@@ -2210,8 +2542,30 @@ segment into the oldest kept segment and removes the excess segments. Thus
 (segments oldest first, then the live file) and dedupe, attempt counts and
 spend survive rotation. All commands that load repository configuration,
 including worker commands in worktrees, use its journal settings. Tail-only
-readers (runtime status, briefing, evidence) read the live file alone. An
-execution is one entered scope, not a ticket's entire history. A dispatcher
+readers (runtime status, briefing, evidence) read the live file alone.
+
+Open-only overflow never creates an empty segment or shifts existing archives.
+After a rotation, `events.jsonl.rotation` records the retained live byte count
+and inode under the same flock. When the retained histories exceed half of
+`max_mb`, appends and exits wait for half of `max_mb` in additional growth
+before triggering another rotation. Otherwise, rotation starts when the live
+file exceeds `max_mb`.
+This checkpoint is a scan budget, not execution or recovery evidence.
+Open execution evidence can exceed the configured byte limit; it is never
+discarded to satisfy that limit. Zero exits in the live file alone does not
+mean exits were never emitted: closed histories are in the gzip segments.
+Non-dry-run dispatcher startup (including `--land-only`) reconciles executions
+proven interrupted by process and lock evidence before entering its lazy scope.
+Startup reconciliation can archive newly closed histories, including prior
+boots, in at most one rotation per pass. It follows the same growth budget
+unless the rows for executions reconciled in that pass reach half of `max_mb`.
+Reconciliation does not release locks, kill processes or claim tickets. An idle
+pass adds no dispatcher lifecycle rows, and dry runs do not reconcile the journal.
+Journal operations warn on stderr after five minutes waiting for the journal
+flock or holding it without completing the operation, independently of the
+journal. The alarm includes PID and path; it never releases locks or kills work.
+
+An execution is one entered scope, not a ticket's entire history. A dispatcher
 pass, an independent triage run with no tickets, every worker attempt, and
 each later PR revisit have their own identities. Parent/child scopes may
 overlap; never collapse them into the newest ticket event.
@@ -2794,7 +3148,7 @@ execution sequence; `dispatcher.latest_transition` uses physical order.
 Event common keys/types are F01 above. Supported kinds are `enter`, `exit`,
 `handoff`, `child_start`, `child_exit`, `check`, `result`, `timeout`,
 `lock_acquired`, `lock_released`, `resource_requested`, `wait`, `wait_end`,
-`resource_observation`, and `scheduling_observation`. Kind-specific optional
+`resource_observation`, `scheduling_observation`, `toolchain`, and `warning`. Kind-specific optional
 fields are `handoff_id`, `wait_event_id`, `acquisition_id` (identity strings,
 nullable where F01/F02 permits); `blocking`, `parsed`, `timed_out`, `reconciled`,
 `passed` (booleans); `returncode`, `timeout_seconds` (integers); `check` (bounded
@@ -3306,6 +3660,7 @@ two MCP tools call that same function. Nothing else composes these label edits.
 | `requeue_agent` | `number`, `intent?` (`resume` or `fresh`), `comment?` | issue open and `ready-for-human`; not an `upstream sync:` issue (`routing_refused`) | add `ready-for-agent`, remove `ready-for-human`, unassign the actor; opens a [ticket generation](#owner-requeues-and-ticket-generations) |
 | `resolve_and_close` | `number`, `reason` (`completed` or `not planned`), `comment?` | issue open | close with that reason |
 | `add_needs_triage` | `number`, `comment?` | issue open, no pipeline label (`needs-triage`, `ready-for-agent`, `ready-for-human`, `needs-info`), not an `upstream sync:` issue | add `needs-triage` |
+| `lift_pr_hold` | PR `number`, `comment?` | PR open, head branch `agent/<n>`, targets configured `main`, and is draft or `factory-held` | mark ready for review and remove `factory-held` if present; do not approve or change the head |
 | `approve_pr` | PR `number`, `ruling_id?` (string) | PR open, not draft or `factory-held`, targets configured `main`, no changes-requested review; existing exact-head gate, independent review and required manager evidence | add only `factory-approved` through `decisions.apply` → `_approve` → `_approval_policy` |
 
 Preconditions run against the exact target the proposal binds to, so `apply`'s
@@ -3315,6 +3670,24 @@ structured `{ok: false, error: {code, message}}` with the same `code` on both pa
 `decisions` code. Every proposal records `caller` (`dashboard` or `mcp`) and
 `action` (`{name, args}`); the `human-decision` journal rows for `prepared`,
 `started` and the final status, and the receipt, carry both.
+
+For a held PR on an open `ready-for-agent` issue with an expired host election,
+`lift_pr_hold` records a nonce-bound `resume` decision and removes then re-adds
+`ready-for-agent` so GitHub emits the confirming label event. It preserves host
+labels and assignments and leaves dispatch to the owning host. It does not
+release live claims or relabel `ready-for-human` issues. When the preview skips
+the issue resume, its expected effects say why.
+
+If removing `ready-for-agent` succeeds but re-adding it fails, the action makes
+one compensating re-add as the same authenticated actor. It leaves the PR held
+unless the label is restored and the timeline confirms the resume. If the
+label is still missing, prepare a new `lift_pr_hold` proposal as the actor who
+posted the pending resume. The new proposal restores the label to confirm the
+original decision rather than publishing another one. A different actor is
+refused; replaying the original proposal only returns its stored receipt.
+ Recovery requires the pending decision to match the current expired election.
+ A PR-only proposal cannot be applied while the issue lacks `ready-for-agent`
+ and still has a pending resume.
 
 For agent re-approval, prepare `{"action": "approve_pr", "args": {"number": 257,
 "ruling_id": "r3-0740"}}` with `factory_prepare_action` and the registered
@@ -3449,7 +3822,7 @@ detection is heuristic: a heavily rewritten move can appear as deletion/addition
 The small relationship diagram shows up to four neighbors; all resolved
 relationships for the selection remain in the evidence list.
 
-Design and acceptance criteria: [codebase history plan](docs/codebase-history-plan.md).
+Boundaries and non-goals: [decisions](docs/decisions.md).
 
 ## Architecture
 
@@ -3474,8 +3847,24 @@ bounded, cached local documentation; it never dispatches work or locks the pipel
 The same Markdown source is included in installed wheels. Source links are pinned
 only when the reference revision is verified; otherwise links are marked unavailable.
 
-Operator and agent guide: [docs/guide/index.md](docs/guide/index.md).
-
 ## License
 
 MIT
+
+### Weekly self-work report
+
+`factory stats --week --self-work [--json]` compares the current repository and
+host-registered repository roots over the trailing seven UTC days. Attempt shares
+count existing `attempt` receipts; spend shares use worker `llm-usage` only, with
+reported costs or configured model prices. Shares are fractions of the observed
+fleet, not estimates of unregistered repositories. `unpriced_usage` exposes missing
+costs; spend shares describe known dollars only. Missing journals are listed, not
+invented as zero-activity product repositories.
+
+Factory watch filing share is distinct newly filed Factory issues with existing
+`watch` receipts across these journals divided by all Factory issues created in
+the window. Comments and closure receipts are excluded. Attempts and usage do not
+record issue creation, so the denominator requires one GitHub issue-list read
+(up to 10,000 issues); failure or reaching that cap yields an unknown denominator
+and share. No new journal event is needed. Missing source journals can undercount
+watch filings; this is observed local coverage, not a global GitHub provenance audit.

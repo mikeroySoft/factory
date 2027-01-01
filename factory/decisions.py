@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from factory import config, dispatch, lifecycle
+from factory import config, dispatch, generation, lifecycle
 from factory.config import (
     LABEL_AGENT,
     LABEL_APPROVED,
@@ -437,7 +437,7 @@ def _comment(value: object) -> str:
     return value
 
 
-def _normalize_request(raw: object) -> dict:
+def _normalize_request(raw: object, *, lift: bool = False) -> dict:
     if not isinstance(raw, dict):
         raise DecisionError("each request must be a JSON object")
     op = raw.get("op")
@@ -493,7 +493,8 @@ def _normalize_request(raw: object) -> dict:
                 raise DecisionError(f"close must be one of {sorted(CLOSE_REASONS)}")
             request["close"] = raw["close"]
     if not (
-        request.get("comment", "").strip()
+        (lift and op == "pr")
+        or request.get("comment", "").strip()
         or request.get("add")
         or request.get("remove")
         or request.get("assign")
@@ -504,10 +505,10 @@ def _normalize_request(raw: object) -> dict:
     return request
 
 
-def _normalize_requests(requests: object) -> list[dict]:
+def _normalize_requests(requests: object, *, lift: bool = False) -> list[dict]:
     if not isinstance(requests, list) or not 0 < len(requests) <= MAX_REQUESTS:
         raise DecisionError(f"requests must contain between 1 and {MAX_REQUESTS} actions")
-    normalized = [_normalize_request(request) for request in requests]
+    normalized = [_normalize_request(request, lift=lift) for request in requests]
     if len(_json(normalized)) > REQUEST_CAP:
         raise DecisionError("requests exceed the decision input bound")
     return normalized
@@ -678,6 +679,12 @@ def _effect(request: dict, actor: str, target: dict) -> dict:
     changes = []
     if request.get("comment", "").strip():
         changes.append("post the exact stored comment")
+    if request.get("ready") and target["draft"]:
+        changes.append("mark pull request ready for review")
+    if request.get("resume_recovery"):
+        changes.append("confirm the pending resume decision by restoring ready-for-agent")
+    elif request.get("resume_election"):
+        changes.append("publish a resume decision for the expired election and cycle ready-for-agent")
     changes.extend(f"add label {label}" for label in request.get("add", []))
     changes.extend(f"remove label {label}" for label in request.get("remove", []))
     if request.get("assign"):
@@ -706,7 +713,6 @@ def _command_step(action: str, argv: list[str], *, cwd: Path | None = None) -> d
 
 def _plan_request(
     cfg: Config, request: dict, actor: str, target: dict, raw: dict | None,
-    deadline: float, *, requeue: bool = False,
 ) -> list[dict]:
     number, op = request["number"], request["op"]
     steps = []
@@ -716,25 +722,8 @@ def _plan_request(
                 f"{op}_comment",
                 ["gh", op, "comment", str(number), "--repo", cfg.repo, "--body", request["comment"]],
             ))
-        if requeue:
-            prs = _read_json(
-                cfg,
-                ["gh", "pr", "list", "--repo", cfg.repo, "--state", "open",
-                 "--head", f"agent/{number}", "--json", "number"],
-                deadline,
-            )
-            if not isinstance(prs, list) or any(
-                not isinstance(pr, dict) or type(pr.get("number")) is not int or pr["number"] <= 0
-                for pr in prs
-            ):
-                raise DecisionError("provider returned invalid agent PRs", "provider_unavailable")
-            steps.extend(
-                _command_step(
-                    "pr_close",
-                    ["gh", "pr", "close", str(pr["number"]), "--repo", cfg.repo],
-                )
-                for pr in prs
-            )
+        if request.get("ready") and target["draft"]:
+            steps.append(_command_step("pr_ready", ["gh", "pr", "ready", str(number), "--repo", cfg.repo]))
         add = [label for label in request.get("add", []) if label != LABEL_APPROVED]
         remove = request.get("remove", [])
         edit = []
@@ -794,6 +783,149 @@ def _plan_request(
     return steps
 
 
+def _requeue_rows(cfg: Config, number: int, endpoint: str, deadline: float) -> list[dict]:
+    pages = _read_json(cfg, [
+        "gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
+        f"repos/{cfg.repo}/issues/{number}/{endpoint}",
+    ], deadline)
+    try:
+        return dispatch.shared_requeue_rows(pages, endpoint)
+    except ValueError as exc:
+        raise DecisionError(f"provider returned invalid issue {endpoint}", "provider_unavailable") from exc
+
+
+def _requeue_election(cfg: Config, number: int, assignees: list[str], deadline: float) -> str | None:
+    return _resume_election(cfg, number, assignees, deadline, expired_only=False)[0]
+
+
+def _resume_election(
+    cfg: Config, number: int, assignees: list[str], deadline: float, *, expired_only: bool,
+) -> tuple[str | None, str | None]:
+    # Host claims require host configuration. The sole assignee whose claim could
+    # survive the release supplies the candidate login; admission independently
+    # checks the receipt against its own authenticated factory account.
+    if not cfg.host_name:
+        return None, "host configuration is missing"
+    if len(assignees) != 1:
+        return None, "linked issue does not have exactly one assignee"
+    assignee, = assignees
+    comments = _requeue_rows(cfg, number, "comments", deadline)
+    try:
+        claims, _ = dispatch.parse_host_claims(comments, assignee)
+        ttl = cfg.claim_ttl_seconds
+        if expired_only:
+            now = datetime.now(UTC)
+            if any((now - claim["heartbeat"]).total_seconds() < ttl for claim in claims):
+                return None, "linked issue has a live claim"
+        elected = dispatch.elect_host_claim(claims, ttl)
+    except ValueError as exc:
+        raise DecisionError("provider returned invalid claim comments", "provider_unavailable") from exc
+    return (elected["nonce"], None) if elected else (None, "linked issue has no elected claim")
+
+
+def _resume_timeline(cfg: Config, number: int, deadline: float) -> list[dict]:
+    # Project before capture so READ_CAP bounds each page, not the raw history.
+    events = []
+    page = 1
+    while True:
+        rows = _read_json(cfg, [
+            "gh", "api", "--hostname", "github.com", "--method", "GET",
+            f"repos/{cfg.repo}/issues/{number}/timeline",
+            "-f", "per_page=100", "-f", f"page={page}",
+            "--jq", ('if type == "array" and all(.[]; type == "object" and '
+                     '(.label == null or (.label.name | type == "string")) and '
+                     '(.actor == null or (.actor | type == "object"))) '
+                     'then map({event, id, label: (.label | if . == null then null else {name} end), '
+                     'actor: (.actor | if . == null then null else {login} end)}) '
+                     'else error("invalid issue timeline") end'),
+        ], deadline)
+        if not isinstance(rows, list):
+            raise DecisionError("provider returned invalid issue timeline", "provider_unavailable")
+        if not rows:
+            return events
+        events.extend(rows)
+        page += 1
+
+
+def _shared_resume_state(cfg: Config, number: int, deadline: float) -> tuple[dict | None, dict | None]:
+    try:
+        return generation.shared_requeue_state(
+            _requeue_rows(cfg, number, "comments", deadline),
+            _resume_timeline(cfg, number, deadline), cfg.repo, number,
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        raise DecisionError("provider returned invalid shared requeue history", "provider_unavailable") from exc
+
+
+def _pending_resume(cfg: Config, number: int, deadline: float) -> dict | None:
+    _, pending = _shared_resume_state(cfg, number, deadline)
+    return pending if pending and pending["intent"] == "resume" else None
+
+
+def _requeue_intent(
+    cfg: Config, number: int, actor: str, proposal_id: str, intent: str, election: str | None,
+) -> dict:
+    shared = {
+        "repository": cfg.repo, "ticket": number, "actor": actor,
+        "decision": proposal_id, "intent": intent,
+    }
+    if election:
+        shared["election"] = election
+    return _command_step(
+        "requeue_intent",
+        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body",
+         generation.SHARED_PREFIX + json.dumps(shared)],
+    )
+
+
+def _lift_pr_hold(
+    cfg: Config, request: dict, target: dict, actor: str, deadline: float,
+) -> tuple[dict, dict] | str:
+    if (target["state"] != "OPEN" or target["ticket"] is None or target["base"] != cfg.main
+            or not (target["draft"] or "factory-held" in target["labels"])):
+        raise DecisionError(
+            "lift requires an open agent/<n> PR targeting main that is draft or factory-held",
+            "precondition_failed",
+        )
+    request["ready"] = True
+    if "factory-held" in target["labels"]:
+        request["remove"] = ["factory-held"]
+    issue, raw = _issue_target(cfg, target["ticket"], deadline)
+    if issue["state"] != "OPEN":
+        return "linked issue is closed"
+    if LABEL_HUMAN in issue["labels"]:
+        return "linked issue is ready-for-human"
+    number = issue["number"]
+    resume = {"op": "issue", "number": number, "add": [LABEL_AGENT]}
+    pending = None
+    if LABEL_AGENT not in issue["labels"]:
+        pending = _pending_resume(cfg, number, deadline)
+        if not pending:
+            return "linked issue lacks ready-for-agent and has no pending resume"
+        if pending["actor"].casefold() != actor.casefold():
+            raise DecisionError(
+                f"pending resume must be completed by @{pending['actor']}", "precondition_failed",
+            )
+    election, skipped = _resume_election(cfg, number, issue["assignees"], deadline, expired_only=True)
+    if skipped:
+        return skipped
+    if pending:
+        if pending.get("election") != election:
+            return "pending resume election does not match the current expired election"
+        resume["resume_recovery"] = pending["decision"]
+    else:
+        _resume_timeline(cfg, number, deadline)
+    resume["resume_election"] = election
+    _sync_routing(resume, raw)
+    return issue, resume
+
+
+def _resume_unlabel(cfg: Config, number: int) -> dict:
+    return _command_step("resume_unlabel", [
+        "gh", "issue", "edit", str(number), "--repo", cfg.repo, "--remove-label", LABEL_AGENT,
+    ])
+
+
 def prepare(
     cfg: Config, requests: object, *, caller: str = "dashboard", action: dict | None = None, guard=None,
 ) -> dict:
@@ -805,15 +937,19 @@ def prepare(
     """
     if caller not in CALLERS:
         raise DecisionError(f"caller must be one of {sorted(CALLERS)}")
-    normalized = _normalize_requests(requests)
+    lift = bool(action and action.get("name") == "lift_pr_hold")
+    normalized = _normalize_requests(requests, lift=lift)
     deadline = time.monotonic() + PREPARE_SECONDS
     actor = _actor(cfg, deadline)
+    proposal_id = secrets.token_hex(16)
     targets: list[dict] = []
     target_by_key: dict[tuple[str, int], tuple[dict, dict | None]] = {}
     locks: set[tuple[str, int | None]] = set()
     merge_lock = False
     steps: list[dict] = []
     effects: list[dict] = []
+    resume = None
+    skip_resume = None
 
     for index, request in enumerate(normalized):
         op, number = request["op"], request["number"]
@@ -833,9 +969,16 @@ def prepare(
             target_by_key[key] = target, raw
             targets.append(target)
         target, raw = target_by_key[key]
-        if guard is not None:
-            guard(target)
+        _prepare_action_request(
+            cfg, request, target, action=action, guard=guard, deadline=deadline)
         if kind == "pr":
+            if lift:
+                lift_resume = _lift_pr_hold(cfg, request, target, actor, deadline)
+                if isinstance(lift_resume, str):
+                    skip_resume = lift_resume
+                else:
+                    resume = lift_resume
+                merge_lock = True
             ticket = target.get("ticket") or number
             locks.add(("ticket", ticket))
             if LABEL_APPROVED in request.get("add", []) or LABEL_APPROVED in request.get("remove", []):
@@ -846,23 +989,45 @@ def prepare(
                 merge_lock = True
         if op == "issue":
             _sync_routing(request, raw)
-        requeue = (
-            isinstance(action, dict)
-            and action.get("name") == "requeue_agent"
-            and op == "issue"
-        )
-        planned = _plan_request(
-            cfg, request, actor, target, raw, deadline, requeue=requeue,
-        )
+        planned = _plan_request(cfg, request, actor, target, raw)
+        if action and action.get("name") == "requeue_agent":
+            remaining = [login for login in target["assignees"] if login.casefold() != actor.casefold()]
+            intent = action["args"].get("intent", "resume")
+            election = (
+                _requeue_election(cfg, number, remaining or target["assignees"], deadline)
+                if intent == "resume" else None
+            )
+            if election or remaining or any(
+                label.startswith("host:") for label in request.get("add", []) + target["labels"]
+            ):
+                steps.append({
+                    **_requeue_intent(cfg, number, actor, proposal_id, intent, election),
+                    "request": index,
+                })
         steps.extend({**step, "request": index} for step in planned)
-        effect = {"request": index, **_effect(request, actor, target)}
-        if requeue:
-            effect["changes"].insert(0, "close any open agent PR while retaining its reviews")
-        effects.append(effect)
+        effects.append({"request": index, **_effect(request, actor, target)})
+        if kind == "pr" and skip_resume:
+            effects[-1]["changes"].append(f"Skip issue resume: {skip_resume}")
+
+    if resume:
+        issue, request = resume
+        index = len(normalized)
+        targets.append(issue)
+        normalized.append(request)
+        effects.append({"request": index, **_effect(request, actor, issue)})
+        number = issue["number"]
+        # GitHub does not emit a new labeled event for an already-present label.
+        # Keep the PR held until the label cycle has run.
+        release = _plan_request(cfg, request, actor, issue, None)
+        if not request.get("resume_recovery"):
+            release[:0] = [
+                _requeue_intent(cfg, number, actor, proposal_id, "resume", request["resume_election"]),
+                _resume_unlabel(cfg, number),
+            ]
+        steps[:0] = [{**step, "request": index} for step in release]
 
     if merge_lock:
         locks.add(("merge", None))
-    proposal_id = secrets.token_hex(16)
     confirmation = secrets.token_urlsafe(24)
     now = _now()
     preview = {
@@ -951,6 +1116,55 @@ def _lock_file(directory: int, name: str) -> int:
         os.close(fd)
         raise DecisionError("decision lock is unsafe", "unsafe_storage")
     return fd
+
+
+def _prepare_action_request(cfg, request, target, action, guard, deadline):
+    if guard is not None:
+        guard(target)
+    if not action or action.get("name") not in {"requeue_agent"} or any(
+        label.startswith("host:") for label in target["labels"]
+    ):
+        return
+    # Shared provider history, not the MCP host's potentially older local journal.
+    # Project before capture and cap each page, not the ticket's complete history.
+    events = []
+    page = 1
+    while True:
+        rows = _read_json(cfg, [
+            "gh", "api", "--hostname", "github.com", "--method", "GET",
+            f"repos/{cfg.repo}/issues/{request['number']}/events",
+            "-f", "per_page=100", "-f", f"page={page}",
+            "--jq", ('if type == "array" and all(.[]; type == "object") '
+                     'then map({event, label: {name: .label.name}}) '
+                     'else error("invalid issue events") end'),
+        ], deadline)
+        if not isinstance(rows, list):
+            raise DecisionError("provider returned invalid issue events", "provider_unavailable")
+        if not rows:
+            break
+        events.extend(rows)
+        page += 1
+    pins = set()
+    for row in reversed(events):
+        if not isinstance(row, dict):
+            raise DecisionError("provider returned invalid issue event", "provider_unavailable")
+        kind = row.get("event")
+        if kind not in {"labeled", "unlabeled"}:
+            continue
+        label = row.get("label")
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            raise DecisionError("provider returned invalid label event", "provider_unavailable")
+        name = label["name"]
+        if (kind, name) == ("labeled", LABEL_HUMAN):
+            # Named requeue alone may restore provider-observed host labels after
+            # generic request normalization; the exact additions stay in the preview.
+            request["add"].extend(sorted(pins))
+            return
+        if name.startswith("host:"):
+            {
+                "labeled": pins.discard,
+                "unlabeled": pins.add,
+            }.get(kind)(name)
 
 
 @contextmanager
@@ -1085,6 +1299,50 @@ def _mutation(cfg: Config, step: dict, deadline: float) -> dict:
     }
 
 
+def _resume_decision(request: dict, proposal_id: str) -> str | None:
+    return request.get("resume_recovery") or (proposal_id if request.get("resume_election") else None)
+
+
+def _resume_confirmed(
+    cfg: Config, request: dict, decision: str, actor: str, deadline: float,
+) -> bool:
+    shared, _ = _shared_resume_state(cfg, request["number"], deadline)
+    return bool(
+        shared and shared["decision"] == decision and shared["intent"] == "resume"
+        and shared["actor"].casefold() == actor.casefold()
+        and (not request.get("resume_election") or shared.get("election") == request["resume_election"])
+    )
+
+
+def _restore_resume_label(
+    cfg: Config, step: dict, request: dict, decision: str, actor: str,
+    deadline: float, results: list[dict], *, compensate: bool,
+) -> None:
+    try:
+        results.append(_mutation(cfg, step, deadline))
+    except _AmbiguousCommand as exc:
+        if not compensate:
+            raise
+        results.append({
+            "request": step["request"], "action": step["action"],
+            "status": "uncertain", "ok": False, "output": str(exc),
+        })
+        step = {**step, "action": "resume_compensate"}
+        try:
+            if _actor(cfg, deadline).casefold() != actor.casefold():
+                raise _AmbiguousCommand("authenticated actor changed before resume compensation")
+            results.append(_mutation(cfg, step, deadline))
+        except (DecisionError, _AmbiguousCommand) as retry:
+            results.append({
+                "request": step["request"], "action": step["action"],
+                "status": "uncertain", "ok": False, "output": str(retry),
+            })
+            raise _AmbiguousCommand("compensating re-add did not establish that ready-for-agent was restored") from retry
+
+    issue, _ = _issue_target(cfg, request["number"], deadline)
+    if (issue["state"] != "OPEN" or LABEL_AGENT not in issue["labels"] or LABEL_HUMAN in issue["labels"]
+            or not _resume_confirmed(cfg, request, decision, actor, deadline)):
+        raise _AmbiguousCommand("ready-for-agent restoration was not confirmed by the resume timeline")
 
 
 def _withdraw_approval(cfg: Config, target: dict, deadline: float) -> None:
@@ -1233,6 +1491,35 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                 for target in preview["targets"]:
                     if _live_target(cfg, target, deadline) != target:
                         raise DecisionError("target changed after prepare", "stale_target")
+                if (preview.get("action", {}).get("name") == "lift_pr_hold"
+                        and not any(_resume_decision(request, proposal_id) for request in preview["requests"])):
+                    for target in preview["targets"]:
+                        if target["kind"] != "pr":
+                            continue
+                        issue, _ = _issue_target(cfg, target["ticket"], deadline)
+                        if LABEL_AGENT not in issue["labels"] and _pending_resume(cfg, issue["number"], deadline):
+                            raise DecisionError("cannot apply a PR-only lift while the linked issue has a pending resume",
+                                                "stale_target")
+                for request in preview["requests"]:
+                    recovery = request.get("resume_recovery")
+                    election = request.get("resume_election")
+                    if not (recovery or election):
+                        continue
+                    issue = next(target for target in preview["targets"]
+                                 if target["kind"] == "issue" and target["number"] == request["number"])
+                    current, _ = _resume_election(
+                        cfg, issue["number"], issue["assignees"], deadline, expired_only=True,
+                    )
+                    if not current or current != election:
+                        raise DecisionError("host election changed after prepare", "stale_target")
+                    if recovery:
+                        pending = _pending_resume(cfg, request["number"], deadline)
+                        if (not pending or pending["decision"] != recovery
+                                or pending.get("election") != election
+                                or pending["actor"].casefold() != actor.casefold()):
+                            raise DecisionError("pending resume changed after prepare", "stale_target")
+                    else:
+                        _resume_timeline(cfg, issue["number"], deadline)
                 for step in document["steps"]:
                     if step.get("kind") == "approve":
                         _approval_policy(cfg, step["target"])
@@ -1266,7 +1553,17 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                             step = {**step, "actor": actor, "caller": preview.get("caller")}
                             step_results.append(_approve(cfg, step, deadline))
                         elif step.get("kind") == "command":
-                            step_results.append(_mutation(cfg, step, deadline))
+                            request = preview["requests"][step["request"]]
+                            decision = _resume_decision(request, proposal_id)
+                            if decision and step["action"] == "issue_edit":
+                                compensate = bool(step_results and step_results[-1]["action"] == "resume_unlabel"
+                                                  and step_results[-1]["ok"])
+                                _restore_resume_label(
+                                    cfg, step, request, decision, actor, deadline, step_results,
+                                    compensate=compensate,
+                                )
+                            else:
+                                step_results.append(_mutation(cfg, step, deadline))
                         else:
                             raise _FailedStep("stored action kind is invalid")
                     except _FailedStep as exc:
@@ -1289,7 +1586,10 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                             "output": str(exc),
                         })
                         status = "uncertain"
-                        error = "The last external effect is uncertain and was not retried."
+                        error = ("Resume was not confirmed; the PR was not lifted."
+                                 if step.get("action") == "issue_edit" and
+                                 _resume_decision(preview["requests"][step["request"]], proposal_id)
+                                 else "The last external effect is uncertain and was not retried.")
                         break
                 result = _receipt_value(document, status, step_results, started_at, error)
                 _store_artifact(directory, _artifact_name("receipt", proposal_id), result)
@@ -1351,6 +1651,10 @@ def _postcondition(request: dict, actor: str, actual: dict | None) -> dict:
         return {"status": "unknown", "evidence": ["target observation unavailable"]}
     if op in {"issue", "pr"}:
         labels = set(actual.get("labels", []))
+        if request.get("ready"):
+            ready = not actual["draft"] and "factory-held" not in labels and actual["state"] == "OPEN"
+            checks.append(ready)
+            evidence.append("pull request is ready and unheld" if ready else "pull request is not ready or still held")
         for label in request.get("add", []):
             checks.append(label in labels)
             evidence.append(f"label {label} is {'present' if label in labels else 'absent'}")
@@ -1399,10 +1703,21 @@ def _observe(cfg: Config, document: dict) -> dict:
     postconditions = []
     for index, request in enumerate(document["preview"]["requests"]):
         kind = "pr" if request["op"] == "pr" else "cleanup" if request["op"] == "cleanup" else "issue"
-        postconditions.append({
-            "request": index,
-            **_postcondition(request, document["preview"]["actor"], actual.get((kind, request["number"]))),
-        })
+        number = request["number"]
+        condition = _postcondition(request, document["preview"]["actor"], actual.get((kind, number)))
+        if decision := _resume_decision(request, document["preview"]["proposal_id"]):
+            try:
+                confirmed = _resume_confirmed(cfg, request, decision, document["preview"]["actor"], deadline)
+            except DecisionError:
+                condition["status"] = "partial" if condition["status"] == "satisfied" else condition["status"]
+                condition["evidence"].append("resume decision confirmation is unknown")
+            else:
+                if not confirmed:
+                    condition["status"] = "not_satisfied"
+                condition["evidence"].append(
+                    "resume decision is timeline-confirmed" if confirmed else "resume decision is not timeline-confirmed"
+                )
+        postconditions.append({"request": index, **condition})
     return {
         "observed_at": observed_at,
         "targets": targets,

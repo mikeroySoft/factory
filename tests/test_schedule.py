@@ -123,8 +123,6 @@ class PolicyTest(unittest.TestCase):
 
 class DispatcherPassTest(unittest.TestCase):
     def setUp(self):
-        dispatch.host_claim_login.cache_clear()
-        self.addCleanup(dispatch.host_claim_login.cache_clear)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.enterContext(patch.dict(os.environ, {lifecycle.CONTEXT_ENV: ""}))
@@ -135,6 +133,8 @@ class DispatcherPassTest(unittest.TestCase):
             UPSTREAM=None, UPSTREAM_REPO=None, FACTORY=self.cfg.factory,
             LOGS=self.cfg.factory / "logs", EVENTS=self.events, MAX_ACTIVE=3,
         ))
+        self.enterContext(patch.object(dispatch, "_open_ticket_prs", return_value=[]))
+        self.enterContext(patch.object(dispatch, "host_claim_login", return_value="runner"))
 
     def test_ticket_pass_claims_in_policy_order_and_journals_the_explanation(self):
         # Keep the fairness/experiment scenario, but with NEXT rather than claimable NOW work.
@@ -185,13 +185,6 @@ class DispatcherPassTest(unittest.TestCase):
                 self.assertGreaterEqual(limit, 1000, "frontier() must pass an explicit --limit >= 1000")
                 served = sorted(issues, key=lambda row: row["createdAt"], reverse=True)[:limit]
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(served), "")
-            if args[:2] == ["pr", "list"]:
-                return subprocess.CompletedProcess(cmd, 0, "[]", "")
-            if args == [
-                "api", "--paginate", "--slurp",
-                f"repos/{dispatch.REPO}/pulls?state=open&per_page=100",
-            ]:
-                return subprocess.CompletedProcess(cmd, 0, "[[]]", "")
             if args[0] == "api" and args[1].endswith("/dependencies/blocked_by"):
                 return subprocess.CompletedProcess(cmd, 1, "", "HTTP 404")
             self.fail(f"unexpected gh call: {cmd}")
@@ -204,7 +197,7 @@ class DispatcherPassTest(unittest.TestCase):
         decided = schedule.plan(rows, 1, repo=REPO, streak=0, experiments=0)
         self.assertEqual([row["number"] for row in decided["selected"]], [3])
 
-    def test_pass_reranks_after_bind_change_mid_pass(self):
+    def test_pass_defers_bind_changes_and_new_tickets_until_next_snapshot(self):
         def bound(plan: str) -> str:
             parent = issue(50, initiative_body(plan), labels=("initiative",), title="Roadmap")
             return binding.render(binding.from_issue(config.Config(Path("/nonexistent"), REPO), 50, parent))
@@ -214,16 +207,23 @@ class DispatcherPassTest(unittest.TestCase):
         # The Plan baseline changed while #21 was worked: #22 is re-bound, #23 is new and NOW, #21 is claimed.
         fresh = [ticket(22, "2026-01-02T00:00:00Z", body=after), ticket(23, "2026-01-03T00:00:00Z", body=after)]
         with patch.object(dispatch, "MAX_ACTIVE", 2), patch.object(dispatch, "process_ticket") as process, \
-                patch.object(dispatch, "frontier", side_effect=lambda: fresh if process.called else stale):
+                patch.object(dispatch, "frontier", side_effect=lambda: fresh if process.called else stale) as frontier:
             dispatch.ticket_pass(1, False)
-        self.assertEqual([call.args[0]["number"] for call in process.call_args_list], [21, 23])
+        frontier.assert_called_once_with()
+        self.assertEqual([call.args[0]["number"] for call in process.call_args_list], [21, 22])
         admissions = [e for e in lifecycle.read_events(self.events)
                       if e.get("event") == "decision" and e.get("stage") == "admission"]
         baselines = {e["ticket"]: next(i["summary"] for i in e["inputs"] if i["kind"] == "plan_baseline")
                      for e in admissions}
         shas = binding.baseline(before, REPO)["sha256"], binding.baseline(after, REPO)["sha256"]
         self.assertNotEqual(*shas)
-        self.assertEqual(baselines, {21: shas[0], 23: shas[1]})
+        self.assertEqual(baselines, {21: shas[0], 22: shas[0]})
+        with patch.object(dispatch, "MAX_ACTIVE", 2), patch.object(dispatch, "process_ticket") as process, \
+                patch.object(dispatch, "frontier", return_value=fresh) as frontier:
+            dispatch.ticket_pass(1, False)
+        frontier.assert_called_once_with()
+        self.assertEqual([call.args[0]["number"] for call in process.call_args_list], [23, 22])
+        self.assertEqual([call.args[0]["body"] for call in process.call_args_list], [after, after])
 
     def test_pass_runs_selected_tickets_concurrently_up_to_max_active(self):
         # #579: a pass works its picks at once, up to max_active counting tickets already in flight.
@@ -312,22 +312,12 @@ class DispatcherPassTest(unittest.TestCase):
         ):
             admitted = threading.Event()
             issue = {**ticket(7, "2026-01-01T00:00:00Z"), "_factory_admitted": admitted}
-            def github(args, *, state="CLOSED"):
-                if args[:2] == ["pr", "list"]:
-                    return []
-                if args == ["api", "user"]:
-                    return {"login": "runner"}
-                if args[:2] == ["issue", "view"]:
-                    return {**fresh, "state": state}
-                raise AssertionError(args)
-
-            with patch.object(dispatch, "gh_json", side_effect=github):
+            with patch.object(dispatch, "gh_json", return_value={**fresh, "state": "CLOSED"}):
                 dispatch.process_ticket(issue, 30, False)
             self.assertFalse(admitted.is_set(), "a ticket skipped before its claim must not signal admission")
             self.assertEqual(claimed(), [])
 
-            with patch.object(dispatch, "gh_json", side_effect=lambda args: github(args, state="OPEN")), \
-                    self.assertRaises(Stop):
+            with patch.object(dispatch, "gh_json", return_value=fresh), self.assertRaises(Stop):
                 dispatch.process_ticket(issue, 30, False)
         self.assertEqual(seen, {"worktree": False, "lease": True, "round": (True, [7])})
 

@@ -34,8 +34,10 @@ class DispatchReviewFollowup(unittest.TestCase):
         self.enterContext(mock.patch.object(module, "run", side_effect=transport))
 
     def test_expired_own_publication_escalates_without_worker_or_push(self):
-        claim = self.expired_publication()
+        # The shared harness journals completion for a PR published before its dispatcher starts.
         module = self.dispatcher("tank")
+        claim = self.expired_publication()
+        (module.FACTORY / "wt-7" / ".git").touch()
         self.accept_comments(module)
         [issue] = module.frontier()
         self.assertNotIn("held", issue)
@@ -57,8 +59,8 @@ class DispatchReviewFollowup(unittest.TestCase):
         self.assertIn("a" * 40, packet)
 
     def test_heartbeat_after_recovery_selection_restores_open_pr_hold(self):
-        claim = self.expired_publication()
         module = self.dispatcher("tank")
+        claim = self.expired_publication()
         [issue] = module.frontier()
         self.assertNotIn("held", issue)
         claim["body"] = claim["body"].rsplit("at=", 1)[0] + f"at={datetime.now(UTC).isoformat()}"
@@ -67,11 +69,12 @@ class DispatchReviewFollowup(unittest.TestCase):
         self.assertEqual((self.github.issue, self.github.comments), before)
         self.assertEqual(self.launched, [])
 
-    def test_live_foreign_completed_and_requeued_publications_remain_holds(self):
+    def test_live_foreign_and_completed_publications_remain_holds(self):
         module = self.dispatcher("tank")
-        for mode in ("live", "foreign", "completed", "requeued"):
+        for mode, hold in (("live", "host claim (tank)"), ("foreign", "open PR"), ("completed", "open PR")):
             with self.subTest(mode=mode):
                 self.github.comments.clear()
+                self.github.issue["labels"] = [{"name": "ready-for-agent"}]
                 claim = self.expired_publication("ultron" if mode == "foreign" else "tank")
                 nonce = claim["body"].split("nonce=", 1)[1].split()[0]
                 if mode == "live":
@@ -79,13 +82,8 @@ class DispatchReviewFollowup(unittest.TestCase):
                 elif mode == "completed":
                     module.record("claimed", ticket=7, claim_nonce=nonce, execution_id="completed")
                     module.record("approved", ticket=7, execution_id="completed")
-                elif mode == "requeued":
-                    self.github.comments.append({
-                        "id": 100, "body": f"Factory requeue: nonce={nonce}\nResume",
-                        "created_at": datetime.now(UTC).isoformat(), "user": {"login": "@me"},
-                    })
                 before = copy.deepcopy((self.github.issue, self.github.comments))
-                self.assertEqual(module.frontier()[0]["held"], "open agent PR #70")
+                self.assertEqual(module.frontier()[0]["held"], hold)
                 module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
                 self.assertEqual((self.github.issue, self.github.comments), before)
         self.assertEqual(self.launched, [])

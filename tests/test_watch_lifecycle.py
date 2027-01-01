@@ -21,6 +21,7 @@ class WatchLifecycleTest(unittest.TestCase):
         self.cfg.factory.mkdir()
         dispatch.configure(self.cfg)
         triage.configure(self.cfg)
+        self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
 
     @staticmethod
     def issue(*, watched: bool) -> dict:
@@ -135,6 +136,17 @@ class WatchLifecycleTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertTrue(any("would close #13" in str(call) for call in output.call_args_list))
         self.assertFalse(any(row.get("closed") for row in lifecycle.read_events(dispatch.EVENTS)))
+
+
+
+
+def setUpModule() -> None:
+    from unittest.mock import patch
+
+    abi = patch("factory.darwin_observer.abi_facts",
+                return_value=("darwin", "arm64", 8, "little", (27, 2)))
+    abi.start()
+    unittest.addModuleCleanup(abi.stop)
 
 
 if __name__ == "__main__":

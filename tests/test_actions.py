@@ -35,13 +35,13 @@ class ActionPathsTest(unittest.TestCase):
         self.dashboard.repository_config.return_value = self.cfg
 
     def transport(self, argv: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["gh", "api"] and any(arg.endswith("/events") for arg in argv):
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
         if argv[:2] == ["gh", "api"]:
             return subprocess.CompletedProcess(argv, 0, "alice\n", "")
         if argv[:3] == ["gh", "issue", "view"]:
             fields = {key: self.issue[key] for key in argv[-1].split(",")}
             return subprocess.CompletedProcess(argv, 0, json.dumps(fields), "")
-        if argv[:3] == ["gh", "pr", "list"]:
-            return subprocess.CompletedProcess(argv, 0, "[]", "")
         self.mutations.append(list(argv))
         self.issue["updatedAt"] = f"2026-10-09T00:00:{len(self.mutations) + 1:02d}Z"
         if argv[:3] == ["gh", "issue", "close"]:

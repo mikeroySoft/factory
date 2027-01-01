@@ -152,6 +152,7 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(len(self.github.ops("edit")), 1, "a newly observing install joins the Observed by list")
 
     def test_opener_does_not_close_while_another_install_still_reports(self) -> None:
+        self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
         factory, gadgets = Install(self, ENGINE), Install(self, "acme/gadgets")
         factory.journal(failure_row())
         factory.run()
@@ -288,6 +289,17 @@ class TriageIdentityTest(unittest.TestCase):
             decisions._mutation(self.cfg, step, deadline=float("inf"))
         with mock.patch.dict(os.environ, seen[0], clear=True):
             self.assertIsNone(triage.identity_mismatch())
+
+
+
+
+def setUpModule() -> None:
+    from unittest.mock import patch
+
+    abi = patch("factory.darwin_observer.abi_facts",
+                return_value=("darwin", "arm64", 8, "little", (27, 2)))
+    abi.start()
+    unittest.addModuleCleanup(abi.stop)
 
 
 if __name__ == "__main__":

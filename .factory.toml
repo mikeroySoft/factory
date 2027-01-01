@@ -1,6 +1,9 @@
 # agent-factory configuration. Docs: https://github.com/mikeroySoft/factory
 # Gate checks proposed by District from: --check
 
+[repo]
+slug = "mikeroySoft/factory"
+
 [gate]
 protected_paths = [".factory.toml", "mutation-equivalents.json", "**/acceptance/**", "**/*review*prompt*", "TRACKING*", "**/TRACKING*"]
 add_only_paths = ["tests/**"]
@@ -8,6 +11,10 @@ add_only_paths = ["tests/**"]
 # about 1750 s there (r3-0620 solo runs, 2177 tests) versus about 600 s on Tank. Applies to every
 # check's per-run limit; a check that really hangs is still killed, and budget_min bounds the ticket.
 timeout = 3600
+# #1294: Ultron's 20 CPUs give 5 workers at 4 shards each. Budget 40 waves
+# for 200 mutants plus one for startup/baseline, at the observed 3540s / 7
+# per mutant, plus 60s cleanup: 41 * (3540 / 7) + 60 = 20794.3s.
+mutation_report_duration = 20800
 
 [[gate.check]]
 name = "test"
@@ -89,7 +96,7 @@ exit_grace = 3600
 # gate run (about 29 min) and the dispatcher gate (about 29 min), so 3 x (8 + 29 + 29 + 1) = 202 min;
 # 90 min escalated #517 and #609 as "budget" while their gates were still running (#801). Tank's
 # suite is about 10 min, so this only loosens the bound there.
-budget_min = 210
+budget_min = 300
 # Minutes of worker quiet before "stuck"; the quiet clock killed #567 attempts 2 and 3 at 1849 s during gates (#801, #567).
 idle_timeout = 90
 

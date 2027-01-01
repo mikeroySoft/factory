@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from unittest import mock
 
+import tomlkit
+
 from factory import config, dispatch
 from tests import test_mutation_duration_caller as duration
 from tests import test_mutation_proof_config as real_config
@@ -14,6 +16,9 @@ class HostMutationDurationTest(real_config.RealConfigCallerTest):
         host_path.parent.mkdir(parents=True, exist_ok=True)
         host_path.write_text(host)
         text = real_config.CANDIDATE if opted else real_config.BEFORE
+        fixture = tomlkit.parse(text)
+        fixture.setdefault("repo", {})["slug"] = "acme/widgets"
+        text = tomlkit.dumps(fixture)
         self.build(main_config=text, worktree_config=text)
         self.configure(tier=tier)
 
@@ -70,6 +75,32 @@ class HostMutationDurationTest(real_config.RealConfigCallerTest):
         self.prepare('[defaults.gate]\nmutation_duration = 5400\n', tier="Medium")
         self.assertEqual(self.invoke([real_config.NO_PROOF_PASS])["verdict"], "APPROVE")
         self.assertIsNone(duration.flag_value(self.gate_cmds[0], "--mutation-duration"))
+        self.assertNotIn("--mutation-proof", self.gate_cmds[0])
+        self.assertEqual(self.children[0].args[-2:], ["--duration", "20800"])
+        self.assertEqual(self.children[0].timeouts, [20800])
+        self.assertEqual(self.unscripted_children[0].timeouts, [3600])
+
+    def test_configured_blocking_command_keeps_the_normal_budget(self) -> None:
+        fixture = tomlkit.parse(real_config.CANDIDATE)
+        check = next(row for row in fixture["gate"]["check"] if row["name"] == "mutation")
+        check["run"].append("--blocking")
+        text = tomlkit.dumps(fixture)
+        self.build(main_config=text, worktree_config=text)
+        self.configure(tier="Medium")
+        self.assertEqual(self.invoke([real_config.NO_PROOF_PASS])["verdict"], "APPROVE")
+        self.assertNotIn("--blocking-mutation", self.gate_cmds[0])
+        self.assertEqual(self.children[0].args, list(check["run"]))
+        self.assertEqual(self.children[0].timeouts, [3600])
+
+    def test_abbreviated_blocking_command_keeps_the_normal_budget(self) -> None:
+        fixture = tomlkit.parse(real_config.CANDIDATE)
+        check = next(row for row in fixture["gate"]["check"] if row["name"] == "mutation")
+        check["run"].append("--block")
+        text = tomlkit.dumps(fixture)
+        self.build(main_config=text, worktree_config=text)
+        self.configure(tier="Medium")
+        self.assertEqual(self.invoke([real_config.NO_PROOF_PASS])["verdict"], "APPROVE")
+        self.assertEqual(self.children[0].args, list(check["run"]))
         self.assertEqual(self.children[0].timeouts, [3600])
 
     def test_invalid_host_durations_are_refused(self) -> None:

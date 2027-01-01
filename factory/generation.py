@@ -13,9 +13,12 @@ fresh is the generation's `intent`, never whether a worktree or branch survived.
 """
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
 
 INTENTS = ("resume", "fresh")
+SHARED_PREFIX = "Factory requeue decision: "
 # `manage.apply` relabels the ticket ready-for-agent after these decisions; their `manage`
 # row is journaled before the edit.
 RELEASING_DECISIONS = frozenset({"RETRY", "REWRITE", "AUTHORIZE", "ROUTE"})
@@ -77,6 +80,25 @@ def _owner_decision(row: dict) -> bool:
     )
 
 
+def unreleased_since(events: list[dict], n: int) -> str | None:
+    """When `n` was last claimed or approved, or None once a later row handed it back for work.
+
+    Empty when the journal has neither, such as work another host ran.
+    """
+    for row in reversed(events):
+        if row.get("ticket") != n:
+            continue
+        kind = row.get("event")
+        if kind in {"claimed", "approved"}:
+            return row["at"]
+        if kind in {"escalate", "generation"} or _factory_release(row) or _owner_decision(row) or (
+            # Transitions with no row of their own; every other path journals its release first.
+            kind == "assignee-cleared" and row.get("exit_path") in {"unclaim", "worker_unavailable"}
+        ):
+            return None
+    return ""
+
+
 def owner_requeue(events: list[dict], n: int) -> dict | None:
     """Fields of the `generation` row a human release of the latest escalation opens, else None.
 
@@ -109,3 +131,55 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
         "decision": release.get("proposal_id") if release else None,
         "escalation_at": rows[escalation].get("at"),
     }
+
+
+def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
+    """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
+    return shared_requeue_state(comments, timeline, repo, n)[0]
+
+
+def shared_requeue_state(
+    comments: list[dict], timeline: list[dict], repo: str, n: int,
+) -> tuple[dict | None, dict | None]:
+    """Return the confirmed release and the still-pending decision, in that order."""
+    decisions = {}
+    seen = set()
+    for comment in comments:
+        body = comment.get("body") or ""
+        if not body.startswith(SHARED_PREFIX):
+            continue
+        if comment.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
+            continue
+        try:
+            decision = json.loads(body[len(SHARED_PREFIX):])
+        except RecursionError as exc:
+            raise ValueError("invalid shared requeue decision") from exc
+        actor = comment["user"]["login"]
+        if (
+            not isinstance(actor, str) or not actor
+            or decision["repository"] != repo or decision["ticket"] != n
+            or decision["actor"] != actor or decision["intent"] not in INTENTS
+            or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
+            or "election" in decision and not isinstance(decision["election"], str)
+        ):
+            raise ValueError("invalid shared requeue decision")
+        if decision["decision"] not in seen:
+            seen.add(decision["decision"])
+            decisions[comment["id"]] = {**decision, "comment_id": comment["id"]}
+    pending = released = None
+    for event in timeline:
+        label, actor = event.get("label"), event.get("actor")
+        if (label is not None and (
+            not isinstance(label, dict) or not isinstance(label.get("name"), str)
+        ) or actor is not None and not isinstance(actor, dict)):
+            raise ValueError("invalid shared requeue timeline event")
+        match event.get("event"), (label or {}).get("name"):
+            case "commented", _:
+                if event.get("id") in decisions:
+                    pending = decisions[event["id"]]
+            case "labeled", "ready-for-human":
+                pending = released = None
+            case "labeled", "ready-for-agent":
+                released = pending if pending and (actor or {}).get("login") == pending["actor"] else None
+                pending = None
+    return released, pending

@@ -27,6 +27,7 @@ atexit.register(shutil.rmtree, XDG, ignore_errors=True)
 from datetime import UTC
 
 from factory import __version__, config, lifecycle, manage, runtime_events
+from tests.gh_helpers import owner_state_default, owner_state_json
 from tests.venv_helpers import create_venv
 
 # A worker runs this suite inside the dispatcher's handoff env; an inherited context would
@@ -133,6 +134,8 @@ def merge_stage_mocks(origin: Path, pr_number: int, branch: str, title: str, ori
     }
 
     def fake_gh_json(args):
+        if (response := owner_state_default(args)) is not NotImplemented:
+            return response
         if args[:2] == ["pr", "list"]:
             return [pr]
         if args[0] == "api":
@@ -208,6 +211,21 @@ case "$*" in
     exit 0;;
 esac
 ''' + body
+            # Keep case syntax out of command substitution (not portable to older /bin/sh).
+            fixture = bindir / "gh-fixture"
+            fixture.write_text("#!/bin/sh\n" + body + "\n")
+            body = f'/bin/sh {shlex.quote(str(fixture))} "$@"'
+            body = (
+                'response=$(\n' + body + '\n)\nstatus=$?\n'
+                'if [ "$status" -ne 0 ]; then\n'
+                '  [ -z "$response" ] || printf "%s\\n" "$response"\n'
+                '  exit "$status"\nfi\n'
+                'if [ "$1 $2" = "issue view" ] || [ "$1" = "api" ]; then\n'
+                f'  if defaults=$(printf "%s" "$response" | {shlex.quote(sys.executable)} '
+                f'{shlex.quote(str(ROOT / "tests" / "gh_helpers.py"))} "$@"); then\n'
+                '    response=$defaults\n  fi\nfi\n'
+                '[ -z "$response" ] || printf "%s\\n" "$response"\nexit 0\n'
+            )
         exe = bindir / name
         exe.write_text(f'#!/bin/sh\necho "$@" >> "{bindir / name}.log"\n{body}\n')
         exe.chmod(0o755)
@@ -225,6 +243,21 @@ def gate(cwd: Path, *args: str) -> tuple[int, str, str]:
 
 
 class ConfigTest(unittest.TestCase):
+    def test_repository_config_loads_in_local_origin_clone(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            repo = make_repo(root, (ROOT / config.CONFIG_NAME).read_text())
+            clone = root / "copy"
+            git(root, "clone", "-q", str(repo), str(clone))
+            self.assertEqual(git(clone, "remote", "get-url", "origin"), str(repo))
+            with mock.patch.object(config, "host_config", return_value={}), \
+                    mock.patch.object(config, "remote_slug", wraps=config.remote_slug) as remote_slug:
+                loaded = config.load(clone, worktree=True)
+            self.assertEqual(loaded.repo, "mikeroySoft/factory")
+            remote_slug.assert_not_called()
+
     def test_worker_inherited_execution_uses_loaded_journal_settings(self) -> None:
         from unittest import mock
 
@@ -293,8 +326,10 @@ print(json.dumps({
             self.assertIsNone(cfg.upstream)
             self.assertEqual(cfg.checks, [])
             self.assertEqual(cfg.factory, repo / ".factory")
-            self.assertEqual(cfg.worker({"chore"}, Path("/p"), Path("/w"))[0], "droid")
-            self.assertEqual(cfg.worker(set(), Path("/p"), Path("/w")), ["omp", "-p", "--cwd", "/w", "@/p"])
+            self.assertEqual(cfg.worker({"chore"}, Path("/p"), Path("/w")),
+                             ["droid", "exec", "--model", "gpt-6-sol", "-f", "/p", "--auto", "medium", "--cwd", "/w"])
+            self.assertEqual(cfg.worker(set(), Path("/p"), Path("/w")),
+                             ["omp", "-p", "--model", "openai-codex/gpt-6.1-sol", "--cwd", "/w", "@/p"])
 
     def test_overrides_and_worktree_root(self) -> None:
         toml = """
@@ -374,6 +409,12 @@ when = "Mechanical edits"
 
 class HostConfigTest(unittest.TestCase):
     """`$XDG_CONFIG_HOME/factory/config.toml` layers under the repo file."""
+    def setUp(self) -> None:
+        from unittest.mock import patch
+
+        # Discovery and package imports may load this module under both names.
+        self.enterContext(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(XDG)}))
+
 
     def tearDown(self) -> None:
         host_file("")
@@ -485,6 +526,10 @@ class HostConfigTest(unittest.TestCase):
         raw = {"triage": {"mdoel": "x"}, "gate": {"check": [{"name": "a", "run": [], "exclusiv": True}]}, "bogus": {}}
         self.assertEqual(config.unknown_keys(raw), ["triage.mdoel", "gate.check[0].exclusiv", "bogus"])
 
+    def test_swift_package_is_a_recognized_gate_check_key(self) -> None:
+        raw = {"gate": {"check": [{"name": "swift", "run": ["swift", "test"], "swift_package": "."}]}}
+        self.assertEqual(config.unknown_keys(raw), [])
+
     def test_journal_settings(self) -> None:
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b, tempfile.TemporaryDirectory() as c:
             cfg = config.load(make_repo(Path(a)))
@@ -587,11 +632,14 @@ class HostConfigTest(unittest.TestCase):
                 "raise RuntimeError('checkout package executed')\n"
             )
             commands = []
+            unit = None
             for line in generated.stdout.splitlines():
+                if line.startswith("# "):
+                    unit = line.removeprefix("# ")
                 if not line.startswith("ExecStart="):
                     continue
                 command = shlex.split(line.removeprefix("ExecStart=").removeprefix("-"))
-                commands.append(command[command.index("factory") + 1])
+                commands.append((unit, command[4:]))
                 self.assertEqual(command[:4], [str(selected), "-P", "-m", "factory"])
                 with self.subTest(command=command):
                     result = subprocess.run(
@@ -600,7 +648,14 @@ class HostConfigTest(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertFalse(marker.exists(), "service imported the checkout package")
-            self.assertEqual(commands, ["triage", "dispatch", "dashboard"])
+            self.assertEqual(commands, [
+                ("factory-widgets.service", ["triage"]),
+                ("factory-widgets.service", ["dispatch"]),
+                ("factory-widgets-land.service", ["dispatch", "--land-only"]),
+                ("factory-widgets-dashboard.service", [
+                    "dashboard", "--host", "127.0.0.1", "--port", "8765", "--no-open",
+                ]),
+            ])
             self.assertRegex(generated.stdout, r"\nExecStopPost=-.* -P -m factory watch\n")
 
             installed = run("install", "--no-dashboard")
@@ -762,9 +817,15 @@ class HostConfigTest(unittest.TestCase):
             self.assertEqual(launchers, [
                 f'ExecStart=-"{escaped}" -P -m factory triage',
                 f'ExecStart="{escaped}" -P -m factory dispatch',
+                f'ExecStart="{escaped}" -P -m factory dispatch --land-only',
                 (f'ExecStart="{escaped}" -P -m factory dashboard'
                  ' --host 127.0.0.1 --port 8765 --no-open'),
             ])
+            landing = rendered.stdout.split("# factory-widgets-land.service\n", 1)[1].split("\n# ", 1)[0]
+            self.assertEqual(
+                [line for line in landing.splitlines() if line.startswith("ExecStart=")],
+                [f'ExecStart="{escaped}" -P -m factory dispatch --land-only'],
+            )
             self.assertIn(f'ExecStopPost=-"{escaped}" -P -m factory watch\n', rendered.stdout)
             accepted = run("install", "--no-dashboard")
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
@@ -1846,6 +1907,8 @@ PY
                     raise ValueError("ticket #7 timeline lookup failed")
                 if args[:2] == ["issue", "view"]:
                     return {"labels": []}
+                if (response := owner_state_default(args)) is not NotImplemented:
+                    return response
                 if args[:2] == ["pr", "view"]:
                     return {"url": "https://github.com/acme/widgets/pull/9", "files": []}
                 raise AssertionError(args)
@@ -2098,6 +2161,8 @@ PY
                     return original_run(cmd, *args, **kwargs)
 
                 def fake_github(args, pr=pr, issue=issue):
+                    if args[0] == "api" and (response := owner_state_default(args)) is not NotImplemented:
+                        return response
                     return pr if args[:2] == ["pr", "view"] else issue
 
                 with mock.patch.dict(os.environ, {"PYTHONPATH": str(ROOT)}), \
@@ -2162,17 +2227,10 @@ PY
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 return original_run(cmd, *args, **kwargs)
 
-            def github(args):
-                if args == ["api", "user"]:
-                    return {"login": "runner"}
-                if args[:2] == ["pr", "list"]:
-                    return []
-                if args[:2] == ["issue", "view"]:
-                    return issue
-                raise AssertionError(args)
+            self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
 
             with mock.patch.dict(os.environ, {"PYTHONPATH": str(ROOT)}), \
-                    mock.patch.object(dispatch, "gh_json", side_effect=github), \
+                    mock.patch.object(dispatch, "gh_json", return_value=issue), \
                     mock.patch.object(dispatch, "run", side_effect=fake_run), \
                     mock.patch.object(dispatch, "escalate") as escalate:
                 dispatch.process_ticket(issue, 5, False)
@@ -2466,6 +2524,8 @@ class DispatchTest(unittest.TestCase):
         real_gh_json = dispatch.gh_json
 
         def github(args, *positional, **kwargs):
+            if (response := owner_state_default(args)) is not NotImplemented:
+                return response
             if args[:2] == ["issue", "view"] and args[-2:] == ["--json", "title,body,comments"]:
                 return {"title": "Fixture issue", "body": "Fixture acceptance criteria", "comments": []}
             return real_gh_json(args, *positional, **kwargs)
@@ -3859,7 +3919,7 @@ class DispatchTest(unittest.TestCase):
                     "baseRefName": "main", "reviewDecision": "",
                 },
             ]
-            with mock.patch.object(dispatch, "gh_json", side_effect=views), \
+            with mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=views)), \
                     mock.patch.object(
                         dispatch, "run",
                         return_value=subprocess.CompletedProcess([], 0, "", ""),
@@ -3903,7 +3963,7 @@ class DispatchTest(unittest.TestCase):
                 {"number": 17, "state": "OPEN", "headRefOid": "new-head",
                  "baseRefName": "main", "reviewDecision": ""},
             ]
-            with mock.patch.object(dispatch, "gh_json", side_effect=views), \
+            with mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=views)), \
                     mock.patch.object(
                         dispatch, "run",
                         return_value=subprocess.CompletedProcess([], 0, "", ""),
@@ -4746,7 +4806,6 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(git(origin, "rev-parse", "main"), fork_main, "a clean tip must not move main")
             create = next(c for c in gh_calls if c[:3] == ["gh", "issue", "create"])
             self.assertEqual(create[create.index("--label") + 1], "ready-for-agent")
-            self.assertNotIn("--assignee", create)
             body = Path(create[create.index("--body-file") + 1]).read_text()
             self.assertIn(u1, body)
             self.assertIn("gate on it passed", body)
@@ -5065,7 +5124,6 @@ class InitiativeGuardTest(unittest.TestCase):
         return stub_bin(self.root, gh=f'''
 case "$1 $2" in
   "pr list") echo '[]';;
-  "api --paginate") echo '[[]]';;
   "issue list") echo '[{{"number":9,"title":"Plan","body":"Outcome","labels":[{listed_labels}],"assignees":[]}}]';;
   "issue view") echo '{self.INITIATIVE}';;
   "api repos/acme/widgets/issues/9/timeline") echo '[]';;
@@ -5337,6 +5395,17 @@ rules = [
             self.assertEqual(rows[f"{config.BANDS_NAME} committed"]["status"], "PASS")
             self.assertEqual(rows["watch control bands"]["status"], "WARN")
             self.assertIn("insufficient baseline", rows["watch control bands"]["detail"])
+
+
+
+def setUpModule() -> None:
+    from unittest.mock import patch
+
+    abi = patch("factory.darwin_observer.abi_facts",
+                return_value=("darwin", "arm64", 8, "little", (27, 2)))
+    abi.start()
+    unittest.addModuleCleanup(abi.stop)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 GH = '#!' + sys.executable + '''
 import json, os, sys
 from pathlib import Path
+from tests.gh_helpers import owner_state_default
 p = Path(os.environ['BINDING_STATE'])
 s = json.loads(p.read_text())
 a = sys.argv[1:]
@@ -30,10 +31,6 @@ if a[:2] == ['issue', 'view']:
     print(json.dumps(s['tickets'][a[2]]))
 elif a[:2] == ['issue', 'list']:
     print(json.dumps([i for i in s['tickets'].values() if flag('--label') in [v['name'] for v in i['labels']]]))
-elif a == ['api', '--paginate', '--slurp', 'repos/acme/widgets/pulls?state=open&per_page=100']:
-    print('[[]]')
-elif a == ['api', 'user']:
-    print(json.dumps({'login': 'runner'}))
 elif a == ['api', 'rate_limit']:
     print(json.dumps({'resources': {
         name: {'remaining': 5000, 'reset': 0} for name in ('graphql', 'core')
@@ -47,6 +44,8 @@ elif a[:2] == ['pr', 'list']:
     print('[]')
 elif a[:2] == ['pr', 'view']:
     sys.exit(1)
+elif a == ['api', 'user']:
+    print(json.dumps({'login': 'runner'}))
 elif a[0] == 'api' and '--method' in a and flag('--method') == 'GET':
     if a[-1] != 'repos/acme/widgets/issues/50':
         sys.exit('unexpected GET: ' + repr(a))
@@ -71,11 +70,15 @@ elif a[:2] == ['issue', 'edit']:
     p.write_text(json.dumps(s))
 elif a[:2] == ['issue', 'comment']:
     print('https://github.com/acme/widgets/issues/' + a[2] + '#issuecomment-100')
+elif (response := owner_state_default(a)) is not NotImplemented:
+    print(json.dumps(response))
 else:
     sys.exit('unexpected external operation: ' + repr(a))
 '''
 # Use the test runner's interpreter; the retained shebang below becomes a comment.
 GH = f'#!{sys.executable}\n' + GH
+# Shared discovery has no label filter; retain labelled fixture behavior too.
+GH = GH.replace("if flag('--label') in", "if flag('--label') is None or flag('--label') in")
 WORKER = '''import json, os, subprocess, sys
 from pathlib import Path
 prompt = Path(sys.argv[1])

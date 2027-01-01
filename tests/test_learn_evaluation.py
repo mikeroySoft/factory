@@ -13,6 +13,10 @@ from factory import config, dispatch, learn, lifecycle
 
 
 class LearnEvaluationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # Candidate selection is isolated from Git; AutoLearnTest covers the real base comparison.
+        self.enterContext(mock.patch.object(learn, "_lessons_match_base", return_value=False))
+
     def test_config_is_off_by_default_and_loads_strict_budgets(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -255,6 +259,7 @@ class LearnEvaluationTest(unittest.TestCase):
                 "import json,os\n"
                 "from pathlib import Path\n"
                 "prompt=__import__('sys').argv[-1]\n"
+                "prompt=Path(prompt[1:]).read_text() if prompt.startswith('@') else prompt\n"
                 "with Path(os.environ['REVIEW_PROMPTS']).open('a') as f: f.write(prompt+'\\0')\n"
                 "value=Path('snapshot/solution.txt').read_text().strip()\n"
                 "revised='```json\\n{\"verdict\":\"REVISE\",\"findings\":[{\"severity\":\"important\","
@@ -590,6 +595,64 @@ VERDICT: REVISE
             self.assertTrue(result["first_gate_pass"])
             self.assertEqual(marker.read_text(), "done")
 
+
+    def replay_with_clock(self, *, now, fired=None, passes=False):
+        """Replay against a deadline of 1000 with the clock at `now` once the worker returns."""
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            for args in (
+                ("init", "-q", "-b", "main"),
+                ("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                 "commit", "-q", "--allow-empty", "-m", "base"),
+            ):
+                subprocess.run(["git", *args], cwd=repo, capture_output=True, check=True)
+            base = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True, capture_output=True, check=True,
+            ).stdout.strip()
+            cfg = config.Config(
+                root=repo, repo="acme/widgets", workers={"default": ["worker"]},
+                signoff=False, max_attempts=3, review_rounds=0,
+            )
+            dispatch.configure(cfg)
+            clock = mock.Mock(wraps=learn.time)
+            clock.monotonic.return_value = 0
+
+            def work(*_args, **_kwargs):
+                clock.monotonic.return_value = now
+                return 0, fired
+
+            with (
+                mock.patch.object(learn, "time", clock),
+                mock.patch.object(dispatch, "run_worker", side_effect=work) as worker,
+                mock.patch.object(dispatch, "run_gate", return_value=(passes, "gate report")) as gate,
+                mock.patch.object(dispatch, "run_reviewer", return_value={
+                    "verdict": "APPROVE", "findings": "", "usage": {},
+                }) as reviewer,
+            ):
+                result = learn.replay_ticket(
+                    cfg, learn.ReplayCase(7, base, "case", (), {"title": "case", "body": "do it"}),
+                    None, 1000,
+                )
+            return result["first_gate_pass"], worker.call_count, gate.call_count, reviewer.call_count
+
+    def test_replay_gates_a_worker_that_finished_as_the_budget_expired(self) -> None:
+        for now in (1000, 1001):
+            with self.subTest(now=now):
+                self.assertEqual(self.replay_with_clock(now=now, passes=True), (True, 1, 1, 0))
+
+    def test_replay_budget_stops_retries_after_a_failed_gate(self) -> None:
+        for now, attempts in ((999, 3), (1000, 1), (1001, 1)):
+            with self.subTest(now=now):
+                self.assertEqual(self.replay_with_clock(now=now), (False, attempts, attempts, 0))
+
+    def test_replay_within_budget_stops_at_the_first_passing_gate(self) -> None:
+        self.assertEqual(self.replay_with_clock(now=999, passes=True), (True, 1, 1, 1))
+
+    def test_replay_never_gates_a_worker_stopped_by_the_budget(self) -> None:
+        self.assertEqual(
+            self.replay_with_clock(now=1001, fired="budget_min", passes=True), (False, 1, 0, 0),
+        )
 
     def test_evaluation_off_keeps_zero_lesson_decision_reasons(self) -> None:
         cases = [

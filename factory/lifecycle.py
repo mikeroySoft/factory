@@ -17,10 +17,11 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from factory import darwin_observer, platform_identity
+from factory import darwin_observer, journal_alarm, platform_identity
 
 CONTEXT_ENV = "FACTORY_LIFECYCLE_CONTEXT"
 _CURRENT = contextvars.ContextVar("factory_execution", default=None)
+_READ_SESSION = contextvars.ContextVar("factory_journal_reader", default=None)
 _UNKNOWN_HOST = str(uuid.uuid4())
 _IDENTITY_FIELDS = (
     "dispatcher_run_id", "root_execution_id", "execution_id", "parent_execution_id",
@@ -71,8 +72,7 @@ def record_stage_success(journal: Path, stage: str) -> None:
     journal.parent.mkdir(parents=True, exist_ok=True)
     target = journal.with_name(STAGE_SUCCESS_NAME)
     temporary = target.with_name(target.name + ".tmp")
-    with journal.open("a+b") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with journal.open("a+b") as handle, _journal_lock(handle, fcntl.LOCK_EX):
         try:
             stages = last_successful_passes(journal)
         except (OSError, ValueError):
@@ -93,22 +93,39 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-def _rows(handle) -> list[dict]:
-    handle.seek(0)
-    rows = []
+def _rows(handle, start: int = 0) -> list[dict]:
+    return [row for row, _ in _sized_rows(handle, start)]
+
+
+def _sized_rows(handle, start: int = 0):
+    handle.seek(start)
     for line in handle:
         if not line.endswith(b"\n"):
-            continue
+            handle.seek(-len(line), os.SEEK_CUR)
+            break
         try:
             row = json.loads(line)
         except (ValueError, UnicodeError):
             continue
         if isinstance(row, dict):
-            rows.append(row)
-    return rows
+            yield row, len(line)
 
 
-def _write(handle, row: dict) -> None:
+def _rotation_threshold(path: Path, handle) -> int:
+    checkpoint = path.with_name(path.name + ".rotation")
+    stat = os.fstat(handle.fileno())
+    try:
+        device, inode, retained = json.loads(checkpoint.read_text())
+        if not all(type(value) is int and value >= 0 for value in (device, inode, retained)):
+            raise ValueError("invalid rotation checkpoint")
+    except (OSError, ValueError, TypeError, RecursionError):
+        device, inode, retained = None, None, 0
+    if (device, inode) != (stat.st_dev, stat.st_ino) or stat.st_size < retained:
+        retained = 0
+    return max(MAX_BYTES, retained + MAX_BYTES // 2)
+
+
+def _write(handle, row: dict, *, rotate: bool = True) -> None:
     payload = _dump([row])
     handle.seek(0, os.SEEK_END)
     if handle.tell():
@@ -119,8 +136,10 @@ def _write(handle, row: dict) -> None:
     handle.write(payload)
     handle.flush()
     os.fsync(handle.fileno())
-    if handle.tell() > MAX_BYTES:
-        _rotate(Path(handle.name), handle)
+    if rotate and handle.tell() > MAX_BYTES:
+        path = Path(handle.name)
+        if handle.tell() > _rotation_threshold(path, handle):
+            _rotate(path, handle)
 
 
 def _dump(rows: list[dict]) -> bytes:
@@ -159,14 +178,19 @@ def _rotate(path: Path, handle) -> None:
 
     The live inode is rewritten in place (never renamed), so writers blocked on the
     flock append to the same file afterwards. Lifecycle rows of open executions stay
-    live for observe(); everything else is archived. Segments past RETENTION drop only
-    closed-execution lifecycle rows: their record() rows move into the next-oldest segment.
+    live for observe(); everything else is archived. An empty archive batch only updates
+    the rotation checkpoint, never renumbers or expires existing segments. Segments past
+    RETENTION drop only closed-execution lifecycle rows: their record() rows move into
+    the next-oldest segment.
     """
     rows = _rows(handle)
     closed = {row.get("execution_id") for row in rows
               if row.get("event") == "lifecycle" and row.get("kind") == "exit"}
     live = [row for row in rows if row.get("event") == "lifecycle" and row.get("execution_id") not in closed]
     archived = [row for row in rows if not (row.get("event") == "lifecycle" and row.get("execution_id") not in closed)]
+    if not archived:
+        _rotation_checkpoint(path, handle)
+        return
     for n in _segments(path):
         os.replace(_segment(path, n), _segment(path, n + 1))
     _replace(_segment(path, 1), archived)
@@ -189,22 +213,117 @@ def _rotate(path: Path, handle) -> None:
     handle.write(_dump(live))
     handle.flush()
     os.fsync(handle.fileno())
+    _rotation_checkpoint(path, handle)
+
+
+def _rotation_checkpoint(path: Path, handle) -> None:
+    """Retry only after another budget of bytes, even across writer processes."""
+    stat = os.fstat(handle.fileno())
+    checkpoint = path.with_name(path.name + ".rotation")
+    temporary = checkpoint.with_name(checkpoint.name + ".tmp")
+    try:
+        temporary.write_text(json.dumps([stat.st_dev, stat.st_ino, stat.st_size]))
+        os.replace(temporary, checkpoint)
+    except OSError:
+        # The journal is already durable; its rotation hint is best effort.
+        pass
+
+
+@contextmanager
+def _journal_lock(handle, operation):
+    with journal_alarm.watch_lock(handle.name) as watch:
+        fcntl.flock(handle, operation)
+        try:
+            watch.acquired()
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def append(path: Path, row: dict) -> None:
     """Append a legacy or versioned row without interleaving concurrent writers."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with path.open("a+b") as handle, _journal_lock(handle, fcntl.LOCK_EX):
         _write(handle, row)
+
+
+class _JournalReader:
+    """A pass-local cursor; only committed append tails are decoded again."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.handle = None
+        self.rows = []
+        self.segments = None
+        self.archives = {}
+
+    def read(self) -> list[dict]:
+        if self.handle is None:
+            try:
+                self.handle = self.path.open("rb")
+            except FileNotFoundError:
+                return []
+        handle = self.handle
+        with _journal_lock(handle, fcntl.LOCK_SH):
+            segments = []
+            for n in _segments(self.path):
+                path = _segment(self.path, n)
+                stat = path.stat()
+                segments.append((path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)))
+            # Rotation rewrites the live inode. Rebuild the ordered view, reusing
+            # immutable gzip contents even when rotation renumbers their paths.
+            signature = tuple(key for _, key in segments)
+            size = handle.seek(0, os.SEEK_END)  # Discard buffered bytes before observing writers.
+            if signature != self.segments or size < self.offset:
+                archives = {}
+                rows = []
+                for path, key in segments:
+                    if key in self.archives:
+                        archived = self.archives[key]
+                    else:
+                        with gzip.open(path, "rb") as archive:
+                            archived = _rows(archive)
+                    archives[key] = archived
+                    rows.extend(archived)
+                self.archives = archives
+                self.rows = rows
+                self.offset = 0
+                self.segments = signature
+            self.rows.extend(_rows(handle, start=self.offset))
+            self.offset = handle.tell()
+            return self.rows.copy()  # Preserve read_events' independent snapshot for each caller.
+
+
+@contextmanager
+def journal_read_session(path: Path):
+    """Reuse history within a synchronous pass, refreshing tails under each read's flock.
+
+    Unlike journal_snapshot, no journal lock is held across caller actions.
+    Missing journals remain missing; sessions open lazily and never escape the pass.
+    """
+    path = Path(path)
+    current = _READ_SESSION.get()
+    if current is not None and current.path == path:
+        yield
+        return
+    reader = _JournalReader(path)
+    token = _READ_SESSION.set(reader)
+    try:
+        yield
+    finally:
+        _READ_SESSION.reset(token)
+        if reader.handle is not None:
+            reader.handle.close()
 
 
 def read_events(path: Path) -> list[dict]:
     """Read committed JSON objects from gzip segments and the live journal, oldest first."""
+    reader = _READ_SESSION.get()
+    if reader is not None and reader.path == Path(path):
+        return reader.read()
     try:
-        with Path(path).open("rb") as handle:
-            fcntl.flock(handle, fcntl.LOCK_SH)
+        with Path(path).open("rb") as handle, _journal_lock(handle, fcntl.LOCK_SH):
             return _segment_rows(Path(path)) + _rows(handle)
     except FileNotFoundError:
         return []
@@ -229,8 +348,7 @@ def journal_snapshot(
             raise
         yield [], None
         return
-    with owned:
-        fcntl.flock(owned, fcntl.LOCK_EX)
+    with owned, _journal_lock(owned, fcntl.LOCK_EX):
         yield _segment_rows(path) + _rows(owned), owned
 
 
@@ -357,6 +475,19 @@ def _resource(journal: Path, path: str | Path, scope: str) -> dict:
             "host_id": host, "repository": repository, "lock": _lock(canonical)}
 
 
+def _flock_holders(lock: dict, lines) -> list[int]:
+    holders = set()
+    for line in lines:
+        fields = line.removeprefix("lock:").split()
+        if len(fields) != 8 or fields[1] != "FLOCK":
+            continue  # Blocked lines have "->" here; POSIX locks are not our flock.
+        major, minor, inode = fields[5].split(":")
+        if (int(major, 16), int(minor, 16), int(inode)) == (
+                os.major(lock["device"]), os.minor(lock["device"]), lock["inode"]):
+            holders.add(int(fields[4]))
+    return sorted(holders)
+
+
 def _lock_holders(lock: dict) -> list[int] | None:
     """Kernel FLOCK owners, not waiters; None means attribution unavailable."""
     if lock["device"] is None or lock["inode"] is None:
@@ -364,22 +495,27 @@ def _lock_holders(lock: dict) -> list[int] | None:
     if platform_identity.darwin():
         return platform_identity.lock_holders(lock)
     try:
-        lines = Path("/proc/locks").read_text().splitlines()
-    except OSError:
+        holders = _flock_holders(lock, Path("/proc/locks").read_text().splitlines())
+    except (OSError, ValueError):
         return None
-    holders = []
-    try:
-        for line in lines:
-            fields = line.split()
-            if len(fields) < 8 or fields[1] != "FLOCK":
-                continue  # Blocked lines have "->" here; POSIX locks are not our flock.
-            major, minor, inode = fields[5].split(":")
-            if (int(major, 16), int(minor, 16), int(inode)) == (
-                    os.major(lock["device"]), os.minor(lock["device"]), lock["inode"]):
-                holders.append(int(fields[4]))
-    except (ValueError, IndexError):
-        return None
-    return sorted(set(holders))
+    if holders:
+        return holders
+    # /proc/locks resumes by list position between seq_file pages. Unrelated
+    # unlocks can move a stable holder behind that cursor. Per-fd records do not
+    # traverse the global table; consult them once, not by retrying that table.
+    holders = set()
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            for descriptor in (process / "fdinfo").iterdir():
+                try:
+                    holders.update(_flock_holders(lock, descriptor.read_text().splitlines()))
+                except (OSError, ValueError):
+                    continue  # A descriptor can close or be reused while inspecting it.
+        except OSError:
+            continue  # An exiting or inaccessible process has no readable fd evidence.
+    return sorted(holders)
 
 
 def _owner(event: dict) -> dict:
@@ -493,8 +629,7 @@ class Execution:
 
     def _append(self, rows: list[dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a+b") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+        with self.path.open("a+b") as handle, _journal_lock(handle, fcntl.LOCK_EX):
             for row in rows:
                 _write(handle, row)
 
@@ -841,6 +976,7 @@ def observe(path: Path, *, rows: list[dict] | None = None, handle=None) -> list[
                 # proves visible survivors, not the absence of every possible descendant.
                 descendants[execution_id]["launched"] = True
         result = []
+        reconciled = set()
         for execution_id, events in groups.items():
             entry = next(event for event in events if event["kind"] == "enter")
             terminal = next((event for event in events if event["kind"] == "exit"), None)
@@ -857,7 +993,8 @@ def observe(path: Path, *, rows: list[dict] | None = None, handle=None) -> list[
                         "process": entry.get("process"), "locks": events[-1].get("locks", []),
                         "reconciled": True, "observer_process": _identity(os.getpid()), "evidence": evidence,
                     }
-                    _write(handle, terminal)
+                    _write(handle, terminal, rotate=False)
+                    reconciled.add(execution_id)
                     rows.append(terminal)
                     events.append(terminal)
             if terminal is not None:
@@ -881,6 +1018,16 @@ def observe(path: Path, *, rows: list[dict] | None = None, handle=None) -> list[
                 "wait": pending_wait,
                 "events": events, "evidence": evidence,
             })
+        # Archive newly closed histories together, consuming at most one segment.
+        if reconciled:
+            path = Path(handle.name)
+            if handle.tell() > _rotation_threshold(path, handle) or sum(
+                size for row, size in _sized_rows(handle)
+                if row.get("event") == "lifecycle"
+                and isinstance(execution_id := row.get("execution_id"), str)
+                and execution_id in reconciled
+            ) >= MAX_BYTES // 2:
+                _rotate(path, handle)
         return result
 
 

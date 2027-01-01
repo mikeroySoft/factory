@@ -27,6 +27,7 @@ class WaitDecisions(unittest.TestCase):
             EVENTS=self.events, MAX_ACTIVE=1, MAX_ATTEMPTS=self.cfg.max_attempts,
         ))
         self.enterContext(patch.object(dispatch, "github_preflight", return_value=None))
+        self.enterContext(patch.object(dispatch, "_open_ticket_prs", return_value=[]))
         self.issue = {"number": 7, "title": "local ticket", "labels": []}
 
     def rows(self):
@@ -135,20 +136,11 @@ class WaitDecisions(unittest.TestCase):
         self.assertTrue(dispatch.lock_held(lock))
 
     def test_ticket_state_recheck_preserves_outcome_and_releases_before_exit(self):
-        fresh = {"state": "CLOSED", "labels": [], "assignees": []}
-
-        def github(args):
-            if args[:2] == ["pr", "list"]:
-                return []
-            if args[:2] == ["issue", "view"]:
-                return fresh
-            raise AssertionError(args)
-
-        with patch.object(dispatch, "gh_json", side_effect=github) as query, \
-                patch.object(dispatch, "run") as run:
+        with patch.object(dispatch, "gh_json", return_value={
+            "state": "CLOSED", "labels": [], "assignees": []
+        }) as query, patch.object(dispatch, "run") as run:
             dispatch.process_ticket(self.issue, 1, False)
-        self.assertEqual([call.args[0][:2] for call in query.call_args_list],
-                         [["issue", "view"], ["pr", "list"]])
+        query.assert_called_once()
         run.assert_not_called()
         rows = self.rows()
         exit_row = next(row for row in rows if row["kind"] == "exit")
@@ -165,15 +157,7 @@ class WaitDecisions(unittest.TestCase):
         self.cfg.workers = {"default": ["no-such-worker-7f3a", "{prompt}"]}
         fresh = {"state": "OPEN", "labels": [{"name": "ready-for-agent"}], "assignees": [],
                  "title": "local ticket", "body": "", "comments": []}
-
-        def github(args):
-            if args[:2] == ["pr", "list"]:
-                return []
-            if args[:2] == ["issue", "view"]:
-                return fresh
-            raise AssertionError(args)
-
-        with patch.object(dispatch, "gh_json", side_effect=github), \
+        with patch.object(dispatch, "gh_json", return_value=fresh), \
                 patch.object(dispatch, "admit_plan", return_value=None), \
                 patch.object(dispatch, "run") as run:
             dispatch.process_ticket(self.issue, 1, False)

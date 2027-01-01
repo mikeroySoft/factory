@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.mutation_cli_helpers import run_mutation_cli
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "# header\n# before 1\n# before 2\n# before 3\nunused = 1\n# after 1\n# after 2\n# after 3\n"
 
@@ -63,7 +65,7 @@ class MutationRelocationTest(unittest.TestCase):
         self.git("commit", "-m", "candidate change")
 
     def cli(self, *args):
-        result = subprocess.run(
+        result = run_mutation_cli(
             ["env", "-u", "UV_NO_SYNC", "-u", "VIRTUAL_ENV", "UV_OFFLINE=1",
              f"UV_PROJECT_ENVIRONMENT={self.root / '.venv'}",
              "uv", "run", "--project", str(ROOT), "--frozen", "--no-managed-python",

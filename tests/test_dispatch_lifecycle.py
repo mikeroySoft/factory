@@ -10,93 +10,52 @@ import unittest
 from pathlib import Path
 
 from factory import __version__, lifecycle
+from tests.gh_helpers import owner_state_json
 from tests.venv_helpers import create_venv
 
 GH = '''#!/usr/bin/env python3
 import json, os, subprocess, sys
 from pathlib import Path
+from tests.gh_helpers import owner_state_default
 p = Path(os.environ["SMOKE_STATE"])
 s = json.loads(p.read_text())
 a = sys.argv[1:]
-login = s.get("login", "runner")
-if a[:2] == ["api", "user"]:
-    print(login if "--jq" in a else json.dumps({"login": login}))
-    sys.exit(0)
 if a == ["api", "rate_limit"]:
     print(json.dumps({"resources": {"core": {"remaining": 5000}, "graphql": {"remaining": 5000}}}))
+    sys.exit(0)
+if a == ["api", "user"]:
+    print(json.dumps({"login": "runner"}))
     sys.exit(0)
 if a[:3] == ["api", "--paginate", "--slurp"] and a[-1].endswith(("/labels?per_page=100", "/issues/comments?per_page=100")):
     print("[[]]")
     sys.exit(0)
-issue = {"number": 7, "title": "local change", "body": "Acceptance: make the local change", "comments": [], "labels": [{"name": "ready-for-agent"}], "assignees": [{"login": login} for login in s.get("assignees", [])], "state": "OPEN"}
+issue = {"number": 7, "title": "local change", "body": "Acceptance: make the local change", "comments": [], "labels": [{"name": "ready-for-agent"}], "assignees": [], "state": "OPEN"}
 if s.get("sync"):  # the dispatcher filed a sync ticket; the only open issue until its PR merges
     issue = {**issue, "title": "upstream sync: 1 commit(s) at local", "body": s["sync"], "state": "CLOSED" if s.get("merged") else "OPEN"}
 if a[:2] == ["issue", "view"]:
     print(json.dumps(issue))
-elif a[:2] == ["issue", "edit"]:
-    s.setdefault("gh", []).append(a)
-    if "--add-assignee" in a:
-        s["assignees"] = [login]
-    if "--remove-assignee" in a:
-        s["assignees"] = []
-    p.write_text(json.dumps(s))
-elif a[:2] == ["issue", "comment"]:
-    if "--body" in a:
-        s.setdefault("comments", []).append(a[a.index("--body") + 1])
-    s.setdefault("gh", []).append(a)
-    p.write_text(json.dumps(s))
-    print("https://example.invalid/issues/7#issuecomment-100")
+elif a[:3] == ["api", "--paginate", "--slurp"] and a[-1] == "repos/local/smoke/issues/7/comments":
+    print(json.dumps([[{"id": i + 1, "body": c["body"], "user": c.get("author")}
+                       for i, c in enumerate(issue["comments"])]]))
 elif a[:2] == ["issue", "create"]:
     s["sync"] = Path(a[a.index("--body-file") + 1]).read_text()
-    assignees = [a[a.index("--assignee") + 1]] if "--assignee" in a else []
-    s["created_issue"] = {
-        "number": 7,
-        "assignees": [{"login": assignee} for assignee in assignees],
-    }
     p.write_text(json.dumps(s))
     print("https://example.invalid/issues/7")
 elif a[:2] == ["issue", "list"]:
     print(json.dumps([issue]) if s.get("sync") and not s.get("merged") else "[]")
-elif a == ["api", "--paginate", "--slurp", "repos/local/smoke/pulls?state=open&per_page=100"]:
-    rows = []
-    if s.get("pr") and not s.get("merged") and s.get("pr_state", "OPEN") == "OPEN":
-        rows.append({"number": 70, "head": {"ref": "agent/7"}})
-    print(json.dumps([rows]))
 elif a[:2] == ["pr", "list"]:
-    state = s.get("pr_state", "OPEN")
-    requested = a[a.index("--state") + 1].upper() if "--state" in a else "OPEN"
-    if s.get("pr") and not s.get("merged") and requested in (state, "ALL"):
+    if s.get("pr") and not s.get("merged"):
         head = subprocess.run(["git", "-C", ".factory/wt-7", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-        labels = [{"name": "factory-approved"}] if s.get("approved") else []
-        print(json.dumps([{"number": 70, "state": state, "headRefName": "agent/7", "headRefOid": head, "baseRefName": "main", "isDraft": False, "labels": labels, "reviewRequests": [], "reviewDecision": "APPROVED"}]))
+        print(json.dumps([{"number": 70, "state": "OPEN", "headRefName": "agent/7", "headRefOid": head, "baseRefName": "main", "isDraft": False, "labels": [{"name": "factory-approved"}], "reviewRequests": [], "reviewDecision": "APPROVED"}]))
     else:
         print("[]")
 elif a[:2] == ["pr", "create"]:
     s["pr"] = True
-    s["pr_state"] = "OPEN"
-    s["approved"] = False
-    s.setdefault("gh", []).append(a)
     p.write_text(json.dumps(s))
     print("https://example.invalid/pull/70")
 elif a[:2] == ["pr", "view"]:
     head = subprocess.run(["git", "-C", ".factory/wt-7", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-    labels = [{"name": "factory-approved"}] if s.get("approved") else []
-    print(json.dumps({"number": 70, "headRefName": "agent/7", "headRefOid": head, "baseRefName": "main", "state": s.get("pr_state", "OPEN"), "reviewDecision": "APPROVED", "isDraft": False, "labels": labels, "title": "local change"}))
-elif a[:2] == ["pr", "edit"]:
-    s.setdefault("gh", []).append(a)
-    if "--remove-label" in a and a[a.index("--remove-label") + 1] == "factory-approved":
-        s["approved"] = False
-    if "--add-label" in a and a[a.index("--add-label") + 1] == "factory-approved":
-        s["approved"] = True
-    p.write_text(json.dumps(s))
-elif a[:2] == ["pr", "close"]:
-    s["pr_state"] = "CLOSED"
-    s.setdefault("gh", []).append(a)
-    p.write_text(json.dumps(s))
-elif a[:2] == ["pr", "reopen"]:
-    s["pr_state"] = "OPEN"
-    s.setdefault("gh", []).append(a)
-    p.write_text(json.dumps(s))
+    print(json.dumps({"number": 70, "headRefName": "agent/7", "headRefOid": head, "baseRefName": "main", "state": "OPEN", "reviewDecision": "", "isDraft": False, "labels": [{"name": "factory-approved"}], "title": "local change"}))
 elif a[:2] == ["pr", "checks"]:
     print(json.dumps([{"name": "ci", "bucket": "pass" if s.get("merge_ready") else "pending"}]))
 elif a[:2] == ["pr", "merge"]:
@@ -109,7 +68,9 @@ elif a[0] == "api" and "/rules/branches/" in a[1]:
     print("[[]]")
 elif a[0] == "api" and "/compare/" in a[1]:
     print(json.dumps({"behind_by": 0}))
-elif a[:2] != ["pr", "comment"]:
+elif (response := owner_state_default(a)) is not NotImplemented:
+    print(json.dumps(response))
+elif a[:2] not in (["issue", "edit"], ["issue", "comment"], ["pr", "edit"], ["pr", "comment"]):
     raise SystemExit("Unexpected external operation: " + repr(a))
 '''
 
@@ -377,6 +338,10 @@ class LocalCLI(unittest.TestCase):
     def test_retained_handoff_survives_cleanup(self):
         text = "Accepted handoff\n" + "λ" * 16_000 + "\nComplete final paragraph.\n"
         self.worker.write_text(WORKER + "\nPath('.factory/handoff-7.md').write_text(" + repr(text) + ", encoding='utf-8')\n")
+        # The first attempt has draft evidence; only the revised head supplies the
+        # final handoff whose source provenance this test retains.
+        with self.worker.open("a") as worker:
+            worker.write("\nif p.read_text() == 'change\\n':\n    Path('.factory/handoff-7.md').write_text('Draft handoff\\n')\n")
         self.cli("dispatch", "--ticket", "7")
         approval = next(row for row in lifecycle.read_events(self.events) if row.get("event") == "approved")
         head = approval["head"]
@@ -928,7 +893,7 @@ class LocalCLI(unittest.TestCase):
              "escalation guidance fixture", "--add-only-override"],
             cwd=wt, env=self.env, capture_output=True, text=True, timeout=60, check=False,
         )
-        self.assertEqual(result.returncode, int(delete), result.stdout + result.stderr)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         report = (wt / ".factory" / "gate-report.md").read_text()
         if delete:
             self.assertIn("- protected-paths: FAIL (add-only", report)
@@ -940,7 +905,7 @@ class LocalCLI(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
-            self.assertNotIn(": FAIL", report)
+            self.assertIn("- protected-paths: FAIL (add-only", report)
 
     def test_add_only_text_edit_escalation_names_manager_authority(self):
         self.protected_path_escalation()
@@ -1104,7 +1069,8 @@ class LocalCLI(unittest.TestCase):
         pr = {"state": "OPEN", "headRefName": "agent/7", "headRefOid": head,
               "baseRefName": "main", "reviewDecision": ""}
         with mock.patch.dict(os.environ, self.env), \
-                mock.patch.object(dispatch, "gh_json", side_effect=lambda a: pr if a[:2] == ["pr", "view"] else issue), \
+                mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(
+                    side_effect=lambda a: pr if a[:2] == ["pr", "view"] else issue)), \
                 mock.patch.object(dispatch, "push_agent", return_value=head), \
                 mock.patch.object(dispatch, "pr_comment"), \
                 mock.patch.object(dispatch, "approve_pr", return_value=True) as approve, \
@@ -1180,6 +1146,13 @@ class LeaseRefusedCLI(unittest.TestCase):
 
     def setUp(self):
         LocalCLI.setUp(self)
+        gh = self.bin / "gh"
+        gh.write_text(GH.replace(
+            'elif a[:2] not in (["issue", "edit"]',
+            'elif a[:2] in (["issue", "edit"], ["issue", "comment"]):\n'
+            '    s.setdefault("gh", []).append(a)\n'
+            '    p.write_text(json.dumps(s))\n'
+            'elif a[:2] not in (["issue", "edit"]'))
         wt = self.repo / ".factory" / "wt-7"
         wt.parent.mkdir(exist_ok=True)
         self.git("worktree", "add", str(wt), "-b", "agent/7")
@@ -1304,8 +1277,11 @@ class TriageExemptionLifecycleTest(unittest.TestCase):
             'issue["comments"] = [{"author": {"login": ' + repr(author) + '}, '
             '"body": "Triage: investigate hardware failure\\n\\n'
             'Agent brief: fix it\\nNo repro test: requires unavailable hardware"}]\n'
+            'if a[:2] == ["api", "user"]:\n'
+            '    print("factory-bot")\n'
+            '    raise SystemExit(0)\n'
             'if s.get("sync"):',
-        ).replace('s.get("login", "runner")', 's.get("login", "factory-bot")'))
+        ))
 
     def test_trusted_triage_exemption_survives_retry_and_review_bounce(self):
         self.configure_bug()

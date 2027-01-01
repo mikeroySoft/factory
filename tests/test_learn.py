@@ -49,8 +49,10 @@ class PromoteRegressionTest(unittest.TestCase):
         self.gh = self.enterContext(mock.patch.object(
             dispatch,
             "gh_json",
-            side_effect=lambda args: self.compare if args[0] == "api" else {},
         ))
+        self.gh.side_effect = lambda args: (
+            self.compare if args[0] == "api" else {**self.pr, "labels": []}
+        )
 
     def journal(self, *rows: dict) -> None:
         with self.events.open("a") as handle:
@@ -385,7 +387,8 @@ class PromoteRegressionTest(unittest.TestCase):
                 self.events.unlink(missing_ok=True)
                 self.journal(self.gate(), self.review())
                 self.gh.side_effect = lambda args, state=state: (
-                    self.compare if args[0] == "api" else {"mergeStateStatus": state}
+                    self.compare if args[0] == "api" else
+                    {**self.pr, "labels": [], "mergeStateStatus": state}
                 )
 
                 def reject_merge(args: list[str], refusal=refusal, **_kwargs) -> subprocess.CompletedProcess:
@@ -455,7 +458,10 @@ class PromoteRegressionTest(unittest.TestCase):
             {"event": "merged", "ticket": n} for n in range(1, 11)
         ))
         open_prs = [self.pr]
-        self.gh.side_effect = lambda args: self.compare if args[0] == "api" else open_prs
+        self.gh.side_effect = lambda args: (
+            self.compare if args[0] == "api" else
+            {**self.pr, "labels": []} if args[:2] == ["pr", "view"] else open_prs
+        )
         new = "b" * 40
 
         def refreshed(*_args) -> None:
@@ -565,6 +571,7 @@ class MergeRefreshTest(unittest.TestCase):
                                 mock.patch.object(dispatch, "pr_checks", return_value=[{"bucket": "pass"}]), \
                                 mock.patch.object(dispatch, "gh_json", return_value={
                                     "behind_by": 0, "files": [{"filename": config.LESSONS_NAME}],
+                                    **pr, "labels": [],
                                 }):
                             for _ in range(3):
                                 learn.promote_pass([pr])
@@ -697,6 +704,17 @@ class DoctorSigningKeyTest(unittest.TestCase):
                 ],
                 commands,
             )
+
+
+
+
+def setUpModule() -> None:
+    from unittest.mock import patch
+
+    abi = patch("factory.darwin_observer.abi_facts",
+                return_value=("darwin", "arm64", 8, "little", (27, 2)))
+    abi.start()
+    unittest.addModuleCleanup(abi.stop)
 
 
 if __name__ == "__main__":

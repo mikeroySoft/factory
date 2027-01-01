@@ -59,7 +59,7 @@ TOOLS = [
      "inputSchema": _investigate_schema()},
     {"name": "factory_capabilities", "description": "Implemented evidence reads and their fields for one registered repository.",
      "inputSchema": _schema()},
-    {"name": "factory_prepare_action", "description": "Validate one named human action against the live issue and store a confirmable proposal; nothing is mutated. Actions: " + "; ".join(f"{name}: {spec['description']}" for name, spec in actions.ACTIONS.items()),
+    {"name": "factory_prepare_action", "description": "Validate one named human action against the live GitHub target and store a confirmable proposal; nothing is mutated. Actions: " + "; ".join(f"{name}: {spec['description']}" for name, spec in actions.ACTIONS.items()),
      "inputSchema": {"type": "object", "properties": {"repository": REPOSITORY, "action": {"type": "string", "enum": list(actions.ACTIONS)}, "args": {"type": "object"}},
                      "required": ["repository", "action", "args"], "additionalProperties": False,
                      "oneOf": [{"properties": {"action": {"const": name}, "args": spec["schema"]}} for name, spec in actions.ACTIONS.items()]}},

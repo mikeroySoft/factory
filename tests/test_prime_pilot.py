@@ -95,6 +95,7 @@ class PrimePilotLifecycleTest(unittest.TestCase):
             )
             dispatch.configure(cfg)
             (dispatch.FACTORY / "locks").mkdir(parents=True)
+            self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
             issue = {
                 "number": 7,
                 "title": "pilot",
@@ -108,15 +109,7 @@ class PrimePilotLifecycleTest(unittest.TestCase):
                 "body": "",
                 "comments": [],
             }
-
-            def github(args):
-                if args[:2] == ["pr", "list"]:
-                    return []
-                if args[:2] == ["issue", "view"]:
-                    return fresh
-                raise AssertionError(args)
-
-            with mock.patch.object(dispatch, "gh_json", side_effect=github), \
+            with mock.patch.object(dispatch, "gh_json", return_value=fresh), \
                     mock.patch.object(dispatch, "run") as run:
                 dispatch.process_ticket(issue, 1, False)
 
