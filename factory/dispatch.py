@@ -1161,7 +1161,7 @@ def unclaim(
         delete_host_claim(n, owned)
 
 
-def requeue(n: int, exit_path: str, *, check: bool = False) -> None:
+def requeue(n: int, exit_path: str, check: bool = False) -> None:
     """Hand the ticket back to a worker; the caller journals its own requeue row first."""
     unclaim(n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
             assignee_last=True, check=check, exit_path=exit_path)
