@@ -1150,7 +1150,7 @@ def release_assignment(n: int, exit_path: str) -> None:
     # All hosts share the login: a replacement owns the assignment it set.
     if login and (owned is not None or not cfg.host_name):
         run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-assignee", "@me"])
-        record("assignee-cleared", ticket=n, login=login, exit_path=exit_path)
+        record("assignee-cleared", ticket=n, login=login, exit_path=exit_path, owner="nobody")
     else:
         record("assignment", ticket=n, owner="nobody", exit_path=exit_path)
     _ASSIGNMENTS.pop(n, None)
@@ -1161,23 +1161,23 @@ def release_assignment(n: int, exit_path: str) -> None:
 
 
 def settle_assignments() -> None:
-    """Finish the unassignments and label transitions that earlier runs could not."""
+    """Finish the unassignments and escalation relabels that earlier runs could not."""
+    from factory import decisions  # decisions -> dispatch
+
     for n in generation.unsettled_assignments(lifecycle.read_events(EVENTS)):
-        with ticket_lock(n).open("w") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                continue  # its run is still going
-            row = generation.unsettled_assignments(lifecycle.read_events(EVENTS)).get(n)
-            if row is None:
-                continue  # settled before this pass took the lock
-            try:
-                if row.get("labels"):
-                    unclaim(n, *row["labels"], exit_path=row["code"])
+        try:
+            # Refused while the ticket's own run is still going.
+            with decisions._coordination_locks(cfg, [{"kind": "ticket", "number": n}]):
+                row = generation.unsettled_assignments(lifecycle.read_events(EVENTS)).get(n)
+                if row is None:
+                    continue  # settled before this pass took the lock
+                if labels := row.get("relabel"):
+                    unclaim(n, *labels, exit_path=row["code"])
                 else:
                     release_assignment(n, "settled")
-            except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
-                log(f"#{n}: assignment cleanup failed ({exc}); retry next pass")
+        except (decisions.DecisionError, OSError, subprocess.SubprocessError,
+                ValueError, TypeError, KeyError) as exc:
+            log(f"#{n}: assignment cleanup waits for the next pass ({exc})")
 
 
 def unclaim(
@@ -1209,7 +1209,7 @@ def unclaim(
             _ASSIGNMENTS.pop(n, None)  # it holds the ticket until `settle_assignments` retries
         return
     if login:
-        record("assignee-cleared", ticket=n, login=login, exit_path=exit_path)
+        record("assignee-cleared", ticket=n, login=login, exit_path=exit_path, owner="nobody")
     else:
         # Nobody was assigned after all, or this settles the labels and learns nothing of the owner.
         record("assignment", ticket=n, owner="nobody" if owner == "factory" else owner, exit_path=exit_path)
@@ -2961,20 +2961,20 @@ def escalate(
         if refreshed_head is not None
         else {}
     )
-    labels = ["--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN]
+    relabel = ["--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN]
     record(
         "escalate", ticket=n, code=code, reason=reason,
         log=str(log_path) if log_path else None, packet=str(packet), round=round_number,
-        **({"labels": labels} if release_claim else {}), **evidence,
+        **({"relabel": relabel} if release_claim else {}), **evidence,
     )
     _ESCALATED.add(n)
     claims = host_claims(n) if cfg.host_name and release_claim else []
     elected = elected_host_claim(claims)
     if release_claim:
-        unclaim(n, *labels, exit_path=code)
+        unclaim(n, *relabel, exit_path=code)
     else:
         # Admission failed before ownership was readable: route to a human, retain claims.
-        run(["gh", "issue", "edit", str(n), "--repo", REPO, *labels])
+        run(["gh", "issue", "edit", str(n), "--repo", REPO, *relabel])
     body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
     if elected:
         first, _, rest = body.partition("\n")

@@ -3687,8 +3687,8 @@ For a held PR on an open `ready-for-agent` issue with an expired host election,
 `ready-for-agent` so GitHub emits the confirming label event. It preserves host
 labels and assignments and leaves dispatch to the owning host. It does not
 release live claims or relabel `ready-for-human` issues. The issue's sole assignee
-identifies the factory account; on an unassigned issue the repository member who
-wrote the `Factory assignment: released` claim does. When the preview skips
+identifies the factory account, unless a repository member's claim comment carries
+`Factory assignment: released`; then its author does. When the preview skips
 the issue resume, its expected effects say why.
 
 If removing `ready-for-agent` succeeds but re-adding it fails, the action makes

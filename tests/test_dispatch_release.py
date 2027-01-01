@@ -6,11 +6,11 @@ import io
 import json
 import subprocess
 import unittest
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
-from factory import generation, lifecycle, schedule
+from factory import decisions, generation, lifecycle, schedule
 from tests import test_host_claims
 
 
@@ -113,6 +113,32 @@ class DispatchRelease(unittest.TestCase):
         calls = len(self.github.calls)
         module.settle_assignments()
         self.assertEqual(len(self.github.calls), calls)
+
+    def test_one_ticket_that_cannot_settle_does_not_keep_the_others_waiting(self):
+        for state in ("running", "settled meanwhile"):
+            with self.subTest(state=state):
+                self.setUp()
+                module = self.dispatcher(None)
+                self.github.issue["assignees"] = [{"login": "@me"}]
+                for ticket in (7, 8):
+                    module.record("assignment", ticket=ticket, owner="factory")
+                locks = decisions._coordination_locks
+
+                @contextmanager
+                def settled_first(cfg, scopes, module=module, locks=locks):
+                    if scopes[0]["number"] == 7:
+                        module.record("assignment", ticket=7, owner="nobody")
+                    with locks(cfg, scopes):
+                        yield
+
+                with module.ticket_lock(7).open("w") as lock:
+                    if state == "running":
+                        module.fcntl.flock(lock, module.fcntl.LOCK_EX)
+                        module.settle_assignments()
+                    else:
+                        with mock.patch.object(decisions, "_coordination_locks", settled_first):
+                            module.settle_assignments()
+                self.assertEqual(self.cleared(module), [(8, "@me", "settled")])
 
     def test_pr_closed_between_approval_and_cleanup_leaves_no_assignment(self):
         for host in (None, "tank"):
@@ -292,7 +318,7 @@ class DispatchRelease(unittest.TestCase):
                         module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
                     module.settle_assignments()
                 self.assertIn("--remove-assignee", raised.exception.cmd)
-                self.assertIn("retry next pass", output.getvalue())
+                self.assertIn("#7: assignment cleanup waits for the next pass (", output.getvalue())
                 self.assertIn("claim-failed", [row["event"] for row in lifecycle.read_events(module.EVENTS)])
                 self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
                 self.assertEqual(len(self.github.comments), int(host is not None))
@@ -465,6 +491,11 @@ class DispatchRelease(unittest.TestCase):
         rows = json.loads('[{"ticket": 1269, "event": "claimed", "at": "x"}]')
         self.assertEqual(generation.unreleased_since(rows, json.loads("1269")), "x")
         self.assertEqual(generation.unreleased_since(rows, 1268), "")
+        rows = json.loads('[{"ticket": 1269, "event": "assignment", "owner": "factory"},'
+                          ' {"ticket": 1268, "event": "assignment", "owner": "human"},'
+                          ' {"ticket": 1270, "event": "assignee-cleared", "owner": "nobody"}]')
+        self.assertEqual([generation.assignment_owner(rows, n) for n in (1267, 1268, json.loads("1269"), 1270)],
+                         [None, "human", "factory", "nobody"])
 
     def test_shared_marker_releases_only_work_finished_before_it(self):
         module = self.dispatcher("tank")

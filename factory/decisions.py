@@ -795,33 +795,28 @@ def _requeue_rows(cfg: Config, number: int, endpoint: str, deadline: float) -> l
 
 
 def _requeue_election(cfg: Config, number: int, assignees: list[str], deadline: float) -> str | None:
-    election, _ = _resume_election(cfg, number, assignees, deadline, expired_only=False)
-    if election is None and len(assignees) == 1:
-        # The assignee made no claim: the factory may have released its own assignment already.
-        election, _ = _resume_election(cfg, number, [], deadline, expired_only=False)
-    return election
+    return _resume_election(cfg, number, assignees, deadline, expired_only=False)[0]
 
 
 def _resume_election(
     cfg: Config, number: int, assignees: list[str], deadline: float, *, expired_only: bool,
 ) -> tuple[str | None, str | None]:
-    # Host claims require host configuration. The sole assignee whose claim could
-    # survive the release supplies the candidate login, or the author of the claim
-    # that cleared its own assignment; admission independently checks the receipt
-    # against its own authenticated factory account.
+    # Host claims require host configuration. The author of a claim that cleared its
+    # own assignment supplies the candidate login, else the sole assignee whose claim
+    # could survive the release; admission independently checks the receipt against
+    # its own authenticated factory account.
     if not cfg.host_name:
         return None, "host configuration is missing"
-    comments = _requeue_rows(cfg, number, "comments", deadline) if len(assignees) < 2 else []
-    if not assignees:
-        assignees = sorted({
-            comment["user"]["login"] for comment in comments
-            if comment.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
-            and (comment.get("body") or "").startswith("Factory claim:")
-            and dispatch.RELEASED_ASSIGNMENT in comment["body"].splitlines()
-        })
-    if len(assignees) != 1:
+    comments = _requeue_rows(cfg, number, "comments", deadline)
+    logins = {
+        comment["user"]["login"] for comment in comments
+        if comment.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
+        and (comment.get("body") or "").startswith("Factory claim:")
+        and dispatch.RELEASED_ASSIGNMENT in comment["body"].splitlines()
+    } or set(assignees)
+    if len(logins) != 1:
         return None, "linked issue does not have exactly one assignee"
-    assignee, = assignees
+    assignee, = logins
     try:
         claims, _ = dispatch.parse_host_claims(comments, assignee)
         ttl = cfg.claim_ttl_seconds
