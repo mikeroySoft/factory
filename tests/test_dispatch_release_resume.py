@@ -108,6 +108,9 @@ class ReleasedElectionResumeTest(unittest.TestCase):
             self.assertEqual(election({**genuine, "author_association": trusted}), (self.nonce, None))
         outsider = {**genuine, "id": 99, "user": {"login": "mallory"}, "author_association": "NONE"}
         self.assertEqual(election(genuine, outsider), (self.nonce, None))
+        remark = {**outsider, "author_association": "MEMBER",
+                  "body": "Factory claim: looks wrong\nFactory assignment: released"}
+        self.assertEqual(election(genuine, remark), (self.nonce, None))
         for comments in (
             [outsider], [genuine, {**outsider, "author_association": "MEMBER"}],
             [{**genuine, "body": genuine["body"].partition("\n")[0]}],

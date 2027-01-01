@@ -1137,7 +1137,7 @@ def _assigned_login(issue: dict) -> str | None:
 def release_assignment(n: int, exit_path: str) -> None:
     """Clear the assignment a run set; a host claim comment stays as its completion evidence.
 
-    Whatever fails here leaves the `assignment` row open for `settle_assignments`.
+    Until the final row, `settle_assignments` still finds a `factory` owner and retries.
     """
     if exit_path in PR_WAITS and not _open_ticket_prs(n, state="all"):
         # Approval just read this PR, so GitHub's list lags; clearing now would admit the ticket again.
@@ -1150,14 +1150,13 @@ def release_assignment(n: int, exit_path: str) -> None:
     # All hosts share the login: a replacement owns the assignment it set.
     if login and (owned is not None or not cfg.host_name):
         run(["gh", "issue", "edit", str(n), "--repo", REPO, "--remove-assignee", "@me"])
-        record("assignee-cleared", ticket=n, login=login, exit_path=exit_path, owner="nobody")
-    else:
-        record("assignment", ticket=n, owner="nobody", exit_path=exit_path)
-    _ASSIGNMENTS.pop(n, None)
+        record("assignee-cleared", ticket=n, login=login, exit_path=exit_path, owner="factory")
     if owned is not None:
         # Only once it is cleared: until then an expired claim lets any host take the assignment over.
         run(["gh", "api", f"repos/{REPO}/issues/comments/{owned['id']}", "--method", "PATCH",
              "-f", f"body={owned['body']}\n{RELEASED_ASSIGNMENT}"])
+    record("assignment", ticket=n, owner="nobody", exit_path=exit_path)
+    _ASSIGNMENTS.pop(n, None)
 
 
 def settle_assignments() -> None:

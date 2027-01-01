@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from factory import config, dispatch, generation, lifecycle
+from factory.claims import _valid_claim
 from factory.config import (
     LABEL_AGENT,
     LABEL_APPROVED,
@@ -811,7 +812,7 @@ def _resume_election(
     logins = {
         comment["user"]["login"] for comment in comments
         if comment.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
-        and (comment.get("body") or "").startswith("Factory claim:")
+        and _valid_claim(comment)
         and dispatch.RELEASED_ASSIGNMENT in comment["body"].splitlines()
     } or set(assignees)
     if len(logins) != 1:

@@ -335,6 +335,25 @@ class DispatchRelease(unittest.TestCase):
                 self.assertNotIn("held", later.frontier()[0])
                 self.assertEqual(self.launched, [])
 
+    def test_released_marker_github_refused_is_retried_without_a_second_clear(self):
+        module = self.publishing(self.dispatcher("tank"))
+        run = module.run
+
+        def github(cmd, *args, **kwargs):
+            if "PATCH" in cmd:
+                raise subprocess.CalledProcessError(1, cmd, stderr="offline")
+            return run(cmd, *args, **kwargs)
+
+        with mock.patch.object(module, "run", side_effect=github), \
+                self.assertRaises(subprocess.CalledProcessError):
+            module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+        self.assertEqual(self.github.issue["assignees"], [])
+        self.assertNotIn("released", self.github.comments[0]["body"])
+        module.settle_assignments()
+        self.assertEqual(self.github.comments[0]["body"].splitlines()[1:], ["Factory assignment: released"])
+        self.assertEqual(self.cleared(module), [(7, "@me", "done")])
+        self.assertEqual(generation.unsettled_assignments(lifecycle.read_events(module.EVENTS)), {})
+
     def dispatcher_state(self, host):
         """A new dispatcher process over the same checkout and journal."""
         (self.root / (host or "single") / ".factory" / "wt-7").rmdir()
