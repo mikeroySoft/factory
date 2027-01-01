@@ -150,9 +150,9 @@ flowchart TB
 
 ## Bug reproduction
 
-`bug-repro` supports Python (pytest/unittest), Rust, and Swift Testing `@Test`
-functions in SwiftPM, including custom target paths, parameterized functions,
-and `@Suite` members.
+`bug-repro` supports Python (pytest/unittest), Rust, and SwiftPM: Swift Testing
+`@Test` functions (including custom target paths, parameterized functions and
+`@Suite` members) and XCTest `test…` methods.
 The handoff's `Repro test:` names the test, such as
 `HomeMedicineCardTests.hiddenAfter24h` or
 `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`.
@@ -162,12 +162,20 @@ package counts. With no matching declaration, the gate fails and
 names the setting to add; unrelated checks need no declaration. The gate appends
 the filter and reporting options to `run` without rewriting it. Swift selects by
 execution at HEAD and uses only the selected check at the test commit. The gate
-requires red at the test-introduction commit and green at HEAD. XCTest repros
-are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
-write a Swift Testing `@Test` repro instead. Introduce it in a new file and
-leave that file unchanged after the test commit; put later tests in a separate
-file. Existing Swift test files and SwiftPM manifests at or above them are
-immutable on bug tickets, independently of the configured checks and SwiftPM.
+requires red at the test-introduction commit and green at HEAD. XCTest wrappers
+must forward the filter, `--enable-code-coverage`, `--scratch-path`,
+`--disable-swift-testing`, and `--parallel --verbose --xunit-output <path>` to
+`swift test` for the declared package. Each run needs one `Module.Suite/method`
+in SwiftPM's xUnit report, a matching stdout completion and exit status, and
+fresh LLVM coverage of the declared body. Linux stdout can omit the module;
+the xUnit report cannot. A skip or compile error does not count. This evidence
+does not defend against deliberate in-process XCTest subversion inside the
+declared test target. Swift Build
+needs SwiftPM 6.3 or later for coverage; packages that emit multiple `.xctest`
+bundles fail closed. Introduce the repro in a new file and leave it unchanged
+after the test commit; put later tests in a separate file. Existing Swift test
+files and SwiftPM manifests at or above them are immutable on bug tickets,
+independently of the configured checks and SwiftPM.
 Semantic shadowing from another file is outside this static guarantee and
 tracked separately for runtime test inventory on Swift hosts. See
 [the gate contract](../README.md).

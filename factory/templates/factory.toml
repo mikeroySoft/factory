@@ -213,9 +213,11 @@ exclusive = false
 # name = "lint"
 # run = ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
 #
-# Swift Testing @Test repros require an attempt-tier check declaring its repository-relative package ("." for root).
-# Wrappers must forward the appended filter and reporting options to swift test.
-# XCTest repros are rejected pending #1320. Existing-test protection covers both frameworks.
+# Swift Testing @Test and XCTest repros require an attempt-tier check declaring the package ("." for root).
+# Wrappers must forward the appended filter and reporting options to swift test for that package.
+# For XCTest, forward --enable-code-coverage, --scratch-path, --disable-swift-testing,
+# and --parallel --verbose --xunit-output <path>. Both revisions need a matching xUnit
+# testcase and stdout completion, plus fresh LLVM line coverage.
 # [[gate.check]]
 # name = "swift-tests"
 # run = ["scripts/test-kit.sh"]

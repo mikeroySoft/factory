@@ -1319,16 +1319,14 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    the declared test and requires a subsequent commit. It runs the test at its
    introduction commit (it must fail) and at HEAD (it must pass); both results
    are written to the gate report and decision trace.
-   Supported repro languages are Python (pytest/unittest), Rust, and Swift
-   Testing `@Test` functions in SwiftPM (including parameterized tests and
-   `@Suite` members). Swift IDs use `Suite.function` (or `function` for
-   top-level tests), with a package-qualified alias such as
-   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. XCTest repros
-   are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
-   write the repro as a Swift Testing `@Test` instead. Put it in a file absent
-   at the merge-base and leave that file unchanged after the test commit.
+   Supported repro languages are Python (pytest/unittest), Rust, and SwiftPM
+   (Swift Testing `@Test`, including parameterized tests and `@Suite` members,
+   and XCTest `test…` methods). Swift IDs use `Suite.function` (or `function` for
+   top-level Swift Testing), with a package-qualified alias such as
+   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. Put the repro in a
+   file absent at the merge-base and leave it unchanged after the test commit.
    Put any later tests in a separate file.
-   A crash counts as red only if the same declaration that passes at HEAD
+   For Swift Testing, a crash counts as red only if the same declaration that passes at HEAD
    entered its body, was the only test still running at exit, and the run
    exited unsuccessfully without timing out.
 
@@ -1345,6 +1343,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
 
    The gate passes `run` verbatim and appends the repro filter and reporting
    options, which any wrapper must forward to `swift test` for that package.
+   For XCTest, this includes `--enable-code-coverage`, `--scratch-path`,
+   `--disable-swift-testing`, and `--parallel --verbose --xunit-output <path>`.
+   Use the matching Swift toolchain's
+   `llvm-profdata` and `llvm-cov` (via `xcrun` on macOS).
    It does not remove existing options, so avoid filters or reporting options
    that conflict. Omit `swift_package` on unrelated checks. Only attempt-tier
    checks run repros (`when = "pr"` and `"release"` ones don't). If no such check
@@ -1361,11 +1363,26 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    failure or no evidence of the selected test lets the next check try; a
    recorded test failure stops selection. Only a check that records the test
    passing and exits successfully is rerun at the test-introduction commit,
-   where the test must fail or the Swift build must fail to compile. A skipped
-   test, zero or multiple matching functions in the repro file, or zero
+   where the test must fail. For Swift Testing only, a Swift compile failure can
+   also count as red. A skipped test, zero or multiple matching functions
+   in the repro file, or zero
    executed parameter cases do not establish a pass. If the test runs and fails
    at the test commit, it must be the declaration that passes at HEAD, not
    another one with the same name in a different `#if` branch.
+   For XCTest, each attempt must record exactly one `Module.Suite/method` in
+   SwiftPM's xUnit report, matching the module that compiled the declared source.
+   The result must agree with the exit status and one matching start and completion
+   in stdout; a skip is not a pass, and Linux stdout need not name the module.
+   Both attempts must produce fresh coverage for the declared method. Missing,
+   zero, ambiguous or unreadable coverage does not count. Use a directly
+   discoverable method with no selector alias or custom XCTest entry point.
+   Lifecycle code that could account for the counts (such as `setUp`), a
+   different method sharing counted lines, or an executed same-module overload
+   invalidates the proof. SwiftPM can report just one testcase for sync and async overloads.
+   This is not protection against deliberate in-process XCTest subversion inside
+   the declared test target. Swift Build needs a toolchain that instruments
+   `--enable-code-coverage` (SwiftPM 6.3 or later) and exactly one identifiable
+   `.xctest` bundle; packages that emit multiple bundles are rejected.
    A package-qualified Swift ID never selects a Rust test. An unqualified ID
    fails as ambiguous if the branch adds both a Swift test and another
    language's test with that name.
