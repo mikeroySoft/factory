@@ -30,7 +30,7 @@ from itertools import chain, pairwise
 from pathlib import Path
 from xml.etree import ElementTree
 
-from factory import config, lifecycle, mutation_scope, runner
+from factory import budget, config, lifecycle, mutation_scope, runner
 from factory.config import CONFIG_NAME, Config
 
 cfg: Config
@@ -78,8 +78,8 @@ def mutation_duration(value: str) -> float:
 
 
 def _terminated(_signum: int, _frame: object) -> None:
-    """`--stop-on-sigterm`: unwind, so the running check's own session dies with the gate and its
-    scratch directories are removed."""
+    """With `budget.STOP_GATE_ENV`: unwind, so the running check's own session dies with the gate
+    and its scratch directories are removed."""
     raise SystemExit(143)  # 128 + SIGTERM
 
 
@@ -2246,9 +2246,6 @@ def main(argv: list[str]) -> int:
     # runner's `--duration`. Absent: the legacy budgets. Never changes other checks.
     parser.add_argument("--mutation-duration", type=mutation_duration, default=None,
                         metavar="SECONDS", help=argparse.SUPPRESS)
-    # Passed by a dispatcher that may time this gate out (#564). By default a terminated gate
-    # leaves its running check to finish, still holding its mutation slot.
-    parser.add_argument("--stop-on-sigterm", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.mutation_duration is not None and not args.mutation_proof:
         parser.error("--mutation-duration needs --mutation-proof")
@@ -2266,7 +2263,8 @@ def main(argv: list[str]) -> int:
     args.protected_transition_base = transition_bases[0] if transition_bases else None
     configure(config.load())
     previous_sigterm = signal.getsignal(signal.SIGTERM)
-    if args.stop_on_sigterm:
+    stoppable = os.environ.pop(budget.STOP_GATE_ENV, None)  # for this gate, never one its checks run
+    if stoppable:
         signal.signal(signal.SIGTERM, _terminated)
     previous_tmpdir = os.environ.get("TMPDIR")
     with runner.temp_root("gate") as tmpdir:
@@ -2275,7 +2273,7 @@ def main(argv: list[str]) -> int:
             with lifecycle.scope(cfg.factory / "events.jsonl", "gate") as execution:
                 return execute(args, execution)
         finally:
-            if args.stop_on_sigterm:
+            if stoppable:
                 signal.signal(signal.SIGTERM, previous_sigterm)
             if previous_tmpdir is None:
                 os.environ.pop("TMPDIR", None)

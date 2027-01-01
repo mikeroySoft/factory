@@ -26,6 +26,10 @@ from factory import lifecycle
 # and `pr_gate` excludes the `mutation` check it runs.
 INPUTS = ("worker_gate", "attempt_gate", "pr_gate", "mutation", "review")
 CURRENT = contextvars.ContextVar("dispatch_budget", default=None)
+# Set for a gate the dispatcher may time out: SIGTERM then stops its running check too. By default a
+# terminated gate leaves the check to finish, still holding its mutation slot. Not an argument: the
+# installed engine that runs the gate can be older than this dispatcher, and would refuse one.
+STOP_GATE_ENV = "FACTORY_GATE_STOP_ON_SIGTERM"
 
 
 class BudgetExceeded(Exception):

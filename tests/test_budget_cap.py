@@ -84,8 +84,19 @@ class HungStageTest(TicketTest):
                     raise subprocess.TimeoutExpired(process.args, timeout)
             return COMMUNICATE(process, input)
 
+        original_run = dispatch._run
+
+        def run(cmd, *args, **kwargs):
+            if cmd[4:6] == ["factory", "gate"]:
+                # `-P -E` runs the installed engine; the gate under test is this revision's.
+                root = str(Path(gate.__file__).resolve().parents[1])
+                code = f"import sys; sys.path.insert(0, {root!r}); from factory.cli import main; sys.exit(main())"
+                cmd = [sys.executable, "-c", code, *cmd[5:]]
+            return original_run(cmd, *args, **kwargs)
+
         started = MONOTONIC()
         self.dispatch(
+            mock.patch.object(dispatch, "_run", side_effect=run),
             mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: 1e6 if pid.exists() else 0.0),
             mock.patch.object(subprocess.Popen, "communicate", communicate),
             mock.patch.object(dispatch, "WATCH_POLL", 0.05),
@@ -559,7 +570,9 @@ class GateTerminationTest(unittest.TestCase):
         with mock.patch.object(gate.config, "load", return_value=config.Config(root, "acme/widgets")), \
                 mock.patch.object(gate, "execute",
                                   side_effect=lambda *_: seen.append(signal.getsignal(signal.SIGTERM)) or 0):
-            self.assertEqual(gate.main(["--stop-on-sigterm"]), 0)
+            with mock.patch.dict(os.environ, {budget.STOP_GATE_ENV: "1"}):
+                self.assertEqual(gate.main([]), 0)
+                self.assertNotIn(budget.STOP_GATE_ENV, os.environ, "a check's own gates must not inherit it")
             self.assertIs(signal.getsignal(signal.SIGTERM), before)
             self.assertEqual(gate.main([]), 0)
         self.assertEqual(seen, [gate._terminated, before])
