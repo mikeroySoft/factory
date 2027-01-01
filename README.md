@@ -1885,15 +1885,15 @@ escalates as `budget`, naming the effective minutes.
 everything from the claim on, gates and reviews included, over every pass of the
 ticket's [generation](#owner-requeues-and-ticket-generations): review rework that
 moves to a later pass continues from the time already spent and measured. Waiting
-between passes does not count, and neither does time a crashed dispatcher had not
-journaled yet. A worker, gate or review still running at the cap is stopped, with
-the gate's checks, and the ticket escalates with `hard wall-clock cap (N min)
-exceeded`. A manager FIX runs under the same budget. Only an owner requeue starts
-a new total. Gates and reviews of the merge-stage refresh are outside it; their
-own timeouts bound them. A floor above the cap is refused in the configuration,
-in Settings and on the command line. Do not confuse the cap with
-`[defaults.manager].budget_min_cap`, which limits how far District may raise
-`budget_min`.
+between passes does not count, and neither does time a crashed dispatcher had
+not journaled yet. A worker, gate or review still running at the cap is stopped,
+with the gate's checks, and the ticket escalates with `hard wall-clock cap (N
+min) exceeded`. A manager FIX runs under the same budget. Only an owner requeue
+starts a new total, and each host counts its own passes. Gates and reviews of
+the merge-stage refresh are outside it; their own timeouts bound them. A floor
+above the cap is refused in the configuration, in Settings and on the command
+line. Do not confuse the cap with `[defaults.manager].budget_min_cap`, which
+limits how far District may raise `budget_min`.
 
 Every attempt journals a `dispatch-budget` row before its worker starts, and
 again after the worker, each gate and each review. All times are seconds:

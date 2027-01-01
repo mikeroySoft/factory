@@ -82,9 +82,6 @@ flowchart TB
   WR -->|"gate FAIL or worker stuck, attempts left, report fed back: dispatch.process_ticket"| WR
   WR -->|"gate FAIL or stuck max_attempts, protected paths, or budget with unfinished handoff: dispatch.process_ticket"| ESC
   WR -->|"gate PASS, including expired clean finish: dispatch.worker_round"| PUSH
-  WR -->|"hard wall-clock cap, worker or gate stopped: dispatch.process_ticket"| ESC
-  REV -->|"hard wall-clock cap, pr-tier gate or review stopped: dispatch.process_ticket"| ESC
-  MGR -->|"hard wall-clock cap during FIX: manage.apply_fix"| ESC
   PUSH -->|"nothing ahead of main or PR target mismatch: dispatch.push_and_pr"| ESC
   PUSH -->|"dispatch.review"| REV
   REV -->|"REVISE or pr-tier gate FAIL, review_rounds left: dispatch.process_ticket"| WR
@@ -138,6 +135,9 @@ flowchart TB
   MGR -->|"FIX: worker round, gate, review: manage.apply"| FA
   MGR -->|"FIX pr-tier mutation proof base moved: no round charged: dispatch.defer_mutation_proof"| RFA
   MGR -->|"FIX fails gate, pr-tier gate, or review; kept head not the PR head plus the worker's own commits, or their lease push refused: manage.apply"| ESC
+  WR -->|"hard wall-clock cap, worker or gate stopped: dispatch.process_ticket"| ESC
+  REV -->|"hard wall-clock cap, pr-tier gate or review stopped: dispatch.process_ticket"| ESC
+  MGR -->|"hard wall-clock cap during FIX: manage.apply_fix"| ESC
   MGR -->|"CLOSE with or without a PR on an original ticket: manage.apply"| WONT
   MGR -->|"CLOSE with or without a PR on a SPLIT child, issue closed not planned: manage.apply"| HUMAN
   MGR -->|"RESOLVE: evidence comment, issue closed completed: manage.apply"| HUMAN

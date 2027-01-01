@@ -78,8 +78,8 @@ def mutation_duration(value: str) -> float:
 
 
 def _terminated(signum: int, _frame: object) -> None:
-    """SIGTERM: the dispatcher's wall-clock cap ran out (#564). Unwind, so the running check's
-    own session dies with the gate and its scratch directories are removed."""
+    """`--stop-on-sigterm`: unwind, so the running check's own session dies with the gate and its
+    scratch directories are removed."""
     raise SystemExit(128 + signum)
 
 
@@ -2246,6 +2246,9 @@ def main(argv: list[str]) -> int:
     # runner's `--duration`. Absent: the legacy budgets. Never changes other checks.
     parser.add_argument("--mutation-duration", type=mutation_duration, default=None,
                         metavar="SECONDS", help=argparse.SUPPRESS)
+    # Passed by a dispatcher that may time this gate out (#564). By default a terminated gate
+    # leaves its running check to finish, still holding its mutation slot.
+    parser.add_argument("--stop-on-sigterm", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.mutation_duration is not None and not args.mutation_proof:
         parser.error("--mutation-duration needs --mutation-proof")
@@ -2262,7 +2265,9 @@ def main(argv: list[str]) -> int:
     args.protected_transition = transitions[0] if transitions else None
     args.protected_transition_base = transition_bases[0] if transition_bases else None
     configure(config.load())
-    previous_sigterm = signal.signal(signal.SIGTERM, _terminated)
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    if args.stop_on_sigterm:
+        signal.signal(signal.SIGTERM, _terminated)
     previous_tmpdir = os.environ.get("TMPDIR")
     with runner.temp_root("gate") as tmpdir:
         os.environ["TMPDIR"] = tmpdir
@@ -2270,7 +2275,8 @@ def main(argv: list[str]) -> int:
             with lifecycle.scope(cfg.factory / "events.jsonl", "gate") as execution:
                 return execute(args, execution)
         finally:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            if args.stop_on_sigterm:
+                signal.signal(signal.SIGTERM, previous_sigterm)
             if previous_tmpdir is None:
                 os.environ.pop("TMPDIR", None)
             else:

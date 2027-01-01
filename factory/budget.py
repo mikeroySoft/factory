@@ -170,9 +170,11 @@ def describe(floor_min: float, cap_min: float, events: list[dict]) -> str:
     row = latest(events)
     limits = f"floor {floor_min:g} min (budget_min); hard cap {cap_min:g} min (budget_cap_min)"
     if row is None:
-        return f"effective {min(floor_min, cap_min):g} min, no attempt measured yet; {limits}"
+        return f"effective {floor_min:g} min, no attempt measured yet; {limits}"
     inputs = ", ".join(f"{name} {minutes(row['measured_seconds'].get(name, 0))}" for name in INPUTS)
+    # An upstream sync's staged candidate reaches review without an attempt.
+    attempt = f" attempt {row['attempt']}" if row["attempt"] else ""
     return (
-        f"effective {minutes(row['effective_seconds'])} min for #{row['ticket']} attempt {row['attempt']} "
+        f"effective {minutes(row['effective_seconds'])} min for #{row['ticket']}{attempt} "
         f"(measured min: {inputs}; earlier passes' work {minutes(row['earlier_work_seconds'])}); {limits}"
     )

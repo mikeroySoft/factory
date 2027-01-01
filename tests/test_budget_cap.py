@@ -435,8 +435,10 @@ class GateTerminationTest(unittest.TestCase):
         with mock.patch.object(gate.config, "load", return_value=config.Config(root, "acme/widgets")), \
                 mock.patch.object(gate, "execute",
                                   side_effect=lambda *_: seen.append(signal.getsignal(signal.SIGTERM)) or 0):
+            self.assertEqual(gate.main(["--stop-on-sigterm"]), 0)
+            self.assertIs(signal.getsignal(signal.SIGTERM), before)
             self.assertEqual(gate.main([]), 0)
-        self.assertEqual(seen, [gate._terminated])
+        self.assertEqual(seen, [gate._terminated, before])
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
 
@@ -478,6 +480,11 @@ class ConfigurationTest(unittest.TestCase):
             "effective 372.4 min for #7 attempt 2 (measured min: worker_gate 0, attempt_gate 29, pr_gate 0, "
             "mutation 43.4, review 0; earlier passes' work 2); "
             "floor 300 min (budget_min); hard cap 2000 min (budget_cap_min)")
+        lifecycle.append(cfg.factory / "events.jsonl", {
+            "event": "dispatch-budget", "ticket": 8, "attempt": None, "effective_seconds": 60,
+            "earlier_work_seconds": 0, "measured_seconds": {},
+        })
+        self.assertIn("min for #8 (measured", self.doctor_rows(cfg, {})["dispatch budget"]["detail"])
 
     def test_command_line_floor_is_checked_once_against_the_cap(self):
         cfg = config.Config(Path("/nonexistent"), "acme/widgets")

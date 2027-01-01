@@ -294,7 +294,8 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
             out, err = proc.communicate(timeout=timeout)
         except BaseException as exc:
             if isinstance(exc, subprocess.TimeoutExpired):
-                # A gate runs each check in its own session, which only the gate can stop.
+                # A gate runs each check in its own session, which only the gate can stop
+                # (`--stop-on-sigterm`).
                 proc.terminate()
                 with suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=10)
@@ -2645,6 +2646,8 @@ def run_gate(
     if mutation_duration is not None:  # as given: the gate's parser is the one validation point
         cmd.append(f"--mutation-duration={mutation_duration}")
     with budget.measured("pr_gate" if tier == "pr" else "attempt_gate", timeout) as limit:
+        if limit is not None:
+            cmd.append("--stop-on-sigterm")
         proc = run(cmd, cwd=wt, check=False, timeout=limit)
     if report.exists():
         text = report.read_text()
