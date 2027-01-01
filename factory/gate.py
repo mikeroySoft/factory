@@ -1734,11 +1734,27 @@ def _xctest_product(
         targets = {signature for row in plan if row["type"] == "project"
                    and Path(row["contents"]["projectDirectory"]) == package
                    for signature in row["contents"]["targets"]}
-        product, = (row["contents"] for row in plan if row["type"] == "target"
-                    and row["signature"] in targets
-                    and row["contents"].get("productTypeIdentifier") == "com.apple.product-type.bundle.unit-test"
-                    and row["contents"]["productReference"]["name"] in {bundle.name, bundle.stem})
-        module, = {item["buildSettings"]["PRODUCT_MODULE_NAME"] for item in product["buildConfigurations"]}
+        products = []
+        for row in plan:
+            if row["type"] != "target" or row["signature"] not in targets:
+                continue
+            product = row["contents"]
+            if product.get("productTypeIdentifier") != "com.apple.product-type.bundle.unit-test":
+                continue
+            reference = product["productReference"]["name"]
+            settings = [item["buildSettings"] for item in product["buildConfigurations"]]
+            # SwiftPM 6.3 emits this exact macro chain for test product names.
+            if reference in {bundle.name, bundle.stem} or (
+                reference == "$(EXECUTABLE_NAME)" and settings and all(
+                    item.get("PRODUCT_NAME") == "$(TARGET_NAME)" and item.get("TARGET_NAME") == bundle.stem
+                    for item in settings
+                )
+            ):
+                products.append(settings)
+        if len(products) != 1:
+            raise ValueError("the Swift Build XCTest bundle has no unique test target in the build plan")
+        settings, = products
+        module, = {item["PRODUCT_MODULE_NAME"] for item in settings}
         binary = bundle / "Contents" / "MacOS" / bundle.stem
     else:
         raise ValueError("missing or ambiguous SwiftPM coverage build layout")
@@ -1776,7 +1792,11 @@ def _xctest_coverage(
     *, moduleless: bool,
 ) -> str:
     export = json.loads(report)
-    if export["type"] != "llvm.coverage.json.export" or not re.fullmatch(r"2\.\d+\.\d+", export["version"]):
+    version = export["version"]
+    # LLVM 3.0.1 changed branch/MC/DC data, not the segments and function regions we read.
+    if export["type"] != "llvm.coverage.json.export" or (
+        version != "3.0.1" and not re.fullmatch(r"2\.\d+\.\d+", version)
+    ):
         raise ValueError("unsupported LLVM coverage export format")
     data, = export["data"]
     source = checkout / record["path"]

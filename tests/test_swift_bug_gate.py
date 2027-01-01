@@ -351,13 +351,20 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
             else:
                 binary = build / f"{module}.xctest/Contents/MacOS/{module}"
                 binary.parent.mkdir(parents=True)
+                reference = module
+                settings = {"PRODUCT_MODULE_NAME": module}
+                if layout == "swiftbuild-6.3":
+                    reference = "$(EXECUTABLE_NAME)"
+                    settings.update(PRODUCT_NAME="$(TARGET_NAME)", TARGET_NAME=module)
+                    if state == "wrong-product-name":
+                        settings["TARGET_NAME"] = "OtherTests"
                 plan = [
                     {"type": "workspace", "contents": {"path": str(package)}},
                     {"type": "project", "contents": {"projectDirectory": str(package), "targets": ["tests"]}},
                     {"type": "target", "signature": "tests", "contents": {
                         "productTypeIdentifier": "com.apple.product-type.bundle.unit-test",
-                        "productReference": {"name": module},
-                        "buildConfigurations": [{"buildSettings": {"PRODUCT_MODULE_NAME": module}}],
+                        "productReference": {"name": reference},
+                        "buildConfigurations": [{"buildSettings": settings}],
                     }},
                 ]
                 (scratch / "manifest.pif").write_text(json.dumps(plan))
@@ -386,7 +393,10 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
                 location = path.with_name("Fixture.swift") if state == "setup" else path
                 functions.append({"name": f"{module}.Legacy.{name}() -> ()", "count": 1,
                                   "filenames": [str(location)], "regions": [[6, 14, 6, 38, 1, 0, 0, 0]]})
-            report = {"type": "llvm.coverage.json.export", "version": "2.0.1",
+            version = "3.0.1" if layout == "swiftbuild-6.3" else "2.0.1"
+            if state == "unknown-format":
+                version = "4.0.0"
+            report = {"type": "llvm.coverage.json.export", "version": version,
                       "data": [{"files": [{"filename": str(path), "segments": segments}],
                                 "functions": functions}]}
             if state == "malformed":
@@ -411,7 +421,7 @@ class XCTestReproCoverageTest(unittest.TestCase):
                 return gate.check_bug_reproduction(base, f"{PACKAGE}::Legacy.testBoundary", None), calls
 
     def test_accepts_only_two_covered_attempts(self):
-        for layout in ("native", "swiftbuild"):
+        for layout in ("native", "swiftbuild", "swiftbuild-6.3"):
             with self.subTest(layout=layout):
                 rows, calls = self.repro(layout=layout)
                 self.assertEqual(verdicts(rows), REPRO_PASS, rows)
@@ -433,6 +443,7 @@ class XCTestReproCoverageTest(unittest.TestCase):
             ("old-profile", "missing, stale or relocated SwiftPM coverage artifacts"),
             ("malformed", "malformed LLVM coverage segments"),
             ("bad-json", "Expecting property name enclosed in double quotes"),
+            ("unknown-format", "unsupported LLVM coverage export format"),
             ("ambiguous", "no unique LLVM coverage mapping"),
             ("zero", "zero or no countable lines"),
             ("empty", "zero or no countable lines"),
@@ -464,6 +475,10 @@ class XCTestReproCoverageTest(unittest.TestCase):
     def test_swift_build_rejects_multiple_test_bundles(self):
         rows, _ = self.repro(head="multiple-bundles", layout="swiftbuild")
         assert_xctest_rejected(self, rows, "expected exactly one Swift Build XCTest bundle")
+
+    def test_swift_build_rejects_bundle_not_named_by_the_plan(self):
+        rows, _ = self.repro(head="wrong-product-name", layout="swiftbuild-6.3")
+        assert_xctest_rejected(self, rows, "the Swift Build XCTest bundle has no unique test target")
 
     def test_rejects_red_compile_error(self):
         rows, _ = self.repro(red="compile")
