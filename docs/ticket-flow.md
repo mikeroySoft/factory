@@ -164,11 +164,13 @@ the filter and reporting options to `run` without rewriting it. Swift selects by
 execution at HEAD and uses only the selected check at the test commit. The gate
 requires red at the test-introduction commit and green at HEAD. XCTest wrappers
 must forward the filter, `--enable-code-coverage`, `--scratch-path`,
-`--disable-swift-testing`, and `--no-parallel` to `swift test` for the declared package.
-Both runs need exactly one matching completion and fresh LLVM line coverage of the
-declared body; a compile error, indirect execution or ambiguous coverage does
-not count. On Linux the module must be a test target, and an executed same-named
-method in another module makes a module-less completion ambiguous. Swift Build
+`--disable-swift-testing`, and `--parallel --verbose --xunit-output <path>` to
+`swift test` for the declared package. Each run needs one `Module.Suite/method`
+in SwiftPM's xUnit report, a matching stdout completion and exit status, and
+fresh LLVM coverage of the declared body. Linux stdout can omit the module;
+the xUnit report cannot. A skip or compile error does not count. This evidence
+does not defend against deliberate in-process XCTest subversion inside the
+declared test target. Swift Build
 needs SwiftPM 6.3 or later for coverage; packages that emit multiple `.xctest`
 bundles fail closed. Introduce the repro in a new file and leave it unchanged
 after the test commit; put later tests in a separate file. Existing Swift test

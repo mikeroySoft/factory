@@ -296,7 +296,8 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
         fixed = (checkout / "fix.txt").exists() if not probe else True
         state = head if fixed else red
         invocations.append(state)
-        if "--enable-code-coverage" not in command or "--scratch-path" not in command:
+        if not {"--enable-code-coverage", "--scratch-path", "--disable-swift-testing",
+                "--parallel", "--verbose", "--xunit-output"}.issubset(command):
             state = "missing"
         if state == "compile":
             return subprocess.CompletedProcess(command, 1, "Repro.swift:4:9: error: missing API", "")
@@ -313,15 +314,37 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
         test = f"{module}.Legacy.{'otherTest' if state == 'indirect' else 'testBoundary'}"
         if state == "wrong-module":
             test = "OtherTests.Legacy.testBoundary"
-        elif state in {"support-target", "moduleless-twin", "moduleless-unexecuted-twin"}:
+        elif state == "moduleless-twin":
             test = "Legacy.testBoundary"
-        status = "passed" if fixed else "failed"
+        status = "skipped" if state == "skipped" else "passed" if fixed else "failed"
         output = f"Test Case '{test}' started at 2026-01-01.\nTest Case '{test}' {status} (0.001 seconds).\n"
         if state == "extra-test":
             output += output.replace("testBoundary", "otherTest")
         if state == "duplicate":
             output += output
         if state != "missing":
+            xunit = Path(command[command.index("--xunit-output") + 1])
+            classname = {
+                "xunit-wrong-module": "OtherTests.Legacy",
+                "xunit-wrong-suite": f"{module}.Other",
+                "xunit-no-module": "Legacy",
+                "xunit-empty-classname": "",
+            }.get(state, f"{module}.Legacy")
+            method = {"xunit-wrong-method": "otherTest", "xunit-empty-method": ""}.get(state, "testBoundary")
+            failure = "<failure message=\"failure\"/>" if not fixed else ""
+            if state == "xunit-failure":
+                failure = "<failure/>"
+            elif state == "xunit-success":
+                failure = ""
+            testcase = f'<testcase classname="{classname}" name="{method}">{failure}</testcase>'
+            cases = {"xunit-no-testcases": "", "xunit-two-testcases": testcase * 2}.get(state, testcase)
+            if state != "xunit-missing":
+                xml = f"<testsuites><testsuite>{cases}</testsuite></testsuites>"
+                xunit.write_text({
+                    "xunit-empty": "",
+                    "xunit-malformed": "<testsuites>",
+                    "xunit-unknown-encoding": '<?xml version="1.0" encoding="unknown"?><testsuites/>',
+                }.get(state, xml))
             scratch = Path(command[command.index("--scratch-path") + 1])
             build = scratch / ("triple/debug" if layout == "native" else "triple/Products/Debug")
             coverage = build / "codecov"
@@ -336,17 +359,12 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
                 package = checkout.resolve() / "Sibling"
             if layout == "native":
                 binary = build / "FixturePackageTests.xctest"
-                obj = str(build / f"{module}.build/Repro.swift.o")
-                other_obj = str(build / "OtherTests.build/Generated.swift.o")
                 (build / "description.json").write_text(json.dumps({
                     "builtTestProducts": [{"packagePath": str(package), "binaryPath": str(binary)}],
                     "swiftCommands": {"fixture": {
-                        "moduleName": module, "sources": [str(checkout / original)], "objects": [obj],
+                        "moduleName": module, "sources": [str(checkout / original)],
                     }},
-                    "testEntryPointCommands": {"runner": {}},
-                    "testDiscoveryCommands": {"discovery": {
-                        "inputs": [{"name": other_obj if state == "support-target" else obj}],
-                    }},
+                    "testEntryPointCommands": {} if state == "custom-entry" else {"runner": {}},
                 }))
             else:
                 binary = build / f"{module}.xctest/Contents/MacOS/{module}"
@@ -380,14 +398,17 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
             functions = [{"name": f"{module}.Legacy.testBoundary() -> ()", "filenames": [str(path)],
                           "count": 2 if state == "repeat-body" else 1,
                           "regions": [[3, 25, 6, 6, 1, 0, 0, 0]]}]
-            if state in {"support-target", "moduleless-twin", "moduleless-unexecuted-twin"} or probe == "compiled-alias":
-                other = path.with_name("Generated.swift")
-                name = "AppTests.Legacy.generatedBoundary" if probe else "OtherTests.Legacy.testBoundary"
-                count = int(state != "moduleless-unexecuted-twin")
-                functions.append({"name": f"{name}() -> ()", "filenames": [str(other)], "count": count,
-                                  "regions": [[4, 26, 4, 60, count, 0, 0, 0]]})
-                if probe:
-                    other.write_text((checkout / "template.txt").read_text())
+            if state in {"moduleless-twin", "same-module-overload"} or probe == "compiled-alias":
+                other, symbol = {
+                    "moduleless-twin": (checkout / PACKAGE / "Tests/OtherTests/Generated.swift",
+                                        "OtherTests.Legacy.testBoundary()"),
+                    "same-module-overload": (path.with_name("Overload.swift"),
+                                             f"{module}.Legacy.testBoundary() async"),
+                }.get(state, (path.with_name("Generated.swift"), "AppTests.Legacy.generatedBoundary()"))
+                other.parent.mkdir(parents=True, exist_ok=True)
+                other.write_text((checkout / "template.txt").read_text() if probe else "import XCTest\n")
+                functions.append({"name": f"{symbol} -> ()", "filenames": [str(other)], "count": 1,
+                                  "regions": [[4, 26, 4, 60, 1, 0, 0, 0]]})
             if state in {"setup", "shared-line"}:
                 name = "setUp" if state == "setup" else "helper"
                 location = path.with_name("Fixture.swift") if state == "setup" else path
@@ -453,6 +474,7 @@ class XCTestReproCoverageTest(unittest.TestCase):
             ("extra-test", only_one),
             ("duplicate", only_one),
             ("repeat-body", "does not identify one execution of the declared XCTest body"),
+            ("same-module-overload", "LLVM coverage does not identify a unique declared XCTest method"),
             ("setup", "XCTest lifecycle code could account for coverage"),
             ("shared-line", "another function shares the counted XCTest body lines"),
         ):
@@ -460,17 +482,47 @@ class XCTestReproCoverageTest(unittest.TestCase):
                 rows, _ = self.repro(head=state)
                 assert_xctest_rejected(self, rows, diagnostic)
 
-    def test_linux_moduleless_completion_requires_test_target_and_no_executed_twin(self):
+    def test_xunit_requires_one_fully_qualified_testcase(self):
+        identity = "the SwiftPM xUnit testcase does not identify KitTests.Legacy/testBoundary"
+        count = "expected exactly one testcase in the SwiftPM xUnit report"
+        for state, diagnostic in (
+            ("xunit-missing", "missing, stale or relocated SwiftPM xUnit report"),
+            ("xunit-malformed", "malformed SwiftPM xUnit report"),
+            ("xunit-unknown-encoding", "malformed SwiftPM xUnit report"),
+            ("xunit-empty", "malformed SwiftPM xUnit report"),
+            ("xunit-no-testcases", count),
+            ("xunit-two-testcases", count),
+            ("xunit-wrong-module", identity),
+            ("xunit-wrong-suite", identity),
+            ("xunit-no-module", identity),
+            ("xunit-empty-classname", identity),
+            ("xunit-empty-method", identity),
+            ("xunit-wrong-method", identity),
+        ):
+            with self.subTest(state=state):
+                rows, _ = self.repro(head=state)
+                assert_xctest_rejected(self, rows, diagnostic)
+
+    def test_xunit_result_must_agree_with_completion_and_exit(self):
+        disagreement = "the SwiftPM xUnit result disagrees with the XCTest completion"
+        for side, state, diagnostic in (
+            ("head", "xunit-failure", disagreement),
+            ("red", "xunit-success", disagreement),
+            ("head", "skipped", "expected exactly one matching XCTest start and completion"),
+        ):
+            with self.subTest(state=state):
+                rows, _ = self.repro(**{side: state})
+                assert_xctest_rejected(self, rows, diagnostic)
+
+    def test_linux_moduleless_completion_uses_xunit_even_with_an_executed_twin(self):
         with mock.patch.object(gate.sys, "platform", "linux"):
-            for state, diagnostic in (
-                ("support-target", "the declared XCTest module is not a test target in the build plan"),
-                ("moduleless-twin", "a same-named XCTest method in another module could account for the completion"),
-            ):
-                with self.subTest(state=state):
-                    rows, _ = self.repro(head=state)
-                    assert_xctest_rejected(self, rows, diagnostic)
-            rows, _ = self.repro(head="moduleless-unexecuted-twin", red="moduleless-unexecuted-twin")
+            rows, _ = self.repro(head="moduleless-twin", red="moduleless-twin")
             self.assertEqual(verdicts(rows), REPRO_PASS, rows)
+
+    def test_linux_custom_entry_cannot_prove_identity_even_with_xunit_and_coverage(self):
+        with mock.patch.object(gate.sys, "platform", "linux"):
+            rows, _ = self.repro(head="custom-entry")
+            assert_xctest_rejected(self, rows, "a custom XCTest entry point cannot prove test identity")
 
     def test_swift_build_rejects_multiple_test_bundles(self):
         rows, _ = self.repro(head="multiple-bundles", layout="swiftbuild")

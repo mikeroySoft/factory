@@ -1344,7 +1344,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    The gate passes `run` verbatim and appends the repro filter and reporting
    options, which any wrapper must forward to `swift test` for that package.
    For XCTest, this includes `--enable-code-coverage`, `--scratch-path`,
-   `--disable-swift-testing`, and `--no-parallel`. Use the matching Swift toolchain's
+   `--disable-swift-testing`, and `--parallel --verbose --xunit-output <path>`.
+   Use the matching Swift toolchain's
    `llvm-profdata` and `llvm-cov` (via `xcrun` on macOS).
    It does not remove existing options, so avoid filters or reporting options
    that conflict. Omit `swift_package` on unrelated checks. Only attempt-tier
@@ -1368,15 +1369,18 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    executed parameter cases do not establish a pass. If the test runs and fails
    at the test commit, it must be the declaration that passes at HEAD, not
    another one with the same name in a different `#if` branch.
-   For XCTest, each attempt must complete exactly one matching test and
-   produce fresh coverage for the declared method in that checkout. Missing,
+   For XCTest, each attempt must record exactly one `Module.Suite/method` in
+   SwiftPM's xUnit report, matching the module that compiled the declared source.
+   The result must agree with the exit status and one matching start and completion
+   in stdout; a skip is not a pass, and Linux stdout need not name the module.
+   Both attempts must produce fresh coverage for the declared method. Missing,
    zero, ambiguous or unreadable coverage does not count. Use a directly
    discoverable method with no selector alias or custom XCTest entry point.
-   Lifecycle code that could account for the counts (such as `setUp`) or a
-   different method sharing counted lines invalidates the proof.
-   On Linux, the declared module must be a test target, and if XCTest omits the
-   module from its completion, an executed same-named method from another module
-   invalidates the proof. Swift Build needs a toolchain that instruments
+   Lifecycle code that could account for the counts (such as `setUp`), a
+   different method sharing counted lines, or an executed same-module overload
+   invalidates the proof. SwiftPM can report just one testcase for sync and async overloads.
+   This is not protection against deliberate in-process XCTest subversion inside
+   the declared test target. Swift Build needs a toolchain that instruments
    `--enable-code-coverage` (SwiftPM 6.3 or later) and exactly one identifiable
    `.xctest` bundle; packages that emit multiple bundles are rejected.
    A package-qualified Swift ID never selects a Rust test. An unqualified ID

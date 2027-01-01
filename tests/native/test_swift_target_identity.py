@@ -133,51 +133,97 @@ class NativeXCTestReproTest(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "linux", "corelibs XCTest emits module-less completions")
 class LinuxXCTestReproTest(unittest.TestCase):
     def test_same_named_moduleless_completion(self):
-        for scenario, diagnostic in (
-            ("support", "the declared XCTest module is not a test target in the build plan"),
-            ("indirect", "a same-named XCTest method in another module could account for the completion"),
-            ("intended", None),
+        call = 'Declared.Legacy(name: "repro") { _ in }.testBoundary(); XCTAssertTrue(otherFixed)'
+        twin = f"final class Legacy: XCTestCase {{ func testBoundary() {{ {call} }} }}\n"
+        for scenario, source in (
+            ("support", twin),
+            ("indirect", twin),
+            ("intended", "final class Legacy: XCTestCase { func testBoundary() { XCTFail() } }\n"),
+            ("inherited", (
+                f"class Base: XCTestCase {{ func testBoundary() {{ {call} }} }}\n"
+                "final class Legacy: Base {}\n"
+                # SwiftPM only enumerates subclasses with at least one directly discovered test.
+                "extension Legacy { func testUnselected() {} }\n"
+            )),
+            ("extension", (
+                "final class Legacy: XCTestCase, @unchecked Sendable {}\n"
+                f"extension Legacy {{ func testBoundary() async throws {{ {call} }} }}\n"
+            )),
+            ("silgen", (
+                "final class Legacy: XCTestCase {\n"
+                f'    @_silgen_name("other_boundary") func testBoundary() {{ {call} }}\n}}\n'
+            )),
+            ("spoofed-name", (
+                "final class Pretender: XCTestCase {\n"
+                '    override var name: String { "Legacy.testBoundary" }\n'
+                f"    func testBoundary() {{ {call} }}\n}}\n"
+            )),
+            ("overload", (
+                "extension Legacy {\n"
+                '    func testBoundary() async { print("async overload executed"); callDeclaredBody() }\n'
+                "}\n"
+            )),
         ):
             with self.subTest(scenario=scenario), repository() as (repo, _):
                 is_support = scenario == "support"
-                path = "Sources" if is_support else "Tests"
+                directory = "Sources" if is_support else "Tests"
                 kind = "target" if is_support else "testTarget"
                 manifest(repo, f'.{kind}(name: "Declared"), '
                          '.testTarget(name: "OtherTests", dependencies: ["Declared"])')
-                skip = (" --skip '^Declared\\.'" if scenario == "indirect"
-                        else " --skip '^OtherTests\\.'" if scenario == "intended" else "")
+                write(repo, "Tests/OtherTests/Flag.swift", "let otherFixed = false\n")
+                if scenario == "overload":
+                    # SwiftPM 6.2.3 deduplicates by method name; the later source supplies the async entry.
+                    generated = "Declared/ZZOverload.swift"
+                    selection = []
+                else:
+                    generated = "OtherTests/Generated.swift"
+                    exclude = "OtherTests" if scenario == "intended" else "Declared"
+                    selection = ["--skip", rf"^{exclude}\."]
+                    if scenario == "spoofed-name":
+                        selection += ["--filter", r"^OtherTests\.Pretender/testBoundary$"]
                 write(repo, "wrapper.sh",
-                      'cp template.txt Tests/OtherTests/Generated.swift\n'
-                      f'exec swift test --build-system native{skip} "$@"\n')
+                      f'cp template.txt Tests/{generated}\n'
+                      f'exec swift test --build-system native {shlex.join(selection)} "$@"\n')
                 configure(repo, '[[gate.check]]\nname = "opaque"\nswift_package = "."\n'
                           'run = ["/bin/sh", "wrapper.sh"]\n')
-                write(repo, "Tests/OtherTests/Flag.swift", "let otherFixed = false\n")
-                call = "" if scenario == "intended" else 'Declared.Legacy(name: "repro") { _ in }.testBoundary(); '
-                write(repo, "template.txt", "import XCTest\nimport Declared\n"
-                      "final class Legacy: XCTestCase {\n"
-                      f"    func testBoundary() {{ {call}XCTAssertTrue(otherFixed) }}\n}}\n")
-                flag = f"{path}/Declared/Flag.swift"
+                imports = "import XCTest\n" if scenario == "overload" else "import XCTest\nimport Declared\n"
+                write(repo, "template.txt", imports + source)
+                flag = f"{directory}/Declared/Flag.swift"
                 write(repo, flag, "let fixed = false\n")
                 snapshot(repo, "base with two modules and a generation template")
                 base = git(repo, "rev-parse", "HEAD")
-                assertion = "XCTAssertTrue(fixed)" if scenario == "intended" else "XCTAssertNotNil(self)"
-                write(repo, f"{path}/Declared/Repro.swift", "import XCTest\n"
-                      "open class Legacy: XCTestCase {\n"
-                      f"    open func testBoundary() {{ {assertion} }}\n}}\n")
+                assertion = 'print("declared body executed")'
+                if scenario in {"intended", "overload"}:
+                    assertion += "; XCTAssertTrue(fixed)"
+                access = "open"
+                helper = ""
+                if scenario == "overload":
+                    # Hide the sync overload from the synthesized discovery module, not from LLVM.
+                    access = "@_spi(DeclaredBody) public"
+                    helper = "    func callDeclaredBody() { testBoundary() }\n"
+                write(repo, f"{directory}/Declared/Repro.swift", "import XCTest\n"
+                      "open class Legacy: XCTestCase, @unchecked Sendable {\n"
+                      f"    {access} func testBoundary() {{ {assertion} }}\n{helper}}}\n")
                 snapshot(repo, "add declared XCTest body")
-                if scenario == "intended":
-                    write(repo, flag, "let fixed = true\n")
-                else:
-                    write(repo, "Tests/OtherTests/Flag.swift", "let otherFixed = true\n")
+                write(repo, flag, "let fixed = true\n")
+                write(repo, "Tests/OtherTests/Flag.swift", "let otherFixed = true\n")
                 snapshot(repo, "fix the selected test")
                 rows = gate.check_bug_reproduction(base, ".::Legacy.testBoundary", None)
-                if diagnostic:
-                    assert_xctest_rejected(self, rows, diagnostic)
-                    self.assertIn("Test Case 'Legacy.testBoundary' passed", rows[0][2])
-                else:
+                if scenario == "intended":
                     self.assertEqual(verdicts(rows), REPRO_PASS, rows)
                     for _, _, detail in rows:
                         self.assertIn("XCTest runtime evidence: Declared.Legacy.testBoundary", detail)
+                else:
+                    diagnostic = ("LLVM coverage does not identify a unique declared XCTest method"
+                                  if scenario == "overload"
+                                  else "the SwiftPM xUnit testcase does not identify Declared.Legacy/testBoundary")
+                    assert_xctest_rejected(self, rows, diagnostic)
+                    detail = rows[0][2]
+                    self.assertIn("declared body executed", detail)
+                    self.assertIn("Test Case 'Legacy.testBoundary' passed", detail)
+                    if scenario == "overload":
+                        self.assertIn("async overload executed", detail)
+                        self.assertEqual(detail.count("Test Case 'Legacy.testBoundary' passed"), 1)
 
 
 class SwiftTargetIdentityTest(unittest.TestCase):
@@ -833,12 +879,12 @@ swift_package = "."
                     snapshot(repo, "add a compiled-out repro")
                     write(repo, f"Tests/{twin}/Flag.swift", "let fixtureValue = 1\n")
                     snapshot(repo, "fix the generated test only")
-                    if same_module or sys.platform == "linux":
+                    if same_module:
                         diagnostic = "no unique LLVM coverage mapping"
                     elif system == "swiftbuild":
                         diagnostic = "expected exactly one Swift Build XCTest bundle"
                     else:
-                        diagnostic = "the XCTest completion does not identify Intended.Legacy.testBoundary"
+                        diagnostic = "the SwiftPM xUnit testcase does not identify Intended.Legacy/testBoundary"
                     rows = gate.check_bug_reproduction(base, "Legacy.testBoundary", None)
                     assert_xctest_rejected(self, rows, diagnostic)
 

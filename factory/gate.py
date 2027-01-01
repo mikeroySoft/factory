@@ -28,6 +28,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
 from itertools import chain, pairwise
 from pathlib import Path
+from xml.etree import ElementTree
 
 from factory import config, lifecycle, mutation_scope, runner
 from factory.config import CONFIG_NAME, Config
@@ -1687,10 +1688,12 @@ _XCTEST_HOOK = re.compile(
 _XCTEST_PROOF = "XCTest runtime evidence: "
 
 
-def _xctest_fresh_file(path: Path, scratch: Path, since: int) -> Path:
+def _xctest_fresh_file(
+    path: Path, scratch: Path, since: int, artifact: str = "coverage artifacts",
+) -> Path:
     if (not path.is_relative_to(scratch) or path.resolve() != path
             or not path.is_file() or path.stat().st_mtime_ns < since):
-        raise ValueError("missing, stale or relocated SwiftPM coverage artifacts")
+        raise ValueError(f"missing, stale or relocated SwiftPM {artifact}")
     return path
 
 
@@ -1715,12 +1718,6 @@ def _xctest_product(
             raise ValueError("the declared XCTest file has no unique compiled module")
         module, = modules
         custom_entry = sys.platform == "linux" and not plan["testEntryPointCommands"]
-        if sys.platform == "linux" and not custom_entry:
-            # SwiftPM feeds the test targets' objects, not their dependencies, to discovery.
-            objects = {obj for cmd in commands for obj in cmd["objects"]}
-            if not any(node["name"] in objects for discovery in plan["testDiscoveryCommands"].values()
-                       for node in discovery["inputs"]):
-                raise ValueError("the declared XCTest module is not a test target in the build plan")
         binary = Path(product["binaryPath"])
     elif pif.is_file() and not descriptions:
         plan = load(pif)
@@ -1789,7 +1786,6 @@ def _xctest_line_counts(segments: list, start: int, end: int) -> dict[int, int]:
 
 def _xctest_coverage(
     report: bytes, record: dict, checkout: Path, scratch: Path, identity: str, run,
-    *, moduleless: bool,
 ) -> str:
     export = json.loads(report)
     version = export["version"]
@@ -1838,22 +1834,22 @@ def _xctest_coverage(
     for name, (_, count, path, region, kind, entry_count) in zip(symbols, functions, strict=True):
         method_module = signature.fullmatch(name)
         if count:
-            if moduleless and method_module and method_module[1] != module:
-                raise ValueError("a same-named XCTest method in another module could account for the completion")
             observer = path.is_relative_to(scratch) and ".SwiftPMXCTestObserver." in name
             if not observer and _XCTEST_HOOK.search(name):
                 raise ValueError("XCTest lifecycle code could account for coverage")
             covered_sources.add(path)
-        if path == source and region[0] <= end and region[2] >= start:
-            rows = methods if method_module and method_module[1] == module else overlaps
-            rows.append((name, count, region, kind, entry_count))
+        intersects = path == source and region[0] <= end and region[2] >= start
+        # SwiftPM can report one testcase for sync and async overloads in the same module.
+        if method_module and method_module[1] == module and (intersects or count):
+            methods.append((name, count, path, region, kind, entry_count))
+        elif intersects:
+            overlaps.append((name, region))
     if len(methods) != 1:
         raise ValueError("LLVM coverage does not identify a unique declared XCTest method")
-    method = methods[0]
-    name, count, region, kind, entry_count = method
-    if count != 1 or entry_count != 1 or kind != 0 or region != span:
+    (name, count, path, region, kind, entry_count), = methods
+    if count != 1 or entry_count != 1 or kind != 0 or path != source or region != span:
         raise ValueError("LLVM coverage does not identify one execution of the declared XCTest body")
-    for other, _, region, _, _ in overlaps:
+    for other, region in overlaps:
         if not (other.endswith(f" in {name}") and span[:2] <= region[:2] and region[2:] <= span[2:]):
             raise ValueError("another function shares the counted XCTest body lines")
 
@@ -1875,8 +1871,9 @@ def _run_xctest_repro(
     clock.touch()
     since = clock.stat().st_mtime_ns
     deadline = time.monotonic() + CHECK_TIMEOUT
+    xunit = directory / "xunit.xml"
     command.extend(["--enable-code-coverage", "--scratch-path", str(scratch),
-                    "--disable-swift-testing", "--no-parallel"])
+                    "--disable-swift-testing", "--parallel", "--verbose", "--xunit-output", str(xunit)])
     checkout = checkout.resolve()
     process = timed(command, cwd=checkout, pythonpath=checkout, timeout=deadline - time.monotonic())
     output = _TERMINAL_STYLE.sub("", process.stdout + process.stderr)
@@ -1884,21 +1881,38 @@ def _run_xctest_repro(
     try:
         if _SWIFT_BUILD_ERROR.search(output):
             raise ValueError("Swift compilation failed; no test body executed")
-        if (process.returncode not in (0, 1) or len(cases) != 2
-                or cases[0] != (cases[1][0], "started") or cases[1][1] not in {"passed", "failed"}
-                or output.count("Test Case '") != 2 or "Test run started." in output
-                or (process.returncode == 0) != (cases[1][1] == "passed")):
-            raise ValueError("expected exactly one matching XCTest start and completion")
         source = checkout / record["path"]
         package = checkout / check.swift_package
         if source.resolve() != source or source.read_text(encoding="utf-8") != record["source"]:
             raise ValueError("the wrapper changed the declared XCTest source")
         binary, module, custom_entry = _xctest_product(scratch, package, source, since)
         suite, method = record["qualified"].rsplit(".", 1)
-        identity = f"{module}.{suite}.{method}"
-        runtime_names = {identity, f"-[{module}.{suite} {method}]"}
-        moduleless = sys.platform == "linux" and cases[1][0] == f"{suite}.{method}"
-        if not moduleless and cases[1][0] not in runtime_names:
+        classname = f"{module}.{suite}"
+        identity = f"{classname}.{method}"
+        try:
+            root = ElementTree.parse(_xctest_fresh_file(xunit, directory, since, "xUnit report")).getroot()
+        except (ElementTree.ParseError, LookupError) as exc:
+            raise ValueError(f"malformed SwiftPM xUnit report: {exc}") from exc
+        testcases = list(root.iter("testcase"))
+        if (root.tag != "testsuites" or len(testcases) != 1
+                or root.find("./testsuite/testcase") is not testcases[0]):
+            raise ValueError("expected exactly one testcase in the SwiftPM xUnit report")
+        testcase, = testcases
+        if (testcase.get("classname"), testcase.get("name")) != (classname, method):
+            raise ValueError(f"the SwiftPM xUnit testcase does not identify {classname}/{method}")
+
+        # xUnit treats a skipped XCTest as successful; stdout must still prove completion.
+        if (process.returncode not in (0, 1) or len(cases) != 2
+                or cases[0] != (cases[1][0], "started") or cases[1][1] not in {"passed", "failed"}
+                or output.count("Test Case '") != 2 or "Test run started." in output
+                or (process.returncode == 0) != (cases[1][1] == "passed")):
+            raise ValueError("expected exactly one matching XCTest start and completion")
+        if (testcase.find("failure") is not None) != (process.returncode == 1):
+            raise ValueError("the SwiftPM xUnit result disagrees with the XCTest completion")
+        runtime_names = {identity, f"-[{classname} {method}]"}
+        if sys.platform == "linux":
+            runtime_names.add(f"{suite}.{method}")
+        if cases[1][0] not in runtime_names:
             raise ValueError(f"the XCTest completion does not identify {identity}")
         profiles = sorted(scratch.glob("**/codecov/*.profraw"))
         if not profiles or len({path.parent for path in profiles}) != 1:
@@ -1921,7 +1935,7 @@ def _run_xctest_repro(
         # SwiftPM writes raw profiles on failure, but only merges/exports them on success.
         run([*prefix, "llvm-profdata", "merge", "-sparse", *map(str, profiles), "-o", str(profile)])
         report = run([*prefix, "llvm-cov", "export", str(binary), f"-instr-profile={profile}"])
-        proof = _xctest_coverage(report, record, checkout, scratch, identity, run, moduleless=moduleless)
+        proof = _xctest_coverage(report, record, checkout, scratch, identity, run)
         if custom_entry:
             raise ValueError("a custom XCTest entry point cannot prove test identity")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
