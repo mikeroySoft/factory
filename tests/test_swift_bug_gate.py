@@ -193,19 +193,30 @@ def xctest_probe(repo, probe, build_system="native", *, linux_alias_standin=Fals
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(source)
 
-    if probe == "selector-alias":
+    if probe in {"selector-alias", "compiled-alias"}:
         targets = '.target(name: "Values"), .testTarget(name: "AppTests", dependencies: ["Values"])'
         method = ("func testBoundary" if linux_alias_standin
                   else "@objc(testBoundary) func generatedBoundary")
+        call = "testBoundary(); " if probe == "compiled-alias" else ""
         write("wrapper.sh", "cp template.txt Tests/AppTests/Generated.swift\n"
               f'exec swift test --build-system {build_system} "$@"\n')
         command = '["sh", "wrapper.sh"]'
         write("template.txt", "import XCTest\nimport Values\nfinal class Legacy: XCTestCase {\n"
-              f"    {method}() {{ XCTAssertTrue(fixtureValue) }}\n}}\n")
+              f"    {method}() {{ {call}XCTAssertTrue(fixtureValue) }}\n}}\n")
         flag = "Sources/Values/Flag.swift"
         value = "public let fixtureValue"
         path = "Tests/AppTests/Repro.swift"
-        repro = """import XCTest
+        if probe == "compiled-alias":
+            repro = """import XCTest
+@nonobjc extension Legacy {
+    func testBoundary() {
+        XCTAssertTrue(true)
+        XCTAssertNotNil(self)
+    }
+}
+"""
+        else:
+            repro = """import XCTest
 #if NEVER_DEFINED
 extension Legacy {
     func testBoundary() { XCTFail("intended repro always fails") }
@@ -250,8 +261,9 @@ XCTMain([testCase([("testBoundary", Legacy.testBoundary)])])
     return base
 
 
-def assert_xctest_rejected(test, rows):
+def assert_xctest_rejected(test, rows, diagnostic):
     test.assertEqual([status for _, status, _ in rows], ["FAIL"], rows)
+    test.assertIn(diagnostic, rows[0][2])
 
 
 XCTEST_SOURCE = """import XCTest
@@ -289,9 +301,11 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
         if state == "compile":
             return subprocess.CompletedProcess(command, 1, "Repro.swift:4:9: error: missing API", "")
         module = "AppTests" if probe else "KitTests"
-        path = checkout.resolve() / TEST_PATH
+        path = checkout / TEST_PATH
         if probe == "selector-alias":
-            path = checkout.resolve() / "Tests/AppTests/Generated.swift"
+            path = checkout / "Tests/AppTests/Generated.swift"
+        elif probe == "compiled-alias":
+            path = checkout / "Tests/AppTests/Repro.swift"
         elif probe == "override":
             path = checkout.resolve() / "Sources/Support/Fixture.swift"
         elif state == "stale":
@@ -299,6 +313,8 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
         test = f"{module}.Legacy.{'otherTest' if state == 'indirect' else 'testBoundary'}"
         if state == "wrong-module":
             test = "OtherTests.Legacy.testBoundary"
+        elif state in {"support-target", "moduleless-twin", "moduleless-unexecuted-twin"}:
+            test = "Legacy.testBoundary"
         status = "passed" if fixed else "failed"
         output = f"Test Case '{test}' started at 2026-01-01.\nTest Case '{test}' {status} (0.001 seconds).\n"
         if state == "extra-test":
@@ -314,16 +330,23 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
             profile.write_bytes(b"profile written by this run")
             if state == "old-profile":
                 os.utime(profile, (1, 1))
-            original = f"Tests/AppTests/{'Repro' if probe == 'selector-alias' else 'Override'}.swift" if probe else TEST_PATH
-            package = checkout.resolve() if probe else checkout.resolve() / PACKAGE
+            original = f"Tests/AppTests/{'Override' if probe == 'override' else 'Repro'}.swift" if probe else TEST_PATH
+            package = checkout if probe else checkout / PACKAGE
             if state == "wrong-package":
                 package = checkout.resolve() / "Sibling"
             if layout == "native":
                 binary = build / "FixturePackageTests.xctest"
+                obj = str(build / f"{module}.build/Repro.swift.o")
+                other_obj = str(build / "OtherTests.build/Generated.swift.o")
                 (build / "description.json").write_text(json.dumps({
                     "builtTestProducts": [{"packagePath": str(package), "binaryPath": str(binary)}],
-                    "swiftCommands": {"fixture": {"moduleName": module, "sources": [str(checkout.resolve() / original)]}},
+                    "swiftCommands": {"fixture": {
+                        "moduleName": module, "sources": [str(checkout / original)], "objects": [obj],
+                    }},
                     "testEntryPointCommands": {"runner": {}},
+                    "testDiscoveryCommands": {"discovery": {
+                        "inputs": [{"name": other_obj if state == "support-target" else obj}],
+                    }},
                 }))
             else:
                 binary = build / f"{module}.xctest/Contents/MacOS/{module}"
@@ -341,6 +364,8 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
             binary.touch()
             segments = [[3, 25, 1, True, True, False], [4, 9, 1, True, True, False],
                         [5, 9, 1, True, True, False], [6, 6, 0, False, False, False]]
+            if layout == "swiftbuild" and state == "multiple-bundles":
+                (build / "OtherTests.xctest").mkdir()
             if state == "zero":
                 segments[2:3] = [[4, 36, 0, True, False, True], [5, 9, 0, True, True, False]]
             if state == "empty":
@@ -348,6 +373,14 @@ def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
             functions = [{"name": f"{module}.Legacy.testBoundary() -> ()", "filenames": [str(path)],
                           "count": 2 if state == "repeat-body" else 1,
                           "regions": [[3, 25, 6, 6, 1, 0, 0, 0]]}]
+            if state in {"support-target", "moduleless-twin", "moduleless-unexecuted-twin"} or probe == "compiled-alias":
+                other = path.with_name("Generated.swift")
+                name = "AppTests.Legacy.generatedBoundary" if probe else "OtherTests.Legacy.testBoundary"
+                count = int(state != "moduleless-unexecuted-twin")
+                functions.append({"name": f"{name}() -> ()", "filenames": [str(other)], "count": count,
+                                  "regions": [[4, 26, 4, 60, count, 0, 0, 0]]})
+                if probe:
+                    other.write_text((checkout / "template.txt").read_text())
             if state in {"setup", "shared-line"}:
                 name = "setUp" if state == "setup" else "helper"
                 location = path.with_name("Fixture.swift") if state == "setup" else path
@@ -386,18 +419,51 @@ class XCTestReproCoverageTest(unittest.TestCase):
                 for _, _, detail in rows:
                     self.assertIn("2 covered body lines", detail)
         for side in ("head", "red"):
-            for state in ("missing", "stale"):
+            for state, diagnostic in (
+                ("missing", "missing or ambiguous SwiftPM coverage build layout"),
+                ("stale", "no unique LLVM coverage mapping"),
+            ):
                 with self.subTest(side=side, state=state):
                     rows, _ = self.repro(**{side: state})
-                    assert_xctest_rejected(self, rows)
+                    assert_xctest_rejected(self, rows, diagnostic)
 
     def test_rejects_unattributed_or_invalid_coverage(self):
-        for state in ("old-profile", "malformed", "bad-json", "ambiguous", "zero", "empty",
-                      "wrong-module", "wrong-package", "indirect", "extra-test", "duplicate",
-                      "repeat-body", "setup", "shared-line"):
+        only_one = "expected exactly one matching XCTest start and completion"
+        for state, diagnostic in (
+            ("old-profile", "missing, stale or relocated SwiftPM coverage artifacts"),
+            ("malformed", "malformed LLVM coverage segments"),
+            ("bad-json", "Expecting property name enclosed in double quotes"),
+            ("ambiguous", "no unique LLVM coverage mapping"),
+            ("zero", "zero or no countable lines"),
+            ("empty", "zero or no countable lines"),
+            ("wrong-module", "the XCTest completion does not identify KitTests.Legacy.testBoundary"),
+            ("wrong-package", "the wrapper tested a different SwiftPM package"),
+            ("indirect", "the XCTest completion does not identify KitTests.Legacy.testBoundary"),
+            ("extra-test", only_one),
+            ("duplicate", only_one),
+            ("repeat-body", "does not identify one execution of the declared XCTest body"),
+            ("setup", "XCTest lifecycle code could account for coverage"),
+            ("shared-line", "another function shares the counted XCTest body lines"),
+        ):
             with self.subTest(state=state):
                 rows, _ = self.repro(head=state)
-                assert_xctest_rejected(self, rows)
+                assert_xctest_rejected(self, rows, diagnostic)
+
+    def test_linux_moduleless_completion_requires_test_target_and_no_executed_twin(self):
+        with mock.patch.object(gate.sys, "platform", "linux"):
+            for state, diagnostic in (
+                ("support-target", "the declared XCTest module is not a test target in the build plan"),
+                ("moduleless-twin", "a same-named XCTest method in another module could account for the completion"),
+            ):
+                with self.subTest(state=state):
+                    rows, _ = self.repro(head=state)
+                    assert_xctest_rejected(self, rows, diagnostic)
+            rows, _ = self.repro(head="moduleless-unexecuted-twin", red="moduleless-unexecuted-twin")
+            self.assertEqual(verdicts(rows), REPRO_PASS, rows)
+
+    def test_swift_build_rejects_multiple_test_bundles(self):
+        rows, _ = self.repro(head="multiple-bundles", layout="swiftbuild")
+        assert_xctest_rejected(self, rows, "expected exactly one Swift Build XCTest bundle")
 
     def test_rejects_red_compile_error(self):
         rows, _ = self.repro(red="compile")
@@ -405,16 +471,25 @@ class XCTestReproCoverageTest(unittest.TestCase):
         self.assertIn("no test body executed", rows[0][2])
 
     def test_rejects_alternate_body_with_same_runtime_name(self):
-        for probe in ("selector-alias", "override"):
+        for probe, diagnostic in (
+            ("selector-alias", "no unique LLVM coverage mapping"),
+            ("override", "no unique LLVM coverage mapping"),
+            ("compiled-alias", "an Objective-C selector alias could account for the XCTest completion"),
+        ):
             with self.subTest(probe=probe), repository() as (repo, _):
                 base = xctest_probe(repo, probe)
                 self.assertEqual(gate.check_existing_tests(base), (True, ""))
                 with fake_xctest(probe=probe) as calls:
                     rows = gate.check_bug_reproduction(base, "Legacy.testBoundary", None)
-                assert_xctest_rejected(self, rows)
+                assert_xctest_rejected(self, rows, diagnostic)
                 self.assertTrue(calls, "the alternate body must be reported by the wrapper")
-                self.assertIn("no unique LLVM coverage mapping", rows[0][2])
 
+    def test_rejects_directly_declared_objective_c_alias_before_execution(self):
+        rows, calls = self.repro(source=XCTEST_SOURCE.replace(
+            "func testBoundary()", "@objc(testBoundary) func generatedBoundary()"
+        ))
+        assert_xctest_rejected(self, rows, "XCTest repros must use a test method without a selector alias")
+        self.assertEqual(calls, [])
 
     def test_swift_testing_repro_replaced_with_xctest_at_head(self):
         with repository() as (repo, base):
@@ -1645,7 +1720,7 @@ func pattern() -> Regex<Substring> { return /[{]/ }
             with mock.patch.object(gate, "_run_swift_repro") as launch:
                 results = gate.check_bug_reproduction(base, f"{PACKAGE}::LegacyTests.testExpired", None)
             launch.assert_not_called()
-            assert_xctest_rejected(self, results)
+            assert_xctest_rejected(self, results, "multiple Swift reproduction candidates match")
 
     def test_manifest_change_in_package_without_existing_tests_is_allowed(self):
         with repository() as (repo, _):

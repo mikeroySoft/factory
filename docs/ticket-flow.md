@@ -167,9 +167,11 @@ must forward the filter, `--enable-code-coverage`, `--scratch-path`,
 `--disable-swift-testing`, and `--no-parallel` to `swift test` for the declared package.
 Both runs need exactly one matching completion and fresh LLVM line coverage of the
 declared body; a compile error, indirect execution or ambiguous coverage does
-not count. Introduce the repro in a new file and
-leave that file unchanged after the test commit; put later tests in a separate
-file. Existing Swift test files and SwiftPM manifests at or above them are
+not count. On Linux the module must be a test target, and an executed same-named
+method in another module makes a module-less completion ambiguous. With Swift
+Build, packages that emit multiple `.xctest` bundles fail closed. Introduce the
+repro in a new file and leave it unchanged after the test commit; put later tests
+in a separate file. Existing Swift test files and SwiftPM manifests at or above them are
 immutable on bug tickets, independently of the configured checks and SwiftPM.
 Semantic shadowing from another file is outside this static guarantee and
 tracked separately for runtime test inventory on Swift hosts. See

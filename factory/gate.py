@@ -1709,19 +1709,28 @@ def _xctest_product(
         product, = plan["builtTestProducts"]
         if Path(product["packagePath"]) != package:
             raise ValueError("the wrapper tested a different SwiftPM package")
-        modules = {cmd["moduleName"] for cmd in plan["swiftCommands"].values()
-                   if str(source) in cmd["sources"]}
+        commands = [cmd for cmd in plan["swiftCommands"].values() if str(source) in cmd["sources"]]
+        modules = {cmd["moduleName"] for cmd in commands}
         if len(modules) != 1:
             raise ValueError("the declared XCTest file has no unique compiled module")
         module, = modules
         custom_entry = sys.platform == "linux" and not plan["testEntryPointCommands"]
+        if sys.platform == "linux" and not custom_entry:
+            # SwiftPM feeds the test targets' objects, not their dependencies, to discovery.
+            objects = {obj for cmd in commands for obj in cmd["objects"]}
+            if not any(node["name"] in objects for discovery in plan["testDiscoveryCommands"].values()
+                       for node in discovery["inputs"]):
+                raise ValueError("the declared XCTest module is not a test target in the build plan")
         binary = Path(product["binaryPath"])
     elif pif.is_file() and not descriptions:
         plan = load(pif)
         workspace, = (row["contents"] for row in plan if row["type"] == "workspace")
         if Path(workspace["path"]) != package:
             raise ValueError("the wrapper tested a different SwiftPM package")
-        bundle, = scratch.glob("*/Products/*/*.xctest")
+        bundles = list(scratch.glob("*/Products/*/*.xctest"))
+        if len(bundles) != 1:
+            raise ValueError("expected exactly one Swift Build XCTest bundle")
+        bundle, = bundles
         targets = {signature for row in plan if row["type"] == "project"
                    and Path(row["contents"]["projectDirectory"]) == package
                    for signature in row["contents"]["targets"]}
@@ -1764,6 +1773,7 @@ def _xctest_line_counts(segments: list, start: int, end: int) -> dict[int, int]:
 
 def _xctest_coverage(
     report: bytes, record: dict, checkout: Path, scratch: Path, identity: str, run,
+    *, moduleless: bool,
 ) -> str:
     export = json.loads(report)
     if export["type"] != "llvm.coverage.json.export" or not re.fullmatch(r"2\.\d+\.\d+", export["version"]):
@@ -1800,25 +1810,29 @@ def _xctest_coverage(
         functions.append((name, count, path, region, kind, entry_count))
     symbols = run(["swift", "demangle", "--compact"],
                   input_data="\n".join(name for name, *_ in functions).encode() + b"\n").decode().splitlines()
+    module, qualified = identity.split(".", 1)
+    signature = re.compile(rf"(\w+)\.{re.escape(qualified)}\(\)(?: async)?(?: throws(?:\([^)]*\))?)? -> \(\)")
     overlaps = []
+    methods = []
     covered_sources = set()
     for name, (_, count, path, region, kind, entry_count) in zip(symbols, functions, strict=True):
+        method_module = signature.fullmatch(name)
         if count:
+            if moduleless and method_module and method_module[1] != module:
+                raise ValueError("a same-named XCTest method in another module could account for the completion")
             observer = path.is_relative_to(scratch) and ".SwiftPMXCTestObserver." in name
             if not observer and _XCTEST_HOOK.search(name):
                 raise ValueError("XCTest lifecycle code could account for coverage")
             covered_sources.add(path)
         if path == source and region[0] <= end and region[2] >= start:
-            overlaps.append((name, count, region, kind, entry_count))
-    methods = [row for row in overlaps if re.fullmatch(
-        rf"{re.escape(identity)}\(\)(?: async)?(?: throws(?:\([^)]*\))?)? -> \(\)", row[0])]
+            rows = methods if method_module and method_module[1] == module else overlaps
+            rows.append((name, count, region, kind, entry_count))
     if len(methods) != 1:
         raise ValueError("LLVM coverage does not identify a unique declared XCTest method")
     method = methods[0]
     name, count, region, kind, entry_count = method
     if count != 1 or entry_count != 1 or kind != 0 or region != span:
         raise ValueError("LLVM coverage does not identify one execution of the declared XCTest body")
-    overlaps.remove(method)
     for other, _, region, _, _ in overlaps:
         if not (other.endswith(f" in {name}") and span[:2] <= region[:2] and region[2:] <= span[2:]):
             raise ValueError("another function shares the counted XCTest body lines")
@@ -1863,10 +1877,8 @@ def _run_xctest_repro(
         suite, method = record["qualified"].rsplit(".", 1)
         identity = f"{module}.{suite}.{method}"
         runtime_names = {identity, f"-[{module}.{suite} {method}]"}
-        if sys.platform == "linux":
-            # Corelibs XCTest omits the module. The build plan and LLVM symbol must agree on it.
-            runtime_names.add(f"{suite}.{method}")
-        if cases[1][0] not in runtime_names:
+        moduleless = sys.platform == "linux" and cases[1][0] == f"{suite}.{method}"
+        if not moduleless and cases[1][0] not in runtime_names:
             raise ValueError(f"the XCTest completion does not identify {identity}")
         profiles = sorted(scratch.glob("**/codecov/*.profraw"))
         if not profiles or len({path.parent for path in profiles}) != 1:
@@ -1889,7 +1901,7 @@ def _run_xctest_repro(
         # SwiftPM writes raw profiles on failure, but only merges/exports them on success.
         run([*prefix, "llvm-profdata", "merge", "-sparse", *map(str, profiles), "-o", str(profile)])
         report = run([*prefix, "llvm-cov", "export", str(binary), f"-instr-profile={profile}"])
-        proof = _xctest_coverage(report, record, checkout, scratch, identity, run)
+        proof = _xctest_coverage(report, record, checkout, scratch, identity, run, moduleless=moduleless)
         if custom_entry:
             raise ValueError("a custom XCTest entry point cannot prove test identity")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
