@@ -378,6 +378,7 @@ class PersistentHostConditionTest(unittest.TestCase):
         self.assertEqual(self.gh.calls, [])
 
     def test_successful_triage_pass_clears_and_closes_host_condition(self) -> None:
+        self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
         self.journal(*self.failures(70, 5))
         watch.run_pass(self.cfg)
         self.journal(exit_row("triage", "completed", None))
@@ -634,6 +635,7 @@ class ControlBandWatchTest(unittest.TestCase):
             lifecycle.append(dispatch.EVENTS, row)
 
     def test_rocm_cli_replay_files_one_issue_then_dedupes_and_closes_in_band(self) -> None:
+        self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
         self.journal(self.rows())
 
         filed = watch.run_pass(self.cfg, now=self.NOW)

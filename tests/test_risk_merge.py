@@ -676,6 +676,8 @@ class HighPipelineBoundaryTest(unittest.TestCase):
         self.cfg.signoff = False
         self.cfg.checks = [config.Check("mutation", ["mutation"], when="pr")]
         dispatch.configure(self.cfg)
+        self.enterContext(mock.patch.object(dispatch, "host_claim_login", return_value="runner"))
+        self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
         self.wt = dispatch.FACTORY / "wt-7"
         self.wt.mkdir(parents=True)
         self.issue = {

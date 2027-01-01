@@ -960,6 +960,8 @@ def run_pass(
                 continue
             if state.get("assignees") or not labels & CLOSABLE:
                 continue  # claimed by a worker, or handed to a human
+            if dispatch._open_ticket_prs(previous["issue"], repo):
+                continue  # finished work waits on its PR, no longer on an assignee
             if any(c.get("body", "").startswith(COMMENT_PREFIX) and _age(c["createdAt"]) < QUIET_PERIOD
                    for c in state.get("comments") or []):
                 continue  # another install still reports it

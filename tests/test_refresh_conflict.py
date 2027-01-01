@@ -74,6 +74,8 @@ class FakeGitHub:
                 "labels": [{"name": label} for label in sorted(self.issue_labels)]}
 
     def gh_json(self, args: list[str]) -> object:
+        if args == ["api", "user"]:
+            return {"login": "factory"}
         if args[:2] == ["pr", "list"]:
             return [] if self.merged else [self.pr()]
         if args[:2] == ["pr", "view"]:
@@ -149,6 +151,8 @@ class RefreshConflictTest(unittest.TestCase):
         )
         dispatch.configure(self.cfg)
         self.github = FakeGitHub(self.origin, dispatch.run)
+        # The open PR was already handed back to a worker, so it does not hold the ticket.
+        dispatch.record("mutation-proof-wait", ticket=9)
 
     def patched(self):
         return mock.patch.multiple(dispatch, gh_json=self.github.gh_json, run=self.github.run)

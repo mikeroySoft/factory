@@ -17,6 +17,8 @@ class RequeueHostPinTest(unittest.TestCase):
     def transport(self, argv, **kwargs):
         if argv[:2] == ["gh", "api"] and "user" in argv:
             return subprocess.CompletedProcess(argv, 0, "alice\n", "")
+        if argv[:2] == ["gh", "api"] and "--slurp" in argv and any(arg.endswith("/comments") for arg in argv):
+            return subprocess.CompletedProcess(argv, 0, json.dumps([self.github.comments]), "")
         if argv[:2] == ["gh", "api"] and any(arg.endswith("/events") for arg in argv):
             if "--slurp" not in argv:
                 page = next(int(arg[5:]) for arg in argv if arg.startswith("page="))

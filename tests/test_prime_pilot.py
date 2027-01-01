@@ -95,6 +95,7 @@ class PrimePilotLifecycleTest(unittest.TestCase):
             )
             dispatch.configure(cfg)
             (dispatch.FACTORY / "locks").mkdir(parents=True)
+            self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
             issue = {
                 "number": 7,
                 "title": "pilot",

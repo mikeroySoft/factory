@@ -23,6 +23,9 @@ a = sys.argv[1:]
 if a == ["api", "rate_limit"]:
     print(json.dumps({"resources": {"core": {"remaining": 5000}, "graphql": {"remaining": 5000}}}))
     sys.exit(0)
+if a == ["api", "user"]:
+    print(json.dumps({"login": "runner"}))
+    sys.exit(0)
 if a[:3] == ["api", "--paginate", "--slurp"] and a[-1].endswith(("/labels?per_page=100", "/issues/comments?per_page=100")):
     print("[[]]")
     sys.exit(0)

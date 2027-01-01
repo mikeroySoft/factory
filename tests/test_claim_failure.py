@@ -100,6 +100,8 @@ class ClaimFailure(unittest.TestCase):
         self.assertNotIn(TOKEN[-8:], tail)
 
     def test_claim_failure_skips_ticket_and_waits_for_next_pass(self):
+        self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
+        self.enterContext(mock.patch.object(dispatch, "host_claim_login", return_value="runner"))
         output = io.StringIO()
         with mock.patch.object(dispatch, "gh_json", return_value=self.fresh), \
                 mock.patch.object(dispatch, "admit_plan", return_value=None), \

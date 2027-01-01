@@ -30,6 +30,7 @@ class RefillFailureTest(unittest.TestCase):
         self.enterContext(patch.object(dispatch, "fairness_session", return_value={}))
         self.enterContext(patch.object(dispatch, "log"))
         self.enterContext(patch.object(dispatch, "host_claims", return_value=[]))
+        self.enterContext(patch.object(dispatch, "_open_ticket_prs", return_value=[]))
         self.enterContext(patch.object(dispatch, "open_blockers", return_value=[]))
         self.started = {n: threading.Event() for n in range(1, 7)}
         self.release = {n: threading.Event() for n in range(1, 7)}

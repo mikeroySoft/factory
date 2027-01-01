@@ -21,6 +21,7 @@ class WatchLifecycleTest(unittest.TestCase):
         self.cfg.factory.mkdir()
         dispatch.configure(self.cfg)
         triage.configure(self.cfg)
+        self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
 
     @staticmethod
     def issue(*, watched: bool) -> dict:

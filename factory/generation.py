@@ -80,6 +80,45 @@ def _owner_decision(row: dict) -> bool:
     )
 
 
+_ASSIGNMENT_ROWS = frozenset({"assignment", "assignee-cleared"})
+
+
+def _relabel_refused(escalation: dict, later: list[dict]) -> bool:
+    """Whether GitHub never applied this escalation's labels: applying them journals the assignment."""
+    return bool(escalation.get("relabel")) and not any(row.get("event") in _ASSIGNMENT_ROWS for row in later)
+
+
+def unreleased_since(events: list[dict], n: int) -> str | None:
+    """When `n` was last claimed or approved, or None once a later row handed it back for work.
+
+    Empty when the journal has neither, such as work another host ran.
+    """
+    rows = [row for row in events if row.get("ticket") == n]
+    for index in range(len(rows) - 1, -1, -1):
+        row, kind = rows[index], rows[index].get("event")
+        if kind in {"claimed", "approved"} or _relabel_refused(row, rows[index:]):
+            return row["at"]
+        if kind in {"escalate", "generation"} or _factory_release(row) or _owner_decision(row) or (
+            # Transitions with no row of their own; every other path journals its release first.
+            kind in _ASSIGNMENT_ROWS and row.get("exit_path") in {"unclaim", "worker_unavailable"}
+        ):
+            return None
+    return ""
+
+
+def assignment_owner(events: list[dict], n: int) -> str | None:
+    """Who made `n`'s `@me` assignment: `factory`, `human` or `nobody`; None when nothing says."""
+    return next((row["owner"] for row in reversed(events)
+                 if row.get("ticket") == n and row.get("event") in _ASSIGNMENT_ROWS), None)
+
+
+def unsettled_assignments(events: list[dict]) -> dict[int, dict]:
+    """The row behind each ticket still owed an unassignment or an escalation's label change."""
+    newest = {row["ticket"]: row for row in events
+              if row.get("event") in _ASSIGNMENT_ROWS or row.get("relabel")}
+    return {n: row for n, row in newest.items() if row.get("owner") == "factory" or row.get("relabel")}
+
+
 def owner_requeue(events: list[dict], n: int) -> dict | None:
     """Fields of the `generation` row a human release of the latest escalation opens, else None.
 
@@ -94,7 +133,7 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
          if rows[index].get("event") == "escalate" and rows[index].get("reason") != "manager_failed"),
         None,
     )
-    if escalation is None:
+    if escalation is None or _relabel_refused(rows[escalation], rows[escalation:]):
         return None
     release = None
     for row in rows[escalation + 1:]:

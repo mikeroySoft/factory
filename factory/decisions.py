@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from factory import config, dispatch, generation, lifecycle
+from factory.claims import _valid_claim
 from factory.config import (
     LABEL_AGENT,
     LABEL_APPROVED,
@@ -801,15 +802,22 @@ def _requeue_election(cfg: Config, number: int, assignees: list[str], deadline: 
 def _resume_election(
     cfg: Config, number: int, assignees: list[str], deadline: float, *, expired_only: bool,
 ) -> tuple[str | None, str | None]:
-    # Host claims require host configuration. The sole assignee whose claim could
-    # survive the release supplies the candidate login; admission independently
-    # checks the receipt against its own authenticated factory account.
+    # Host claims require host configuration. The author of a claim that cleared its
+    # own assignment supplies the candidate login, else the sole assignee whose claim
+    # could survive the release; admission independently checks the receipt against
+    # its own authenticated factory account.
     if not cfg.host_name:
         return None, "host configuration is missing"
-    if len(assignees) != 1:
-        return None, "linked issue does not have exactly one assignee"
-    assignee, = assignees
     comments = _requeue_rows(cfg, number, "comments", deadline)
+    logins = {
+        comment["user"]["login"] for comment in comments
+        if comment.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
+        and _valid_claim(comment)
+        and dispatch.RELEASED_ASSIGNMENT in comment["body"].splitlines()
+    } or set(assignees)
+    if len(logins) != 1:
+        return None, "linked issue does not have exactly one assignee"
+    assignee, = logins
     try:
         claims, _ = dispatch.parse_host_claims(comments, assignee)
         ttl = cfg.claim_ttl_seconds

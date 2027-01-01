@@ -1154,7 +1154,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    A failed GitHub login lookup instead refuses with outcome `mechanism_failure`
    and reason `github_command_failed`; connection failures are not identity mismatches.
 2. **Schedule and claim.** Eligibility first: open `ready-for-agent` issues that
-   are not initiatives, not assigned and have no open `Blocked by` edge; then
+   are not initiatives, not assigned, not waiting on an open `agent/<ticket>`
+   PR and have no open `Blocked by` edge; then
    capacity (`max_active` minus held ticket locks) and the experiment slot (at
    most one `experiment`-labelled ticket active; production delivery gets the
    rest). A ticket whose Plan binding admission would refuse (ambiguous or
@@ -1225,6 +1226,30 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    its lock is released, then the pass exits. Ticket `git fetch` and `git push`
    commands run one at a time, and every dispatcher log line from a ticket is
    tagged `#<n>` after the `[dispatch]` prefix.
+   Every exit clears the `@me` assignment its run set, including approval and
+   `--ticket` runs, and journals `assignee-cleared` with `ticket`, `login` and
+   `exit_path`. That row is written only when the dispatcher's login was really
+   assigned and removed. Before assigning, the run journals `assignment` with
+   `owner` `factory`, or `human` when the login was already assigned. Later
+   processes clear only a `factory` assignment, so an assignment a person made,
+   before the run or after its release, stays a hold. A ticket this journal
+   has no `assignment` row for keeps the older release path, which always sends
+   `--remove-assignee @me`; nothing reads whether that removed anything, so it
+   journals `assignment`, not `assignee-cleared`. Failed cleanup fails the pass after
+   releasing the lock, and its evidence stays: the next full or `--ticket` pass
+   settles it (`exit_path` `settled`), as it does for a killed run. The same
+   step retries an escalation whose label change GitHub refused. Filing an issue
+   never assigns it.
+   From then on the open PR is the hold, and its reason names the PR
+   (`open agent PR #70`; while a host claim comment remains the reason is
+   `open PR` and the log names it). `--ticket` does not bypass it. A PR labelled
+   `factory-approved` holds until it merges, closes or loses the label. Any other
+   open PR also stops holding once the ticket is in `ready-for-agent` (and not
+   `ready-for-human`) and a release was journaled after the last claim or
+   approval: an escalation a person relabeled, a refresh, rework or proof
+   requeue, a manager release, or a `requeue_agent` decision. With `host_name`
+   set, a newer `Factory requeue` comment from another host counts too. The
+   worker then resumes the same PR.
    Every dispatcher `git fetch`, including the one that pins the root, gets up
    to three attempts, 2s and 8s apart, when git exits 128 with a transient
    remote failure: a cut-off ref listing, `early EOF`, `RPC failed`, a DNS
@@ -2015,6 +2040,13 @@ pipeline runs. Unclaim always applies escalation/requeue labels; only the owning
 host can remove an existing claim's `@me`, host label and comment, even after expiry.
 An in-process claim must also match the elected nonce before cleanup. Tickets
 assigned before host claims were enabled retain the original `@me` release path.
+Approval clears only the assignment: the claim comment and host label stay as the
+completion evidence behind the open-PR hold, and the comment gains a second line,
+`Factory assignment: released`. A claim taken by a `--ticket` run over a person's
+assignment to the shared login carries `Factory assignment: human` instead. After
+either line, every host and later process treats an assignment to the shared login
+as a person's. If a claim attempt's own cleanup fails, its comment stays so another
+host can recover the assignment after TTL expiry.
 If the label/assignee edit fails, unclaim retains its comment and host label so
 another host can recover the assignment after TTL expiry. Successful host-label
 removals journal `claim-label-removed` receipts. The manager ignores those exact
@@ -3654,7 +3686,9 @@ For a held PR on an open `ready-for-agent` issue with an expired host election,
 `lift_pr_hold` records a nonce-bound `resume` decision and removes then re-adds
 `ready-for-agent` so GitHub emits the confirming label event. It preserves host
 labels and assignments and leaves dispatch to the owning host. It does not
-release live claims or relabel `ready-for-human` issues. When the preview skips
+release live claims or relabel `ready-for-human` issues. The issue's sole assignee
+identifies the factory account, unless a repository member's claim comment carries
+`Factory assignment: released`; then its author does. When the preview skips
 the issue resume, its expected effects say why.
 
 If removing `ready-for-agent` succeeds but re-adding it fails, the action makes

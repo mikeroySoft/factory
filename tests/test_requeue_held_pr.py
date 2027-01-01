@@ -341,6 +341,7 @@ class RequeueHeldPRTest(unittest.TestCase):
         ])
 
     def test_bad_requeue_evidence_does_not_stop_unrelated_tickets(self):
+        self.module.record("mutation-proof-wait", ticket=8)  # PR #80 was handed back to a worker
         receipt = self.requeue()
         original = receipt["body"]
         provider = self.module.gh_json
@@ -396,6 +397,7 @@ class RequeueHeldPRTest(unittest.TestCase):
         self.assertEqual(self.launched, [])
 
     def test_bad_approved_pr_comment_page_does_not_stop_full_pass(self):
+        self.module.record("mutation-proof-wait", ticket=8)  # PR #80 was handed back to a worker
         module = self.module
         module.cfg.manager = ["unused-manager"]
         approved = {**self.pr, "isDraft": False, "baseRefName": "main",
@@ -408,6 +410,8 @@ class RequeueHeldPRTest(unittest.TestCase):
         provider = module.gh_json
 
         def read(args):
+            if args[:2] == ["pr", "list"] and "agent/8" in args:
+                return [other_pr]  # GitHub filters by --head; the approved PR belongs to ticket 7
             if args[:2] == ["pr", "list"]:
                 return [approved, other_pr]
             if any(arg.endswith("/issues/7/comments") for arg in args):
