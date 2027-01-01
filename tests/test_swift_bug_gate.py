@@ -187,24 +187,23 @@ def repository():
             os.chdir(previous)
 
 
-def xctest_probe(repo, probe, build_system="native"):
+def xctest_probe(repo, probe, build_system="native", *, linux_alias_standin=False):
     def write(path, source):
         file = repo / path
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(source)
 
     if probe == "selector-alias":
-        targets = '.testTarget(name: "AppTests")'
+        targets = '.target(name: "Values"), .testTarget(name: "AppTests", dependencies: ["Values"])'
+        method = ("func testBoundary" if linux_alias_standin
+                  else "@objc(testBoundary) func generatedBoundary")
         write("wrapper.sh", "cp template.txt Tests/AppTests/Generated.swift\n"
               f'exec swift test --build-system {build_system} "$@"\n')
         command = '["sh", "wrapper.sh"]'
-        write("template.txt", """import XCTest
-final class Legacy: XCTestCase {
-    @objc(testBoundary) func generatedBoundary() { XCTAssertTrue(fixtureValue) }
-}
-""")
-        flag = "Tests/AppTests/Flag.swift"
-        value = "fixtureValue"
+        write("template.txt", "import XCTest\nimport Values\nfinal class Legacy: XCTestCase {\n"
+              f"    {method}() {{ XCTAssertTrue(fixtureValue) }}\n}}\n")
+        flag = "Sources/Values/Flag.swift"
+        value = "public let fixtureValue"
         path = "Tests/AppTests/Repro.swift"
         repro = """import XCTest
 #if NEVER_DEFINED
@@ -215,99 +214,207 @@ extension Legacy {
 """
     else:
         targets = '.target(name: "Support"), .testTarget(name: "AppTests", dependencies: ["Support"])'
-        command = '["swift", "test"]'
+        command = f'["swift", "test", "--build-system", "{build_system}"]'
         write("Sources/Support/Fixture.swift", """import XCTest
 open class Fixture: XCTestCase {
     open func testBoundary() { XCTAssertTrue(flag, "inherited body") }
 }
 """)
         flag = "Sources/Support/Flag.swift"
-        value = "flag"
-        path = "Tests/AppTests/Legacy.swift"
-        prefix = "import XCTest\nimport Support\nfinal class Legacy: Fixture {\n"
-        write(path, prefix + "}\n")
-        repro = prefix + ('#if os(Linux)\n'
-                          '    override func testBoundary() { XCTFail("intended override") }\n#endif\n}\n')
+        value = "let flag"
+        path = "Tests/AppTests/Override.swift"
+        inactive = "Linux" if sys.platform == "darwin" else "macOS"
+        imports = "import XCTest\nimport Support\n"
+        write("Tests/AppTests/Legacy.swift",
+              imports + f"#if !os({inactive})\npublic final class Legacy: Fixture {{}}\n#endif\n")
+        repro = imports + (f'#if os({inactive})\npublic final class Legacy: Fixture {{\n'
+                           '    public override func testBoundary() { XCTFail("intended override") }\n}\n#endif\n')
+        if sys.platform != "darwin":
+            # Linux discovery does not enumerate a method inherited from another module.
+            write("Tests/LinuxMain.swift", """import XCTest
+import AppTests
+XCTMain([testCase([("testBoundary", Legacy.testBoundary)])])
+""")
 
     write("Package.swift", "// swift-tools-version: 6.0\nimport PackageDescription\n"
           f'let package = Package(name: "Fixture", targets: [{targets}])\n')
     write(".factory.toml", f'[[gate.check]]\nname = "swift"\nrun = {command}\nswift_package = "."\n')
     gate.configure(config.load(repo))
-    write(flag, f"let {value} = false\n")
+    write(flag, f"{value} = false\n")
     snapshot(repo, "base with alternate XCTest body")
     base = git(repo, "rev-parse", "HEAD")
     write(path, repro)
     snapshot(repo, "introduce intended repro")
-    write(flag, f"let {value} = true\n")
+    write(flag, f"{value} = true\n")
     snapshot(repo, "fix alternate body")
     return base
 
 
 def assert_xctest_rejected(test, rows):
     test.assertEqual([status for _, status, _ in rows], ["FAIL"], rows)
-    test.assertIn("#1320", rows[0][2])
-    test.assertIn("Swift Testing @Test", rows[0][2])
 
 
-class XCTestReproRejectionTest(unittest.TestCase):
-    def assert_rejected_without_runner(self, base, name):
-        timed = gate.timed
+XCTEST_SOURCE = """import XCTest
+final class Legacy: XCTestCase {
+    func testBoundary() {
+        XCTAssertTrue(fixtureValue)
+        XCTAssertNotNil(self)
+    }
+}
+"""
 
-        def git_only(command, *args, **kwargs):
-            self.assertEqual(command[0], "git", command)
-            return timed(command, *args, **kwargs)
 
-        with mock.patch.object(gate, "timed", side_effect=git_only):
-            assert_xctest_rejected(self, gate.check_bug_reproduction(base, name, None))
+@contextmanager
+def fake_xctest(*, head="covered", red="covered", probe=None, layout="native"):
+    real = gate.timed
+    exports = {}
+    invocations = []
 
-    def test_explicit_objc_test_selector_cannot_be_a_repro(self):
+    def run(command, *args, **kwargs):
+        if command[0] == "git":
+            return real(command, *args, **kwargs)
+        if "llvm-profdata" in command:
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+        if "llvm-cov" in command:
+            report = exports[Path(command[command.index("export") + 1])]
+            return subprocess.CompletedProcess(command, 0, report, b"")
+        if command[:2] == ["swift", "demangle"]:
+            return subprocess.CompletedProcess(command, 0, kwargs["input_data"], b"")
+        checkout = kwargs["cwd"]
+        fixed = (checkout / "fix.txt").exists() if not probe else True
+        state = head if fixed else red
+        invocations.append(state)
+        if "--enable-code-coverage" not in command or "--scratch-path" not in command:
+            state = "missing"
+        if state == "compile":
+            return subprocess.CompletedProcess(command, 1, "Repro.swift:4:9: error: missing API", "")
+        module = "AppTests" if probe else "KitTests"
+        path = checkout.resolve() / TEST_PATH
+        if probe == "selector-alias":
+            path = checkout.resolve() / "Tests/AppTests/Generated.swift"
+        elif probe == "override":
+            path = checkout.resolve() / "Sources/Support/Fixture.swift"
+        elif state == "stale":
+            path = Path("/old-checkout") / TEST_PATH
+        test = f"{module}.Legacy.{'otherTest' if state == 'indirect' else 'testBoundary'}"
+        if state == "wrong-module":
+            test = "OtherTests.Legacy.testBoundary"
+        status = "passed" if fixed else "failed"
+        output = f"Test Case '{test}' started at 2026-01-01.\nTest Case '{test}' {status} (0.001 seconds).\n"
+        if state == "extra-test":
+            output += output.replace("testBoundary", "otherTest")
+        if state == "duplicate":
+            output += output
+        if state != "missing":
+            scratch = Path(command[command.index("--scratch-path") + 1])
+            build = scratch / ("triple/debug" if layout == "native" else "triple/Products/Debug")
+            coverage = build / "codecov"
+            coverage.mkdir(parents=True)
+            profile = coverage / "fixture.profraw"
+            profile.write_bytes(b"profile written by this run")
+            if state == "old-profile":
+                os.utime(profile, (1, 1))
+            original = f"Tests/AppTests/{'Repro' if probe == 'selector-alias' else 'Override'}.swift" if probe else TEST_PATH
+            package = checkout.resolve() if probe else checkout.resolve() / PACKAGE
+            if state == "wrong-package":
+                package = checkout.resolve() / "Sibling"
+            if layout == "native":
+                binary = build / "FixturePackageTests.xctest"
+                (build / "description.json").write_text(json.dumps({
+                    "builtTestProducts": [{"packagePath": str(package), "binaryPath": str(binary)}],
+                    "swiftCommands": {"fixture": {"moduleName": module, "sources": [str(checkout.resolve() / original)]}},
+                    "testEntryPointCommands": {"runner": {}},
+                }))
+            else:
+                binary = build / f"{module}.xctest/Contents/MacOS/{module}"
+                binary.parent.mkdir(parents=True)
+                plan = [
+                    {"type": "workspace", "contents": {"path": str(package)}},
+                    {"type": "project", "contents": {"projectDirectory": str(package), "targets": ["tests"]}},
+                    {"type": "target", "signature": "tests", "contents": {
+                        "productTypeIdentifier": "com.apple.product-type.bundle.unit-test",
+                        "productReference": {"name": module},
+                        "buildConfigurations": [{"buildSettings": {"PRODUCT_MODULE_NAME": module}}],
+                    }},
+                ]
+                (scratch / "manifest.pif").write_text(json.dumps(plan))
+            binary.touch()
+            segments = [[3, 25, 1, True, True, False], [4, 9, 1, True, True, False],
+                        [5, 9, 1, True, True, False], [6, 6, 0, False, False, False]]
+            if state == "zero":
+                segments[2:3] = [[4, 36, 0, True, False, True], [5, 9, 0, True, True, False]]
+            if state == "empty":
+                segments = []
+            functions = [{"name": f"{module}.Legacy.testBoundary() -> ()", "filenames": [str(path)],
+                          "count": 2 if state == "repeat-body" else 1,
+                          "regions": [[3, 25, 6, 6, 1, 0, 0, 0]]}]
+            if state in {"setup", "shared-line"}:
+                name = "setUp" if state == "setup" else "helper"
+                location = path.with_name("Fixture.swift") if state == "setup" else path
+                functions.append({"name": f"{module}.Legacy.{name}() -> ()", "count": 1,
+                                  "filenames": [str(location)], "regions": [[6, 14, 6, 38, 1, 0, 0, 0]]})
+            report = {"type": "llvm.coverage.json.export", "version": "2.0.1",
+                      "data": [{"files": [{"filename": str(path), "segments": segments}],
+                                "functions": functions}]}
+            if state == "malformed":
+                segments[0][2] = "1"
+            if state == "ambiguous":
+                report["data"][0]["files"] *= 2
+            exports[binary] = b"{bad" if state == "bad-json" else json.dumps(report).encode()
+        return subprocess.CompletedProcess(command, int(not fixed), output, "")
+
+    with mock.patch.object(gate, "timed", side_effect=run):
+        yield invocations
+
+
+class XCTestReproCoverageTest(unittest.TestCase):
+    def repro(self, *, head="covered", red="covered", source=XCTEST_SOURCE, layout="native"):
         with repository() as (repo, base):
-            (repo / TEST_PATH).write_text(
-                "import XCTest\nclass Legacy: XCTestCase {\n"
-                "    @objc(testBoundary) func generatedBoundary() { XCTFail() }\n}\n")
-            snapshot(repo, "introduce XCTest with explicit selector")
+            (repo / TEST_PATH).write_text(source)
+            snapshot(repo, "introduce XCTest repro")
             (repo / "fix.txt").write_text("fix")
             snapshot(repo, "fix")
-            for name in ("Legacy.testBoundary", f"{PACKAGE}::Legacy.testBoundary",
-                         "Legacy.generatedBoundary"):
-                with self.subTest(name=name):
-                    self.assert_rejected_without_runner(base, name)
+            with fake_xctest(head=head, red=red, layout=layout) as calls:
+                return gate.check_bug_reproduction(base, f"{PACKAGE}::Legacy.testBoundary", None), calls
 
-    def test_generated_selector_alias(self):
-        with repository() as (repo, _):
-            base = xctest_probe(repo, "selector-alias")
-            self.assert_rejected_without_runner(base, "Legacy.testBoundary")
+    def test_accepts_only_two_covered_attempts(self):
+        for layout in ("native", "swiftbuild"):
+            with self.subTest(layout=layout):
+                rows, calls = self.repro(layout=layout)
+                self.assertEqual(verdicts(rows), REPRO_PASS, rows)
+                self.assertEqual(len(calls), 2)
+                for _, _, detail in rows:
+                    self.assertIn("2 covered body lines", detail)
+        for side in ("head", "red"):
+            for state in ("missing", "stale"):
+                with self.subTest(side=side, state=state):
+                    rows, _ = self.repro(**{side: state})
+                    assert_xctest_rejected(self, rows)
 
-    def test_compiled_out_override(self):
-        with repository() as (repo, _):
-            base = xctest_probe(repo, "override")
-            self.assertFalse(gate.check_existing_tests(base)[0])
-            self.assert_rejected_without_runner(base, "Legacy.testBoundary")
+    def test_rejects_unattributed_or_invalid_coverage(self):
+        for state in ("old-profile", "malformed", "bad-json", "ambiguous", "zero", "empty",
+                      "wrong-module", "wrong-package", "indirect", "extra-test", "duplicate",
+                      "repeat-body", "setup", "shared-line"):
+            with self.subTest(state=state):
+                rows, _ = self.repro(head=state)
+                assert_xctest_rejected(self, rows)
 
-    def test_xctest_handoffs_do_not_launch_a_runner(self):
-        for name, extension, declared, mixed in (
-            ("Legacy.testBoundary", False, True, False),
-            (f"{PACKAGE}::Legacy.testBoundary", False, True, False),
-            (f"{PACKAGE}::Legacy.testBoundary", True, True, False),
-            ("Legacy.testBoundary", False, False, False),
-            ("Legacy.testBoundary", False, True, True),
-        ):
-            with self.subTest(name=name, extension=extension, declared=declared, mixed=mixed), \
-                    repository() as (repo, base):
-                if not declared:
-                    gate.cfg.checks = [config.Check(name="swift", run=["swift", "test"])]
-                source = "import XCTest\n"
-                if mixed:
-                    source += "import Testing\nstruct Legacy { @Test func testBoundary() {} }\n"
-                if extension:
-                    source += "final class Legacy: XCTestCase {}\nextension Legacy {\n"
-                else:
-                    source += "final class Legacy: XCTestCase {\n"
-                (repo / TEST_PATH).write_text(source + "    func testBoundary() { XCTFail() }\n}\n")
-                snapshot(repo, "introduce XCTest repro")
-                (repo / "fix.txt").write_text("fix")
-                snapshot(repo, "fix")
-                self.assert_rejected_without_runner(base, name)
+    def test_rejects_red_compile_error(self):
+        rows, _ = self.repro(red="compile")
+        self.assertEqual(verdicts(rows), BEFORE_FAIL, rows)
+        self.assertIn("no test body executed", rows[0][2])
+
+    def test_rejects_alternate_body_with_same_runtime_name(self):
+        for probe in ("selector-alias", "override"):
+            with self.subTest(probe=probe), repository() as (repo, _):
+                base = xctest_probe(repo, probe)
+                self.assertEqual(gate.check_existing_tests(base), (True, ""))
+                with fake_xctest(probe=probe) as calls:
+                    rows = gate.check_bug_reproduction(base, "Legacy.testBoundary", None)
+                assert_xctest_rejected(self, rows)
+                self.assertTrue(calls, "the alternate body must be reported by the wrapper")
+                self.assertIn("no unique LLVM coverage mapping", rows[0][2])
+
 
     def test_swift_testing_repro_replaced_with_xctest_at_head(self):
         with repository() as (repo, base):

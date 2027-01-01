@@ -1205,11 +1205,38 @@ def _swift_args_end(source: str, start: int) -> int | None:
     return None
 
 
+_SWIFT_BODY_START = re.compile(r"\s*\{")
+_SWIFT_BRACE = re.compile(r"[{}]")
+
+
+def _swift_body(source: str, offset: int) -> tuple[tuple[int, int, int, int], set[int]] | None:
+    masked = _SWIFT_REPRO_TRIVIA.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
+    opening = _SWIFT_BODY_START.match(masked, offset)
+    if opening is None:
+        return None
+    start = opening.end() - 1
+    depth = 1
+    for brace in _SWIFT_BRACE.finditer(masked, start + 1):
+        depth += 1 if brace[0] == "{" else -1
+        if depth == 0:
+            end = brace.end()
+            line = source.count("\n", 0, start) + 1
+
+            def column(pos):
+                return len(source[source.rfind("\n", 0, pos) + 1:pos].encode()) + 1
+
+            contents = masked[start + 1:end - 1].split("\n")
+            return ((line, column(start), line + len(contents) - 1, column(end)),
+                    {i for i, text in enumerate(contents, line) if text.strip()})
+    return None
+
+
 def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, dict]:
     """Suggest repro names, not target membership or test protection. Execution confirms the match."""
     found = {}
     scopes: list[tuple[str, bool] | None] = []
     test_line, objc = None, None
+    original = source
     source = _SWIFT_REPRO_TRIVIA.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
     pos = line_offset = 0
     line = 1
@@ -1257,6 +1284,10 @@ def _swift_tests(path: str, source: str, roots: tuple[Path, ...]) -> dict[str, d
                 })
                 if testing:
                     record["lines"].add(test_line)
+                else:
+                    record.setdefault("body_offsets", []).append(token.end())
+                    record["source"] = original
+                    record["objc_alias"] = record.get("objc_alias", False) or bool(objc and objc != name)
                 record["aliases"].update(names, (f"{root}::{name}" for root in roots for name in names))
         test_line, objc = None, None
     return found
@@ -1514,14 +1545,10 @@ raise SystemExit(not result.wasSuccessful())
 """
 
 
-# Factory PM moved XCTest repros from #1185 to #1320: a completion does not prove which body ran.
-_XCTEST_REPRO_UNSUPPORTED = (
-    "XCTest bug repros are not supported yet. Write the repro as a Swift Testing @Test instead. "
-    "See follow-up issue #1320."
-)
-
-
 def _swift_selector(record: dict) -> str:
+    if record.get("xctest"):
+        suite, method = map(re.escape, record["qualified"].rsplit(".", 1))
+        return rf"^(?:[^./]+\.)?{suite}[./]{method}$"
     name = re.escape(record["qualified"].replace(".", "/")).replace("/", "[./]", 1)
     return rf"^(?:[^./]+\.)?{name}(?:\(|$)"
 
@@ -1651,18 +1678,244 @@ def _swift_testing_outcome(
     return "passed" if ended else None, declaration
 
 
+_XCTEST_CASE = re.compile(
+    r"^Test Case '([^'\n]+)' (started|passed|failed|skipped)(?:[ .][^\n]*)?$", re.MULTILINE)
+_XCTEST_HOOK = re.compile(
+    r"(?:\.|\s)(?:setUp(?:WithError)?|tearDown(?:WithError)?|invokeTest|"
+    r"testInvocations|defaultTestSuite|testCaseWillStart|testSuiteWillStart|testBundleWillStart)"
+    r"(?=[(.:\]\s])|\.perform\([^\n)]*\bXCTestRun\b| performTest:")
+_XCTEST_PROOF = "XCTest runtime evidence: "
+
+
+def _xctest_fresh_file(path: Path, scratch: Path, since: int) -> Path:
+    if (not path.is_relative_to(scratch) or path.resolve() != path
+            or not path.is_file() or path.stat().st_mtime_ns < since):
+        raise ValueError("missing, stale or relocated SwiftPM coverage artifacts")
+    return path
+
+
+def _xctest_product(
+    scratch: Path, package: Path, source: Path, since: int,
+) -> tuple[Path, str, bool]:
+    """Bind the test image and its module to this invocation's package and source."""
+    def load(path):
+        return json.loads(_xctest_fresh_file(path, scratch, since).read_text(encoding="utf-8"))
+
+    descriptions = list(scratch.glob("*/*/description.json"))
+    pif = scratch / "manifest.pif"
+    custom_entry = False
+    if len(descriptions) == 1 and not pif.exists():
+        plan = load(descriptions[0])
+        product, = plan["builtTestProducts"]
+        if Path(product["packagePath"]) != package:
+            raise ValueError("the wrapper tested a different SwiftPM package")
+        modules = {cmd["moduleName"] for cmd in plan["swiftCommands"].values()
+                   if str(source) in cmd["sources"]}
+        if len(modules) != 1:
+            raise ValueError("the declared XCTest file has no unique compiled module")
+        module, = modules
+        custom_entry = sys.platform == "linux" and not plan["testEntryPointCommands"]
+        binary = Path(product["binaryPath"])
+    elif pif.is_file() and not descriptions:
+        plan = load(pif)
+        workspace, = (row["contents"] for row in plan if row["type"] == "workspace")
+        if Path(workspace["path"]) != package:
+            raise ValueError("the wrapper tested a different SwiftPM package")
+        bundle, = scratch.glob("*/Products/*/*.xctest")
+        targets = {signature for row in plan if row["type"] == "project"
+                   and Path(row["contents"]["projectDirectory"]) == package
+                   for signature in row["contents"]["targets"]}
+        product, = (row["contents"] for row in plan if row["type"] == "target"
+                    and row["signature"] in targets
+                    and row["contents"].get("productTypeIdentifier") == "com.apple.product-type.bundle.unit-test"
+                    and row["contents"]["productReference"]["name"] in {bundle.name, bundle.stem})
+        module, = {item["buildSettings"]["PRODUCT_MODULE_NAME"] for item in product["buildConfigurations"]}
+        binary = bundle / "Contents" / "MacOS" / bundle.stem
+    else:
+        raise ValueError("missing or ambiguous SwiftPM coverage build layout")
+    if not isinstance(module, str) or not re.fullmatch(r"\w+", module):
+        raise ValueError("missing or ambiguous XCTest module")
+    return _xctest_fresh_file(binary, scratch, since), module, custom_entry
+
+
+def _xctest_line_counts(segments: list, start: int, end: int) -> dict[int, int]:
+    """LLVM's LineCoverageStats: use the wrapped count and non-gap region entries."""
+    entries = defaultdict(list)
+    previous = (0, 0)
+    for line, column, count, mapped, entry, gap in segments:
+        if (type(line) is not int or type(column) is not int or line < 1 or column < 1
+                or (line, column) <= previous or type(count) is not int or count < 0
+                or not all(type(flag) is bool for flag in (mapped, entry, gap))):
+            raise ValueError("malformed LLVM coverage segments")
+        previous = line, column
+        entries[line].append((count, mapped, entry, gap))
+    counts = {}
+    wrapped = (0, False, False, False)
+    for line in range(min(entries, default=start), min(end, max(entries, default=0)) + 1):
+        rows = entries.get(line, ())
+        region_counts = [count for count, mapped, entry, gap in rows if mapped and entry and not gap]
+        if (line >= start and (wrapped[1] or region_counts)
+                and not (rows and not rows[0][1] and rows[0][2])):
+            counts[line] = max(wrapped[0], *region_counts) if region_counts else wrapped[0]
+        if rows:
+            wrapped = rows[-1]
+    return counts
+
+
+def _xctest_coverage(
+    report: bytes, record: dict, checkout: Path, scratch: Path, identity: str, run,
+) -> str:
+    export = json.loads(report)
+    if export["type"] != "llvm.coverage.json.export" or not re.fullmatch(r"2\.\d+\.\d+", export["version"]):
+        raise ValueError("unsupported LLVM coverage export format")
+    data, = export["data"]
+    source = checkout / record["path"]
+    files = [file for file in data["files"] if Path(file["filename"]) == source]
+    if len(files) != 1:
+        raise ValueError("the declared XCTest source has no unique LLVM coverage mapping")
+    file = files[0]
+    span, body_lines = record["body"]
+    start, _, end, _ = span
+    counts = _xctest_line_counts(file["segments"], start, end)
+    covered_lines = len(body_lines.intersection(counts))
+    if not covered_lines or any(count == 0 for count in counts.values()):
+        raise ValueError("the declared XCTest body has zero or no countable lines")
+
+    functions = []
+    for function in data["functions"]:
+        name, count, files = (function[key] for key in ("name", "count", "filenames"))
+        if not isinstance(name, str) or not name or "\n" in name or type(count) is not int or count < 0:
+            raise ValueError("malformed LLVM function coverage")
+        if not count and str(source) not in files:
+            continue
+        first = function["regions"][0]
+        begin_line, begin_column, end_line, end_column, entry_count, index, _, kind = first
+        if (not all(type(value) is int and value >= 0 for value in first)
+                or not 0 <= index < len(files)):
+            raise ValueError("malformed LLVM function coverage region")
+        path = Path(files[index])
+        if str(source) in files and (len(files) != 1 or path != source):
+            raise ValueError("ambiguous LLVM function mapping for the declared XCTest file")
+        region = (begin_line, begin_column, end_line, end_column)
+        functions.append((name, count, path, region, kind, entry_count))
+    symbols = run(["swift", "demangle", "--compact"],
+                  input_data="\n".join(name for name, *_ in functions).encode() + b"\n").decode().splitlines()
+    overlaps = []
+    covered_sources = set()
+    for name, (_, count, path, region, kind, entry_count) in zip(symbols, functions, strict=True):
+        if count:
+            observer = path.is_relative_to(scratch) and ".SwiftPMXCTestObserver." in name
+            if not observer and _XCTEST_HOOK.search(name):
+                raise ValueError("XCTest lifecycle code could account for coverage")
+            covered_sources.add(path)
+        if path == source and region[0] <= end and region[2] >= start:
+            overlaps.append((name, count, region, kind, entry_count))
+    methods = [row for row in overlaps if re.fullmatch(
+        rf"{re.escape(identity)}\(\)(?: async)?(?: throws(?:\([^)]*\))?)? -> \(\)", row[0])]
+    if len(methods) != 1:
+        raise ValueError("LLVM coverage does not identify a unique declared XCTest method")
+    method = methods[0]
+    name, count, region, kind, entry_count = method
+    if count != 1 or entry_count != 1 or kind != 0 or region != span:
+        raise ValueError("LLVM coverage does not identify one execution of the declared XCTest body")
+    overlaps.remove(method)
+    for other, _, region, _, _ in overlaps:
+        if not (other.endswith(f" in {name}") and span[:2] <= region[:2] and region[2:] <= span[2:]):
+            raise ValueError("another function shares the counted XCTest body lines")
+
+    selector = re.escape(identity.rsplit(".", 1)[1])
+    alias = re.compile(rf"@objc\s*\(\s*{selector}\s*\)")
+    for path in covered_sources:
+        if ((path.is_relative_to(checkout) or path.is_relative_to(scratch))
+                and path.resolve() == path and path.suffix == ".swift"
+                and alias.search(path.read_text(encoding="utf-8"))):
+            raise ValueError("an Objective-C selector alias could account for the XCTest completion")
+    return f"{_XCTEST_PROOF}{identity}, {covered_lines} covered body lines in {record['path']}"
+
+
+def _run_xctest_repro(
+    command: list[str], check: config.Check, record: dict, checkout: Path, directory: Path,
+) -> tuple[subprocess.CompletedProcess, str | None, str | None]:
+    scratch = directory / "build"
+    clock = directory / "start"
+    clock.touch()
+    since = clock.stat().st_mtime_ns
+    deadline = time.monotonic() + CHECK_TIMEOUT
+    command.extend(["--enable-code-coverage", "--scratch-path", str(scratch),
+                    "--disable-swift-testing", "--no-parallel"])
+    checkout = checkout.resolve()
+    process = timed(command, cwd=checkout, pythonpath=checkout, timeout=deadline - time.monotonic())
+    output = _TERMINAL_STYLE.sub("", process.stdout + process.stderr)
+    cases = _XCTEST_CASE.findall(output)
+    try:
+        if _SWIFT_BUILD_ERROR.search(output):
+            raise ValueError("Swift compilation failed; no test body executed")
+        if (process.returncode not in (0, 1) or len(cases) != 2
+                or cases[0] != (cases[1][0], "started") or cases[1][1] not in {"passed", "failed"}
+                or output.count("Test Case '") != 2 or "Test run started." in output
+                or (process.returncode == 0) != (cases[1][1] == "passed")):
+            raise ValueError("expected exactly one matching XCTest start and completion")
+        source = checkout / record["path"]
+        package = checkout / check.swift_package
+        if source.resolve() != source or source.read_text(encoding="utf-8") != record["source"]:
+            raise ValueError("the wrapper changed the declared XCTest source")
+        binary, module, custom_entry = _xctest_product(scratch, package, source, since)
+        suite, method = record["qualified"].rsplit(".", 1)
+        identity = f"{module}.{suite}.{method}"
+        runtime_names = {identity, f"-[{module}.{suite} {method}]"}
+        if sys.platform == "linux":
+            # Corelibs XCTest omits the module. The build plan and LLVM symbol must agree on it.
+            runtime_names.add(f"{suite}.{method}")
+        if cases[1][0] not in runtime_names:
+            raise ValueError(f"the XCTest completion does not identify {identity}")
+        profiles = sorted(scratch.glob("**/codecov/*.profraw"))
+        if not profiles or len({path.parent for path in profiles}) != 1:
+            raise ValueError("missing or ambiguous fresh SwiftPM coverage profiles")
+        for path in profiles:
+            _xctest_fresh_file(path, scratch, since)
+
+        def run(argv, *, input_data=None):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("XCTest coverage exceeded the check timeout")
+            result = timed(argv, cwd=checkout, timeout=remaining, binary=True, input_data=input_data)
+            if result.returncode or result.stderr:
+                detail = _git_text(result.stderr).strip()
+                raise ValueError(f"{' '.join(argv[:2])} could not read XCTest coverage (exit {result.returncode}): {detail}")
+            return result.stdout
+
+        prefix = ["xcrun"] if sys.platform == "darwin" else []
+        profile = directory / "repro.profdata"
+        # SwiftPM writes raw profiles on failure, but only merges/exports them on success.
+        run([*prefix, "llvm-profdata", "merge", "-sparse", *map(str, profiles), "-o", str(profile)])
+        report = run([*prefix, "llvm-cov", "export", str(binary), f"-instr-profile={profile}"])
+        proof = _xctest_coverage(report, record, checkout, scratch, identity, run)
+        if custom_entry:
+            raise ValueError("a custom XCTest entry point cannot prove test identity")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        process.stderr = (process.stderr or "") + f"\nXCTest repro evidence rejected: {exc}\n"
+        return process, None, None
+    process.stdout += f"\n{proof}\n"
+    return process, cases[1][1], identity
+
+
 def _run_swift_repro(
     check: config.Check, record: dict, execution, ref: str | None = None,
-) -> tuple[subprocess.CompletedProcess, str | None, tuple[int, int] | None]:
+) -> tuple[subprocess.CompletedProcess, str | None, tuple[int, int] | str | None]:
     command = [*check.run, "--filter", _swift_selector(record)]
     lock = _acquire_exclusive(execution) if check.name in GPU_CHECKS else None
     try:
-        worktree = nullcontext((Path.cwd(), None)) if ref is None else _repro_checkout(ref)
+        xctest = record.get("xctest")
+        worktree = (nullcontext((Path.cwd(), None)) if ref is None and not xctest
+                    else _repro_checkout(ref or "HEAD"))
         with worktree as (checkout, error):
             if error is not None:
                 return error, None, None
             with tempfile.TemporaryDirectory(prefix="factory-swift-repro-") as directory:
-                events = Path(directory).resolve() / "events.jsonl"
+                scratch = Path(directory).resolve()
+                if xctest:
+                    return _run_xctest_repro(command, check, record, checkout, scratch)
+                events = scratch / "events.jsonl"
                 command.extend(["--event-stream-output-path", str(events), "--event-stream-version", "0"])
                 process = timed(command, cwd=checkout, pythonpath=checkout)
                 return process, *_swift_testing_outcome(events, record, checkout, process.returncode)
@@ -1699,8 +1952,8 @@ def _swift_head_failure(
 
 def _select_swift_repro(
     test_id: str, head_record: dict, execution,
-) -> tuple[config.Check | None, tuple[int, int] | None, str]:
-    """Choose by execution at HEAD; a red revision may not compile in any framework."""
+) -> tuple[config.Check | None, tuple[int, int] | str | None, str]:
+    """Choose by execution at HEAD; a Swift Testing red revision may not compile."""
     checks = _swift_repro_checks(test_id, head_record)
     if not checks:
         settings = " or ".join(f"`swift_package = {json.dumps(str(package), ensure_ascii=False)}`"
@@ -1712,7 +1965,8 @@ def _select_swift_repro(
         process, outcome, declaration = _run_swift_repro(check, head_record, execution)
         match process.returncode, outcome:
             case 0, "passed":
-                return check, declaration, ""
+                proof = process.stdout.rstrip().rsplit("\n", 1)[-1] if head_record.get("xctest") else ""
+                return check, declaration, proof
         failures.append(_swift_head_failure(test_id, check, process, outcome))
         if outcome is not None:
             break
@@ -1739,9 +1993,18 @@ def _check_swift_reproduction(
     before_blob, head_blob = blobs.stdout.splitlines()
     if before_blob != head_blob:
         return [("bug-repro-head", "FAIL", f"reproduction test changed at HEAD: {path}; put later tests in a separate file")]
-    check, head_declaration, error = _select_swift_repro(test_id, head_record, execution)
+    if test_record.get("xctest"):
+        offsets = test_record["body_offsets"]
+        if test_record["objc_alias"] or not test_record["qualified"].rsplit(".", 1)[1].startswith("test"):
+            return [("bug-repro-head", "FAIL", "XCTest repros must use a test method without a selector alias")]
+        body = _swift_body(test_record["source"], offsets[0]) if len(offsets) == 1 else None
+        if body is None or not body[1]:
+            return [("bug-repro-head", "FAIL", "XCTest repro needs one unambiguous, nonempty method body")]
+        test_record["body"] = head_record["body"] = body
+
+    check, head_declaration, detail = _select_swift_repro(test_id, head_record, execution)
     if check is None:
-        return [("bug-repro-head", "FAIL", error)]
+        return [("bug-repro-head", "FAIL", detail)]
 
     process, outcome, declaration = _run_swift_repro(check, test_record, execution, test_commit)
     # Xcode's build system colors diagnostics even when they are captured.
@@ -1751,14 +2014,14 @@ def _check_swift_reproduction(
             return [("bug-repro-before", "FAIL", output)]
         case _, "ambiguous":
             return [("bug-repro-before", "FAIL", f"multiple Swift test functions match `{test_id}` at the test commit\n{output}")]
-        case _, None if not _SWIFT_BUILD_ERROR.search(output):
+        case _, None if test_record.get("xctest") or not _SWIFT_BUILD_ERROR.search(output):
             return [("bug-repro-before", "FAIL", f"selected Swift test `{test_id}` did not run\n{output}")]
         case (0, _) | (_, "passed"):
             return [("bug-repro-before", "FAIL", "test does not reproduce the bug: it passes at the test commit")]
         case _, "failed" | "crashed" if declaration != head_declaration:
             return [("bug-repro-before", "FAIL",
                      f"a different declaration of `{test_id}` ran at the test commit than at HEAD\n{output}")]
-    return [("bug-repro-before", "EXPECTED FAIL", output), ("bug-repro-head", "PASS", "")]
+    return [("bug-repro-before", "EXPECTED FAIL", output), ("bug-repro-head", "PASS", detail)]
 
 
 def check_bug_reproduction(
@@ -1806,8 +2069,6 @@ def check_bug_reproduction(
             "FAIL",
             f"no bug-ticket commit adds declared reproduction test `{test_id}`",
         )]
-    if any(record.get("xctest") for _, record in added):
-        return [("bug-repro-before", "FAIL", _XCTEST_REPRO_UNSUPPORTED)]
     match sorted({record["language"] for record in named.values()}):
         case [_, *_, "swift"] as languages:
             error = f"`{test_id}` is ambiguous: the branch adds matching tests in {' and '.join(languages)}"
@@ -2140,6 +2401,9 @@ def execute(args: argparse.Namespace, execution) -> int:
         )
         if args.bug and args.tier == "attempt" else []
     )
+    if results and results[-1][1] == "PASS" and results[-1][2].startswith(_XCTEST_PROOF):
+        for name, _, output in results:
+            proof_details[name] = output.rstrip().rsplit("\n", 1)[-1]
     outcome, reason = (
         ("product_feedback", "bug_reproduction_failed")
         if any(status == "FAIL" for _, status, _ in results)

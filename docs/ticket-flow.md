@@ -150,9 +150,9 @@ flowchart TB
 
 ## Bug reproduction
 
-`bug-repro` supports Python (pytest/unittest), Rust, and Swift Testing `@Test`
-functions in SwiftPM, including custom target paths, parameterized functions,
-and `@Suite` members.
+`bug-repro` supports Python (pytest/unittest), Rust, and SwiftPM: Swift Testing
+`@Test` functions (including custom target paths, parameterized functions and
+`@Suite` members) and XCTest `test…` methods.
 The handoff's `Repro test:` names the test, such as
 `HomeMedicineCardTests.hiddenAfter24h` or
 `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`.
@@ -162,9 +162,12 @@ package counts. With no matching declaration, the gate fails and
 names the setting to add; unrelated checks need no declaration. The gate appends
 the filter and reporting options to `run` without rewriting it. Swift selects by
 execution at HEAD and uses only the selected check at the test commit. The gate
-requires red at the test-introduction commit and green at HEAD. XCTest repros
-are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
-write a Swift Testing `@Test` repro instead. Introduce it in a new file and
+requires red at the test-introduction commit and green at HEAD. XCTest wrappers
+must forward the filter, `--enable-code-coverage`, `--scratch-path`,
+`--disable-swift-testing`, and `--no-parallel` to `swift test` for the declared package.
+Both runs need exactly one matching completion and fresh LLVM line coverage of the
+declared body; a compile error, indirect execution or ambiguous coverage does
+not count. Introduce the repro in a new file and
 leave that file unchanged after the test commit; put later tests in a separate
 file. Existing Swift test files and SwiftPM manifests at or above them are
 immutable on bug tickets, independently of the configured checks and SwiftPM.
