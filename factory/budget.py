@@ -1,0 +1,178 @@
+"""One ticket's dispatch wall clock (#564): a working-time floor, extended by the time its gates
+and reviews were measured to take, under a hard cap.
+
+Each pass over a ticket gets `[dispatch].budget_min` of working time. Time spent in the inputs
+below extends it, so slower gates never use it up. `[dispatch].budget_cap_min` bounds everything,
+gates included, over all passes of the ticket's generation: a pass starts from the totals in the
+generation's last `dispatch-budget` row, never from zero.
+
+Only a worker, a gate and a review are ever cut at the cap. Escalation, claim release and the
+git and GitHub commands around them run without a limit, so an expired budget cannot strand a
+ticket.
+"""
+from __future__ import annotations
+
+import contextvars
+import subprocess
+import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+from factory import lifecycle
+
+# Seconds measured, each counted once: `worker_gate` is a worker running `factory gate` itself,
+# and `pr_gate` excludes the `mutation` check it runs.
+INPUTS = ("worker_gate", "attempt_gate", "pr_gate", "mutation", "review")
+CURRENT = contextvars.ContextVar("dispatch_budget", default=None)
+
+
+class BudgetExceeded(Exception):
+    """`budget_cap_min` ran out. Its text is the cap in minutes."""
+
+
+def minutes(seconds: float) -> str:
+    return f"{round(seconds / 60, 1):g}"
+
+
+def latest(rows: list[dict]) -> dict | None:
+    return next((row for row in reversed(rows) if row.get("event") == "dispatch-budget"), None)
+
+
+def effective_minutes(rows: list[dict]) -> str:
+    """The budget an escalation names, from the ticket's last row; rows older than #564 have none."""
+    row = latest(rows)
+    return minutes(row["effective_seconds"]) if row else "unknown"
+
+
+def _gate_seconds(journal: Path, offset: int, wanted: Callable[[dict], bool]) -> float:
+    """Journaled wall time, since byte `offset`, of the executions with a `wanted` row; one
+    still running counts up to now."""
+    rows = [row for row in lifecycle.read_tail(journal, offset) if row.get("event") == "lifecycle"]
+    ids = {row["execution_id"] for row in rows if wanted(row)}
+    seconds = 0.0
+    running = 0
+    for row in rows:
+        if row["execution_id"] in ids and row["kind"] in {"enter", "exit"}:
+            sign = 1 if row["kind"] == "exit" else -1
+            seconds += sign * datetime.fromisoformat(row["at"]).timestamp()
+            running -= sign
+    return seconds + running * time.time()
+
+
+class Budget:
+    def __init__(self, ticket: int, floor_min: float, cap_min: float, journal: Path,
+                 record: Callable[..., None], rows: list[dict]):
+        """`rows`: the ticket's journal rows in its current generation."""
+        earlier = latest(rows) or {"elapsed_seconds": 0.0, "measured_seconds": {}}
+        self.ticket = ticket
+        self.attempt = None
+        self.floor = floor_min * 60
+        self.cap = cap_min * 60
+        self.journal = journal
+        self.record = record
+        self.measured = {**dict.fromkeys(INPUTS, 0.0), **earlier["measured_seconds"]}
+        self.spent = earlier["elapsed_seconds"]
+        # Working time earlier passes used: this pass gets its own floor on top of it.
+        self.earlier_work = self.spent - sum(self.measured.values())
+        self.started = time.monotonic()
+        self._worker = None  # set by `worker`, read by `credit_worker`
+
+    def elapsed(self) -> float:
+        return self.spent + time.monotonic() - self.started
+
+    def effective(self) -> float:
+        return min(self.cap, self.floor + self.earlier_work + sum(self.measured.values()))
+
+    def deadline(self) -> float:
+        return self.started + self.effective() - self.spent
+
+    def remaining(self) -> float:
+        """Seconds left under the cap; raises once there are none."""
+        left = self.cap - self.elapsed()
+        if left <= 0:
+            raise BudgetExceeded(minutes(self.cap))
+        return left
+
+    def write(self) -> None:
+        self.record(
+            "dispatch-budget", ticket=self.ticket, attempt=self.attempt,
+            effective_seconds=self.effective(), cap_seconds=self.cap, floor_seconds=self.floor,
+            earlier_work_seconds=self.earlier_work, measured_seconds=dict(self.measured),
+            elapsed_seconds=self.elapsed(),
+        )
+
+    def begin_attempt(self, attempt: int) -> None:
+        self.remaining()
+        self.attempt = attempt
+        self.write()
+
+    @contextmanager
+    def worker(self, execution_id: str):
+        """Around one worker process; `credit_worker` measures the gates it runs."""
+        self._worker = (execution_id, lifecycle.journal_size(self.journal), time.monotonic(),
+                        self.measured["worker_gate"])
+        try:
+            yield
+        finally:
+            self.credit_worker()
+            self.write()
+
+    def credit_worker(self) -> float:
+        """Count the running worker's own gates so far; returns the deadline they move."""
+        execution_id, offset, started, before = self._worker
+        seconds = _gate_seconds(self.journal, offset, lambda row: (
+            row["stage"] == "gate" and row["parent_execution_id"] == execution_id))
+        # Gates a worker ran side by side cannot buy more time than they took.
+        self.measured["worker_gate"] = before + min(seconds, time.monotonic() - started)
+        return self.deadline()
+
+
+@contextmanager
+def measured(stage: str, timeout: float | None = None):
+    """Count the block as `stage` time and yield its time limit: `timeout`, cut to what is left
+    under the cap. Outside a ticket's budget it only passes `timeout` through."""
+    budget = CURRENT.get()
+    if budget is None:
+        yield timeout
+        return
+    left = budget.remaining()
+    started, offset = time.monotonic(), lifecycle.journal_size(budget.journal)
+    try:
+        yield left if timeout is None else min(timeout, left)
+        budget.remaining()
+    except subprocess.TimeoutExpired:
+        budget.remaining()  # the cap cut it short, unless the caller's own timeout did
+        raise
+    finally:
+        seconds = time.monotonic() - started
+        if stage == "pr_gate":
+            mutation = min(seconds, _gate_seconds(budget.journal, offset, lambda row: (
+                row["ticket"] == budget.ticket and row["kind"] == "check" and row["check"] == "mutation")))
+            budget.measured["mutation"] += mutation
+            seconds -= mutation
+        budget.measured[stage] += seconds
+        budget.write()
+
+
+@contextmanager
+def active(budget: Budget):
+    token = CURRENT.set(budget)
+    try:
+        yield budget
+    finally:
+        CURRENT.reset(token)
+
+
+def describe(floor_min: float, cap_min: float, events: list[dict]) -> str:
+    """`factory doctor`: the last journaled effective budget, or the floor before any attempt."""
+    row = latest(events)
+    limits = f"floor {floor_min:g} min (budget_min); hard cap {cap_min:g} min (budget_cap_min)"
+    if row is None:
+        return f"effective {min(floor_min, cap_min):g} min, no attempt measured yet; {limits}"
+    inputs = ", ".join(f"{name} {minutes(row['measured_seconds'].get(name, 0))}" for name in INPUTS)
+    return (
+        f"effective {minutes(row['effective_seconds'])} min for #{row['ticket']} attempt {row['attempt']} "
+        f"(measured min: {inputs}; earlier passes' work {minutes(row['earlier_work_seconds'])}); {limits}"
+    )

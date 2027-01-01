@@ -25,7 +25,7 @@ import tomllib
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from itertools import chain, pairwise
 from pathlib import Path
 from xml.etree import ElementTree
@@ -75,6 +75,18 @@ def mutation_duration(value: str) -> float:
         raise argparse.ArgumentTypeError(
             f"must be finite and greater than the {MUTATION_RESERVE}s cleanup reserve: {value!r}")
     return seconds
+
+
+def _terminated(signum: int, _frame: object) -> None:
+    """SIGTERM: the dispatcher's wall-clock cap ran out (#564). Unwind, so the running check's
+    own session dies with the gate and its scratch directories are removed."""
+    raise SystemExit(128 + signum)
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
 
 
 def timed(
@@ -143,6 +155,9 @@ def timed(
         if binary:
             return subprocess.CompletedProcess(cmd, 124, out, err + message.encode())
         return subprocess.CompletedProcess(cmd, 124, out + message, "")
+    except SystemExit:
+        _kill_group(proc)
+        raise
     finally:
         if execution and proc.poll() is not None:
             execution.child_done(proc.pid)
@@ -344,6 +359,9 @@ def _provision_trusted_uv_environment(
         raise mutation_scope.ScopeError(
             "trusted mutation environment provisioning timed out"
         ) from None
+    except SystemExit:
+        _kill_group(proc)
+        raise
     if proc.returncode != 0:
         detail = (out or "").strip() or f"exit {proc.returncode}"
         raise mutation_scope.ScopeError(
@@ -2244,6 +2262,7 @@ def main(argv: list[str]) -> int:
     args.protected_transition = transitions[0] if transitions else None
     args.protected_transition_base = transition_bases[0] if transition_bases else None
     configure(config.load())
+    previous_sigterm = signal.signal(signal.SIGTERM, _terminated)
     previous_tmpdir = os.environ.get("TMPDIR")
     with runner.temp_root("gate") as tmpdir:
         os.environ["TMPDIR"] = tmpdir
@@ -2251,6 +2270,7 @@ def main(argv: list[str]) -> int:
             with lifecycle.scope(cfg.factory / "events.jsonl", "gate") as execution:
                 return execute(args, execution)
         finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
             if previous_tmpdir is None:
                 os.environ.pop("TMPDIR", None)
             else:

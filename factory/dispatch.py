@@ -40,7 +40,17 @@ from functools import cache
 from pathlib import Path
 from urllib.parse import quote
 
-from factory import __version__, brief, config, generation, lifecycle, risk, runner, ticket_snapshot
+from factory import (
+    __version__,
+    brief,
+    budget,
+    config,
+    generation,
+    lifecycle,
+    risk,
+    runner,
+    ticket_snapshot,
+)
 from factory.claims import HostSetupError, host_setup_problem, repository_host_problem
 from factory.config import (
     LABEL_ADD_ONLY_OVERRIDE,
@@ -282,7 +292,12 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
         try:
             execution.child(proc.pid)
             out, err = proc.communicate(timeout=timeout)
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                # A gate runs each check in its own session, which only the gate can stop.
+                proc.terminate()
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=10)
             # Preserve subprocess.run's kill/reap behavior on normal exceptions.
             proc.kill()
             proc.wait()
@@ -2163,6 +2178,8 @@ def _watch(proc: subprocess.Popen, wt: Path, logfile: Path, handoff: Path, deadl
         quiet = now - changed
         # Done: committed or wrote its handoff during this run. A done worker is never "stuck".
         done = current[1] != start[1] or current[3] != start[3]
+        if now >= deadline and (allowance := budget.CURRENT.get()) is not None:
+            deadline = allowance.credit_worker()  # a gate the worker itself ran moves it
         if now >= deadline:
             return "budget_min"
         if done and cfg.exit_grace and quiet >= cfg.exit_grace:
@@ -2198,14 +2215,16 @@ def run_worker(
 
     `idle_timeout`: no log output and no worktree change (stuck mid-work).
     `exit_grace`: committed or wrote `handoff`, then stayed quiet without exiting.
-    `budget_min`: the ticket's overall wall-clock deadline passed.
+    `budget_min`: `deadline`, moved by the time of any gate the worker ran itself, passed.
     Evaluation replays set `journal=False`; their aggregate result is the durable evidence.
     """
     log(f"worker: {' '.join(cmd)} -> {logfile}")
     started = time.monotonic()
     identity = {"worker": worker, "worker_version": worker_version} if worker else {}
     scope = lifecycle.scope(EVENTS, "worker", **identity) if journal else nullcontext(None)
-    with scope as execution, logfile.open("a") as out:
+    allowance = budget.CURRENT.get()
+    with scope as execution, logfile.open("a") as out, \
+            allowance.worker(execution.execution_id) if allowance is not None else nullcontext():
         start = _activity(wt, logfile, handoff)  # before launch: a fast handoff must count as done
         launch = execution.env() if execution is not None else dict(os.environ)
         # Own session, so a timeout stops the whole tree (tests, servers), not just the agent.
@@ -2625,7 +2644,8 @@ def run_gate(
         cmd.append("--mutation-proof")
     if mutation_duration is not None:  # as given: the gate's parser is the one validation point
         cmd.append(f"--mutation-duration={mutation_duration}")
-    proc = run(cmd, cwd=wt, check=False, timeout=timeout)
+    with budget.measured("pr_gate" if tier == "pr" else "attempt_gate", timeout) as limit:
+        proc = run(cmd, cwd=wt, check=False, timeout=limit)
     if report.exists():
         text = report.read_text()
         ok = proc.returncode == 0
@@ -2794,7 +2814,8 @@ def escalate(
             code = "budget"
             reason = (
                 f"worker killed by {attempt.get('timeout') or 'budget_exceeded'} "
-                f"(budget_exceeded) before gate; last gate passed; worktree kept at {wt}"
+                f"(budget_exceeded, effective budget {budget.effective_minutes(rows)} min) before gate; "
+                f"last gate passed; worktree kept at {wt}"
             )
     log(f"#{n}: escalating to human ({code}: {reason})")
     if refreshed_head is not None:
@@ -3392,12 +3413,13 @@ def review(
             + ticket_snapshot.render(current)
             + "\n--- END UNTRUSTED CURRENT TICKET ---\n"
         )
-        result = run_reviewer(
-            wt, review_prompt(n, gate_report, issue=issue,
-                              context=ticket_context + _native_proof(wt, n, expected_head)), expected_head,
-            subject=f"#{n}" if role == "primary" else f"#{n} {role}", reviewer=reviewer,
-            env=snapshot_env,
-        )
+        with budget.measured("review") as limit:
+            result = run_reviewer(
+                wt, review_prompt(n, gate_report, issue=issue,
+                                  context=ticket_context + _native_proof(wt, n, expected_head)), expected_head,
+                subject=f"#{n}" if role == "primary" else f"#{n} {role}", reviewer=reviewer,
+                env=snapshot_env, timeout=limit,
+            )
         model = _reviewer_model(result["usage"], reviewer)
         if result["usage"] is not None:
             record(
@@ -5653,6 +5675,9 @@ def worker_round(
 
     if lifecycle.current() is not None:
         lifecycle.current().attempt = attempt
+    if (allowance := budget.CURRENT.get()) is not None:
+        allowance.begin_attempt(attempt)
+        deadline = allowance.deadline()
     plan_dir = attempt_plan_dir(wt, attempt)
     shutil.rmtree(plan_dir, ignore_errors=True)
     promptfile = wt / ".factory-prompt.md"
@@ -5763,18 +5788,30 @@ def worker_round(
             f"worker stuck: idle_timeout fired ({cfg.idle_timeout:g} min without worker "
             "log output or worktree change); worker killed before the gate"
         ), logfile, head
+    if allowance is not None:
+        deadline = allowance.deadline()
     if time.monotonic() > deadline and not finished:
         record(
             "attempt", ticket=n, attempt=attempt, worker_exit=code, gate=None,
             log=str(logfile), transcript=transcript, head=head, handoff=handoff,
             **identity, **timeout,
         )
+        if allowance is not None:
+            allowance.remaining()  # the hard cap, not the floor, stopped this worker
         return False, "budget exceeded before gate", logfile, head
     flags = gate_flags(
         sync, labels, body, handoff_path.read_text() if handoff_path.exists() else "",
         comments=comments,
     )
-    ok, report = run_gate(wt, n, **flags)
+    try:
+        ok, report = run_gate(wt, n, **flags)
+    except budget.BudgetExceeded:
+        record(
+            "attempt", ticket=n, attempt=attempt, worker_exit=code, gate=None,
+            log=str(logfile), transcript=transcript, head=head, handoff=handoff,
+            **identity, timeout="budget_cap_min", reason="budget_exceeded",
+        )
+        raise
     actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     after_status = run(status_cmd, cwd=wt).stdout.strip()
     if actual_head != head:
@@ -5961,7 +5998,6 @@ def process_ticket(
             execution.outcome, execution.reason = "mechanism_failure", failure["reason"]
             log(f"#{n}: skipped ({failure}); runner infrastructure, retry next pass")
             return False
-        deadline = time.monotonic() + budget_min * 60
         lock_fd = ticket_lock(n).open("w")  # held for the life of this pipeline
         request = execution.resource("requested", lock_path, scope="repository")
         try:
@@ -6138,6 +6174,8 @@ def process_ticket(
 
             ticket_generation = generation.current(lifecycle.read_events(EVENTS), n)
             receipt = ticket_generation.restart
+            allowance = budget.Budget(n, budget_min, cfg.budget_cap_min, EVENTS, record, ticket_generation.rows)
+            budget.CURRENT.set(allowance)
             # A claim journaled with no receipt predates receipts: that generation already restarted.
             if ticket_generation.intent == "fresh" and receipt is None and not ticket_generation.claimed:
                 wt = restart_worktree(n, ticket_generation.number)
@@ -6175,7 +6213,7 @@ def process_ticket(
                 report, gate_head = staged
             for attempt in range(1, MAX_ATTEMPTS + 1 if staged is None else 1):
                 ok, report, logfile, gate_head = worker_round(
-                    n, wt, labels, title, extra, attempt, deadline, body=fresh.get("body") or "",
+                    n, wt, labels, title, extra, attempt, allowance.deadline(), body=fresh.get("body") or "",
                     comments=fresh.get("comments"),
                     fixups=attempt == MAX_ATTEMPTS,
                 )
@@ -6196,8 +6234,9 @@ def process_ticket(
                         code="protected_paths",
                     )
                     return
-                if time.monotonic() > deadline:
-                    escalate(n, f"wall-clock budget ({budget_min} min) exceeded", logfile, code="budget")
+                if time.monotonic() > allowance.deadline():
+                    escalate(n, f"wall-clock budget ({budget.minutes(allowance.effective())} min) exceeded",
+                             logfile, code="budget")
                     return
                 extra = f"{resolve}## Previous gate report (attempt {attempt} failed)\n\n{report}"
             else:
@@ -6276,7 +6315,7 @@ def process_ticket(
                     rounds_used >= cfg.review_rounds and (actionable or risk_disagreement_head is None)
                 ):
                     break
-                if time.monotonic() > deadline:
+                if time.monotonic() > allowance.deadline():
                     finished = _worker_finished_for_head(n, gate_head)
                     if actionable and finished:
                         _record_rework(n, gate_head, findings, deferred=True)
@@ -6284,7 +6323,8 @@ def process_ticket(
                         return
                     escalate(
                         n,
-                        f"wall-clock budget ({budget_min} min) exceeded before bounce {bounce}",
+                        f"wall-clock budget ({budget.minutes(allowance.effective())} min) exceeded "
+                        f"before bounce {bounce}",
                         logfile, code="budget",
                     )
                     return
@@ -6303,7 +6343,7 @@ def process_ticket(
                     record_worker_selection(n, labels, cause=retry_decision, relation="retries")
                     record_claim_decision(n, True, retry_decision, relation="retries")
                 ok, report, logfile, gate_head = worker_round(
-                    n, wt, labels, title, extra, MAX_ATTEMPTS + bounce, deadline,
+                    n, wt, labels, title, extra, MAX_ATTEMPTS + bounce, allowance.deadline(),
                     body=fresh.get("body") or "",
                     comments=fresh.get("comments"),
                 )
@@ -6384,6 +6424,9 @@ def process_ticket(
             log(f"#{n}: refused ({exc})")
             execution.outcome, execution.reason = "not_admitted", "host_setup"
             return False
+        # No handler below runs a gate or a review, so the spent budget cannot cut one short.
+        except budget.BudgetExceeded as exc:
+            escalate(n, f"hard wall-clock cap ({exc} min) exceeded; worktree kept at {wt}", logfile, code="budget")
         except (LeaseRefused, WorktreeRefused) as exc:
             escalate(n, str(exc), None, code="lease_refused")
         except WorkerUnavailable as exc:
@@ -6409,6 +6452,7 @@ def process_ticket(
                 execution.outcome, execution.reason = "unknown", f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            budget.CURRENT.set(None)
             if host_claim is not None:
                 host_claim.stop()
                 _HOST_CLAIMS.pop(n, None)
@@ -6703,7 +6747,8 @@ def main(argv: list[str]) -> int:
         "--budget-min",
         type=int,
         default=None,
-        help="per-ticket wall-clock budget in minutes (default: .factory.toml budget_min)",
+        help="working-time floor per ticket in minutes, extended by measured gate and review time "
+        "up to budget_cap_min (default: .factory.toml budget_min)",
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="print planned actions; no side effects"
@@ -6724,6 +6769,8 @@ def main(argv: list[str]) -> int:
         _sweep_stale_factory_tempdirs()
     if args.budget_min is None:
         args.budget_min = cfg.budget_min
+    elif args.budget_min > cfg.budget_cap_min:
+        parser.error(f"--budget-min {args.budget_min} exceeds dispatch.budget_cap_min ({cfg.budget_cap_min})")
     installed, target = config.engine_commit(), config.engine_target()
     stale = bool(installed and target and installed != target)
     yield_for_update = stale and cfg.engine_yield_for_update

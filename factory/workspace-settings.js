@@ -9,7 +9,7 @@
   };
   const fields = [
     ['dispatch.max_active', 'Maximum active tickets', 'How many tickets a new dispatcher pass may run at once.', 1],
-    ['dispatch.budget_min', 'Time limit per ticket (minutes)', 'Wall-clock limit captured by newly admitted work.', 1],
+    ['dispatch.budget_min', 'Working-time floor per ticket (minutes)', 'Measured gate and review time extends it, up to dispatch.budget_cap_min. Captured by newly admitted work.', 1],
     ['dispatch.max_attempts', 'Worker + gate attempts', 'Attempts before escalation; reviewer revision rounds are separate.', 1],
     ['dispatch.review_rounds', 'Reviewer revision rounds', 'Allowed revisions after gate success. Zero disables reviewer bounce.', 0],
     ['manager.model', 'Factory Manager model override', 'Optional repository override for new FM requests.', null]

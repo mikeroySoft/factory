@@ -328,6 +328,24 @@ def read_events(path: Path) -> list[dict]:
     except FileNotFoundError:
         return []
 
+
+def journal_size(path: Path) -> int:
+    try:
+        return Path(path).stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def read_tail(path: Path, offset: int) -> list[dict]:
+    """Live rows appended since `journal_size` returned `offset`; every live row if rotation has
+    shrunk the journal since, which keeps open executions but not the ones it archived."""
+    try:
+        with Path(path).open("rb") as handle, _journal_lock(handle, fcntl.LOCK_SH):
+            return _rows(handle, start=offset if handle.seek(0, os.SEEK_END) >= offset else 0)
+    except FileNotFoundError:
+        return []
+
+
 @contextmanager
 def journal_snapshot(
     path: Path, *, rows: list[dict] | None = None, handle=None, create: bool = True,

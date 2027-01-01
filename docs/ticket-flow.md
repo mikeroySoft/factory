@@ -82,6 +82,9 @@ flowchart TB
   WR -->|"gate FAIL or worker stuck, attempts left, report fed back: dispatch.process_ticket"| WR
   WR -->|"gate FAIL or stuck max_attempts, protected paths, or budget with unfinished handoff: dispatch.process_ticket"| ESC
   WR -->|"gate PASS, including expired clean finish: dispatch.worker_round"| PUSH
+  WR -->|"hard wall-clock cap, worker or gate stopped: dispatch.process_ticket"| ESC
+  REV -->|"hard wall-clock cap, pr-tier gate or review stopped: dispatch.process_ticket"| ESC
+  MGR -->|"hard wall-clock cap during FIX: manage.apply_fix"| ESC
   PUSH -->|"nothing ahead of main or PR target mismatch: dispatch.push_and_pr"| ESC
   PUSH -->|"dispatch.review"| REV
   REV -->|"REVISE or pr-tier gate FAIL, review_rounds left: dispatch.process_ticket"| WR
@@ -270,12 +273,13 @@ model and run a new worker attempt.
 
 | Code | Reason | Edge |
 |------|--------|------|
-| `dispatch.escalate` | ``worker killed by {} (budget_exceeded) before gate; last gate passed; worktree kept at {}`` | Budget-killed worker after the current generation's last passing gate → escalate (`budget`, not `gate_failed`) |
+| `dispatch.escalate` | ``worker killed by {} (budget_exceeded, effective budget {} min) before gate; last gate passed; worktree kept at {}`` | Budget-killed worker after the current generation's last passing gate → escalate (`budget`, not `gate_failed`) |
 | `dispatch.observe_owner_requeue` | ``shared requeue decision unavailable: {}; refusing to resume`` | Shared owner intent could not be read or validated → escalate before starting work; preserve unreadable host claims |
 | `dispatch.process_ticket` | ``{}; worktree kept at {}`` | worker round or review bounce → escalate (`scope_conflict`: the native worker's own `blocked` reason, `worker blocked: …`; no gate, retry, push or PR; `factory watch` never files it) |
 | `dispatch.process_ticket` | ``worker edited protected paths`` | worker round → escalate |
 | `dispatch.process_ticket` | ``worker removed or changed existing tests`` | worker round → escalate (add-only or protected-tests check; the escalation detail names the check and clearing label) |
-| `dispatch.process_ticket` | ``wall-clock budget ({} min) exceeded`` | worker round → escalate |
+| `dispatch.process_ticket` | ``wall-clock budget ({} min) exceeded`` | worker round → escalate (`budget`; the minutes are the effective budget: floor plus measured gate and review time) |
+| `dispatch.process_ticket` | ``hard wall-clock cap ({} min) exceeded; worktree kept at {}`` | worker round or review → escalate (`budget`; `budget_cap_min` over all passes of the generation ran out, and a running worker, gate or review was stopped) |
 | `dispatch.process_ticket` | ``gate failed {} times; worktree kept at {}`` | worker round → escalate |
 | `dispatch.process_ticket` | ``idle_timeout fired (worker stuck) on attempt {}; worktree kept at {}`` | worker round → escalate |
 | `dispatch.process_ticket` | ``agent/{}: worker committed nothing over {}; read the handoff`` | push → escalate (`no_change`, only when the handoff exists; `factory watch` never files it) |
@@ -323,6 +327,7 @@ model and run a new worker attempt.
 | `manage.frontier_pass` | ``PR #{}: manager rounds exhausted before approval`` | manager PR frontier → escalate |
 | `manage.frontier_pass` | ``PR #{}: approval evidence, head, or human review state changed before manager approval`` | manager PR frontier → escalate |
 | `manage.frontier_pass` | ``PR #{}: manager requires a human: {}`` | manager PR frontier → escalate |
+| `manage.apply_fix` | ``hard wall-clock cap ({} min) exceeded during manager FIX`` | manager FIX → escalate (`budget`) |
 | `manage.apply` | ``gate failed after manager FIX`` | manager FIX → escalate |
 | `manage.apply` | ``{}; worktree kept at {}`` | manager FIX → escalate (`scope_conflict`: the native worker's own `blocked` reason, `worker blocked: …`; no gate, push or review) |
 | `manage.apply` | ``review requested changes after manager FIX`` | manager FIX → escalate |
