@@ -83,6 +83,10 @@ class DispatchRelease(unittest.TestCase):
                     self.assert_not_dispatched(module, hold)
                 self.assertIn("open agent PR #70" if host is None else "waiting on its open PR #70",
                               output.getvalue())
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    module.process_ticket(copy.deepcopy(self.github.issue), 1, True, forced=True)
+                self.assertIn(f"#7: skipped ({hold})", output.getvalue())
                 # Closing the PR without merging makes the ticket eligible again.
                 self.github.open_prs = []
                 [issue] = module.frontier()
@@ -202,11 +206,11 @@ class DispatchRelease(unittest.TestCase):
                 self.assertEqual("Factory assignment: human" in self.github.comments[-1]["body"], bool(marker))
 
     def test_other_humans_assignment_does_not_mark_the_claim_as_human(self):
-        self.github.issue["assignees"] = [{"login": "aaa"}, {"login": "zzz"}]
+        self.github.issue["assignees"] = [{"login": "0aa"}, {"login": "zzz"}]
         module = self.publishing(self.dispatcher("tank"))
         module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
         self.assertNotIn("Factory assignment", self.github.comments[0]["body"])
-        self.assertEqual(self.github.issue["assignees"], [{"login": "aaa"}, {"login": "zzz"}])
+        self.assertEqual(self.github.issue["assignees"], [{"login": "0aa"}, {"login": "zzz"}])
 
     def failing_unassign(self, module):
         run = module.run
@@ -333,6 +337,7 @@ class DispatchRelease(unittest.TestCase):
             (now + timedelta(seconds=5), escalated, "@me", True),
             (now - timedelta(seconds=5), nonce, "@me", False),
             (now + timedelta(seconds=5), nonce, "aaa", False),
+            (now + timedelta(seconds=5), nonce, "0aa", False),
             (now + timedelta(seconds=5), "quoted\n" + nonce, "zzz", False),
             (now + timedelta(seconds=5), "quoted\n\n" + nonce, "@me", False),
             (now + timedelta(seconds=5), None, "@me", False),

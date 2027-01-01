@@ -2228,6 +2228,7 @@ PY
                 return original_run(cmd, *args, **kwargs)
 
             self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
+            self.enterContext(mock.patch.object(dispatch, "host_claim_login", return_value="runner"))
 
             with mock.patch.dict(os.environ, {"PYTHONPATH": str(ROOT)}), \
                     mock.patch.object(dispatch, "gh_json", return_value=issue), \

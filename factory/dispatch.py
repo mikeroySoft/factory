@@ -1067,7 +1067,7 @@ def acquire_host_claim(n: int, issue: dict, claims: list[dict], *, forced: bool 
     run(["gh", "label", "create", label, "--repo", REPO, "--color", "ededed", "--force"])
     run(["gh", "issue", "edit", str(n), "--repo", REPO, "--add-label", label])
     # Without a prior claim, an existing shared-login assignment is a human's (a forced run).
-    preserve = (elected_host_claim(claims) or {"preserve_assignment": True}).get("preserve_assignment", False)
+    preserve = (elected_host_claim(claims) or {"preserve_assignment": True}).get("preserve_assignment")
     claim = HostClaim(n, {"nonce": str(uuid.uuid4()), "preserve_assignment": preserve and any(
         row["login"].casefold() == host_claim_login() for row in issue.get("assignees", []))})
     try:
@@ -1147,7 +1147,7 @@ def unclaim(
         release_stale_claims(n, fresh, claims, replacement=owned["id"])
         if (local := _HOST_CLAIMS.get(n)) is not None:
             local.stop()
-    human = _ASSIGNMENTS.get(n) is False or (owned or {}).get("preserve_assignment")
+    human = not _ASSIGNMENTS.get(n, True) or (owned or {}).get("preserve_assignment")
     assignee = ["--remove-assignee", "@me"] if not human and (not claims or owned is not None) else []
     args = [*label_args, *assignee] if assignee_last else [*assignee, *label_args]
     if args and run(["gh", "issue", "edit", str(n), "--repo", REPO, *args], check=check).returncode:
@@ -6011,7 +6011,9 @@ def process_ticket(
         if initiative_kind(n):
             log(f"#{n}: refused (initiative records are never executed)")
             return
-        if held := open_agent_pr_hold(n, host_claims(n) if cfg.host_name else []):
+        claims = host_claims(n) if cfg.host_name else []
+        held = host_claim_hold(n, issue, claims) if cfg.host_name else None
+        if held := held or open_agent_pr_hold(n, claims):
             log(f"#{n}: skipped ({held})")
             return
         from factory import binding

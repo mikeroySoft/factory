@@ -46,6 +46,27 @@ class DispatchReleaseSurvivors(unittest.TestCase):
             single.unclaim(7, "--remove-label", "ready-for-agent")
         self.assertEqual(self.cleared(single), [])
 
+    def test_unclaim_names_the_assignment_before_the_labels_by_default(self):
+        single = self.dispatcher(None)
+        single.unclaim(7, "--remove-label", "ready-for-agent")
+        self.assertEqual(self.github.calls[-1][1][6:],
+                         ["--remove-assignee", "@me", "--remove-label", "ready-for-agent"])
+
+    def test_requeue_that_github_refuses_surfaces(self):
+        single = self.dispatcher(None)
+
+        def refuse(cmd, *args, check=True, **kwargs):
+            if check:
+                raise subprocess.CalledProcessError(1, cmd, stderr="refused")
+            return subprocess.CompletedProcess(cmd, 1, "", "refused")
+
+        with mock.patch.object(single, "run", side_effect=refuse):
+            with self.assertRaises(subprocess.CalledProcessError):
+                single.defer_mutation_proof(7, "a" * 40, "ticket review")
+            with self.assertRaises(subprocess.CalledProcessError):
+                single._record_rework(7, "a" * 40, "fix it", deferred=True)
+        self.assertEqual(self.cleared(single), [])
+
     def test_displaced_host_neither_clears_nor_journals_its_replacements_assignment(self):
         tank = self.dispatcher("tank")
         self.github.add_claim("ultron", datetime.now(UTC))
@@ -89,13 +110,13 @@ class DispatchReleaseSurvivors(unittest.TestCase):
         single = self.dispatcher(None)
 
         def unassigned(*args, **kwargs):
-            self.github.issue["assignees"] = [{"login": "alice"}, {"login": "aaa"}]
+            self.github.issue["assignees"] = [{"login": "alice"}, {"login": "0aa"}]
             self.github.open_prs = [{"number": 70}]
             return self.launch(None)
 
         with mock.patch.object(single, "worker_round", side_effect=unassigned):
             single.process_ticket(copy.deepcopy(self.github.issue), 1, False)
-        self.assertEqual(self.github.issue["assignees"], [{"login": "alice"}, {"login": "aaa"}])
+        self.assertEqual(self.github.issue["assignees"], [{"login": "alice"}, {"login": "0aa"}])
         self.assertEqual(self.cleared(single), [])
 
 

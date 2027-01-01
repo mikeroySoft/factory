@@ -66,13 +66,12 @@ class WatchClosureTest(unittest.TestCase):
     run_watch = watching.WatchLifecycleTest.run_watch
 
     def test_unassigned_filing_with_an_open_pr_is_not_closed(self):
-        self.journal("finished", 21, watch.QUIET_PERIOD * 3, repo="acme/engine")
-        with mock.patch.object(dispatch, "gh_json", wraps=dispatch.gh_json) as reads, \
-                mock.patch.object(dispatch, "_open_ticket_prs", return_value=[{"number": 90}]) as prs:
-            calls = self.run_watch({21: "OPEN"})
-        prs.assert_called_once_with(21, "acme/engine")
-        self.assertTrue(reads.called)
-        self.assertFalse(any(call[:3] == ["gh", "issue", "close"] for call in calls))
+        for number in (21, 22):
+            self.journal(f"finished-{number}", number, watch.QUIET_PERIOD * 3, repo="acme/engine")
+        with mock.patch.object(dispatch, "_open_ticket_prs", side_effect=lambda n, repo: (
+                [{"number": 90}] if (n, repo) == (21, "acme/engine") else [])):
+            calls = self.run_watch({21: "OPEN", 22: "OPEN"})
+        self.assertEqual([call[3] for call in calls if call[:3] == ["gh", "issue", "close"]], ["22"])
 
 
 if __name__ == "__main__":
