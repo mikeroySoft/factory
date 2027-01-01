@@ -77,10 +77,10 @@ def mutation_duration(value: str) -> float:
     return seconds
 
 
-def _terminated(signum: int, _frame: object) -> None:
+def _terminated(_signum: int, _frame: object) -> None:
     """`--stop-on-sigterm`: unwind, so the running check's own session dies with the gate and its
     scratch directories are removed."""
-    raise SystemExit(128 + signum)
+    raise SystemExit(143)  # 128 + SIGTERM
 
 
 def _kill_group(proc: subprocess.Popen) -> None:

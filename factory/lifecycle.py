@@ -341,7 +341,7 @@ def read_tail(path: Path, offset: int) -> list[dict]:
     shrunk the journal since, which keeps open executions but not the ones it archived."""
     try:
         with Path(path).open("rb") as handle, _journal_lock(handle, fcntl.LOCK_SH):
-            return _rows(handle, start=offset if handle.seek(0, os.SEEK_END) >= offset else 0)
+            return _rows(handle, start=offset if os.fstat(handle.fileno()).st_size >= offset else 0)
     except FileNotFoundError:
         return []
 

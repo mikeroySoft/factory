@@ -937,7 +937,7 @@ def apply_fix(n: int, issue: dict, data: dict, packet: Path, **decided: object) 
             apply(n, issue, "FIX", "", data, packet)
     except budget.BudgetExceeded as exc:
         reason = f"hard wall-clock cap ({exc} min) exceeded during manager FIX"
-        if any(label.get("name") == LABEL_HUMAN for label in issue.get("labels", [])):
+        if LABEL_HUMAN in {label["name"] for label in issue.get("labels", [])}:
             _record_fix_failure(n, packet, "budget", reason)
         elif _manager_owns_ticket(n):
             dispatch.escalate(n, reason, None, code="budget")

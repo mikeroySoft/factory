@@ -51,14 +51,12 @@ def _gate_seconds(journal: Path, offset: int, wanted: Callable[[dict], bool]) ->
     still running counts up to now."""
     rows = [row for row in lifecycle.read_tail(journal, offset) if row.get("event") == "lifecycle"]
     ids = {row["execution_id"] for row in rows if wanted(row)}
-    seconds = 0.0
-    running = 0
-    for row in rows:
-        if row["execution_id"] in ids and row["kind"] in {"enter", "exit"}:
-            sign = 1 if row["kind"] == "exit" else -1
-            seconds += sign * datetime.fromisoformat(row["at"]).timestamp()
-            running -= sign
-    return seconds + running * time.time()
+    started, ended = (
+        {row["execution_id"]: datetime.fromisoformat(row["at"]).timestamp()
+         for row in rows if row["kind"] == kind}
+        for kind in ("enter", "exit")
+    )
+    return sum(ended.get(execution, time.time()) - started[execution] for execution in ids & started.keys())
 
 
 class Budget:
@@ -123,7 +121,7 @@ class Budget:
         """Count the running worker's own gates so far; returns the deadline they move."""
         execution_id, offset, started, before = self._worker
         seconds = _gate_seconds(self.journal, offset, lambda row: (
-            row["stage"] == "gate" and row["parent_execution_id"] == execution_id))
+            (row["stage"], row["parent_execution_id"]) == ("gate", execution_id)))
         # Gates a worker ran side by side cannot buy more time than they took.
         self.measured["worker_gate"] = before + min(seconds, time.monotonic() - started)
         return self.deadline()
@@ -149,7 +147,7 @@ def measured(stage: str, timeout: float | None = None):
         seconds = time.monotonic() - started
         if stage == "pr_gate":
             mutation = min(seconds, _gate_seconds(budget.journal, offset, lambda row: (
-                row["ticket"] == budget.ticket and row["kind"] == "check" and row["check"] == "mutation")))
+                (row["ticket"], row["kind"], row.get("check")) == (budget.ticket, "check", "mutation"))))
             budget.measured["mutation"] += mutation
             seconds -= mutation
         budget.measured[stage] += seconds
@@ -171,7 +169,7 @@ def describe(floor_min: float, cap_min: float, events: list[dict]) -> str:
     limits = f"floor {floor_min:g} min (budget_min); hard cap {cap_min:g} min (budget_cap_min)"
     if row is None:
         return f"effective {floor_min:g} min, no attempt measured yet; {limits}"
-    inputs = ", ".join(f"{name} {minutes(row['measured_seconds'].get(name, 0))}" for name in INPUTS)
+    inputs = ", ".join(f"{name} {minutes(row['measured_seconds'][name])}" for name in INPUTS)
     # An upstream sync's staged candidate reaches review without an attempt.
     attempt = f" attempt {row['attempt']}" if row["attempt"] else ""
     return (

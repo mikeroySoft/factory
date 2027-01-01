@@ -257,45 +257,82 @@ class BudgetTest(unittest.TestCase):
     def record(self, event, **fields):
         lifecycle.append(self.journal, {"event": event, **fields})
 
-    def gate(self, kind, *, execution="g", parent="w"):
-        self.record("lifecycle", stage="gate", kind=kind, execution_id=execution, parent_execution_id=parent,
+    def gate(self, kind, *, execution="g", parent="w", stage="gate", ticket=7):
+        self.record("lifecycle", stage=stage, kind=kind, execution_id=execution, parent_execution_id=parent,
+                    ticket=ticket,
                     at=datetime.fromtimestamp(1e9 + self.now, UTC).isoformat())
 
     def test_worker_is_not_killed_for_time_its_own_gates_take(self):
-        events = {30: ("enter", "g"), 150: ("exit", "g")}
+        self.now = 1000.0
         allowance = self.budget()
+        reads = []
+        read_tail = lifecycle.read_tail
 
         class Process:
             def wait(_self, timeout):
-                self.now += 10
-                if self.now in events:
-                    kind, execution = events[self.now]
-                    self.gate(kind, execution=execution)
-                    self.gate(kind, execution="other", parent="another-worker")
+                self.now += 7
+                if (kind := {1028: "enter", 1147: "exit"}.get(self.now)) is not None:
+                    self.gate(kind)
+                    for other in ("a-worker", "z-worker"):
+                        self.gate(kind, execution=other, parent=other)
+                    # Rows a busy journal also holds: none is a gate of this worker.
+                    self.gate(kind, execution="c", stage="gate-check")
+                    self.gate("result")
+                    self.record("attempt")
+                    self.record("review")
                 raise subprocess.TimeoutExpired("worker", timeout)
 
         cfg = SimpleNamespace(exit_grace=0, idle_timeout=0)
         with budget.active(allowance), allowance.worker("w"), \
                 mock.patch.object(dispatch, "cfg", cfg, create=True), \
+                mock.patch.object(lifecycle, "read_tail",
+                                  side_effect=lambda *args: reads.append(self.now) or read_tail(*args)), \
                 mock.patch.object(dispatch, "_activity", return_value=(None,) * 4):
             fired = dispatch._watch(Process(), self.root, self.root, self.root, allowance.deadline(), (None,) * 4)
             self.assertEqual(fired, "budget_min")
-        self.assertEqual(self.now, 180, "60 s of work plus the 120 s gate")
+        self.assertEqual(self.now, 1182, "first poll past 60 s of work plus the 119 s gate")
+        self.assertEqual(reads[0], 1063, "the journal is not read before the deadline")
         row = budget.latest(lifecycle.read_events(self.journal))
-        self.assertEqual(row["measured_seconds"]["worker_gate"], 120)
+        self.assertEqual(row["measured_seconds"]["worker_gate"], 119)
         # A second worker adds to the first one's gates.
         with allowance.worker("w2"):
             self.gate("enter", execution="g2", parent="w2")
             self.now += 5
-        self.assertEqual(allowance.measured["worker_gate"], 125)
+        self.assertEqual(allowance.measured["worker_gate"], 124)
 
     def test_gates_a_worker_runs_side_by_side_count_once(self):
+        self.now = 500.0
         allowance = self.budget()
         with allowance.worker("w"):
             self.gate("enter", execution="a")
             self.gate("enter", execution="b")
-            self.now = 40
+            self.now = 540
         self.assertEqual(allowance.measured["worker_gate"], 40)
+
+    def test_only_the_tickets_mutation_check_in_a_pr_gate_counts_as_mutation(self):
+        allowance = self.budget()
+        for stage in budget.INPUTS[1:]:
+            # Not the interned literal: callers build the name from the gate tier.
+            with self.subTest(stage=stage), budget.active(allowance), \
+                    budget.measured("".join(list(stage))):
+                for ticket, check, execution in ((7, "mutation", "m"), (6, "mutation", "t6"), (8, "mutation", "t8"),
+                                                 (7, "lint", "l"), (7, "ruff", "r"), (None, "mutation", "n")):
+                    self.record("lifecycle", stage="gate-check", kind="check", check=check, ticket=ticket,
+                                execution_id=f"{stage}-{execution}", parent_execution_id="g", at="")
+                    self.gate("enter", execution=f"{stage}-{execution}", stage="gate-check", ticket=ticket)
+                self.now += 40
+                self.gate("exit", execution=f"{stage}-m", stage="gate-check", ticket=7)
+                self.now += 60
+        self.assertEqual(allowance.measured, {
+            "worker_gate": 0, "attempt_gate": 100, "pr_gate": 60, "mutation": 140, "review": 100})
+
+    def test_later_pass_deadline_starts_at_the_pass_not_at_the_claim(self):
+        self.now = 300.0
+        allowance = self.budget(rows=[{"event": "dispatch-budget", "elapsed_seconds": 200,
+                                       "measured_seconds": {"review": 50}}])
+        self.assertEqual(allowance.deadline(), 360)
+        self.assertEqual(allowance.effective(), 260)
+        self.assertEqual(allowance.remaining(), 100 * 60 - 200)
 
     def test_callers_own_timeout_still_applies_and_is_measured(self):
         allowance = self.budget()
@@ -374,6 +411,62 @@ class EscalationTextTest(TicketTest):
                               escalation["reason"])
 
 
+class DeadlineTest(TicketTest):
+    def passes(self, *, gates_fail=0, worker_minutes=90, own_gate=0, reviews=1):
+        """Workers that take `worker_minutes`, of which `own_gate` ran their own gate."""
+        self.state.write_text(json.dumps({"reviews": reviews}))
+        runs = self.base / "runs"
+        runs.write_text("")
+        self.write_config(check=[sys.executable, "-c", (
+            f"from pathlib import Path; p = Path({str(runs)!r}); p.write_text(p.read_text() + 'x'); "
+            f"raise SystemExit(len(p.read_text()) <= {gates_fail})")])
+        self.commit_config()
+        clock = [0.0]
+        original = dispatch.run_worker
+        workers = []
+
+        def worker(*args, **kwargs):
+            result = original(*args, **kwargs)
+            workers.append(args)
+            if len(workers) == 1:
+                clock[0] += worker_minutes * 60
+                budget.CURRENT.get().measured["worker_gate"] += own_gate * 60
+            return result
+
+        self.dispatch(
+            mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(dispatch, "run_worker", side_effect=worker),
+        )
+        return len(workers)
+
+    def test_a_deadline_reached_exactly_still_allows_another_attempt(self):
+        self.assertEqual(self.passes(gates_fail=1), 2)
+        self.assertEqual(self.journaled("escalate"), [])
+
+    def test_a_deadline_reached_exactly_still_allows_a_review_bounce(self):
+        self.assertEqual(self.passes(reviews=0), 2)
+        self.assertEqual(self.journaled("escalate"), [])
+
+    def test_time_a_finished_worker_spent_on_its_own_gate_does_not_expire_it(self):
+        self.assertEqual(self.passes(worker_minutes=100, own_gate=20), 1)
+        self.assertEqual([row["gate"] for row in self.journaled("attempt")], ["PASS"])
+        self.assertEqual(len(self.journaled("approved")), 1)
+
+
+class CommandTimeoutTest(unittest.TestCase):
+    def test_a_timed_out_command_gets_sigterm_and_ten_seconds_before_sigkill(self):
+        process = mock.MagicMock(pid=4242)
+        process.__enter__.return_value = process
+        process.communicate.side_effect = subprocess.TimeoutExpired("gate", 1)
+        process.wait.side_effect = [subprocess.TimeoutExpired("gate", 10), 0]
+        with mock.patch.object(dispatch.subprocess, "Popen", return_value=process), \
+                mock.patch.object(lifecycle, "current", return_value=mock.MagicMock()), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            dispatch.run(["gate"], timeout=1)
+        calls = [call for call in process.method_calls if call[0] in {"terminate", "wait", "kill"}]
+        self.assertEqual(calls, [mock.call.terminate(), mock.call.wait(timeout=10), mock.call.kill(), mock.call.wait()])
+
+
 class ManagerFixTest(unittest.TestCase):
     setUp = test_manager_fix_outcomes.ManagerFixOutcomeTest.setUp
     patched = test_manager_fix_outcomes.ManagerFixOutcomeTest.patched
@@ -381,7 +474,8 @@ class ManagerFixTest(unittest.TestCase):
     prepare_fix = test_manager_fix_outcomes.ManagerFixOutcomeTest.prepare_fix
 
     def fix(self, labels, owned=True):
-        issue = {**self.github.issue(), "labels": [{"name": label} for label in labels]}
+        # `gh` returns fresh strings, never the constants the code compares them with.
+        issue = {**self.github.issue(), "labels": json.loads(json.dumps([{"name": label} for label in labels]))}
         with self.patched(), mock.patch.object(dispatch, "escalate") as escalate, \
                 mock.patch.object(manage, "_manager_owns_ticket", side_effect=[True] + [owned] * 9):
             manage.apply_fix(9, issue, {"worker": "default", "guidance": "Repair"}, self.packet)
@@ -398,6 +492,9 @@ class ManagerFixTest(unittest.TestCase):
         self.fix([], owned=False).assert_not_called()
         self.fix([config.LABEL_HUMAN]).assert_not_called()
         receipt = self.events("decision")[-1]
+        self.assertEqual(receipt["causes"], [])
+        self.assertEqual(receipt["options"],
+                         [{"option": "FIX_FAILED", "eligible": True, "reason": f"budget: {reason}"}])
         self.assertEqual((receipt["chosen"], receipt["rationale"]), ("FIX_FAILED", f"budget: {reason}"))
         self.assertEqual(self.events("attempt"), [])
 
@@ -470,10 +567,11 @@ class ConfigurationTest(unittest.TestCase):
         self.assertEqual(row["status"], "INFO")
         self.assertEqual(row["detail"], "effective 300 min, no attempt measured yet; "
                          "floor 300 min (budget_min); hard cap 2000 min (budget_cap_min)")
-        for effective in (60, 372.4 * 60):
+        for effective in (60, 372.44 * 60):
             lifecycle.append(cfg.factory / "events.jsonl", {
                 "event": "dispatch-budget", "ticket": 7, "attempt": 2, "effective_seconds": effective,
-                "earlier_work_seconds": 120, "measured_seconds": {"attempt_gate": 1740, "mutation": 2604},
+                "earlier_work_seconds": 120,
+                "measured_seconds": {**dict.fromkeys(budget.INPUTS, 0), "attempt_gate": 1740, "mutation": 2604},
             })
         self.assertEqual(
             self.doctor_rows(cfg, {})["dispatch budget"]["detail"],
@@ -482,13 +580,13 @@ class ConfigurationTest(unittest.TestCase):
             "floor 300 min (budget_min); hard cap 2000 min (budget_cap_min)")
         lifecycle.append(cfg.factory / "events.jsonl", {
             "event": "dispatch-budget", "ticket": 8, "attempt": None, "effective_seconds": 60,
-            "earlier_work_seconds": 0, "measured_seconds": {},
+            "earlier_work_seconds": 0, "measured_seconds": dict.fromkeys(budget.INPUTS, 0),
         })
         self.assertIn("min for #8 (measured", self.doctor_rows(cfg, {})["dispatch budget"]["detail"])
 
     def test_command_line_floor_is_checked_once_against_the_cap(self):
         cfg = config.Config(Path("/nonexistent"), "acme/widgets")
-        for minutes, code in ((1441, 2), (1440, None)):
+        for minutes, code in ((1441, 2), (1440, None), (1439, None)):
             with self.subTest(minutes=minutes), mock.patch.object(dispatch.config, "load", return_value=cfg), \
                     mock.patch.object(dispatch, "configure"), \
                     mock.patch.object(dispatch, "cfg", cfg, create=True), \
@@ -516,6 +614,8 @@ class ConfigurationTest(unittest.TestCase):
         self.assertEqual(config.load(repo).budget_min, 90)
         self.assertTrue(settings.save(repo, {"revision": revision, "changes": {"dispatch.budget_min": 180}})["ok"])
         self.assertEqual(config.load(repo).budget_min, 180)
+        revision = settings.snapshot(repo)["revision"]
+        self.assertTrue(settings.save(repo, {"revision": revision, "changes": {"dispatch.budget_min": 179}})["ok"])
 
 
 if __name__ == "__main__":

@@ -2645,7 +2645,7 @@ def run_gate(
         cmd.append("--mutation-proof")
     if mutation_duration is not None:  # as given: the gate's parser is the one validation point
         cmd.append(f"--mutation-duration={mutation_duration}")
-    with budget.measured("pr_gate" if tier == "pr" else "attempt_gate", timeout) as limit:
+    with budget.measured(f"{tier}_gate", timeout) as limit:
         if limit is not None:
             cmd.append("--stop-on-sigterm")
         proc = run(cmd, cwd=wt, check=False, timeout=limit)
@@ -3385,7 +3385,7 @@ def review(
 
     started = time.monotonic()
     model = config.command_model(reviewer or cfg.reviewer)
-    with lifecycle.scope(EVENTS, "review", ticket=n) as execution:
+    with lifecycle.scope(EVENTS, "review", ticket=n) as execution, budget.measured("review") as limit:
         accepted = binding.accepted(cfg, n)
         issue = accepted["issue"] if accepted is not None else gh_json(
             ["issue", "view", str(n), "--repo", REPO, "--json", "title,body,comments"]
@@ -3416,13 +3416,12 @@ def review(
             + ticket_snapshot.render(current)
             + "\n--- END UNTRUSTED CURRENT TICKET ---\n"
         )
-        with budget.measured("review") as limit:
-            result = run_reviewer(
-                wt, review_prompt(n, gate_report, issue=issue,
-                                  context=ticket_context + _native_proof(wt, n, expected_head)), expected_head,
-                subject=f"#{n}" if role == "primary" else f"#{n} {role}", reviewer=reviewer,
-                env=snapshot_env, timeout=limit,
-            )
+        result = run_reviewer(
+            wt, review_prompt(n, gate_report, issue=issue,
+                              context=ticket_context + _native_proof(wt, n, expected_head)), expected_head,
+            subject=f"#{n}" if role == "primary" else f"#{n} {role}", reviewer=reviewer,
+            env=snapshot_env, timeout=limit,
+        )
         model = _reviewer_model(result["usage"], reviewer)
         if result["usage"] is not None:
             record(
@@ -6179,6 +6178,7 @@ def process_ticket(
             receipt = ticket_generation.restart
             allowance = budget.Budget(n, budget_min, cfg.budget_cap_min, EVENTS, record, ticket_generation.rows)
             budget.CURRENT.set(allowance)
+            deadline = allowance.deadline()  # `worker_round` moves it by what has been measured
             # A claim journaled with no receipt predates receipts: that generation already restarted.
             if ticket_generation.intent == "fresh" and receipt is None and not ticket_generation.claimed:
                 wt = restart_worktree(n, ticket_generation.number)
@@ -6216,7 +6216,7 @@ def process_ticket(
                 report, gate_head = staged
             for attempt in range(1, MAX_ATTEMPTS + 1 if staged is None else 1):
                 ok, report, logfile, gate_head = worker_round(
-                    n, wt, labels, title, extra, attempt, allowance.deadline(), body=fresh.get("body") or "",
+                    n, wt, labels, title, extra, attempt, deadline, body=fresh.get("body") or "",
                     comments=fresh.get("comments"),
                     fixups=attempt == MAX_ATTEMPTS,
                 )
@@ -6346,7 +6346,7 @@ def process_ticket(
                     record_worker_selection(n, labels, cause=retry_decision, relation="retries")
                     record_claim_decision(n, True, retry_decision, relation="retries")
                 ok, report, logfile, gate_head = worker_round(
-                    n, wt, labels, title, extra, MAX_ATTEMPTS + bounce, allowance.deadline(),
+                    n, wt, labels, title, extra, MAX_ATTEMPTS + bounce, deadline,
                     body=fresh.get("body") or "",
                     comments=fresh.get("comments"),
                 )
