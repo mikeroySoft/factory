@@ -360,6 +360,16 @@ class WeeklyPROutcomesTest(unittest.TestCase):
         self.assertIsNone(result["median_open_to_merge_hours"])
         self.assertEqual(result["median_open_to_merge_hours_numerator"], 0)
 
+    def test_open_recorded_after_merge_is_not_paired(self) -> None:
+        result = self.metrics([
+            {"at": at(timedelta(days=-2)), "event": "merged", "pr": 1, "ticket": 1},
+            {"at": at(timedelta(days=-1)), "event": "pr-opened", "pr": 1, "ticket": 1},
+        ])
+        self.assertEqual(result["merge_rate"], 1)
+        self.assertIsNone(result["median_open_to_merge_hours"])
+        self.assertEqual((result["median_open_to_merge_hours_numerator"],
+                          result["median_open_to_merge_hours_denominator"]), (0, 1))
+
 
 class WeeklyCloseReconciliationTest(unittest.TestCase):
     def setUp(self) -> None:

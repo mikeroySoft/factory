@@ -529,7 +529,7 @@ def reconcile_pr_closes(path: Path, start: datetime, end: datetime) -> str:
             return "unavailable"
         closed = {}
         for pull in pulls:
-            if not isinstance(pull, dict) or type(pull.get("number")) is not int:
+            if not isinstance(pull, dict) or type(pull.get("number")) not in (int,):
                 return "unavailable"
             at = _timestamp(pull.get("closedAt"))
             if at is None or "mergedAt" not in pull:
