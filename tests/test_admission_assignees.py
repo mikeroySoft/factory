@@ -25,6 +25,7 @@ class AdmissionAssigneesTest(unittest.TestCase):
         self.enterContext(patch.object(dispatch, "gh_json", side_effect=self.github))
         self.enterContext(patch.object(dispatch, "open_blockers", return_value=[]))
         self.enterContext(patch.object(dispatch, "host_claim_login", return_value="bot"))
+        self.enterContext(patch.object(dispatch, "_open_ticket_prs", return_value=[]))
 
     def github(self, args):
         fields = args[args.index("--json") + 1].split(",")

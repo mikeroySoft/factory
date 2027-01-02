@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from factory import config, dispatch, generation, lifecycle
+from factory.claims import _valid_claim
 from factory.config import (
     LABEL_AGENT,
     LABEL_APPROVED,
@@ -801,21 +802,31 @@ def _requeue_election(cfg: Config, number: int, assignees: list[str], deadline: 
 def _resume_election(
     cfg: Config, number: int, assignees: list[str], deadline: float, *, expired_only: bool,
 ) -> tuple[str | None, str | None]:
-    # Host claims require host configuration. The sole assignee whose claim could
-    # survive the release supplies the candidate login; admission independently
-    # checks the receipt against its own authenticated factory account.
-    if not cfg.host_name:
-        return None, "host configuration is missing"
-    if len(assignees) != 1:
-        return None, "linked issue does not have exactly one assignee"
-    assignee, = assignees
+    # Host claims require host configuration. The author of a claim that cleared its
+    # own assignment supplies the candidate login, else the sole assignee whose claim
+    # could survive the release; admission independently checks the receipt against
+    # its own authenticated factory account.
     comments = _requeue_rows(cfg, number, "comments", deadline)
+    if not cfg.host_name:
+        return None, dispatch.host_setup_problem(None, "", [], comments)
+    logins = {
+        comment["user"]["login"] for comment in comments
+        if comment.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
+        and _valid_claim(comment)
+        and dispatch.RELEASED_ASSIGNMENT in comment["body"].splitlines()
+    }
+    if len(logins) > 1:
+        return None, "linked issue has ambiguous released-claim authors"
+    logins = logins or set(assignees)
+    if len(logins) != 1:
+        return None, "linked issue does not have exactly one assignee"
+    assignee, = logins
     try:
         claims, _ = dispatch.parse_host_claims(comments, assignee)
         ttl = cfg.claim_ttl_seconds
         if expired_only:
             now = datetime.now(UTC)
-            if any((now - claim["heartbeat"]).total_seconds() < ttl for claim in claims):
+            if any(dispatch._claim_live(claim, now, ttl) for claim in claims):
                 return None, "linked issue has a live claim"
         elected = dispatch.elect_host_claim(claims, ttl)
     except ValueError as exc:
@@ -862,8 +873,21 @@ def _pending_resume(cfg: Config, number: int, deadline: float) -> dict | None:
     return pending if pending and pending["intent"] == "resume" else None
 
 
+def _requeue_pr(cfg: Config, number: int, deadline: float) -> int | None:
+    branch = f"agent/{number}"
+    prs = _read_json(cfg, [
+        "gh", "pr", "list", "--repo", cfg.repo, "--state", "open", "--head", branch,
+        "--json", "number,headRefName,isCrossRepository",
+    ], deadline)
+    if not isinstance(prs, list) or any(not isinstance(row, dict) for row in prs):
+        raise DecisionError("provider returned invalid open PRs", "provider_unavailable")
+    matches = [row["number"] for row in prs if row.get("headRefName") == branch and not row.get("isCrossRepository")]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _requeue_intent(
     cfg: Config, number: int, actor: str, proposal_id: str, intent: str, election: str | None,
+    *, pr: int | None = None,
 ) -> dict:
     shared = {
         "repository": cfg.repo, "ticket": number, "actor": actor,
@@ -871,6 +895,8 @@ def _requeue_intent(
     }
     if election:
         shared["election"] = election
+    if pr is not None:
+        shared["pr"] = pr
     return _command_step(
         "requeue_intent",
         ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body",
@@ -906,16 +932,19 @@ def _lift_pr_hold(
             raise DecisionError(
                 f"pending resume must be completed by @{pending['actor']}", "precondition_failed",
             )
+    if not cfg.host_name and any(label.startswith("host:") for label in issue["labels"]):
+        return "host configuration is missing"
     election, skipped = _resume_election(cfg, number, issue["assignees"], deadline, expired_only=True)
     if skipped:
         return skipped
     if pending:
-        if pending.get("election") != election:
+        if pending.get("election") != election or pending.get("pr") != target["number"]:
             return "pending resume election does not match the current expired election"
         resume["resume_recovery"] = pending["decision"]
     else:
         _resume_timeline(cfg, number, deadline)
     resume["resume_election"] = election
+    resume["resume_pr"] = target["number"]
     _sync_routing(resume, raw)
     return issue, resume
 
@@ -993,15 +1022,16 @@ def prepare(
         if action and action.get("name") == "requeue_agent":
             remaining = [login for login in target["assignees"] if login.casefold() != actor.casefold()]
             intent = action["args"].get("intent", "resume")
-            election = (
-                _requeue_election(cfg, number, remaining or target["assignees"], deadline)
-                if intent == "resume" else None
-            )
-            if election or remaining or any(
+            pr = _requeue_pr(cfg, number, deadline)
+            election = (_requeue_election(cfg, number, remaining or target["assignees"], deadline)
+                        if cfg.host_name and (pr or intent == "resume") else None)
+            if pr:
+                request["requeue_pr"] = pr
+            if pr or election or remaining or any(
                 label.startswith("host:") for label in request.get("add", []) + target["labels"]
             ):
                 steps.append({
-                    **_requeue_intent(cfg, number, actor, proposal_id, intent, election),
+                    **_requeue_intent(cfg, number, actor, proposal_id, intent, election, pr=pr),
                     "request": index,
                 })
         steps.extend({**step, "request": index} for step in planned)
@@ -1021,7 +1051,8 @@ def prepare(
         release = _plan_request(cfg, request, actor, issue, None)
         if not request.get("resume_recovery"):
             release[:0] = [
-                _requeue_intent(cfg, number, actor, proposal_id, "resume", request["resume_election"]),
+                _requeue_intent(cfg, number, actor, proposal_id, "resume", request["resume_election"],
+                                pr=request["resume_pr"]),
                 _resume_unlabel(cfg, number),
             ]
         steps[:0] = [{**step, "request": index} for step in release]
@@ -1300,7 +1331,7 @@ def _mutation(cfg: Config, step: dict, deadline: float) -> dict:
 
 
 def _resume_decision(request: dict, proposal_id: str) -> str | None:
-    return request.get("resume_recovery") or (proposal_id if request.get("resume_election") else None)
+    return request.get("resume_recovery") or (proposal_id if request.get("resume_pr") else None)
 
 
 def _resume_confirmed(
@@ -1310,7 +1341,8 @@ def _resume_confirmed(
     return bool(
         shared and shared["decision"] == decision and shared["intent"] == "resume"
         and shared["actor"].casefold() == actor.casefold()
-        and (not request.get("resume_election") or shared.get("election") == request["resume_election"])
+        and shared.get("election") == request.get("resume_election")
+        and shared.get("pr") == request["resume_pr"]
     )
 
 
@@ -1503,19 +1535,22 @@ def apply(cfg: Config, proposal_id: str, confirmation: object) -> dict:
                 for request in preview["requests"]:
                     recovery = request.get("resume_recovery")
                     election = request.get("resume_election")
-                    if not (recovery or election):
+                    if (pr := request.get("requeue_pr")) and _requeue_pr(cfg, request["number"], deadline) != pr:
+                        raise DecisionError("open agent PR changed after prepare", "stale_target")
+                    if not request.get("resume_pr"):
                         continue
                     issue = next(target for target in preview["targets"]
                                  if target["kind"] == "issue" and target["number"] == request["number"])
-                    current, _ = _resume_election(
+                    current, skipped = _resume_election(
                         cfg, issue["number"], issue["assignees"], deadline, expired_only=True,
                     )
-                    if not current or current != election:
+                    if skipped or current != election:
                         raise DecisionError("host election changed after prepare", "stale_target")
                     if recovery:
                         pending = _pending_resume(cfg, request["number"], deadline)
                         if (not pending or pending["decision"] != recovery
                                 or pending.get("election") != election
+                                or pending.get("pr") != request["resume_pr"]
                                 or pending["actor"].casefold() != actor.casefold()):
                             raise DecisionError("pending resume changed after prepare", "stale_target")
                     else:

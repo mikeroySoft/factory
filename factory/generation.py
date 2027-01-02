@@ -81,6 +81,34 @@ def _owner_decision(row: dict) -> bool:
     )
 
 
+_ASSIGNMENT_ROWS = frozenset({"assignment", "assignee-cleared"})
+
+
+def _relabel_refused(escalation: dict, later: list[dict]) -> bool:
+    """Whether GitHub never applied this escalation's labels: applying them journals the assignment."""
+    return bool(escalation.get("relabel")) and not any(row.get("event") in _ASSIGNMENT_ROWS for row in later)
+
+
+def assignment(events: list[dict], n: int) -> dict:
+    return next((row for row in reversed(events)
+                 if row.get("ticket") == n and row.get("event") in _ASSIGNMENT_ROWS), {})
+
+
+def unsettled_assignments(events: list[dict]) -> dict[int, dict]:
+    """Pending issue edits and claim-comment updates are separate recovery steps."""
+    pending: dict[int, dict] = {}
+    for row in events:
+        if row.get("event") in _ASSIGNMENT_ROWS:
+            ticket = row["ticket"]
+            if row.get("finish") or row.get("event") == "assignment" and row.get("owner") == "factory":
+                pending[ticket] = row
+            else:
+                pending.pop(ticket, None)
+        elif row.get("event") == "assignment-release" or row.get("relabel"):
+            pending[row["ticket"]] = row
+    return pending
+
+
 def _settled(row: dict) -> bool:
     """The ticket merged, or the manager closed or resolved it: its earlier escalation is over.
 
@@ -106,7 +134,7 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
          if rows[index].get("event") == "escalate" and rows[index].get("reason") != "manager_failed"),
         None,
     )
-    if escalation is None:
+    if escalation is None or _relabel_refused(rows[escalation], rows[escalation:]):
         return None
     release, escalation_at = None, rows[escalation].get("at")
     for row in rows[escalation + 1:]:
@@ -156,6 +184,7 @@ def shared_requeue_state(
             or decision["actor"] != actor or decision["intent"] not in INTENTS
             or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
             or "election" in decision and not isinstance(decision["election"], str)
+            or "pr" in decision and (type(decision["pr"]) is not int or decision["pr"] < 1)
         ):
             raise ValueError("invalid shared requeue decision")
         if decision["decision"] not in seen:

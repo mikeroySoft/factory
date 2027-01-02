@@ -74,6 +74,10 @@ class FakeGitHub:
                 "labels": [{"name": label} for label in sorted(self.issue_labels)]}
 
     def gh_json(self, args: list[str]) -> object:
+        if args == ["api", "user"]:
+            return {"login": "factory"}
+        if args[0] == "api" and args[-1].endswith("/comments"):
+            return [[]]
         if args[:2] == ["pr", "list"]:
             return [] if self.merged else [self.pr()]
         if args[:2] == ["pr", "view"]:
@@ -149,6 +153,8 @@ class RefreshConflictTest(unittest.TestCase):
         )
         dispatch.configure(self.cfg)
         self.github = FakeGitHub(self.origin, dispatch.run)
+        # The previous dispatcher owns the assignment on this approved PR.
+        dispatch.record("assignment", ticket=9, owner="factory", login="factory")
 
     def patched(self):
         return mock.patch.multiple(dispatch, gh_json=self.github.gh_json, run=self.github.run)
@@ -321,6 +327,7 @@ class RefreshGateFailureTest(unittest.TestCase):
         )
         dispatch.configure(self.cfg)
         self.github = FakeGitHub(self.origin, dispatch.run)
+        dispatch.record("assignment", ticket=9, owner="factory", login="factory")
 
     def patched(self):
         return mock.patch.multiple(dispatch, gh_json=self.github.gh_json, run=self.github.run)
@@ -462,11 +469,12 @@ class ManagerFixAheadTest(unittest.TestCase):
                 self.pushes.append(cmd)
             return real_run(cmd, *args, **kwargs)
 
-        pr = {"state": "OPEN", "headRefName": "agent/7", "headRefOid": self.pr_head,
+        pr = {"number": 70, "state": "OPEN", "headRefName": "agent/7", "headRefOid": self.pr_head,
               "baseRefName": "main", "reviewDecision": ""}
         logfile = self.root / "attempt.log"
         with mock.patch.object(dispatch, "run", side_effect=run), \
-                mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(return_value=pr)), \
+                mock.patch.object(dispatch, "gh_json", side_effect=owner_state_json(
+                    side_effect=lambda args: [pr] if args[:2] == ["pr", "list"] else pr)), \
                 mock.patch.object(dispatch, "worker_round",
                                   side_effect=lambda *a, **k: (True, "ok", logfile, git(self.wt, "rev-parse", "HEAD"))) as worker, \
                 mock.patch.object(dispatch, "pr_gate_and_review", return_value=("APPROVE", "fine", False)), \
@@ -533,6 +541,7 @@ class RefreshGateFailureRecoveryTest(unittest.TestCase):
         )
         dispatch.configure(self.cfg)
         self.github = FakeGitHub(self.origin, dispatch.run)
+        dispatch.record("assignment", ticket=9, owner="factory", login="factory")
 
     def patched(self):
         return mock.patch.multiple(dispatch, gh_json=self.github.gh_json, run=self.github.run)

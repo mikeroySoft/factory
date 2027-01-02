@@ -15,8 +15,12 @@ class RequeueHostPinTest(unittest.TestCase):
     launch = test_host_claims.HostClaimRaceTest.launch
 
     def transport(self, argv, **kwargs):
+        if argv[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.github.open_prs), "")
         if argv[:2] == ["gh", "api"] and "user" in argv:
             return subprocess.CompletedProcess(argv, 0, "alice\n", "")
+        if argv[:2] == ["gh", "api"] and "--slurp" in argv and any(arg.endswith("/comments") for arg in argv):
+            return subprocess.CompletedProcess(argv, 0, json.dumps([self.github.comments]), "")
         if argv[:2] == ["gh", "api"] and any(arg.endswith("/events") for arg in argv):
             if "--slurp" not in argv:
                 page = next(int(arg[5:]) for arg in argv if arg.startswith("page="))
@@ -66,6 +70,7 @@ class RequeueHostPinTest(unittest.TestCase):
             self.github.add_claim(host, datetime.now(UTC))
         else:
             self.github.issue["assignees"] = [{"login": "@me"}]
+            module.record("assignment", ticket=7, owner="factory", login="@me")
         with mock.patch.object(module, "run", side_effect=self.transport):
             module.escalate(7, "gate failed", None, code="gate_failed")
         self.assertEqual(self.github.issue["assignees"], [])

@@ -24,6 +24,7 @@ class FrontierSnapshotTest(unittest.TestCase):
             FACTORY=self.cfg.factory, EVENTS=self.events, MAX_ACTIVE=4,
         ))
         self.enterContext(patch.object(dispatch, "fairness_session", return_value={}))
+        self.enterContext(patch.object(dispatch, "_open_ticket_prs", return_value=[]))
 
     def test_four_slots_fetch_frontier_once(self):
         rows = [ticket(n, f"2026-01-{n:02d}", body="unbound") for n in range(1, 21)]

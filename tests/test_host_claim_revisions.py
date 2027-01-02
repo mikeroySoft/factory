@@ -78,9 +78,17 @@ class HostClaimRevisionTest(unittest.TestCase):
 
     def test_single_host_unclaim_keeps_original_argument_order(self):
         single = self.dispatcher(None)
+        # Supply the legacy provenance reads separately; the assertion below tracks the edit.
+        self.github.issue["assignees"] = [{"login": "@me"}]
+        self.enterContext(mock.patch.object(single, "gh_json", side_effect=lambda args: (
+            {"login": "@me"} if args == ["api", "user"] else [[]] if args[0] == "api"
+            else copy.deepcopy(self.github.issue))))
         transition = ["--remove-label", "ready-for-agent", "--add-label", "ready-for-human"]
         for assignee_last in (False, True):
             with self.subTest(assignee_last=assignee_last):
+                # Each ordering is a separate pre-upgrade transition.
+                self.github.issue["assignees"] = [{"login": "@me"}]
+                single.EVENTS = single.FACTORY / f"legacy-order-{assignee_last}.jsonl"
                 self.github.calls.clear()
                 single.unclaim(7, *transition, check=True, assignee_last=assignee_last)
                 assignment = ["--remove-assignee", "@me"]
@@ -445,6 +453,7 @@ class HostClaimRevisionTest(unittest.TestCase):
             with self.subTest(target=target):
                 self.github.comments.clear()
                 tank._HOST_CLAIMS.clear()
+                tank.EVENTS = tank.FACTORY / f"pre-host-{target}.jsonl"
                 source = "ready-for-human" if target == "ready-for-agent" else "ready-for-agent"
                 self.github.issue["labels"] = [{"name": source}]
                 self.github.issue["assignees"] = [{"login": "@me"}]

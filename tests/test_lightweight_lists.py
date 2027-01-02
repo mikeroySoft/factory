@@ -223,6 +223,7 @@ class LightweightListsTest(unittest.TestCase):
                 self.assertFalse(any(call.args[0][:3] == ["gh", "pr", "merge"] for call in run.call_args_list))
 
     def test_frontier_reads_bodies_only_for_schedulable_candidates(self):
+        self.enterContext(patch.object(dispatch, "_open_ticket_prs", return_value=[]))
         rows = [
             {"number": 1, "title": "initiative", "labels": [{"name": "initiative"}], "assignees": []},
             {"number": 2, "title": "assigned", "labels": [], "assignees": [{"login": "alice"}]},
@@ -246,6 +247,7 @@ class LightweightListsTest(unittest.TestCase):
         self.assertEqual([row["held"] for row in result], ["initiative record", "assigned", "blocked by #99"])
 
     def test_frontier_body_read_preserves_pinned_priority_order(self):
+        self.enterContext(patch.object(dispatch, "_open_ticket_prs", return_value=[]))
         from factory import schedule
         from tests.test_schedule import REPO, ticket
 
@@ -387,6 +389,7 @@ class LightweightListsTest(unittest.TestCase):
         self.assertEqual(body_reads, ["Blocked by: #99", "", "Blocked by: #99"])
 
     def test_discovery_body_cache_preserves_priority_and_expires_with_pass(self):
+        self.enterContext(patch.object(dispatch, "_open_ticket_prs", return_value=[]))
         from factory import schedule
         from tests.test_schedule import REPO, ticket
 

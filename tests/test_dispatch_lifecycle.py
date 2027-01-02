@@ -23,10 +23,26 @@ a = sys.argv[1:]
 if a == ["api", "rate_limit"]:
     print(json.dumps({"resources": {"core": {"remaining": 5000}, "graphql": {"remaining": 5000}}}))
     sys.exit(0)
+if a == ["api", "user"]:
+    print(json.dumps({"login": "runner"}))
+    sys.exit(0)
 if a[:3] == ["api", "--paginate", "--slurp"] and a[-1].endswith(("/labels?per_page=100", "/issues/comments?per_page=100")):
     print("[[]]")
     sys.exit(0)
-issue = {"number": 7, "title": "local change", "body": "Acceptance: make the local change", "comments": [], "labels": [{"name": "ready-for-agent"}], "assignees": [], "state": "OPEN"}
+if a[:2] in (["issue", "edit"], ["issue", "create"]):
+    for flag in ("--add-assignee", "--assignee", "--remove-assignee"):
+        if flag not in a:
+            continue
+        login = a[a.index(flag) + 1]
+        login = "runner" if login == "@me" else login
+        assignees = s.setdefault("assignees", [])
+        if flag == "--remove-assignee":
+            s["assignees"] = [name for name in assignees if name != login]
+        elif login not in assignees:
+            assignees.append(login)
+        p.write_text(json.dumps(s))
+issue = {"number": 7, "title": "local change", "body": "Acceptance: make the local change", "comments": [], "labels": [{"name": "ready-for-agent"}], "assignees": [{"login": x} for x in s.get("assignees", [])], "state": "OPEN"}
+approval = [{"name": "factory-approved"}] if s.get("approved") else []
 if s.get("sync"):  # the dispatcher filed a sync ticket; the only open issue until its PR merges
     issue = {**issue, "title": "upstream sync: 1 commit(s) at local", "body": s["sync"], "state": "CLOSED" if s.get("merged") else "OPEN"}
 if a[:2] == ["issue", "view"]:
@@ -43,7 +59,7 @@ elif a[:2] == ["issue", "list"]:
 elif a[:2] == ["pr", "list"]:
     if s.get("pr") and not s.get("merged"):
         head = subprocess.run(["git", "-C", ".factory/wt-7", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-        print(json.dumps([{"number": 70, "state": "OPEN", "headRefName": "agent/7", "headRefOid": head, "baseRefName": "main", "isDraft": False, "labels": [{"name": "factory-approved"}], "reviewRequests": [], "reviewDecision": "APPROVED"}]))
+        print(json.dumps([{"number": 70, "state": "OPEN", "headRefName": "agent/7", "headRefOid": head, "baseRefName": "main", "isDraft": False, "labels": approval, "reviewRequests": [], "reviewDecision": "APPROVED"}]))
     else:
         print("[]")
 elif a[:2] == ["pr", "create"]:
@@ -52,7 +68,11 @@ elif a[:2] == ["pr", "create"]:
     print("https://example.invalid/pull/70")
 elif a[:2] == ["pr", "view"]:
     head = subprocess.run(["git", "-C", ".factory/wt-7", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-    print(json.dumps({"number": 70, "headRefName": "agent/7", "headRefOid": head, "baseRefName": "main", "state": "OPEN", "reviewDecision": "", "isDraft": False, "labels": [{"name": "factory-approved"}], "title": "local change"}))
+    print(json.dumps({"number": 70, "headRefName": "agent/7", "headRefOid": head, "baseRefName": "main", "state": "MERGED" if s.get("merged") else "OPEN", "reviewDecision": "", "isDraft": False, "labels": approval, "title": "local change"}))
+elif a[:2] == ["pr", "edit"]:
+    if "factory-approved" in a:
+        s["approved"] = "--add-label" in a
+        p.write_text(json.dumps(s))
 elif a[:2] == ["pr", "checks"]:
     print(json.dumps([{"name": "ci", "bucket": "pass" if s.get("merge_ready") else "pending"}]))
 elif a[:2] == ["pr", "merge"]:
@@ -1002,6 +1022,7 @@ class LocalCLI(unittest.TestCase):
                 return True, "- code: PASS", None, head
 
             with mock.patch.object(dispatch, "gh_json", return_value=pr), \
+                    mock.patch.object(dispatch, "_open_ticket_prs", return_value=[{"number": 70, **pr}]), \
                     mock.patch.object(dispatch, "worker_round", side_effect=worker), \
                     mock.patch.object(dispatch, "record_risk"), \
                     mock.patch.object(dispatch, "pr_gate_and_review", return_value=("APPROVE", "", False)), \

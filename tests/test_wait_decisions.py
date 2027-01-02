@@ -27,6 +27,7 @@ class WaitDecisions(unittest.TestCase):
             EVENTS=self.events, MAX_ACTIVE=1, MAX_ATTEMPTS=self.cfg.max_attempts,
         ))
         self.enterContext(patch.object(dispatch, "github_preflight", return_value=None))
+        self.enterContext(patch.object(dispatch, "_open_ticket_prs", return_value=[]))
         self.issue = {"number": 7, "title": "local ticket", "labels": []}
 
     def rows(self):

@@ -629,7 +629,7 @@ contain a structured, parseable test ID.
 
 
 `factory watch` also closes an open, unassigned issue it opened, still at `needs-triage`
-or `ready-for-agent` (never one handed to a human), as completed when its
+or `ready-for-agent` (never one handed to a human), with no open agent PR, as completed when its
 newest evidence (or its filing time) is at least 24 hours old, the failure is not
 happening now, and no install has commented evidence on it in the last 24 hours. An
 install that only commented never closes it. Each pass closes at most five; `--dry-run`
@@ -931,16 +931,14 @@ events one projected, bounded page at a time, so either host can requeue, large 
 payloads do not block preparation, and later manager failures do not hide the pin.
 Unpinned tickets stay unpinned; unavailable history refuses preparation.
 
-Host-pinned requeues, requeues that leave another account assigned, and resumes
-bound to a host claim publish a `Factory requeue decision:` comment before changing
-labels. The bound host matches the decision to its author's `ready-for-agent`
-transition in the issue timeline. Each decision opens at most one local generation;
-later label transitions do not replay it. Unreadable or malformed shared intent
-never authorizes open-PR recovery. A completed, lapsed election can release an open
-PR only on its owning host, with a confirmed `resume` naming that election. This
-keeps the existing branch and checkout and leaves the PR's draft, hold and approval
-unchanged. For ordinary host-pinned admission, unreadable shared intent escalates
-before launch if claim ownership has already been verified.
+Guarded requeues with an open PR, a host pin, or an assignee other than the
+deciding actor publish a `Factory requeue decision:` comment before changing labels.
+Dispatch matches it to the author's `ready-for-agent` event. An open PR can be
+released only if it is unapproved and the decision names that PR. If there is an
+expired election, the decision must also name its nonce and only its owning host
+can accept it. Both `resume` and `fresh` work on single-host installs without an
+election. A confirmed decision is consumed once; a later label change, stale
+receipt, or malformed evidence does not authorize another worker.
 
 `requeue_agent` takes an optional `intent`. With `resume` (the default, and what a
 plain relabel means), the branch, worktree and refresh context are kept. Before
@@ -1175,7 +1173,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    A failed GitHub login lookup instead refuses with outcome `mechanism_failure`
    and reason `github_command_failed`; connection failures are not identity mismatches.
 2. **Schedule and claim.** Eligibility first: open `ready-for-agent` issues that
-   are not initiatives, not assigned and have no open `Blocked by` edge; then
+   are not initiatives, not assigned, not waiting on an open `agent/<ticket>`
+   PR and have no open `Blocked by` edge; then
    capacity (`max_active` minus held ticket locks) and the experiment slot (at
    most one `experiment`-labelled ticket active; production delivery gets the
    rest). A ticket whose Plan binding admission would refuse (ambiguous or
@@ -1246,6 +1245,21 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    its lock is released, then the pass exits. Ticket `git fetch` and `git push`
    commands run one at a time, and every dispatcher log line from a ticket is
    tagged `#<n>` after the `[dispatch]` prefix.
+   Every exit clears the assignment its run set, including approval and
+   `--ticket` runs, and journals `assignee-cleared` with `ticket`, `login` and
+   `exit_path` when it actually removes an assignee. Cleanup uses the original
+   login even if a later pass authenticates as someone else. Existing human
+   assignments are kept. Explicit legacy label transitions check assignment
+   history before touching a pre-host assignment. Failed cleanup remains
+   retryable with its original exit path; a successful removal is not repeated
+   if updating its claim comment fails. A normal pass settles pending cleanup;
+   `--ticket` settles only the requested ticket. Filing does not assign.
+   An open `agent/<ticket>` PR holds the ticket even if the issue has no
+   assignee and even on `--ticket`. The dispatcher keeps the PR number so it
+   can check by number while GitHub's list catches up. Worker pushes cannot
+   replace a `factory-approved` head. Only an authenticated `requeue_agent`
+   resume or `lift_pr_hold` for the elected claim can resume an unapproved
+   open PR; a bare relabel, journal row, or nonce comment cannot.
    Every dispatcher `git fetch`, including the one that pins the root, gets up
    to three attempts, 2s and 8s apart, when git exits 128 with a transient
    remote failure: a cut-off ref listing, `early EOF`, `RPC failed`, a DNS
@@ -1711,8 +1725,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    refresh work to the ticket worker, or withdraw the label and escalate. A
    rebase (or sync-merge) conflict is routine work: the
    label is withdrawn, a `conflict-requeue` row records the PR, head and
-   conflicting files, and the ticket is released (unassigned, `ready-for-human`
-   removed, `ready-for-agent` added, including after a manager `FIX`) so the
+   conflicting files, and the ticket is released (`ready-for-human` removed,
+   `ready-for-agent` added, Factory's assignment cleared, including after
+   a manager `FIX`). Factory records a one-use release for the exact unapproved PR
+   and head, shared across hosts when claims are enabled, so the
    next claim runs a worker in the same worktree on
    the same `agent/<n>` branch with a brief to rebase onto current
    `origin/main`, resolve the conflicts, keep the approved intent, and not widen
@@ -1733,7 +1749,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    A passing re-run continues the normal push and review path and journals both
    reports in `gate-rerun`. If the re-run also fails, a `gate-requeue` row records
    both reports, the PR diff paths, whether the failure appears unrelated to those
-   paths, and the round; the open ticket is released to its existing worker profile
+   paths, and the round; the same one-use release admits the ticket's existing worker profile
    on the same `agent/<n>` branch. The worker brief includes both reports and the
    unrelated-failure assessment. This repeats for at most `review_rounds` gate
    requeues. A closed ticket, exhausted gate rounds, or a protected/add-only failure
@@ -2053,6 +2069,13 @@ pipeline runs. Unclaim always applies escalation/requeue labels; only the owning
 host can remove an existing claim's `@me`, host label and comment, even after expiry.
 An in-process claim must also match the elected nonce before cleanup. Tickets
 assigned before host claims were enabled retain the original `@me` release path.
+Approval clears only the assignment: the claim comment and host label stay as the
+completion evidence behind the open-PR hold, and the comment gains a second line,
+`Factory assignment: released`. A claim taken by a `--ticket` run over a person's
+assignment to the shared login carries `Factory assignment: human` instead. After
+either line, every host and later process treats an assignment to the shared login
+as a person's. If a claim attempt's own cleanup fails, its comment stays so another
+host can recover the assignment after TTL expiry.
 If the label/assignee edit fails, unclaim retains its comment and host label so
 another host can recover the assignment after TTL expiry. Successful host-label
 removals journal `claim-label-removed` receipts. The manager ignores those exact
@@ -3692,7 +3715,9 @@ For a held PR on an open `ready-for-agent` issue with an expired host election,
 `lift_pr_hold` records a nonce-bound `resume` decision and removes then re-adds
 `ready-for-agent` so GitHub emits the confirming label event. It preserves host
 labels and assignments and leaves dispatch to the owning host. It does not
-release live claims or relabel `ready-for-human` issues. When the preview skips
+release live claims or relabel `ready-for-human` issues. The issue's sole assignee
+identifies the factory account, unless a repository member's claim comment carries
+`Factory assignment: released`; then its author does. When the preview skips
 the issue resume, its expected effects say why.
 
 If removing `ready-for-agent` succeeds but re-adding it fails, the action makes

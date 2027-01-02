@@ -240,6 +240,8 @@ class RefreshGenerationTest(unittest.TestCase):
                      "action": {"name": "requeue_agent", "args": {"number": 9, "intent": "fresh"}}}):
             lifecycle.append(dispatch.EVENTS, row)
         with self.patched(), mock.patch.object(dispatch, "run_gate", return_value=(True, "gate ok")):
+            # The open PR has a factory receipt from the escalation the owner just released.
+            dispatch.record("pr-resume", **dispatch._new_pr_resume(9, [], source="escalate"))
             [ready] = dispatch.frontier()
             dispatch.process_ticket(ready, 30, False)
         pushed = self.github.head()
@@ -262,6 +264,8 @@ class RefreshGenerationTest(unittest.TestCase):
                     {"event": "human-decision", "ticket": 9, "status": "success", "actor": "alice",
                      "action": {"name": "requeue_agent", "args": {"number": 9, "intent": "fresh"}}}):
             lifecycle.append(dispatch.EVENTS, row)
+        with self.patched():
+            dispatch.record("pr-resume", **dispatch._new_pr_resume(9, [], source="escalate"))
         return self.github.head()
 
     def committing_worker(self) -> list[str]:
@@ -369,7 +373,10 @@ class RefreshGenerationTest(unittest.TestCase):
         self.cfg.review_rounds = 2
         self.cfg.workers["default"] = self.committing_worker()
         self.github.assignees, self.github.pr_labels = [], set()
-        lifecycle.append(dispatch.EVENTS, {"event": "escalate", "ticket": 9, "code": "gate_failed", "reason": "x", "round": 1})
+        with self.patched():
+            dispatch.escalate(9, "x", None, code="gate_failed")
+        dispatch.configure(self.cfg)
+        self.github.issue_labels = {config.LABEL_AGENT}
         self.process()
         rounds = [(e["round"], e["deferred"]) for e in self.events("review-rework")]
         self.assertEqual(rounds, [(1, False), (2, False)])

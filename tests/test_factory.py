@@ -2227,6 +2227,9 @@ PY
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 return original_run(cmd, *args, **kwargs)
 
+            self.enterContext(mock.patch.object(dispatch, "_open_ticket_prs", return_value=[]))
+            self.enterContext(mock.patch.object(dispatch, "host_claim_login", return_value="runner"))
+
             with mock.patch.dict(os.environ, {"PYTHONPATH": str(ROOT)}), \
                     mock.patch.object(dispatch, "gh_json", return_value=issue), \
                     mock.patch.object(dispatch, "run", side_effect=fake_run), \
@@ -4483,6 +4486,7 @@ class DispatchTest(unittest.TestCase):
             with mock.patch.object(
                     dispatch, "gh_json", return_value={"baseRefName": "main"},
             ), \
+                    mock.patch.object(dispatch, "_open_ticket_prs", return_value=[{"number": 100}]), \
                     mock.patch.object(dispatch, "run", side_effect=run_spy), \
                     mock.patch.object(dispatch, "run_gate", return_value=(True, "ok")), \
                     mock.patch.object(
@@ -4548,6 +4552,7 @@ class DispatchTest(unittest.TestCase):
                         else {"labels": [{"name": config.LABEL_PROTECTED_OVERRIDE}]}
                     ),
             ), \
+                    mock.patch.object(dispatch, "_open_ticket_prs", return_value=[{"number": 100}]), \
                     mock.patch.object(dispatch, "run", side_effect=run_spy), \
                     mock.patch.object(dispatch, "run_gate", return_value=(True, "ok")) as gated, \
                     mock.patch.object(
@@ -4596,6 +4601,7 @@ class DispatchTest(unittest.TestCase):
             with mock.patch.object(
                     dispatch, "gh_json", return_value={"baseRefName": "main"},
             ), \
+                    mock.patch.object(dispatch, "_open_ticket_prs", return_value=[{"number": 100}]), \
                     mock.patch.object(dispatch, "run", side_effect=run_spy), \
                     mock.patch.object(dispatch, "run_gate", return_value=(True, "ok")), \
                     mock.patch.object(
@@ -4749,6 +4755,7 @@ class DispatchTest(unittest.TestCase):
                 return real_run(cmd, *args, **kwargs)
 
             with mock.patch.object(dispatch, "gh_json", return_value={"baseRefName": "main"}), \
+                    mock.patch.object(dispatch, "_open_ticket_prs", return_value=[{"number": 102}]), \
                     mock.patch.object(dispatch, "run", side_effect=run_spy), \
                     mock.patch.object(dispatch, "run_gate", return_value=(True, "ok")), \
                     mock.patch.object(dispatch, "review", return_value=("APPROVE", "fine")), \

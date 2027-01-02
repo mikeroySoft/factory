@@ -67,8 +67,11 @@ class HostClaimMutationTest(unittest.TestCase):
         read, run = single.gh_json, single.run
         self.github.issue["labels"] = [{"name": "ready-for-human"}]
         self.github.issue["assignees"] = [{"login": "@me"}]
+        single.record("assignment", ticket=7, owner="factory", login="@me")
 
         def github(args):
+            if args[0] == "api" and args[-1] == "--slurp":
+                return [[]]
             if args[:2] == ["pr", "view"]:
                 return {"baseRefName": single.cfg.main}
             return read(args)
