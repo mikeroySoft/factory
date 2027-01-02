@@ -112,11 +112,32 @@ class ReleasedElectionResumeTest(unittest.TestCase):
                   "body": "Factory claim: looks wrong\nFactory assignment: released"}
         self.assertEqual(election(genuine, remark), (self.nonce, None))
         for comments in (
-            [outsider], [genuine, {**outsider, "author_association": "MEMBER"}],
+            [outsider],
             [{**genuine, "body": genuine["body"].partition("\n")[0]}],
             [{**genuine, "body": "quoted " + genuine["body"]}], [{**genuine, "body": None}], [],
         ):
             self.assertEqual(election(*comments), unassigned, comments)
+        self.assertEqual(election(genuine, {**outsider, "author_association": "MEMBER"}),
+                         (None, "linked issue has ambiguous released-claim authors"))
+
+    def test_current_approval_vetoes_an_authenticated_resume_and_push(self):
+        self.decide("lift_pr_hold", number=70)
+        [candidate] = self.module.frontier()
+        self.assertNotIn("held", candidate)
+        self.pr["labels"] = [{"name": "factory-approved"}]
+        self.assertEqual(self.module.frontier()[0]["held"], "open agent PR #70")
+        for forced in (False, True):
+            self.module.process_ticket(candidate, 1, False, forced=forced)
+        self.assertEqual(self.launched, ["tank"])
+        self.assertIsNone(self.module.push_agent(self.module.FACTORY / "wt-7", 7, "a" * 40, check=False))
+        self.assertFalse(any(args[:2] == ["git", "push"] for _, args in self.github.calls))
+
+    def test_lift_cannot_resume_a_different_pr_on_the_same_branch(self):
+        self.decide("lift_pr_hold", number=70)
+        self.pr["number"] = 71
+        self.assertEqual(self.module.frontier()[0]["held"], "open PR")
+        self.module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
+        self.assertEqual(self.launched, ["tank"])
 
 
 if __name__ == "__main__":

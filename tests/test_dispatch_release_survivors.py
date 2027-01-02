@@ -48,9 +48,16 @@ class DispatchReleaseSurvivors(unittest.TestCase):
 
     def test_unclaim_names_the_assignment_before_the_labels_by_default(self):
         single = self.dispatcher(None)
-        single.unclaim(7, "--remove-label", "ready-for-agent")
-        self.assertEqual(self.github.calls[-1][1][6:],
-                         ["--remove-assignee", "@me", "--remove-label", "ready-for-agent"])
+        self.github.issue["assignees"] = [{"login": "@me"}]
+        for assignee_last in (False, True):
+            with self.subTest(assignee_last=assignee_last):
+                single.record("assignment", ticket=7, owner="factory", login="@me")
+                self.github.issue["assignees"] = [{"login": "@me"}]
+                single.unclaim(7, "--remove-label", "ready-for-agent", assignee_last=assignee_last)
+                remove = ["--remove-assignee", "@me"]
+                labels = ["--remove-label", "ready-for-agent"]
+                self.assertEqual(self.github.calls[-1][1][6:],
+                                 labels + remove if assignee_last else remove + labels)
 
     def test_requeue_that_github_refuses_surfaces(self):
         single = self.dispatcher(None)
@@ -86,7 +93,7 @@ class DispatchReleaseSurvivors(unittest.TestCase):
                         if host:
                             self.github.add_claim(host, datetime.now(UTC))["user"] = {"login": "factory-bot"}
                         else:
-                            module.record("assignment", ticket=7, owner="factory")
+                            module.record("assignment", ticket=7, owner="factory", login="factory-bot")
                         self.github.issue["assignees"] = [{"login": login} for login in assigned]
                         module.unclaim(7, exit_path="ci_failed")
                     self.assertEqual(self.cleared(module), cleared)
@@ -113,6 +120,29 @@ class DispatchReleaseSurvivors(unittest.TestCase):
                     single.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
                 self.assertEqual(self.github.issue["assignees"], [{"login": "mia"}])
                 self.assertEqual(self.cleared(single), [(login, "done")])
+
+    def test_landing_without_provenance_does_not_remove_even_the_authenticated_login(self):
+        single = self.dispatcher(None)
+        self.github.issue["assignees"] = [{"login": "@me"}]
+        single.unclaim(7, "--remove-label", "ready-for-agent", "--add-label", "ready-for-human",
+                       exit_path="ci_failed")
+        self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
+        self.assertEqual(self.cleared(single), [])
+
+    def test_legacy_cleanup_preserves_a_human_assignment_from_the_timeline(self):
+        single = self.dispatcher(None)
+        self.github.issue["assignees"] = [{"login": "@me"}]
+        read = single.gh_json
+
+        def provider(args):
+            if any(arg.endswith("/timeline") for arg in args):
+                return [[{"event": "assigned", "assignee": {"login": "@me"}, "actor": {"login": "alice"}}]]
+            return read(args)
+
+        with mock.patch.object(single, "gh_json", side_effect=provider):
+            single.unclaim(7, "--remove-label", "ready-for-agent", "--add-label", "ready-for-human")
+        self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
+        self.assertEqual(self.cleared(single), [])
 
     def test_assignment_someone_already_removed_is_not_journaled_as_cleared(self):
         single = self.dispatcher(None)

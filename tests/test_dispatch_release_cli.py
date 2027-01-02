@@ -12,12 +12,18 @@ from tests import test_dispatch_lifecycle as support
 
 # The shared stand-in reports no assignees; this one keeps what the dispatcher edits.
 GH = support.GH.replace('"assignees": []', '"assignees": [{"login": x} for x in s.get("assignees", [])]').replace(
-    'if a[:2] == ["issue", "view"]:', '''if a[:2] == ["issue", "edit"] or a[:2] == ["issue", "create"]:
+    '[{"name": "factory-approved"}]', '([{"name": "factory-approved"}] if s.get("approved") else [])',
+).replace(
+    'if a[:2] == ["issue", "view"]:', '''if a[:2] == ["pr", "edit"] and "--add-label" in a:
+    s["approved"] = True
+    p.write_text(json.dumps(s))
+if a[:2] == ["issue", "edit"] or a[:2] == ["issue", "create"]:
     s.setdefault("gh", []).append(a)
     if "--add-assignee" in a or "--assignee" in a:
-        s["assignees"] = ["runner"]
+        s["assignees"] = list(dict.fromkeys([*s.get("assignees", []), "runner"]))
     if "--remove-assignee" in a:
-        s["assignees"] = []
+        login = a[a.index("--remove-assignee") + 1]
+        s["assignees"] = [value for value in s.get("assignees", []) if value != login]
     p.write_text(json.dumps(s))
 if a[:2] == ["issue", "view"]:''', 1)
 
@@ -64,7 +70,7 @@ class DispatchReleaseCLI(unittest.TestCase):
     def test_next_pass_settles_a_killed_runs_assignment_but_a_dry_run_only_reports(self):
         self.events.parent.mkdir(exist_ok=True)
         lifecycle.append(self.events, {"at": "2026-12-01T00:00:00Z", "event": "assignment",
-                                       "ticket": 7, "owner": "factory"})
+                                       "ticket": 7, "owner": "factory", "login": "runner"})
         state = json.loads(self.state.read_text())
         self.state.write_text(json.dumps({**state, "assignees": ["runner"]}))
         for args in (("--dry-run", "--ticket", "7"), ("--land-only",)):
@@ -77,6 +83,19 @@ class DispatchReleaseCLI(unittest.TestCase):
         self.assertEqual([(row["login"], row["exit_path"]) for row in lifecycle.read_events(self.events)
                           if row.get("event") == "assignee-cleared"], [("runner", "settled"), ("runner", "done")])
 
+
+    def test_hand_run_settles_only_its_ticket_with_the_original_login(self):
+        self.events.parent.mkdir(exist_ok=True)
+        for ticket, login in ((7, "old-runner"), (8, "other-runner")):
+            lifecycle.append(self.events, {"at": "2026-12-01T00:00:00Z", "event": "assignment",
+                                           "ticket": ticket, "owner": "factory", "login": login})
+        self.state.write_text(json.dumps({"assignees": ["old-runner", "runner", "other-runner"]}))
+        result = self.cli("dispatch", "--ticket", "7")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.state.read_text())["assignees"], ["runner", "other-runner"])
+        events = lifecycle.read_events(self.events)
+        self.assertEqual([(row["ticket"], row["login"]) for row in events if row["event"] == "assignee-cleared"],
+                         [(7, "old-runner")])
 
 if __name__ == "__main__":
     unittest.main()

@@ -944,7 +944,8 @@ def run_pass(
             continue
         if dry_run:
             print(f"[watch] would close #{previous['issue']} in {repo} for {fp} if it is still open, unassigned, "
-                  f"not with a human and quiet in every install (no newer evidence than {evidence_at})")
+                  f"without an open agent PR, not with a human and quiet in every install "
+                  f"(no newer evidence than {evidence_at})")
             closed += 1
             continue
         try:

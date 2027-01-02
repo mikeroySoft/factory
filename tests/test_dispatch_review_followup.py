@@ -69,9 +69,10 @@ class DispatchReviewFollowup(unittest.TestCase):
         self.assertEqual((self.github.issue, self.github.comments), before)
         self.assertEqual(self.launched, [])
 
-    def test_live_foreign_and_completed_publications_remain_holds(self):
+    def test_live_foreign_completed_and_bare_requeued_publications_remain_holds(self):
         module = self.dispatcher("tank")
-        for mode, hold in (("live", "host claim (tank)"), ("foreign", "open PR"), ("completed", "open PR")):
+        for mode, hold in (("live", "host claim (tank)"), ("foreign", "open PR"),
+                           ("completed", "open PR"), ("requeued", "open PR")):
             with self.subTest(mode=mode):
                 self.github.comments.clear()
                 self.github.issue["labels"] = [{"name": "ready-for-agent"}]
@@ -82,6 +83,11 @@ class DispatchReviewFollowup(unittest.TestCase):
                 elif mode == "completed":
                     module.record("claimed", ticket=7, claim_nonce=nonce, execution_id="completed")
                     module.record("approved", ticket=7, execution_id="completed")
+                elif mode == "requeued":
+                    self.github.comments.append({
+                        "id": 100, "body": f"Factory requeue: nonce={nonce}\nResume",
+                        "created_at": datetime.now(UTC).isoformat(), "user": {"login": "@me"},
+                    })
                 before = copy.deepcopy((self.github.issue, self.github.comments))
                 self.assertEqual(module.frontier()[0]["held"], hold)
                 module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)

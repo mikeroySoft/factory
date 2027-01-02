@@ -89,35 +89,24 @@ def _relabel_refused(escalation: dict, later: list[dict]) -> bool:
     return bool(escalation.get("relabel")) and not any(row.get("event") in _ASSIGNMENT_ROWS for row in later)
 
 
-def unreleased_since(events: list[dict], n: int) -> str | None:
-    """When `n` was last claimed or approved, or None once a later row handed it back for work.
-
-    Empty when the journal has neither, such as work another host ran.
-    """
-    rows = [row for row in events if row.get("ticket") == n]
-    for index in range(len(rows) - 1, -1, -1):
-        row, kind = rows[index], rows[index].get("event")
-        if kind in {"claimed", "approved"} or _relabel_refused(row, rows[index:]):
-            return row["at"]
-        if kind in {"escalate", "generation"} or _factory_release(row) or _owner_decision(row) or (
-            # Transitions with no row of their own; every other path journals its release first.
-            kind in _ASSIGNMENT_ROWS and row.get("exit_path") in {"unclaim", "worker_unavailable"}
-        ):
-            return None
-    return ""
-
-
-def assignment_owner(events: list[dict], n: int) -> str | None:
-    """Who made `n`'s `@me` assignment: `factory`, `human` or `nobody`; None when nothing says."""
-    return next((row["owner"] for row in reversed(events)
-                 if row.get("ticket") == n and row.get("event") in _ASSIGNMENT_ROWS), None)
+def assignment(events: list[dict], n: int) -> dict:
+    return next((row for row in reversed(events)
+                 if row.get("ticket") == n and row.get("event") in _ASSIGNMENT_ROWS), {})
 
 
 def unsettled_assignments(events: list[dict]) -> dict[int, dict]:
-    """The row behind each ticket still owed an unassignment or an escalation's label change."""
-    newest = {row["ticket"]: row for row in events
-              if row.get("event") in _ASSIGNMENT_ROWS or row.get("relabel")}
-    return {n: row for n, row in newest.items() if row.get("owner") == "factory" or row.get("relabel")}
+    """Pending issue edits and claim-comment updates are separate recovery steps."""
+    pending: dict[int, dict] = {}
+    for row in events:
+        if row.get("event") in _ASSIGNMENT_ROWS:
+            ticket = row["ticket"]
+            if row.get("finish") or row.get("event") == "assignment" and row.get("owner") == "factory":
+                pending[ticket] = row
+            else:
+                pending.pop(ticket, None)
+        elif row.get("event") == "assignment-release" or row.get("relabel"):
+            pending[row["ticket"]] = row
+    return pending
 
 
 def _settled(row: dict) -> bool:
@@ -195,6 +184,7 @@ def shared_requeue_state(
             or decision["actor"] != actor or decision["intent"] not in INTENTS
             or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
             or "election" in decision and not isinstance(decision["election"], str)
+            or "pr" in decision and (type(decision["pr"]) is not int or decision["pr"] < 1)
         ):
             raise ValueError("invalid shared requeue decision")
         if decision["decision"] not in seen:

@@ -814,7 +814,10 @@ def _resume_election(
         if comment.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
         and _valid_claim(comment)
         and dispatch.RELEASED_ASSIGNMENT in comment["body"].splitlines()
-    } or set(assignees)
+    }
+    if len(logins) > 1:
+        return None, "linked issue has ambiguous released-claim authors"
+    logins = logins or set(assignees)
     if len(logins) != 1:
         return None, "linked issue does not have exactly one assignee"
     assignee, = logins
@@ -872,6 +875,7 @@ def _pending_resume(cfg: Config, number: int, deadline: float) -> dict | None:
 
 def _requeue_intent(
     cfg: Config, number: int, actor: str, proposal_id: str, intent: str, election: str | None,
+    *, pr: int | None = None,
 ) -> dict:
     shared = {
         "repository": cfg.repo, "ticket": number, "actor": actor,
@@ -879,6 +883,8 @@ def _requeue_intent(
     }
     if election:
         shared["election"] = election
+    if pr is not None:
+        shared["pr"] = pr
     return _command_step(
         "requeue_intent",
         ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body",
@@ -924,6 +930,7 @@ def _lift_pr_hold(
     else:
         _resume_timeline(cfg, number, deadline)
     resume["resume_election"] = election
+    resume["resume_pr"] = target["number"]
     _sync_routing(resume, raw)
     return issue, resume
 
@@ -1029,7 +1036,8 @@ def prepare(
         release = _plan_request(cfg, request, actor, issue, None)
         if not request.get("resume_recovery"):
             release[:0] = [
-                _requeue_intent(cfg, number, actor, proposal_id, "resume", request["resume_election"]),
+                _requeue_intent(cfg, number, actor, proposal_id, "resume", request["resume_election"],
+                                pr=request["resume_pr"]),
                 _resume_unlabel(cfg, number),
             ]
         steps[:0] = [{**step, "request": index} for step in release]

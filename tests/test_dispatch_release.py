@@ -64,6 +64,20 @@ class DispatchRelease(unittest.TestCase):
                 self.assertIn("#7: skipped (open agent PR #70)", output.getvalue())
                 self.assertNotIn("would claim", output.getvalue())
 
+    def test_approval_while_worker_runs_blocks_publication_without_rerouting(self):
+        module = self.dispatcher(None)
+
+        def publish(wt, *args, **kwargs):
+            self.github.open_prs = [{"number": 70, "labels": [{"name": "factory-approved"}]}]
+            module.push_agent(wt, 7, "a" * 40)
+
+        with mock.patch.object(module, "push_and_pr", side_effect=publish):
+            module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+        self.assertEqual(self.github.issue["assignees"], [])
+        self.assertEqual(self.github.issue["labels"], [{"name": "ready-for-agent"}])
+        self.assertEqual(self.cleared(module), [(7, "@me", "held")])
+        self.assertFalse(any(args[:2] == ["git", "push"] for _, args in self.github.calls))
+
     def test_open_pr_holds_even_when_this_host_has_no_record_of_it(self):
         module = self.dispatcher(None)
         self.github.open_prs = [{"number": 70}, {"number": 71}]
@@ -94,25 +108,35 @@ class DispatchRelease(unittest.TestCase):
                 module.process_ticket(issue, 1, False)
                 self.assertEqual(self.launched, [host, host])
 
-    def test_finished_run_keeps_its_assignment_while_no_open_pr_can_hold_the_ticket(self):
-        module = self.dispatcher(None)
-        module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
-        self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
-        self.assertEqual(module.frontier()[0].get("held"), "assigned")
-        self.assertEqual(self.cleared(module), [])
-        # The next pass settles it once, and never under a live run's lock.
-        with module.ticket_lock(7).open("w") as lock:
-            module.fcntl.flock(lock, module.fcntl.LOCK_EX)
-            module.settle_assignments()
-        self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
-        self.github.open_prs = [{"number": 70}]
-        module.settle_assignments()
-        self.assertEqual(self.github.issue["assignees"], [])
-        self.assertEqual(self.cleared(module), [(7, "@me", "settled")])
-        self.assertEqual(module.frontier()[0].get("held"), "open agent PR #70")
-        calls = len(self.github.calls)
-        module.settle_assignments()
-        self.assertEqual(len(self.github.calls), calls)
+    def test_publication_holds_across_listing_lag_and_hosts_without_retaining_assignee(self):
+        for host in (None, "tank"):
+            with self.subTest(host=host):
+                self.setUp()
+                module = self.dispatcher(host)
+                pr = {"number": 70, "headRefName": "agent/7", "state": "OPEN",
+                      "labels": [{"name": "factory-approved"}]}
+
+                def publish(*args, module=module, **kwargs):
+                    module._record_publication(7, 70)
+                    return True
+
+                with mock.patch.object(module, "push_and_pr", side_effect=publish):
+                    module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+                self.assertEqual(self.github.issue["assignees"], [])
+                self.assertEqual(self.cleared(module), [(7, "@me", "done")])
+                other = self.dispatcher("ultron") if host else self.dispatcher_state(None)
+                self.after_ttl(other)
+                read = other.gh_json
+
+                def lookup(args, pr=pr, read=read):
+                    if args[:3] == ["pr", "view", "70"]:
+                        return pr
+                    return read(args)
+
+                with mock.patch.object(other, "gh_json", side_effect=lookup):
+                    self.assert_not_dispatched(other, "open agent PR #70")
+                    pr["state"] = "CLOSED"
+                    self.assertNotIn("held", other.frontier()[0])
 
     def test_one_ticket_that_cannot_settle_does_not_keep_the_others_waiting(self):
         for state in ("running", "settled meanwhile"):
@@ -121,7 +145,7 @@ class DispatchRelease(unittest.TestCase):
                 module = self.dispatcher(None)
                 self.github.issue["assignees"] = [{"login": "@me"}]
                 for ticket in (7, 8):
-                    module.record("assignment", ticket=ticket, owner="factory")
+                    module.record("assignment", ticket=ticket, owner="factory", login="@me")
                 locks = decisions._coordination_locks
 
                 @contextmanager
@@ -145,15 +169,21 @@ class DispatchRelease(unittest.TestCase):
             with self.subTest(host=host):
                 self.setUp()
                 module = self.dispatcher(host)
+
+                def publish(*args, module=module, **kwargs):
+                    module._record_publication(7, 70)
+                    return True
+
                 read = module.gh_json
-                with mock.patch.object(module, "gh_json", side_effect=lambda args, read=read: (
-                        [{"number": 70, "labels": []}] if args[:2] == ["pr", "list"] and "all" in args
-                        else read(args))):
+                with mock.patch.object(module, "push_and_pr", side_effect=publish), \
+                        mock.patch.object(module, "gh_json", side_effect=lambda args, read=read: (
+                            {"number": 70, "headRefName": "agent/7", "state": "CLOSED"}
+                            if args[:3] == ["pr", "view", "70"] else read(args))):
                     module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
-                self.assertEqual(self.github.issue["assignees"], [])
-                self.assertEqual(self.cleared(module), [(7, "@me", "done")])
-                self.after_ttl(module)
-                self.assertNotIn("held", module.frontier()[0])
+                    self.assertEqual(self.github.issue["assignees"], [])
+                    self.assertEqual(self.cleared(module), [(7, "@me", "done")])
+                    self.after_ttl(module)
+                    self.assertNotIn("held", module.frontier()[0])
 
     def exit_through(self, module, path):
         """Run ticket 7 to one exit while a human also assigns themselves mid-run."""
@@ -288,6 +318,18 @@ class DispatchRelease(unittest.TestCase):
                 self.assertFalse(module.lock_held(module.ticket_lock(7)))
                 self.assertEqual((self.cleared(module), module._HOST_CLAIMS), ([], {}))
 
+    def test_worker_unavailable_cleanup_retries_with_the_original_exit_path(self):
+        module = self.dispatcher("tank")
+        with self.failing_unassign(module), \
+                mock.patch.object(module, "worker_round", side_effect=FileNotFoundError("worker")), \
+                self.assertRaises(subprocess.CalledProcessError):
+            module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+        self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
+        module.settle_assignments()
+        self.assertEqual(self.github.issue["assignees"], [])
+        self.assertEqual(self.github.comments, [])
+        self.assertEqual(self.cleared(module), [(7, "@me", "worker_unavailable")])
+
     def test_failed_cleanup_never_replaces_the_original_interruption(self):
         module = self.dispatcher("tank")
         output = io.StringIO()
@@ -330,7 +372,7 @@ class DispatchRelease(unittest.TestCase):
                 later = self.dispatcher_state(host)
                 later.settle_assignments()
                 self.assertEqual(self.github.issue["assignees"], [])
-                self.assertEqual(self.cleared(later), [(7, "@me", "settled")])
+                self.assertEqual(self.cleared(later), [(7, "@me", "claim_failed")])
                 self.after_ttl(later)
                 self.assertNotIn("held", later.frontier()[0])
                 self.assertEqual(self.launched, [])
@@ -349,7 +391,9 @@ class DispatchRelease(unittest.TestCase):
             module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
         self.assertEqual(self.github.issue["assignees"], [])
         self.assertNotIn("released", self.github.comments[0]["body"])
+        self.github.issue["assignees"] = [{"login": "@me"}]  # a person's reassignment
         module.settle_assignments()
+        self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
         self.assertEqual(self.github.comments[0]["body"].splitlines()[1:], ["Factory assignment: released"])
         self.assertEqual(self.cleared(module), [(7, "@me", "done")])
         self.assertEqual(generation.unsettled_assignments(lifecycle.read_events(module.EVENTS)), {})
@@ -418,9 +462,7 @@ class DispatchRelease(unittest.TestCase):
         self.assert_not_dispatched(module, "open agent PR #70")
         for labels in ([{"name": "aaa"}, {"name": "zzz"}], []):
             self.github.open_prs = [{"number": 70, "labels": labels}]
-            self.assertNotIn("held", module.frontier()[0])
-        module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
-        self.assertEqual(self.launched, [None])
+            self.assert_not_dispatched(module, "open agent PR #70")
 
     def test_escalation_github_refused_holds_the_ticket_until_the_next_pass_applies_it(self):
         for host in (None, "tank"):
@@ -428,7 +470,8 @@ class DispatchRelease(unittest.TestCase):
                 self.setUp()
                 module = self.publishing(self.dispatcher(host))
                 with self.accepting_comments(module, refuse=["ready-for-human"]), \
-                        mock.patch.object(module, "pr_gate_and_review", return_value=("REJECT", "", False)):
+                        mock.patch.object(module, "pr_gate_and_review", return_value=("REJECT", "", False)), \
+                        self.assertRaises(subprocess.CalledProcessError):
                     module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
                 self.assertEqual(self.github.issue["assignees"], [{"login": "@me"}])
                 self.github.issue["assignees"] = []  # even without it, the escalation never took effect
@@ -472,7 +515,7 @@ class DispatchRelease(unittest.TestCase):
         self.assertEqual(self.github.comments, replacement)
         self.assertEqual(self.cleared(module), [])
 
-    def test_journaled_release_after_the_last_claim_resumes_the_open_pr(self):
+    def test_journaled_release_without_provider_authorization_holds_the_open_pr(self):
         owner = {"event": "human-decision", "action": {"name": "requeue_agent"}, "status": "success"}
         releases = (
             {"event": "escalate", "code": "ci_failed"}, {"event": "conflict-requeue"},
@@ -499,41 +542,38 @@ class DispatchRelease(unittest.TestCase):
                         module.record("escalate", ticket=ticket)
                     self.assertEqual(module.frontier()[0].get("held"), "open agent PR #70")
                     module.record(row["event"], ticket=7, **fields)
-                    self.assertEqual("held" in module.frontier()[0], row in others)
+                    self.assertEqual(module.frontier()[0]["held"], "open agent PR #70")
         module.record("conflict-requeue", ticket=7)
         module.record("review", ticket=7)
         self.github.issue["assignees"] = []
         module.process_ticket(module.frontier()[0], 1, False)
-        self.assertEqual(self.launched, [None])
+        self.assertEqual(self.launched, [])
 
-    def test_journaled_release_matches_ticket_numbers_by_value(self):
-        rows = json.loads('[{"ticket": 1269, "event": "claimed", "at": "x"}]')
-        self.assertEqual(generation.unreleased_since(rows, json.loads("1269")), "x")
-        self.assertEqual(generation.unreleased_since(rows, 1268), "")
+    def test_assignment_receipts_match_ticket_numbers_by_value(self):
         rows = json.loads('[{"ticket": 1269, "event": "assignment", "owner": "factory"},'
                           ' {"ticket": 1268, "event": "assignment", "owner": "human"},'
                           ' {"ticket": 1270, "event": "assignee-cleared", "owner": "nobody"}]')
-        self.assertEqual([generation.assignment_owner(rows, n) for n in (1267, 1268, json.loads("1269"), 1270)],
+        self.assertEqual([generation.assignment(rows, n).get("owner") for n in (1267, 1268, json.loads("1269"), 1270)],
                          [None, "human", "factory", "nobody"])
 
-    def test_shared_marker_releases_only_work_finished_before_it(self):
+    def test_bare_shared_markers_cannot_authorize_an_open_pr_resume(self):
         module = self.dispatcher("tank")
         self.github.open_prs = [{"number": 70}]
         now = datetime.now(UTC).replace(microsecond=0)
         nonce = "Factory requeue: nonce=00000000-0000-4000-8000-000000000001"
         escalated = "Factory dispatcher escalating: gate failed.\n" + nonce
         cases = [
-            (now + timedelta(seconds=5), nonce, "@me", True),
-            (now, nonce, "@me", True),
-            (now + timedelta(seconds=5), escalated, "@me", True),
-            (now - timedelta(seconds=5), nonce, "@me", False),
-            (now + timedelta(seconds=5), nonce, "aaa", False),
-            (now + timedelta(seconds=5), nonce, "0aa", False),
-            (now + timedelta(seconds=5), "quoted\n" + nonce, "zzz", False),
-            (now + timedelta(seconds=5), "quoted\n\n" + nonce, "@me", False),
-            (now + timedelta(seconds=5), None, "@me", False),
+            (now + timedelta(seconds=5), nonce, "@me"),
+            (now, nonce, "@me"),
+            (now + timedelta(seconds=5), escalated, "@me"),
+            (now - timedelta(seconds=5), nonce, "@me"),
+            (now + timedelta(seconds=5), nonce, "aaa"),
+            (now + timedelta(seconds=5), nonce, "0aa"),
+            (now + timedelta(seconds=5), "quoted\n" + nonce, "zzz"),
+            (now + timedelta(seconds=5), "quoted\n\n" + nonce, "@me"),
+            (now + timedelta(seconds=5), None, "@me"),
         ]
-        for at, body, login, released in cases:
+        for at, body, login in cases:
             with self.subTest(at=at, body=body, login=login):
                 stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
                 module.record("approved", ticket=7)
@@ -541,12 +581,12 @@ class DispatchRelease(unittest.TestCase):
                     journal.write(json.dumps({"event": "approved", "ticket": 7, "at": stamp}) + "\n")
                 self.github.comments = [
                     {"id": 1, "body": body, "created_at": at.isoformat(), "user": {"login": login}}]
-                self.assertEqual("held" not in module.frontier()[0], released)
-        # Without any local record, the marker alone names the last transition.
+                self.assertEqual(module.frontier()[0]["held"], "open agent PR #70")
+        # A different host also cannot use the marker as a release.
         ultron = self.dispatcher("ultron")
         self.github.comments = [{"id": 1, "body": nonce, "created_at": now.isoformat(), "user": {"login": "@me"}},
                                 {"id": 2, "body": "ghost", "created_at": now.isoformat(), "user": None}]
-        self.assertNotIn("held", ultron.frontier()[0])
+        self.assertEqual(ultron.frontier()[0]["held"], "open agent PR #70")
         # A single-host install never reads shared comments.
         self.assertEqual(self.dispatcher(None).frontier()[0]["held"], "open agent PR #70")
 

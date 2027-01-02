@@ -1,4 +1,4 @@
-"""Assignment-release receipts name the requeue path, and the requeued open PR stays eligible."""
+"""Assignment-release receipts name the requeue path without releasing the open-PR hold."""
 from __future__ import annotations
 
 import subprocess
@@ -16,13 +16,16 @@ class RequeueReleaseJournalTest(unittest.TestCase):
     dispatcher = test_host_claims.HostClaimRaceTest.dispatcher
     launch = test_host_claims.HostClaimRaceTest.launch
 
-    def test_deferred_releases_journal_the_actual_exit_and_resume_the_open_pr(self):
+    def test_deferred_releases_journal_the_actual_exit_and_hold_the_open_pr(self):
         for host in (None, "tank"):
             for path in ("mutation-proof-wait", "review-rework"):
                 with self.subTest(host=host, path=path):
                     self.setUp()
                     module = self.dispatcher(host)
-                    self.github.open_prs = [{"number": 70}]
+
+                    def publish(*args, **kwargs):
+                        self.github.open_prs = [{"number": 70}]
+                        return True
 
                     def review(*args, module=module, path=path):
                         if path == "mutation-proof-wait":
@@ -30,8 +33,8 @@ class RequeueReleaseJournalTest(unittest.TestCase):
                         module._record_rework(7, "a" * 40, "repair the branch", deferred=True)
                         raise KeyboardInterrupt  # the pass ends here; cleanup must not clear twice
 
-                    module.record("conflict-requeue", ticket=7)
-                    with mock.patch.object(module, "pr_gate_and_review", side_effect=review):
+                    with mock.patch.object(module, "push_and_pr", side_effect=publish), \
+                            mock.patch.object(module, "pr_gate_and_review", side_effect=review):
                         if path == "review-rework":
                             with self.assertRaises(KeyboardInterrupt):
                                 module.process_ticket(module.frontier()[0], 1, False)
@@ -44,15 +47,15 @@ class RequeueReleaseJournalTest(unittest.TestCase):
                     self.assertEqual([(row["ticket"], row["login"], row["exit_path"])
                                       for row in lifecycle.read_events(module.EVENTS)
                                       if row.get("event") == "assignee-cleared"], [(7, "@me", path)])
-                    self.assertNotIn("held", module.frontier()[0])
+                    self.assertEqual(module.frontier()[0]["held"], "open agent PR #70")
 
 
 class RefreshReleaseJournalTest(unittest.TestCase):
     setUp = refresh.RefreshConflictTest.setUp
     patched, events = refresh.RefreshConflictTest.patched, refresh.RefreshConflictTest.events
 
-    def test_conflict_requeue_names_its_path_and_hands_the_open_pr_back(self):
-        dispatch.record("assignment", ticket=9, owner="factory")
+    def test_conflict_requeue_names_its_path_and_keeps_the_pr_held(self):
+        dispatch.record("assignment", ticket=9, owner="factory", login="factory")
         dispatch.record("approved", ticket=9, pr=102, head=self.approved_head)
         with self.patched():
             self.assertEqual(dispatch.frontier()[0]["held"], "assigned")
@@ -60,7 +63,7 @@ class RefreshReleaseJournalTest(unittest.TestCase):
             self.assertEqual([(row["login"], row["exit_path"]) for row in self.events("assignee-cleared")],
                              [("factory", "conflict-requeue")])
             self.assertEqual(self.github.assignees, [])
-            self.assertNotIn("held", dispatch.frontier()[0])
+            self.assertEqual(dispatch.frontier()[0]["held"], "open agent PR #102")
 
     def test_refused_conflict_requeue_does_not_stop_the_land_pass(self):
         run = self.github.run
