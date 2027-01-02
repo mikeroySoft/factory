@@ -1,0 +1,42 @@
+name: XCTest macOS
+on:
+  pull_request:
+    paths:
+      - .github/workflows/xctest-macos.yml
+      - factory/gate.py
+      - tests/native/test_swift_target_identity.py
+      - tests/test_swift_bug_gate.py
+permissions:
+  contents: read
+jobs:
+  native-xctest:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      # SwiftPM 6.2's Swift Build does not instrument --enable-code-coverage builds.
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      FACTORY_XCTEST_VERBOSE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Verify both SwiftPM build systems and real Objective-C aliases
+        run: |
+          set -euo pipefail
+          swift --version
+          log="$RUNNER_TEMP/xctest.log"
+          uv run --frozen --no-managed-python python -u -m unittest -v \
+            tests.native.test_swift_target_identity.NativeXCTestReproTest \
+            tests.native.test_swift_target_identity.SwiftTargetIdentityTest.test_xctest_package_binding \
+            tests.native.test_swift_target_identity.SwiftTargetIdentityTest.test_xctest_compiled_out_with_generated_twin \
+            tests.native.test_swift_target_identity.SwiftTargetIdentityTest.test_xctest_repro_is_rejected_after_target_rename \
+            2>&1 | tee "$log"
+          if grep -Eq ' \.\.\. skipped|^OK \(skipped=' "$log"; then
+            exit 1
+          fi
+          for system in swiftbuild native; do
+            grep -F -- "Verified @objc(testBoundary) compiled-out and compiled repros with --build-system $system" "$log"
+          done

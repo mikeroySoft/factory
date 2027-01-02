@@ -890,17 +890,38 @@ because a partial rewrite or split may already have changed GitHub.
 ### Owner requeues and ticket generations
 
 A human who moves an escalated ticket back to `ready-for-agent` (by relabeling or with
-the guarded `requeue_agent` action) opens a new **generation** for it. Whichever stage
-first reads the live ticket in that state (land, manager or ticket) in a pass after the
-escalation's own journals one `generation` row with `generation`, `intent`, `source` (`label` or `requeue_agent`),
-`actor`, `decision` and `escalation_at`. Every round budget counts only the rows after
-it. That covers the escalation and manager rounds, frontier manager rounds,
-review-bounce rounds and conflict, gate and risk requeue rounds, so the ticket gets its
-full budget again. A factory release never opens a generation. The dispatcher and
+the guarded `requeue_agent` action) opens a new **generation** for it, journaled as one
+`generation` row ([receipt fields](docs/ticket-flow.md#generation-receipt)). A live pass,
+including `--land-only`, opens it before landing starts. It considers tickets whose latest
+escalation has no recorded release or outcome, looks them up by number (one request per
+100) and keeps the open `ready-for-agent` ones. It then reads each one's state, labels and
+assignees again under its ticket lock. Only that second read can open a generation. A
+closed, initiative, claim-held or `ready-for-human` ticket opens none, nor does one that
+admission would refuse for its assignee or for another login's host claim. With
+`host_name` unset, any `host:` label or trusted claim comment on the ticket refuses it,
+even one that appeared after the pass's repository check. A ticket whose
+lock is held, or whose read fails, is skipped without being escalated or stopping the
+pass; a failed lookup request skips only the tickets in it. If the `generation` row cannot
+be written, the pass fails before landing. The whole step is skipped while another
+dispatcher is landing, and on a host that `land_host` excludes from landing. The land, manager and
+ticket stages still check each ticket before they read a round budget, so a skipped release
+is picked up there or in a later pass. Resumes bound to a host claim are opened at
+admission. A dry run opens nothing.
+
+A merge, or a manager CLOSE or RESOLVE, settles the escalation before it. Relabeling such a
+ticket `ready-for-agent` opens no generation until it escalates again, so it continues on
+its current budget. The guarded `requeue_agent` action still opens one, with a null
+`escalation_at`. A triage `wontfix-proposal` settles nothing: overriding it by relabeling
+opens a generation as usual.
+
+Every round budget counts only the rows from that receipt on. That covers the escalation
+and manager rounds, frontier manager rounds, review-bounce rounds and conflict, gate and
+risk requeue rounds, so the ticket gets its full budget again. A factory release never
+opens a generation. The dispatcher and
 manager journal each of their own releases before relabeling: `conflict-requeue`,
 `gate-requeue`, `risk-requeue`, `mutation-proof-wait`, deferred `review-rework`, and RETRY, REWRITE,
 AUTHORIZE or ROUTE `manage` rows. A ticket that is back in `ready-for-agent` and
-unassigned after its latest escalation, with none of those rows after it, was released
+unassigned after its latest unsettled escalation, with none of those rows after it, was released
 by a human. A journal with no `generation` row is generation 0 and counts exactly as
 before.
 
@@ -1344,16 +1365,14 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    the declared test and requires a subsequent commit. It runs the test at its
    introduction commit (it must fail) and at HEAD (it must pass); both results
    are written to the gate report and decision trace.
-   Supported repro languages are Python (pytest/unittest), Rust, and Swift
-   Testing `@Test` functions in SwiftPM (including parameterized tests and
-   `@Suite` members). Swift IDs use `Suite.function` (or `function` for
-   top-level tests), with a package-qualified alias such as
-   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. XCTest repros
-   are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
-   write the repro as a Swift Testing `@Test` instead. Put it in a file absent
-   at the merge-base and leave that file unchanged after the test commit.
+   Supported repro languages are Python (pytest/unittest), Rust, and SwiftPM
+   (Swift Testing `@Test`, including parameterized tests and `@Suite` members,
+   and XCTest `test…` methods). Swift IDs use `Suite.function` (or `function` for
+   top-level Swift Testing), with a package-qualified alias such as
+   `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`. Put the repro in a
+   file absent at the merge-base and leave it unchanged after the test commit.
    Put any later tests in a separate file.
-   A crash counts as red only if the same declaration that passes at HEAD
+   For Swift Testing, a crash counts as red only if the same declaration that passes at HEAD
    entered its body, was the only test still running at exit, and the run
    exited unsuccessfully without timing out.
 
@@ -1370,6 +1389,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
 
    The gate passes `run` verbatim and appends the repro filter and reporting
    options, which any wrapper must forward to `swift test` for that package.
+   For XCTest, this includes `--enable-code-coverage`, `--scratch-path`,
+   `--disable-swift-testing`, and `--parallel --verbose --xunit-output <path>`.
+   Use the matching Swift toolchain's
+   `llvm-profdata` and `llvm-cov` (via `xcrun` on macOS).
    It does not remove existing options, so avoid filters or reporting options
    that conflict. Omit `swift_package` on unrelated checks. Only attempt-tier
    checks run repros (`when = "pr"` and `"release"` ones don't). If no such check
@@ -1386,11 +1409,26 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    failure or no evidence of the selected test lets the next check try; a
    recorded test failure stops selection. Only a check that records the test
    passing and exits successfully is rerun at the test-introduction commit,
-   where the test must fail or the Swift build must fail to compile. A skipped
-   test, zero or multiple matching functions in the repro file, or zero
+   where the test must fail. For Swift Testing only, a Swift compile failure can
+   also count as red. A skipped test, zero or multiple matching functions
+   in the repro file, or zero
    executed parameter cases do not establish a pass. If the test runs and fails
    at the test commit, it must be the declaration that passes at HEAD, not
    another one with the same name in a different `#if` branch.
+   For XCTest, each attempt must record exactly one `Module.Suite/method` in
+   SwiftPM's xUnit report, matching the module that compiled the declared source.
+   The result must agree with the exit status and one matching start and completion
+   in stdout; a skip is not a pass, and Linux stdout need not name the module.
+   Both attempts must produce fresh coverage for the declared method. Missing,
+   zero, ambiguous or unreadable coverage does not count. Use a directly
+   discoverable method with no selector alias or custom XCTest entry point.
+   Lifecycle code that could account for the counts (such as `setUp`), a
+   different method sharing counted lines, or an executed same-module overload
+   invalidates the proof. SwiftPM can report just one testcase for sync and async overloads.
+   This is not protection against deliberate in-process XCTest subversion inside
+   the declared test target. Swift Build needs a toolchain that instruments
+   `--enable-code-coverage` (SwiftPM 6.3 or later) and exactly one identifiable
+   `.xctest` bundle; packages that emit multiple bundles are rejected.
    A package-qualified Swift ID never selects a Rust test. An unqualified ID
    fails as ambiguous if the branch adds both a Swift test and another
    language's test with that name.

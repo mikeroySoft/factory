@@ -150,9 +150,9 @@ flowchart TB
 
 ## Bug reproduction
 
-`bug-repro` supports Python (pytest/unittest), Rust, and Swift Testing `@Test`
-functions in SwiftPM, including custom target paths, parameterized functions,
-and `@Suite` members.
+`bug-repro` supports Python (pytest/unittest), Rust, and SwiftPM: Swift Testing
+`@Test` functions (including custom target paths, parameterized functions and
+`@Suite` members) and XCTest `test…` methods.
 The handoff's `Repro test:` names the test, such as
 `HomeMedicineCardTests.hiddenAfter24h` or
 `packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`.
@@ -162,12 +162,20 @@ package counts. With no matching declaration, the gate fails and
 names the setting to add; unrelated checks need no declaration. The gate appends
 the filter and reporting options to `run` without rewriting it. Swift selects by
 execution at HEAD and uses only the selected check at the test commit. The gate
-requires red at the test-introduction commit and green at HEAD. XCTest repros
-are rejected pending [#1320](https://github.com/mikeroySoft/factory/issues/1320);
-write a Swift Testing `@Test` repro instead. Introduce it in a new file and
-leave that file unchanged after the test commit; put later tests in a separate
-file. Existing Swift test files and SwiftPM manifests at or above them are
-immutable on bug tickets, independently of the configured checks and SwiftPM.
+requires red at the test-introduction commit and green at HEAD. XCTest wrappers
+must forward the filter, `--enable-code-coverage`, `--scratch-path`,
+`--disable-swift-testing`, and `--parallel --verbose --xunit-output <path>` to
+`swift test` for the declared package. Each run needs one `Module.Suite/method`
+in SwiftPM's xUnit report, a matching stdout completion and exit status, and
+fresh LLVM coverage of the declared body. Linux stdout can omit the module;
+the xUnit report cannot. A skip or compile error does not count. This evidence
+does not defend against deliberate in-process XCTest subversion inside the
+declared test target. Swift Build
+needs SwiftPM 6.3 or later for coverage; packages that emit multiple `.xctest`
+bundles fail closed. Introduce the repro in a new file and leave it unchanged
+after the test commit; put later tests in a separate file. Existing Swift test
+files and SwiftPM manifests at or above them are immutable on bug tickets,
+independently of the configured checks and SwiftPM.
 Semantic shadowing from another file is outside this static guarantee and
 tracked separately for runtime test inventory on Swift hosts. See
 [the gate contract](../README.md).
@@ -175,10 +183,36 @@ tracked separately for runtime test inventory on Swift hosts. See
 ## Owner requeues
 
 The human `RFH` to `RFA` edge opens a ticket generation (`dispatch.observe_owner_requeue`,
-projected by `factory/generation.py`). The land, manager and ticket stages each check it
-at their first live read of the ticket, before they read a round budget. Factory
-`RFA` edges journal their release first and never open one. See
+projected by `factory/generation.py`), unless the ticket merged or the manager closed or
+resolved it after its latest escalation. `dispatch.observe_owner_requeues` checks released
+tickets before `dispatch.land_pass`, on a direct read under the merge and ticket locks.
+It does nothing on a host that `land_host` excludes from landing. A failed read skips the
+ticket; a failed receipt write stops the pass before landing.
+The land, manager and ticket stages each check again at their first live read of the
+ticket, before they read a round budget. Factory `RFA` edges journal their release first
+and never open one. See
 [Owner requeues and ticket generations](../README.md#owner-requeues-and-ticket-generations).
+
+### Generation receipt
+
+Each release is journaled once, as one `events.jsonl` row with these fields. All are always
+present except the last two.
+
+| Field | Value |
+|-------|-------|
+| `at` | UTC time the release was observed, `YYYY-MM-DDTHH:MM:SSZ`. |
+| `event` | `"generation"`. |
+| `kind` | `"generation"`, for every intent and source. Rows written before #671 lack it. |
+| `ticket` | Issue number, integer. |
+| `cause` | `"owner_requeue"`. |
+| `generation` | Integer, the previous generation plus one; a ticket starts in generation 0. |
+| `intent` | `"resume"` or `"fresh"`. A plain relabel is `"resume"`. |
+| `source` | `"label"` for a plain relabel, `"requeue_agent"` for the guarded action. |
+| `actor` | Login that applied the guarded action; null for a plain relabel. |
+| `decision` | ID of the guarded action's decision; null for a plain relabel. |
+| `escalation_at` | `at` of the released escalation; null when this host's journal has no unreleased, unsettled escalation for the ticket (a guarded requeue after a factory release or a manager CLOSE, for example), or its row has no `at`. |
+| `execution_id` | ID of the lifecycle execution that observed the release. Omitted outside an execution, never null. |
+| `dispatcher_run_id` | ID of the dispatcher pass; null when the execution is not part of one. Omitted together with `execution_id`. |
 
 ## Manager CLOSE and command failures
 

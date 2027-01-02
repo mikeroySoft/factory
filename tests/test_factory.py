@@ -3077,13 +3077,14 @@ class DispatchTest(unittest.TestCase):
 
     def test_resume_context_reports_unchanged_changed_and_unavailable_source(self) -> None:
         import hashlib
+        from datetime import datetime, timedelta
         from unittest import mock
 
         from factory import binding, dispatch, results
 
-        # The fixture's dates are fixed, so its 365-day retention window must not follow the real clock.
-        now = results.datetime(2026, 12, 1, tzinfo=UTC)
-        clock = self.enterContext(mock.patch.object(results, "_now", return_value=now))
+        # Keep the older fixtures past payload expiry but within metadata retention.
+        now = datetime(2026, 4, 15, tzinfo=UTC)
+        self.enterContext(mock.patch.object(results, "_now", return_value=now))
 
         def make_baseline(initiative: int, marker: str) -> dict:
             sections = {name: f"{name} {marker}" for name in binding.SECTIONS}
@@ -3237,9 +3238,7 @@ class DispatchTest(unittest.TestCase):
             source.write_bytes(long_handoff)
             issue = {"title": "t", "body": binding.render(prior_baseline), "comments": []}
             # Accepted within the 90-day payload window, unlike the expired fixtures above.
-            from datetime import datetime, timedelta
-            recent = datetime.now(UTC) - timedelta(hours=3)
-            clock.return_value = datetime.now(UTC)
+            recent = now - timedelta(hours=3)
             at = lambda hours: (recent + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
             events = [
                 {"event": "plan-bound", "ticket": n, "schema_version": 1, "baseline": prior_baseline, "issue": issue},
