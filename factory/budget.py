@@ -16,6 +16,7 @@ import contextvars
 import json
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Container
 from contextlib import contextmanager
@@ -59,10 +60,32 @@ def handover(rows: list[dict], host: str) -> str:
     return f"\n<!-- factory-budget {json.dumps(totals)} -->"
 
 
+def strip_handover(text: str) -> str:
+    return _HANDOVER.sub("", text)
+
+
 def split_handover(text: str) -> tuple[str, dict | None]:
-    """Shared requeue context without its `handover` line, and the totals in that line."""
+    """Strip a trailing marker, accepting only usable totals."""
     match = _HANDOVER.search(text)
-    return (text[:match.start()], json.loads(match[1])) if match else (text, None)
+    if match is None:
+        return text, None
+    context = text[:match.start()]
+    try:
+        totals = json.loads(match[1])
+    except (ValueError, RecursionError):
+        return context, None
+    measured = totals.get("measured_seconds")
+    if (
+        not isinstance(totals.get("host"), str) or not totals["host"]
+        or not isinstance(measured, dict) or not measured.keys() <= set(INPUTS)
+        or not all(
+            type(value) in (int, float) and 0 <= value <= sys.float_info.max
+            for value in (totals.get("elapsed_seconds"), *measured.values())
+        )
+        or sum(float(value) for value in measured.values()) > sys.float_info.max
+    ):
+        return context, None
+    return context, totals
 
 
 def handed_over(comments: list[dict], login: str) -> str:
@@ -76,7 +99,8 @@ def handed_over(comments: list[dict], login: str) -> str:
         elif (comment.get("user") or {}).get("login", "").casefold() == login.casefold():
             if body.startswith("Factory dispatcher escalating:"):
                 line = ""
-            elif body.startswith("Factory requeue: nonce=") and (match := _HANDOVER.search(body)):
+            elif (body.startswith("Factory requeue: nonce=") and (match := _HANDOVER.search(body))
+                  and split_handover(match[0])[1] is not None):
                 line = match[0]
     return line
 

@@ -906,7 +906,7 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
             elected["owner_requeue_error"] = str(exc)
     context = elected.get("requeue", "") if elected else context
-    return claims, budget.split_handover(context)[0] + budget.handed_over(comments, login)
+    return claims, budget.strip_handover(context) + budget.handed_over(comments, login)
 
 
 def host_claims(n: int) -> list[dict]:

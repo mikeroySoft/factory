@@ -31,7 +31,13 @@ from factory import (
     watch,
 )
 from tests import test_dispatch_lifecycle as fixtures
-from tests import test_host_claims, test_host_config, test_manager_fix_outcomes, test_settings
+from tests import (
+    test_host_claim_transitions,
+    test_host_claims,
+    test_host_config,
+    test_manager_fix_outcomes,
+    test_settings,
+)
 
 MONOTONIC = time.monotonic
 COMMUNICATE = subprocess.Popen.communicate
@@ -419,6 +425,38 @@ class OtherHostTest(unittest.TestCase):
         third, _ = self.round(tank, "tank", (1, 1, 1), "APPROVE")
         self.assertEqual(third[:2], (240 * 60, (240 + 90) * 60))
         self.assertEqual(third[2], {**dict.fromkeys(budget.INPUTS, 0), "attempt_gate": 30 * 60, "review": 10 * 60})
+
+    def test_bad_worker_handoff_does_not_block_admission_unclaim_or_escalation(self):
+        self.github = test_host_claim_transitions.TimelineGitHub()
+        tank = self.dispatcher("tank")
+        wt = tank.FACTORY / "wt-7"
+        (wt / ".factory").mkdir()
+        (wt / ".factory" / "handoff-7.md").write_text("Notes\n<!-- factory-budget {…} -->")
+        self.github.add_claim("tank", datetime.now(UTC))
+        tank.escalate(7, "first escalation", None, code="gate_failed")
+        tank.unclaim(7, "--remove-label", "ready-for-human", "--add-label", "ready-for-agent", check=True)
+        [issue] = tank.frontier()
+        self.assertNotIn("held", issue)
+        tank.process_ticket(issue, 90, False)
+        self.assertEqual(self.launched, ["tank"])
+        tank.escalate(7, "second escalation", None, code="gate_failed")
+        self.assertEqual(self.github.issue["assignees"], [])
+        self.assertEqual(self.github.issue["labels"], [{"name": "ready-for-human"}])
+
+    def test_unusable_requeue_receipts_do_not_replace_usable_totals(self):
+        valid = budget.handover([{"event": "dispatch-budget", "elapsed_seconds": 30,
+                                 "measured_seconds": {"review": 10}}], "tank")
+        for payload in (
+            "{…}", "{}", '{"host":"tank","elapsed_seconds":NaN,"measured_seconds":{}}',
+            '{"host":"tank","elapsed_seconds":30,"measured_seconds":{"review":[]}}',
+            '{"host":"tank","elapsed_seconds":-1,"measured_seconds":{}}',
+        ):
+            with self.subTest(payload=payload):
+                comments = [
+                    {"user": {"login": "bot"}, "body": "Factory requeue: nonce=n\nnotes" + suffix}
+                    for suffix in (valid, f"\n<!-- factory-budget {payload} -->")
+                ]
+                self.assertEqual(budget.handed_over(comments, "bot"), valid)
 
     def test_totals_in_force(self):
         def comment(body, login="factory", association="NONE"):
