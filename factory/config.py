@@ -160,6 +160,11 @@ class Check:
     proof: str | None = None
     swift_package: Path | None = None
 
+    @property
+    def mutation(self) -> bool:
+        """It runs mutants, whatever the repository calls it."""
+        return self.name == "mutation" or self.proof == MUTATION_PROOF or "scripts/mutation.py" in self.run
+
 
 @dataclass(frozen=True)
 class BandRule:

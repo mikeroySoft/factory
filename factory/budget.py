@@ -13,6 +13,8 @@ the dispatcher turns the budget off before it ends a ticket, so an expired one c
 from __future__ import annotations
 
 import contextvars
+import json
+import re
 import subprocess
 import time
 from collections.abc import Callable
@@ -20,12 +22,14 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from factory import lifecycle
+from factory import generation, lifecycle
 
 # Seconds measured, each counted once: `worker_gate` is a worker running `factory gate` itself,
 # and `pr_gate` excludes the `mutation` check it runs.
 INPUTS = ("worker_gate", "attempt_gate", "pr_gate", "mutation", "review")
 CURRENT = contextvars.ContextVar("dispatch_budget", default=None)
+# Ends the comment that requeues a ticket: another host's journal does not have these totals.
+_HANDOVER = re.compile(r"\n<!-- factory-budget (\{.*\}) -->\Z")
 
 
 class BudgetExceeded(Exception):
@@ -46,26 +50,74 @@ def effective_minutes(rows: list[dict]) -> str:
     return minutes(row["effective_seconds"]) if row else "unknown"
 
 
+def handover(rows: list[dict], host: str) -> str:
+    """The line a requeue comment ends with, from the ticket's rows in its current generation."""
+    row = latest(rows)
+    if row is None:
+        return ""
+    totals = {"host": host, **{key: row[key] for key in ("elapsed_seconds", "measured_seconds")}}
+    return f"\n<!-- factory-budget {json.dumps(totals)} -->"
+
+
+def split_handover(text: str) -> tuple[str, dict | None]:
+    """Shared requeue context without its `handover` line, and the totals in that line."""
+    match = _HANDOVER.search(text)
+    return (text[:match.start()], json.loads(match[1])) if match else (text, None)
+
+
+def handed_over(comments: list[dict], login: str) -> str:
+    """The last `handover` line in the ticket's comments (oldest first) by the factory's `login`.
+    An escalation or an owner requeue since then ended it."""
+    line = ""
+    for comment in comments:
+        body = comment.get("body") or ""
+        if generation.owner_decision(comment):
+            line = ""
+        elif (comment.get("user") or {}).get("login", "").casefold() == login.casefold():
+            if body.startswith("Factory dispatcher escalating:"):
+                line = ""
+            elif body.startswith("Factory requeue: nonce=") and (match := _HANDOVER.search(body)):
+                line = match[0]
+    return line
+
+
+def continued(rows: list[dict], totals: dict | None, host: str | None) -> list[dict]:
+    """`rows`, continued from the totals another host handed over unless this one counted more."""
+    if totals is None or totals["host"] == host:
+        return rows
+    known = [row for row in (latest(rows), {"event": "dispatch-budget", **totals}) if row]
+    return [max(known, key=lambda row: row["elapsed_seconds"])]
+
+
 def _mark(journal: Path) -> tuple:
     """Where and when `_gate_seconds` starts counting."""
     return lifecycle.journal_mark(journal), time.time()
 
 
-def _gate_seconds(journal: Path, mark: tuple, wanted: Callable[[dict], bool]) -> float:
-    """Wall time since `mark` during which an execution with a `wanted` row ran; one still
-    running counts up to now, and time several share counts once."""
+def _at(row: dict) -> float:
+    return datetime.fromisoformat(row["at"]).timestamp()
+
+
+def _gate_seconds(
+    journal: Path, mark: tuple, wanted: Callable[[dict], bool],
+    open_end: Callable[[dict, list[dict], float], float] = lambda enter, rows, now: now,
+) -> float:
+    """Wall time since `mark` during which an execution with a `wanted` row ran; time several
+    share counts once. `open_end` says when one without an `exit` row stopped: by default now."""
     position, since = mark
     rows = [row for row in lifecycle.rows_since(journal, position) if row.get("event") == "lifecycle"]
     ids = {row["execution_id"] for row in rows if wanted(row)}
-    started, ended = (
-        {row["execution_id"]: datetime.fromisoformat(row["at"]).timestamp()
-         for row in rows if row["kind"] == kind}
-        for kind in ("enter", "exit")
+    entered, exited = (
+        {row["execution_id"]: row for row in rows if row["kind"] == kind} for kind in ("enter", "exit")
     )
     now = time.time()
+    spans = [
+        (_at(entered[execution]),
+         _at(exited[execution]) if execution in exited else open_end(entered[execution], rows, now))
+        for execution in ids & entered.keys()
+    ]
     seconds, covered = 0.0, since
-    for start, end in sorted((started[execution], ended.get(execution, now))
-                             for execution in ids & started.keys() if started[execution] >= since):
+    for start, end in sorted(span for span in spans if span[0] >= since):
         seconds += max(0, end - max(start, covered))
         covered = max(covered, end)
     return seconds
@@ -88,6 +140,7 @@ class Budget:
         self.earlier_work = self.spent - sum(self.measured.values())
         self.started = time.monotonic()
         self._worker = None  # set by `worker`, read by `credit_worker`
+        self._seen_running = {}  # a worker's own gates, by execution: when their process was last alive
 
     def elapsed(self) -> float:
         return self.spent + time.monotonic() - self.started
@@ -132,10 +185,20 @@ class Budget:
         """Count the running worker's own gates so far; returns the deadline they move."""
         execution_id, mark, started, before = self._worker
         seconds = _gate_seconds(self.journal, mark, lambda row: (
-            (row["stage"], row["parent_execution_id"]) == ("gate", execution_id)))
+            (row["stage"], row["parent_execution_id"]) == ("gate", execution_id)), self._open_gate_end)
         # Journal times are wall clock: a clock step must not buy the worker time.
         self.measured["worker_gate"] = before + min(seconds, time.monotonic() - started)
         return self.deadline()
+
+    def _open_gate_end(self, enter: dict, rows: list[dict], now: float) -> float:
+        """A worker can kill its own gate, which then never journals its exit. It ran until it was
+        last seen alive, or until the last row it or one of its checks wrote."""
+        execution = enter["execution_id"]
+        match lifecycle._process_state(enter["process"]):
+            case "alive":
+                self._seen_running[execution] = now
+        return max(self._seen_running.get(execution, _at(enter)), *(
+            _at(row) for row in rows if execution in (row["execution_id"], row["parent_execution_id"])))
 
 
 @contextmanager
@@ -158,7 +221,7 @@ def measured(stage: str, timeout: float | None = None):
         seconds = time.monotonic() - started
         if stage == "pr_gate":
             mutation = min(seconds, _gate_seconds(budget.journal, mark, lambda row: (
-                (row["ticket"], row["kind"], row.get("check")) == (budget.ticket, "check", "mutation"))))
+                (row["ticket"], row["kind"], row.get("mutation")) == (budget.ticket, "check", True))))
             budget.measured["mutation"] += mutation
             seconds -= mutation
         budget.measured[stage] += seconds

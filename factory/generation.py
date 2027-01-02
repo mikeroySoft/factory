@@ -128,6 +128,12 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
     }
 
 
+def owner_decision(comment: dict) -> bool:
+    """A shared requeue decision by someone who may release a ticket."""
+    return ((comment.get("body") or "").startswith(SHARED_PREFIX)
+            and comment.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR"))
+
+
 def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
     """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
     return shared_requeue_state(comments, timeline, repo, n)[0]
@@ -140,13 +146,10 @@ def shared_requeue_state(
     decisions = {}
     seen = set()
     for comment in comments:
-        body = comment.get("body") or ""
-        if not body.startswith(SHARED_PREFIX):
-            continue
-        if comment.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
+        if not owner_decision(comment):
             continue
         try:
-            decision = json.loads(body[len(SHARED_PREFIX):])
+            decision = json.loads(comment["body"][len(SHARED_PREFIX):])
         except RecursionError as exc:
             raise ValueError("invalid shared requeue decision") from exc
         actor = comment["user"]["login"]

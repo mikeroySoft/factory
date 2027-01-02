@@ -2419,9 +2419,7 @@ def execute(args: argparse.Namespace, execution) -> int:
             fn = lambda: run([*cmd, "--duration", str(duration)], timeout=duration)
         else:
             fn = lambda: run(cmd)
-        mutation = (check.name == "mutation" or check.proof == config.MUTATION_PROOF
-                    or "scripts/mutation.py" in check.run)
-        if args.tier != "pr" or cfg.mutation_slots is None or not mutation:
+        if args.tier != "pr" or cfg.mutation_slots is None or not check.mutation:
             return fn()
         with _mutation_slot(cfg.mutation_slots, lifecycle.current()) as waited:
             slot_waits[check.name] = waited
@@ -2440,6 +2438,7 @@ def execute(args: argparse.Namespace, execution) -> int:
         ("leak-scan", lambda: check_leaks(args.upstream[0] if args.upstream else args.base)),
     ] if args.tier == "attempt" else configured
     later_tier = {check.name: check.when for check in listed if check.when != args.tier}
+    mutations = {check.name for check in listed if check.mutation}
 
     results: list[tuple[str, str, str]] = (
         check_bug_reproduction(
@@ -2466,7 +2465,7 @@ def execute(args: argparse.Namespace, execution) -> int:
             with lifecycle.scope(
                 cfg.factory / "events.jsonl", "gate-check", lock=GPU_LOCK if gpu_lock else None
             ) as check:
-                check.emit("check", check=name)
+                check.emit("check", check=name, mutation=name in mutations)
                 passed, output = fn()
                 if not passed and check.outcome == "completed":
                     check.outcome = "product_feedback"

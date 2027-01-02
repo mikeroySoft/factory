@@ -18,9 +18,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from factory import budget, config, dispatch, lifecycle, manage, runner, settings, ticket_snapshot
+from factory import (
+    budget,
+    config,
+    dispatch,
+    generation,
+    lifecycle,
+    manage,
+    runner,
+    settings,
+    ticket_snapshot,
+    watch,
+)
 from tests import test_dispatch_lifecycle as fixtures
-from tests import test_host_config, test_manager_fix_outcomes, test_settings
+from tests import test_host_claims, test_host_config, test_manager_fix_outcomes, test_settings
 
 MONOTONIC = time.monotonic
 COMMUNICATE = subprocess.Popen.communicate
@@ -150,6 +161,70 @@ class HungStageTest(TicketTest):
         attempt, row = self.hang("review")
         self.assertEqual(attempt["gate"], "PASS")
         self.assertEqual(row["measured_seconds"]["review"], 1e6)
+
+
+class KilledWorkerGateTest(TicketTest):
+    def test_worker_that_killed_its_own_gate_and_went_on_is_stopped_at_the_floor(self):
+        """The gate died without an `exit` row; the clock then jumps past the floor."""
+        killed = self.base / "killed"
+        self.write_config(check=[sys.executable, "-c", "import time; time.sleep(20)"])
+        self.commit_config()
+        self.worker.write_text(
+            "import subprocess, sys, time\nfrom pathlib import Path\n"
+            f"journal = Path({str(self.events)!r})\n"
+            "gate = subprocess.Popen([sys.executable, '-m', 'factory', 'gate'])\n"
+            "while '\"stage\":\"gate-check\"' not in journal.read_text():\n    time.sleep(0.05)\n"
+            f"gate.kill()\ngate.wait()\nPath({str(killed)!r}).touch()\ntime.sleep(20)\n")
+        wall = time.time
+        started = MONOTONIC()
+        self.dispatch(
+            mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: 6000.0 if killed.exists() else 0.0),
+            mock.patch.object(dispatch.time, "time", side_effect=lambda: wall() + 6000 * killed.exists()),
+            mock.patch.object(dispatch, "WATCH_POLL", 0.05),
+        )
+        self.assertLess(MONOTONIC() - started, 20)
+        attempt, = self.journaled("attempt")
+        self.assertEqual((attempt["gate"], attempt["timeout"]), (None, "budget_min"))
+        row = self.journaled("dispatch-budget")[-1]
+        self.assertGreater(row["measured_seconds"]["worker_gate"], 0)
+        self.assertLess(row["measured_seconds"]["worker_gate"], 60)
+
+
+class MissingPgrepTest(TicketTest):
+    def test_ticket_is_not_claimed_on_a_host_that_cannot_stop_a_hung_gate(self):
+        original = runner.shutil.which
+        self.dispatch(mock.patch.object(
+            runner.shutil, "which", side_effect=lambda tool, *args, **kwargs: (
+                None if tool == "pgrep" else original(tool, *args, **kwargs))))
+        refusal, = self.journaled("runner-infra")
+        self.assertEqual((refusal["reason"], refusal["ticket"]), ("runner_pgrep_missing", 7))
+        self.assertEqual(self.journaled("claimed") + self.journaled("attempt") + self.journaled("escalate"), [])
+        self.assertIsNotNone(watch._host_reason(next(
+            row for row in self.journaled("lifecycle") if row["kind"] == "exit" and row["stage"] == "ticket")))
+
+
+class MutationNameTest(TicketTest):
+    def test_mutation_check_by_another_name_is_measured_as_mutation(self):
+        """`scripts/mutation.py` is an unused argument here: the gate classifies by it."""
+        self.write_config(extra=self.pr_check("-c", "import time; time.sleep(0.2)", "scripts/mutation.py").replace(
+            '"mutation"', '"mutants"'))
+        self.commit_config()
+        self.dispatch()
+        self.assertGreaterEqual(self.journaled("dispatch-budget")[-1]["measured_seconds"]["mutation"], 0.2)
+        checks = {row["check"]: row["mutation"] for row in self.journaled("lifecycle") if row["kind"] == "check"}
+        self.assertGreater(len(checks), 1)
+        self.assertEqual([name for name, mutation in checks.items() if mutation], ["mutants"])
+
+    def test_classification(self):
+        for name, proof, run, expected in (
+            ("mutation", None, [], True), ("lint", "mutation-v1", [], True),
+            ("lint", None, ["python", "scripts/mutation.py"], True), ("lint", None, ["lint"], False),
+            ("zlint", "mutation-v0", [], False), ("zlint", "mutation-v2", [], False),
+        ):
+            with self.subTest(name=name, proof=proof, run=run):
+                # As TOML gives them: equal to the constants, not the same objects.
+                name, proof = json.loads(json.dumps([name, proof]))
+                self.assertIs(config.Check(name, run, proof=proof).mutation, expected)
 
 
 class ReviewDeadlineTest(TicketTest):
@@ -284,6 +359,113 @@ class LaterPassTest(TicketTest):
         self.assertEqual(self.journaled("approved"), [])
 
 
+class OtherHostTest(unittest.TestCase):
+    """Two hosts with a journal each, sharing one GitHub repository."""
+
+    setUp = test_host_claims.HostClaimRaceTest.setUp
+    dispatcher = test_host_claims.HostClaimRaceTest.dispatcher
+    launch = test_host_claims.HostClaimRaceTest.launch
+    FINDINGS = "## Required fixes\n\n- `a.py:1` is wrong\n"
+
+    def round(self, module, host, minutes, verdict):
+        """One pass on `host`: `minutes` of (worker, gate, review). Returns what its worker started with."""
+        worker, gate, review = (60 * value for value in minutes)
+        seen = []
+
+        def worker_round(*args, **_kwargs):
+            allowance = budget.CURRENT.get()
+            seen.append((allowance.elapsed(), allowance.effective(), dict(allowance.measured), args[4]))
+            allowance.begin_attempt(1)
+            self.now += worker
+            with budget.measured("attempt_gate"):
+                self.now += gate
+            module.record("attempt", ticket=7, head="a" * 40, finished=True)
+            return self.launch(host)
+
+        def pr_gate_and_review(*_args):
+            with budget.measured("review"):
+                self.now += review
+            return verdict, self.FINDINGS, False
+
+        with mock.patch.multiple(module, worker_round=worker_round, pr_gate_and_review=pr_gate_and_review), \
+                mock.patch.object(module, "escalate") as escalate, \
+                mock.patch.object(module, "refresh_requeue_context", return_value=f"findings of {host}\n"):
+            module.process_ticket(module.frontier()[0], 90, False)
+        self.now += 1e6  # waiting for the next pass
+        return seen[0], escalate
+
+    def test_rework_resumed_on_another_host_continues_the_total(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        tank, ultron = self.dispatcher("tank"), self.dispatcher("ultron")
+        first, escalate = self.round(tank, "tank", (1000, 300, 100), "REVISE")
+        escalate.assert_not_called()
+        self.assertEqual(first[:2], (0, 90 * 60))
+        (elapsed, effective, measured, context), escalate = self.round(ultron, "ultron", (30, 20, 0), "APPROVE")
+        self.assertEqual(elapsed, 1400 * 60)
+        self.assertEqual(effective, 1440 * 60)
+        self.assertEqual(measured, {**dict.fromkeys(budget.INPUTS, 0), "attempt_gate": 300 * 60, "review": 100 * 60})
+        self.assertEqual(context, "findings of tank\n", "the totals are not part of the instructions")
+        self.assertEqual(escalate.call_args.kwargs["code"], "budget")
+        self.assertIn("hard wall-clock cap (1440 min) exceeded", escalate.call_args.args[1])
+
+    def test_returning_rework_continues_the_other_hosts_larger_total(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        tank, ultron = self.dispatcher("tank"), self.dispatcher("ultron")
+        self.round(tank, "tank", (100, 10, 5), "REVISE")
+        second, _ = self.round(ultron, "ultron", (100, 20, 5), "REVISE")
+        self.assertEqual(second[:2], (115 * 60, (115 + 90) * 60))
+        third, _ = self.round(tank, "tank", (1, 1, 1), "APPROVE")
+        self.assertEqual(third[:2], (240 * 60, (240 + 90) * 60))
+        self.assertEqual(third[2], {**dict.fromkeys(budget.INPUTS, 0), "attempt_gate": 30 * 60, "review": 10 * 60})
+
+    def test_totals_in_force(self):
+        def comment(body, login="factory", association="NONE"):
+            return {"body": body, "user": {"login": login}, "author_association": association}
+
+        def requeue(minutes, **kwargs):
+            rows = [{"event": "dispatch-budget", "elapsed_seconds": minutes, "measured_seconds": {}}]
+            return comment("Factory requeue: nonce=n\nfindings" + budget.handover(rows, "tank"), **kwargs)
+
+        owner = generation.SHARED_PREFIX + "{}"
+        for comments, minutes in (
+            ([], None), ([comment(None), {"body": "x"}], None), ([requeue(1), requeue(2)], 2),
+            ([requeue(1, login="Factory")], 1), ([requeue(1), comment("Factory requeue: nonce=m\n")], 1),
+            ([requeue(1), comment("thanks", login="mike", association="OWNER")], 1),
+            ([requeue(1, login="alice")], None), ([requeue(1, login="mallory")], None),
+            ([requeue(1), requeue(9, login="zed")], 1),
+            ([requeue(1), comment("Factory dispatcher escalating: x")], None),
+            ([requeue(1), comment("Factory dispatcher escalating: x", login="mallory")], 1),
+            ([requeue(1), comment(owner, login="mike", association="OWNER")], None),
+            ([requeue(1), comment(owner, login="mallory")], 1),
+            ([requeue(1), comment(owner, login="mike", association="OWNER"), requeue(3)], 3),
+            ([comment("Note" + budget.handover([{"event": "dispatch-budget", "elapsed_seconds": 1,
+                                                "measured_seconds": {}}], "tank"))], None),
+        ):
+            with self.subTest(comments=comments):
+                text, totals = budget.split_handover("findings" + budget.handed_over(comments, "factory"))
+                self.assertEqual(text, "findings")
+                self.assertEqual(totals and totals["elapsed_seconds"], minutes)
+
+    def test_own_journal_wins_over_an_older_or_own_total(self):
+        def row(seconds):
+            return {"event": "dispatch-budget", "elapsed_seconds": seconds, "measured_seconds": {}}
+
+        own = [row(50), {"event": "claimed"}]
+        for host in ("tank", "ultron", "another"):
+            with self.subTest(host=host):
+                host = json.loads(json.dumps(host))
+                totals = {"host": "tank", "elapsed_seconds": 90, "measured_seconds": {}}
+                expected = 50 if host == "tank" else 90
+                self.assertEqual(budget.latest(budget.continued(own, totals, host))["elapsed_seconds"], expected)
+                self.assertEqual(budget.latest(budget.continued([], totals, host)) is None, host == "tank")
+                totals["elapsed_seconds"] = 10
+                self.assertEqual(budget.latest(budget.continued(own, totals, host))["elapsed_seconds"], 50)
+        self.assertIs(budget.continued(own, None, "ultron"), own)
+        self.assertEqual(budget.handover([{"event": "claimed"}], "tank"), "")
+
+
 class RecoveryTest(TicketTest):
     def test_terminal_recovery_runs_after_the_cap_expired(self):
         lease = dispatch.LeaseRefused(subprocess.CompletedProcess(["git", "push"], 1), "remote moved")
@@ -338,9 +520,9 @@ class BudgetTest(unittest.TestCase):
     def record(self, event, **fields):
         lifecycle.append(self.journal, {"event": event, **fields})
 
-    def gate(self, kind, *, execution="g", parent="w", stage="gate", ticket=7):
+    def gate(self, kind, *, execution="g", parent="w", stage="gate", ticket=7, process=None):
         self.record("lifecycle", stage=stage, kind=kind, execution_id=execution, parent_execution_id=parent,
-                    ticket=ticket,
+                    ticket=ticket, process=process or lifecycle._identity(os.getpid()),
                     at=datetime.fromtimestamp(1e9 + self.now, UTC).isoformat())
 
     def test_worker_is_not_killed_for_time_its_own_gates_take(self):
@@ -424,6 +606,40 @@ class BudgetTest(unittest.TestCase):
                     self.now = begin + 200
                 self.assertEqual(allowance.measured["worker_gate"], seconds)
 
+    def test_gate_its_worker_killed_stops_counting(self):
+        """Killed 50 s into a 400 s worker, 20 s after the last row it or its check wrote."""
+        for seen, seconds in ((False, 30), (True, 50)):
+            with self.subTest(seen_running_when_killed=seen):
+                self.journal.unlink(missing_ok=True)
+                begin = self.now = self.now + 500
+                killed = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+                self.addCleanup(killed.wait)
+                self.addCleanup(killed.kill)
+                process = lifecycle._identity(killed.pid)
+                allowance = self.budget()
+                with allowance.worker("w"):
+                    self.gate("enter", process=process)
+                    self.now = begin + 30
+                    self.gate("enter", execution="check", parent="g", stage="gate-check", process=process)
+                    self.now = begin + 40
+                    self.gate("enter", execution="other", parent="another", stage="gate-check", process=process)
+                    self.now = begin + 50
+                    if seen:
+                        self.assertEqual(allowance.credit_worker(), allowance.started + 60 + 50)
+                    killed.kill()
+                    killed.wait()
+                    for now in (100, 400):
+                        self.now = begin + now
+                        self.assertEqual(allowance.credit_worker(), allowance.started + 60 + seconds)
+                self.assertEqual(allowance.measured["worker_gate"], seconds)
+
+    def test_gate_whose_process_cannot_be_read_does_not_extend_the_deadline(self):
+        allowance = self.budget()
+        with allowance.worker("w"):
+            self.gate("enter", process={"pid": 1})
+            self.now += 90
+        self.assertEqual(allowance.measured["worker_gate"], 0)
+
     def test_only_the_workers_own_gates_extend_its_deadline(self):
         for execution, parent, stage in (
             ("before", "a-worker", "gate"), ("after", "z-worker", "gate"),
@@ -461,7 +677,7 @@ class BudgetTest(unittest.TestCase):
                 self.gate("enter", execution="crashed", parent="w", ticket=7)
                 for stage in ("gate", "gate-check"):
                     self.gate("enter", execution=f"old-{stage}", stage=stage)
-                self.record("lifecycle", stage="gate-check", kind="check", check="mutation", ticket=7,
+                self.record("lifecycle", stage="gate-check", kind="check", check="mutation", mutation=True, ticket=7,
                             execution_id="old-gate-check", parent_execution_id="g", at="")
                 self.now += 10
                 for stage in ("gate", "gate-check"):
@@ -479,7 +695,7 @@ class BudgetTest(unittest.TestCase):
                         self.rotate()
                     self.assertEqual(allowance.credit_worker(), allowance.started + 60 + 60)
                 with budget.active(allowance), budget.measured("pr_gate"):
-                    self.record("lifecycle", stage="gate-check", kind="check", check="mutation", ticket=7,
+                    self.record("lifecycle", stage="gate-check", kind="check", check="mutation", mutation=True, ticket=7,
                                 execution_id="m", parent_execution_id="g", at="")
                     self.gate("enter", execution="m", stage="gate-check")
                     self.now += 50
@@ -500,7 +716,7 @@ class BudgetTest(unittest.TestCase):
                     budget.measured("".join(list(stage))):
                 for ticket, check, execution in ((7, "mutation", "m"), (6, "mutation", "t6"), (8, "mutation", "t8"),
                                                  (7, "lint", "l"), (7, "ruff", "r"), (None, "mutation", "n")):
-                    self.record("lifecycle", stage="gate-check", kind="check", check=check, ticket=ticket,
+                    self.record("lifecycle", stage="gate-check", kind="check", check=check, ticket=ticket, mutation=check == "mutation",
                                 execution_id=f"{stage}-{execution}", parent_execution_id="g", at="")
                     self.gate("enter", execution=f"{stage}-{execution}", stage="gate-check", ticket=ticket)
                 self.now += 40
@@ -771,6 +987,14 @@ class ManagerFixTest(unittest.TestCase):
         self.assertEqual((receipt["chosen"], receipt["rationale"]), ("FIX_FAILED", f"budget: {reason}"))
         self.assertEqual(self.events("attempt"), [])
 
+    def test_fix_waits_on_a_host_without_pgrep(self):
+        self.prepare_fix()
+        with mock.patch.object(manage.shutil, "which", side_effect=lambda tool: None if tool == "pgrep" else tool), \
+                self.assertRaisesRegex(dispatch.WorkerUnavailable, "pgrep is not on PATH"):
+            self.fix([])
+        self.assertEqual(len(self.events("manage-pending")), 1)
+        self.assertEqual(self.events("attempt"), [])
+
     def test_fix_attempt_journals_its_budget(self):
         self.prepare_fix()
         self.cfg.budget_min = 30
@@ -807,6 +1031,7 @@ class ConfigurationTest(unittest.TestCase):
         cfg = self.config("budget_min = 300\nbudget_cap_min = 2000\n")
         row = self.doctor_rows(cfg, {})["dispatch budget"]
         self.assertEqual(row["status"], "INFO")
+        self.assertEqual(self.doctor_rows(cfg, {})["pgrep on PATH"]["status"], "PASS")
         self.assertEqual(row["detail"], "effective 300 min, no attempt measured yet; "
                          "floor 300 min (budget_min); hard cap 2000 min (budget_cap_min)")
         for effective in (60, 372.44 * 60):

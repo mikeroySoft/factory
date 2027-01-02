@@ -1910,11 +1910,17 @@ moves to a later pass continues from the time already spent and measured. Waitin
 between passes does not count, and neither does time a crashed dispatcher had
 not journaled yet. A worker, gate or review still running at the cap is stopped
 with every process it started, including those in other sessions such as gate
-checks and mutation test runs (found with `pgrep`), and the ticket escalates with
-`hard wall-clock cap (N min) exceeded`. On macOS `launchd` runs each mutant's
+checks and mutation test runs, and the ticket escalates with
+`hard wall-clock cap (N min) exceeded`. The dispatcher finds those processes with
+`pgrep`; on a host without it the runner preflight refuses the ticket before
+claiming it, and a manager FIX waits. On macOS `launchd` runs each mutant's
 tests outside that tree: one already running ends at its own per-mutant timeout.
 A manager FIX runs under the same budget. Only an owner requeue
-starts a new total, and each host counts its own passes. Gates and reviews of
+starts a new total. With `host_name` set, the comment that requeues a ticket
+carries its totals in a hidden last line (`<!-- factory-budget {…} -->`), so a
+pass on another host continues from them. An expired claim, a claim given back
+because no worker could start, and an escalation that the manager releases hand
+nothing over: another host then starts from its own journal. Gates and reviews of
 the merge-stage refresh are outside it; their own timeouts bound them. A floor
 above the cap is refused in the configuration, in Settings and on the command
 line. Do not confuse the cap with `[defaults.manager].budget_min_cap`, which
@@ -1927,7 +1933,7 @@ again after the worker, each gate and each review. All times are seconds:
 |---|---|
 | `effective_seconds` | The budget in force, from the formula above |
 | `floor_seconds`, `cap_seconds` | `budget_min` and `budget_cap_min` |
-| `measured_seconds` | `worker_gate` (`factory gate` run by the worker; time that overlapping runs share counts once), `attempt_gate`, `pr_gate` (without mutation), `mutation`, `review`; totals for the generation |
+| `measured_seconds` | `worker_gate` (`factory gate` run by the worker; time that overlapping runs share counts once, and a run the worker killed counts only until its last sign of life), `attempt_gate`, `pr_gate` (without mutation), `mutation` (any PR-tier check that is named `mutation`, declares `proof = "mutation-v1"` or runs `scripts/mutation.py`), `review`; totals for the generation |
 | `earlier_work_seconds` | Working time used by earlier passes |
 | `elapsed_seconds` | Time counted against the cap so far |
 
@@ -2484,11 +2490,13 @@ branches, or merge state.
 - **Runner preflight**: before assigning a ticket (including `dispatch --ticket`),
   reap abandoned `factory-runner-*` scratch roots, then require at least 1 GiB
   free and 10,000 free inodes on both the repository and temporary filesystems.
-  Filesystems reporting no inode limit skip the inode check. Low storage records
+  Filesystems reporting no inode limit skip the inode check. A host without
+  `pgrep` is refused first, with reason `runner_pgrep_missing`: the dispatcher needs
+  it to stop a hung gate's checks. Low storage records
   `runner-infra` with reason `runner_storage_low`, path, resource, available, and
   minimum; an unreadable filesystem records `runner_storage_unavailable`.
   Neither claims the ticket nor records an attempt or escalation; retry next pass.
-  Watch treats both refusal reasons as host conditions: transient refusals are
+  Watch treats these refusal reasons as host conditions: transient refusals are
   ignored; an uninterrupted streak spanning `[watch].host_failure_minutes`
   files with the `host` label rather than as a Factory lifecycle defect.
   Reviewer, gate, and isolated GitHub-config roots hold directory flocks for their
@@ -2736,7 +2744,7 @@ Evidence kinds retain the common keys above and add these kind-specific keys:
 | `child_start` | `child_process`: process identity object; `handoff_id`: UUID string or null. |
 | `child_exit` | `child_process`: the recorded child identity object. |
 | `lock_acquired`, `lock_released` | `lock`: path string; `locks` reflects the updated recorded set. |
-| `check` | `check`: string check name. |
+| `check` | `check`: string check name; `mutation`: whether the check runs mutants. |
 | `timeout` | `command`: array of argument strings; `timeout_seconds`: integer. |
 | `result` | Depending on the mechanism: `returncode` (integer), `command` (argument-string array or string), `timed_out` (boolean), `timeout_seconds` (integer), `check` (string), `passed` (boolean), `verdict` (`"APPROVE"` or `"REVISE"`), and/or `parsed` (boolean). These keys are present only when that evidence was obtained. |
 | Ordinary `exit` with unreaped children | `evidence`: object containing `children` (process identity/state objects as below). Default `completed` becomes `unknown`; a supported exception classification is retained. |

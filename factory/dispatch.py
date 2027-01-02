@@ -880,7 +880,8 @@ def parse_host_claims(comments: list[dict], login: str) -> tuple[list[dict], str
 
 
 def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[list[dict], str]:
-    """Read authenticated claims and transition context, including released claims."""
+    """Read authenticated claims and transition context, including released claims. The context
+    ends with the budget totals in force, if any (`budget.split_handover`)."""
     comments = _shared_requeue_rows(n, "comments")
     login = host_claim_login() if require_shared_login or any(
         (row.get("body") or "").startswith(_CLAIM_PREFIXES) for row in comments
@@ -904,7 +905,8 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
                 elected["owner_requeue"] = shared
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
             elected["owner_requeue_error"] = str(exc)
-    return claims, elected.get("requeue", "") if elected else context
+    context = elected.get("requeue", "") if elected else context
+    return claims, budget.split_handover(context)[0] + budget.handed_over(comments, login)
 
 
 def host_claims(n: int) -> list[dict]:
@@ -1147,7 +1149,7 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
         flag == "--add-label" and label == LABEL_AGENT
         for flag, label in zip(label_args[::2], label_args[1::2])
     ) and (elected := elected_host_claim(claims)):
-        context = refresh_requeue_context(n)
+        context = refresh_requeue_context(n) + budget.handover(_generation_rows(n), cfg.host_name)
         gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                  "-f", f"body=Factory requeue: nonce={elected['nonce']}\n{context}"])
     if owned is not None:
@@ -6263,6 +6265,7 @@ def process_ticket(
                         None, code="dispatcher_error",
                     )
                     return
+            shared_context, shared_totals = budget.split_handover(shared_context)
             labels = {label["name"] for label in fresh["labels"]}
             owner_requeue = (elected_host_claim(claims) or {}).get("owner_requeue")
             recovering_open_pr = bool(owner_requeue and _open_ticket_prs(n))
@@ -6348,7 +6351,10 @@ def process_ticket(
 
             ticket_generation = generation.current(lifecycle.read_events(EVENTS), n)
             receipt = ticket_generation.restart
-            allowance = budget.Budget(n, budget_min, cfg.budget_cap_min, EVENTS, record, ticket_generation.rows)
+            allowance = budget.Budget(
+                n, budget_min, cfg.budget_cap_min, EVENTS, record,
+                budget.continued(ticket_generation.rows, shared_totals, cfg.host_name),
+            )
             budget.CURRENT.set(allowance)
             deadline = allowance.deadline()  # `worker_round` moves it by what has been measured
             # A claim journaled with no receipt predates receipts: that generation already restarted.

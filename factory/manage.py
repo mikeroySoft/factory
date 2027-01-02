@@ -7,6 +7,7 @@ import fcntl
 import fnmatch
 import json
 import re
+import shutil
 import time
 from contextlib import nullcontext
 from datetime import UTC
@@ -931,6 +932,8 @@ def apply_fix(n: int, issue: dict, data: dict, packet: Path, **decided: object) 
     cfg = dispatch.cfg
     rows = generation.current(lifecycle.read_events(dispatch.EVENTS), n).rows
     try:
+        if shutil.which("pgrep") is None:
+            raise dispatch.WorkerUnavailable("pgrep is not on PATH; a hung gate could not be stopped")
         with budget.active(budget.Budget(
             n, cfg.budget_min, cfg.budget_cap_min, dispatch.EVENTS, dispatch.record, rows,
         )):

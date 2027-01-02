@@ -585,7 +585,7 @@ def doctor(argv: list[str]) -> int:
     if drift := config.engine_drift(cfg):
         report(None, "installed engine", drift)
 
-    for tool in ("git", "gh"):
+    for tool in ("git", "gh", "pgrep"):
         report(shutil.which(tool) is not None, f"{tool} on PATH")
     auth = sh(["gh", "auth", "status"])
     report(auth.returncode == 0, "gh authenticated", "" if auth.returncode == 0 else (auth.stderr.strip().splitlines() or ["?"])[-1])

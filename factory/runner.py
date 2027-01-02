@@ -130,6 +130,9 @@ def temp_root(kind: str):
 
 def preflight(repository: Path) -> dict | None:
     reap()
+    if shutil.which("pgrep") is None:
+        return {"reason": "runner_pgrep_missing",
+                "detail": "pgrep is not on PATH; a hung gate's checks could not be found and stopped"}
     for path in (repository, Path(tempfile.gettempdir())):
         try:
             stats = os.statvfs(path)
