@@ -124,21 +124,30 @@ def shared_state(comments: list[dict], timeline: Callable[[], list[dict]], repo:
     if escalations or decisions:
         tracking, human, factory_release, pending = False, False, False, None
         for event in timeline():
-            label = (event.get("label") or {}).get("name")
-            actor = (event.get("actor") or {}).get("login", "").casefold()
-            match event.get("event"), label:
+            label, actor = event.get("label"), event.get("actor")
+            if (label is not None and (
+                not isinstance(label, dict) or not isinstance(label.get("name"), str)
+            ) or actor is not None and (
+                not isinstance(actor, dict) or not isinstance(actor.get("login", ""), str)
+            )):
+                raise ValueError("invalid shared requeue timeline event")
+            match event.get("event"), (label or {}).get("name"):
                 case "commented", _:
-                    if event.get("id") in escalations:
+                    comment = event.get("id")
+                    if type(comment) is not int:
+                        raise ValueError("invalid shared requeue timeline comment")
+                    if comment in escalations:
                         tracking = human = True
-                    if (decision := decisions.get(event.get("id"))) is not None:
+                    if (decision := decisions.get(comment)) is not None:
                         pending = decision
-                    if event.get("id") in factory_releases:
+                    if comment in factory_releases:
                         factory_release = True
                 case "labeled", "ready-for-human":
                     human, factory_release, pending = tracking, False, None
                 case "closed", _:
                     human, factory_release, pending = False, False, None
                 case "labeled", "ready-for-agent":
+                    actor = (actor or {}).get("login", "").casefold()
                     if pending and actor == pending["actor"].casefold():
                         key = f"decision:{pending['decision']}"
                     elif human and not (factory_release and actor == login) and type(event.get("id")) is int:
@@ -300,7 +309,7 @@ def measured(stage: str, timeout: float | None = None, mutations: Container[str]
 
 
 @contextmanager
-def active(budget: Budget):
+def active(budget: Budget | None):
     token = CURRENT.set(budget)
     try:
         yield budget

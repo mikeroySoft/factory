@@ -940,9 +940,13 @@ def parse_host_claims(comments: list[dict], login: str) -> tuple[list[dict], str
     return claims, context
 
 
-def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[list[dict], str]:
-    """Read authenticated claims and transition context, including released claims."""
+def host_claim_state(
+    n: int, *, require_shared_login: bool = False, budget_rows: dict[str, list[dict]] | None = None,
+) -> tuple[list[dict], str]:
+    """Read authenticated claims and optionally retain the provider rows for budget recovery."""
     comments = _shared_requeue_rows(n, "comments")
+    if budget_rows is not None:
+        budget_rows["comments"] = comments
     login = host_claim_login() if require_shared_login or any(
         (row.get("body") or "").startswith(_CLAIM_PREFIXES) for row in comments
     ) else ""
@@ -954,7 +958,10 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
             and any((row.get("body") or "").startswith(generation.SHARED_PREFIX) for row in comments)
             and interrupted_host_claim(n, claims) is None):
         try:
-            shared = generation.shared_requeue(comments, _shared_requeue_rows(n, "timeline"), REPO, n)
+            timeline = _shared_requeue_rows(n, "timeline")
+            if budget_rows is not None:
+                budget_rows["timeline"] = timeline
+            shared = generation.shared_requeue(comments, timeline, REPO, n)
             # The first receipt must follow the election and name its immutable nonce.
             ids = [comment.get("id") for comment in comments]
             if (shared and shared["intent"] == "resume" and shared.get("election") == elected["nonce"]
@@ -4846,11 +4853,20 @@ def latest_ticket_budget(n: int) -> dict | None:
                  if row.get("ticket") == n and row.get("event") == "dispatch-budget"), None)
 
 
-def _shared_ticket_budget(n: int) -> tuple[str, dict | None]:
-    return budget.shared_state(
-        _shared_requeue_rows(n, "comments"), lambda: _shared_requeue_rows(n, "timeline"),
-        REPO, n, host_claim_login(),
-    )
+def _shared_ticket_budget(
+    n: int, rows: dict[str, list[dict]] | None = None,
+) -> tuple[str, dict | None]:
+    if rows is None:
+        rows = {"comments": _shared_requeue_rows(n, "comments")}
+    if not rows["comments"]:
+        return "", None
+
+    def timeline() -> list[dict]:
+        if "timeline" not in rows:
+            rows["timeline"] = _shared_requeue_rows(n, "timeline")
+        return rows["timeline"]
+
+    return budget.shared_state(rows["comments"], timeline, REPO, n, host_claim_login())
 
 
 def ticket_budget(n: int, floor: float, shared: tuple[str, dict | None] | None = None,

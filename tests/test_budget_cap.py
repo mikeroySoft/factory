@@ -707,6 +707,110 @@ class OtherHostTest(unittest.TestCase):
             manage.apply_fix(7, self.github.issue, {"worker": "default", "guidance": "Repair"},
                              Path(escalation["packet"]))
 
+    def test_scheduled_fix_retries_failed_budget_history_without_a_new_decision(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        root = self.root
+        for endpoint in ("comments", "timeline"):
+            with self.subTest(endpoint=endpoint):
+                self.root = root / endpoint
+                self.assert_scheduled_fix_retries(endpoint)
+
+    def assert_scheduled_fix_retries(self, endpoint):
+        self.github = BudgetGitHub()
+        tank = self.dispatcher("tank")
+        tank.cfg.manager = ["fake-manager", "{prompt}"]
+        tank.cfg.triage_host = "other"
+        tank.cfg.workers["repair"] = tank.cfg.workers["default"]
+        self.round(tank, "tank", (65, 10, 5), "REJECT")
+        for event in self.github.timeline:
+            event["created_at"] = "2026-01-01T00:00:00Z"
+        tank.escalate(7, "needs operator", None, code="review_revise")
+        reads = []
+        provider, run = tank.gh_json, tank.run
+        in_fix, refused = False, False
+
+        def read(args):
+            nonlocal in_fix, refused
+            if args[:2] == ["pr", "view"]:
+                in_fix = True
+            if in_fix and args[:2] == ["api", "--paginate"]:
+                resource = args[-1].rsplit("/", 1)[-1]
+                reads.append(resource)
+                if resource == endpoint and not refused:
+                    refused = True
+                    raise subprocess.CalledProcessError(1, args)
+            return provider(args)
+
+        def manager(cmd, *args, **kwargs):
+            if cmd[0] == "fake-manager":
+                return subprocess.CompletedProcess(
+                    cmd, 0, 'DECISION: FIX\n{"worker":"repair","guidance":"Repair"}', "",
+                )
+            return run(cmd, *args, **kwargs)
+
+        def worker(*args, **kwargs):
+            self.assertEqual(reads, ["comments", "timeline", "comments"])
+            allowance = budget.CURRENT.get()
+            self.assertEqual(allowance.elapsed(), 80 * 60)
+            allowance.begin_attempt(args[5])
+            return False, "gate failed", None, None
+
+        with mock.patch.object(manage, "dispatch", tank), \
+                mock.patch.object(manage.handoff, "dispatch", tank), \
+                mock.patch.object(manage.handoff, "handoff_pass"), \
+                mock.patch.multiple(tank, gh_json=read, run=manager, worker_round=mock.Mock(side_effect=worker),
+                                    VERIFIED_WORKERS={"repair"}):
+            manage.manage_pass()
+            tank.worker_round.assert_not_called()
+            self.assertEqual(reads, ["comments"] if endpoint == "comments" else ["comments", "timeline"])
+            in_fix = False
+            reads.clear()
+            manage.manage_pass()
+            tank.worker_round.assert_called_once()
+
+        rows = lifecycle.read_events(tank.EVENTS)
+        self.assertEqual([row["event"] for row in rows if row["event"] in (
+            "manage", "manage-pending", "manage-resume",
+        )], ["manage", "manage-pending", "manage-resume"])
+        self.assertEqual(self.github.issue["labels"], [{"name": config.LABEL_HUMAN}])
+
+    def test_invalid_budget_timeline_does_not_launch_a_fix_or_claim(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        self.github = BudgetGitHub()
+        tank, other = self.dispatcher("tank"), self.dispatcher("other")
+        self.escalate_after_work(tank)
+        self.github.timeline.append({"event": "labeled", "label": "ready-for-agent"})
+        with self.assertRaisesRegex(ValueError, "invalid shared requeue timeline event"):
+            self.apply_fix(tank, "APPROVE")
+        other.run(["gh", "issue", "edit", "7", "--remove-label", "ready-for-human",
+                   "--add-label", "ready-for-agent"])
+        other.process_ticket(other.frontier()[0], 90, False)
+        outcomes = [row.get("reason") for row in lifecycle.read_events(other.EVENTS)
+                    if row.get("kind") == "exit" and row.get("stage") == "ticket"]
+        self.assertEqual(outcomes, ["shared_budget_unavailable"])
+        self.assertEqual(self.launched, ["tank"])
+
+    def test_fix_stops_if_another_host_claims_during_the_budget_timeline_read(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        self.github = BudgetGitHub()
+        tank = self.dispatcher("tank")
+        self.escalate_after_work(tank)
+        provider = tank.gh_json
+
+        def read(args):
+            result = provider(args)
+            if args[-1].endswith("/timeline"):
+                self.github.add_claim("other", datetime.now(UTC))
+            return result
+
+        with mock.patch.object(tank, "gh_json", side_effect=read):
+            self.apply_fix(tank, "APPROVE")
+        self.assertEqual(self.launched, ["tank"])
+        self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+
     def assert_fix_budget_continues(self, tank, other):
         self.assertEqual(self.github.issue["labels"], [{"name": config.LABEL_AGENT}])
         for host in (tank, other):
