@@ -339,7 +339,7 @@ class JournaledInputsTest(TicketTest):
 class LaterPassTest(TicketTest):
     """Review rework moved to a later pass continues the ticket's clock."""
 
-    def passes(self, cap):
+    def passes(self, cap, *, post_review=0, count=2):
         self.worker.write_text(
             fixtures.WORKER + "import subprocess\n"
             "subprocess.run(['git', 'add', 'change.txt'], check=True)\n"
@@ -360,17 +360,27 @@ class LaterPassTest(TicketTest):
             clock[0] += 100 * 60
             return result
 
-        for _ in range(2):
+        original_comment = dispatch.pr_comment
+
+        def comment(*args):
+            original_comment(*args)
+            clock[0] += post_review * 60
+
+        for _ in range(count):
             self.dispatch(
                 mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: clock[0]),
                 mock.patch.object(dispatch, "_run", side_effect=run),
                 mock.patch.object(dispatch, "run_worker", side_effect=worker),
+                mock.patch.object(dispatch, "pr_comment", side_effect=comment),
                 budget_cap_min=cap,
             )
             clock[0] += 1e6  # waiting for the next pass
-        self.assertEqual([row["deferred"] for row in self.journaled("review-rework")], [True])
-        rows = self.journaled("dispatch-budget")
-        return next(row for row in rows[1:] if row["attempt"] == 1 and row["earlier_work_seconds"])
+
+        if count == 2:
+            self.assertEqual([row["deferred"] for row in self.journaled("review-rework")], [True])
+            rows = self.journaled("dispatch-budget")
+            return next(row for row in rows[1:] if row["attempt"] == 1 and row["earlier_work_seconds"])
+        return None
 
     def test_later_pass_keeps_measured_time_and_gets_its_own_floor(self):
         start = self.passes(cap=1440)
@@ -382,12 +392,40 @@ class LaterPassTest(TicketTest):
         self.assertEqual(self.journaled("escalate"), [])
         self.assertEqual(len(self.journaled("approved")), 1)
 
+    def test_later_pass_also_counts_time_spent_posting_review(self):
+        start = self.passes(cap=1440, post_review=8)
+        self.assertEqual(start["elapsed_seconds"], 148 * 60)
+        self.assertEqual(start["earlier_work_seconds"], 108 * 60)
+
+    def test_expiring_while_posting_review_escalates_instead_of_deferring(self):
+        self.passes(cap=150, post_review=10, count=1)
+        self.assertEqual(self.journaled("review-rework"), [])
+        escalation, = self.journaled("escalate")
+        self.assertTrue(escalation["reason"].startswith("hard wall-clock cap (150 min) exceeded;"))
+        self.assertEqual(self.journaled("dispatch-budget")[-1]["elapsed_seconds"], 150 * 60)
+
     def test_cap_is_not_renewed_by_a_later_pass(self):
         start = self.passes(cap=200)
         self.assertEqual(start["effective_seconds"], 200 * 60)
         escalation, = self.journaled("escalate")
         self.assertTrue(escalation["reason"].startswith("hard wall-clock cap (200 min) exceeded;"), escalation)
         self.assertEqual(self.journaled("approved"), [])
+
+
+class BudgetGitHub(test_host_claim_transitions.TimelineGitHub):
+    def json(self, host, args):
+        if "repos/local/claims/issues/7/timeline" in args:
+            return [self.timeline.copy()]
+        return super().json(host, args)
+
+    def run(self, host, cmd, *args, **kwargs):
+        start = len(self.timeline)
+        result = super().run(host, cmd, *args, **kwargs)
+        for event in self.timeline[start:]:
+            if event["event"] == "labeled":
+                event.update(id=self.next_id, actor={"login": "@me"})
+                self.next_id += 1
+        return result
 
 
 class OtherHostTest(unittest.TestCase):
@@ -452,7 +490,7 @@ class OtherHostTest(unittest.TestCase):
         self.assertEqual(third[2], {**dict.fromkeys(budget.INPUTS, 0), "attempt_gate": 30 * 60, "review": 10 * 60})
 
     def test_bad_worker_handoff_does_not_block_admission_unclaim_or_escalation(self):
-        self.github = test_host_claim_transitions.TimelineGitHub()
+        self.github = BudgetGitHub()
         tank = self.dispatcher("tank")
         wt = tank.FACTORY / "wt-7"
         (wt / ".factory").mkdir()
@@ -469,64 +507,121 @@ class OtherHostTest(unittest.TestCase):
         self.assertEqual(self.github.issue["labels"], [{"name": "ready-for-human"}])
 
     def test_unusable_requeue_receipts_do_not_replace_usable_totals(self):
-        valid = budget.handover([{"event": "dispatch-budget", "elapsed_seconds": 30,
-                                 "measured_seconds": {"review": 10}}], "tank")
+        valid = budget.handover({"generation_key": "", "elapsed_seconds": 30,
+                                 "measured_seconds": {"review": 10}})
         for payload in (
-            "{…}", "{}", '{"host":"tank","elapsed_seconds":NaN,"measured_seconds":{}}',
-            '{"host":"tank","elapsed_seconds":30,"measured_seconds":{"review":[]}}',
-            '{"host":"tank","elapsed_seconds":-1,"measured_seconds":{}}',
+            "{…}", "{}", '{"generation_key":"","elapsed_seconds":NaN,"measured_seconds":{}}',
+            '{"generation_key":"","elapsed_seconds":30,"measured_seconds":{"review":[]}}',
+            '{"generation_key":"","elapsed_seconds":-1,"measured_seconds":{}}',
         ):
             with self.subTest(payload=payload):
                 comments = [
-                    {"user": {"login": "bot"}, "body": "Factory requeue: nonce=n\nnotes" + suffix}
+                    {"user": {"login": "bot"}, "body": "Factory requeue: nonce=n" + suffix + "\nnotes"}
                     for suffix in (valid, f"\n<!-- factory-budget {payload} -->")
                 ]
-                self.assertEqual(budget.handed_over(comments, "bot"), valid)
+                _, totals = budget.shared_state(comments, list, "local/claims", 7, "bot")
+                self.assertEqual(totals["elapsed_seconds"], 30)
 
-    def test_totals_in_force(self):
+    def test_release_metadata_is_read_only_from_authenticated_headers(self):
         def comment(body, login="factory", association="NONE"):
             return {"body": body, "user": {"login": login}, "author_association": association}
 
-        def requeue(minutes, **kwargs):
-            rows = [{"event": "dispatch-budget", "elapsed_seconds": minutes, "measured_seconds": {}}]
-            return comment("Factory requeue: nonce=n\nfindings" + budget.handover(rows, "tank"), **kwargs)
+        def receipt(seconds):
+            return budget.handover({"generation_key": "", "elapsed_seconds": seconds,
+                                    "measured_seconds": {}})
 
-        owner = generation.SHARED_PREFIX + "{}"
-        for comments, minutes in (
+        def requeue(seconds, **kwargs):
+            return comment("Factory requeue: nonce=n" + receipt(seconds) + "\nfindings", **kwargs)
+
+        for comments, seconds in (
             ([], None), ([comment(None), {"body": "x"}], None), ([requeue(1), requeue(2)], 2),
             ([requeue(1, login="Factory")], 1), ([requeue(1), comment("Factory requeue: nonce=m\n")], 1),
             ([requeue(1), comment("thanks", login="mike", association="OWNER")], 1),
             ([requeue(1, login="alice")], None), ([requeue(1, login="mallory")], None),
             ([requeue(1), requeue(9, login="zed")], 1),
-            ([requeue(1), comment("Factory dispatcher escalating: x")], None),
-            ([requeue(1), comment("Factory dispatcher escalating: x", login="mallory")], 1),
-            ([requeue(1), comment(owner, login="mike", association="OWNER")], None),
-            ([requeue(1), comment(owner, login="mallory")], 1),
-            ([requeue(1), comment(owner, login="mike", association="OWNER"), requeue(3)], 3),
-            ([comment("Note" + budget.handover([{"event": "dispatch-budget", "elapsed_seconds": 1,
-                                                "measured_seconds": {}}], "tank"))], None),
+            ([requeue(1), comment("Factory dispatcher escalating: x")], 1),
+            ([requeue(1), comment("Factory dispatcher escalating: x" + receipt(2))], 2),
+            ([requeue(1), comment("Factory dispatcher escalating: x" + receipt(9), login="mallory")], 1),
+            ([comment("Factory dispatcher escalating: x\n\nWorker handoff notes:\nnotes" + receipt(1))], None),
+            ([comment("Note" + receipt(1))], None),
         ):
             with self.subTest(comments=comments):
-                text, totals = budget.split_handover("findings" + budget.handed_over(comments, "factory"))
-                self.assertEqual(text, "findings")
-                self.assertEqual(totals and totals["elapsed_seconds"], minutes)
+                _, totals = budget.shared_state(comments, list, "local/claims", 7, "factory")
+                self.assertEqual(totals and totals["elapsed_seconds"], seconds)
 
-    def test_own_journal_wins_over_an_older_or_own_total(self):
-        def row(seconds):
-            return {"event": "dispatch-budget", "elapsed_seconds": seconds, "measured_seconds": {}}
+    def test_continuation_takes_the_largest_total_only_in_its_own_generation(self):
+        def row(seconds, key):
+            return {"event": "dispatch-budget", "generation_key": key, "elapsed_seconds": seconds,
+                    "measured_seconds": {}}
 
-        own = [row(50), {"event": "claimed"}]
-        for host in ("tank", "ultron", "another"):
-            with self.subTest(host=host):
-                host = json.loads(json.dumps(host))
-                totals = {"host": "tank", "elapsed_seconds": 90, "measured_seconds": {}}
-                expected = 50 if host == "tank" else 90
-                self.assertEqual(budget.latest(budget.continued(own, totals, host))["elapsed_seconds"], expected)
-                self.assertEqual(budget.latest(budget.continued([], totals, host)) is None, host == "tank")
-                totals["elapsed_seconds"] = 10
-                self.assertEqual(budget.latest(budget.continued(own, totals, host))["elapsed_seconds"], 50)
-        self.assertIs(budget.continued(own, None, "ultron"), own)
-        self.assertEqual(budget.handover([{"event": "claimed"}], "tank"), "")
+        own = [row(150, "old"), row(50, "new"), {"event": "claimed"}]
+        for receipt, expected in ((row(300, "old"), 50), (row(10, "new"), 50), (row(90, "new"), 90)):
+            with self.subTest(receipt=receipt):
+                self.assertEqual(budget.latest(budget.continued(own, receipt, "new"))["elapsed_seconds"], expected)
+        self.assertEqual(budget.continued(own, None, "fresh"), [])
+        self.assertEqual(budget.handover(None), "")
+
+    def escalate_after_work(self, tank, worker=65):
+        self.round(tank, "tank", (worker, 10, 5), "REJECT")
+        tank.escalate(7, "needs operator", None, code="review_revise")
+
+    def test_manager_releases_keep_the_escalated_total_on_another_host(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        root = self.root
+        for decision, data in (
+            ("RETRY", {}), ("REWRITE", {}), ("AUTHORIZE", {"justification": "Needed", "guidance": "Add tests"}),
+            ("ROUTE", {"add": ["bug"], "remove": [], "guidance": "Route to bug worker"}),
+        ):
+            with self.subTest(decision=decision):
+                self.root = root / decision
+                self.root.mkdir()
+                self.github = BudgetGitHub()
+                tank, other = self.dispatcher("tank"), self.dispatcher("other")
+                self.escalate_after_work(tank)
+                with mock.patch.object(manage, "dispatch", tank):
+                    manage.apply(7, self.github.issue, decision, "Revised requirements.", data, self.root)
+                (elapsed, _, measured, _), escalate = self.round(other, "other", (1, 1, 1), "APPROVE")
+                self.assertEqual(elapsed, 80 * 60)
+                self.assertEqual((measured["attempt_gate"], measured["review"]), (600, 300))
+                escalate.assert_not_called()
+
+    def test_plain_owner_requeue_on_other_host_cannot_inherit_or_replay_old_totals(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        self.github = BudgetGitHub()
+        tank, other = self.dispatcher("tank"), self.dispatcher("other")
+        self.escalate_after_work(tank, worker=1350)
+        # The same login can make a genuine manual requeue. There is no factory release receipt.
+        other.run(["gh", "issue", "edit", "7", "--remove-label", "ready-for-human",
+                   "--add-label", "ready-for-agent"])
+        first, _ = self.round(other, "other", (91, 1, 1), "REVISE")
+        self.assertEqual(first[0], 0)
+        resumed, _ = self.round(tank, "tank", (1, 1, 1), "APPROVE")
+        self.assertEqual(resumed[0], 93 * 60)
+        self.assertEqual((resumed[2]["attempt_gate"], resumed[2]["review"]), (60, 60))
+
+    def test_guarded_owner_release_supersedes_a_manager_release_receipt(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        self.github = BudgetGitHub()
+        tank, other = self.dispatcher("tank"), self.dispatcher("other")
+        self.escalate_after_work(tank, worker=1350)
+        # A manager posted before its label edit failed. The subsequently confirmed
+        # owner decision, even with the same login, is the release that opens the budget.
+        for body in (
+            budget.manager_release("Factory manager: RETRY", None),
+            generation.SHARED_PREFIX + json.dumps({
+                "repository": "local/claims", "ticket": 7, "actor": "@me", "intent": "resume",
+                "decision": uuid.uuid4().hex,
+            }),
+        ):
+            other.run(["gh", "issue", "comment", "7", "--body", body])
+            self.github.comments[-1]["author_association"] = "OWNER"
+        other.run(["gh", "issue", "edit", "7", "--remove-label", "ready-for-human",
+                   "--add-label", "ready-for-agent"])
+        resumed, _ = self.round(other, "other", (1, 1, 1), "APPROVE")
+        self.assertEqual(resumed[0], 0)
 
 
 class RecoveryTest(TicketTest):

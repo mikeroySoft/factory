@@ -29,8 +29,11 @@ from factory import generation, lifecycle
 # and `pr_gate` excludes the mutation checks it runs.
 INPUTS = ("worker_gate", "attempt_gate", "pr_gate", "mutation", "review")
 CURRENT = contextvars.ContextVar("dispatch_budget", default=None)
-# Ends the comment that requeues a ticket: another host's journal does not have these totals.
-_HANDOVER = re.compile(r"\n<!-- factory-budget (\{.*\}) -->\Z")
+# Another host's journal does not have these totals. Read only a dedicated header line.
+_HANDOVER = re.compile(r"\n<!-- factory-budget (\{[^\n]*\}) -->(?=\n|\Z)")
+_MANAGER_RELEASE = "<!-- factory-manager-release -->"
+_ESCALATION = "Factory dispatcher escalating:"
+_REQUEUE = "Factory requeue: nonce="
 
 
 class BudgetExceeded(Exception):
@@ -51,32 +54,34 @@ def effective_minutes(rows: list[dict]) -> str:
     return minutes(row["effective_seconds"]) if row else "unknown"
 
 
-def handover(rows: list[dict], host: str) -> str:
-    """The line a requeue comment ends with, from the ticket's rows in its current generation."""
-    row = latest(rows)
+def handover(row: dict | None) -> str:
+    """Budget header line for a factory transition comment."""
     if row is None:
         return ""
-    totals = {"host": host, **{key: row[key] for key in ("elapsed_seconds", "measured_seconds")}}
+    totals = {"generation_key": row.get("generation_key", ""), "elapsed_seconds": row["elapsed_seconds"],
+              "measured_seconds": row["measured_seconds"]}
     return f"\n<!-- factory-budget {json.dumps(totals)} -->"
 
 
+def manager_release(text: str, row: dict | None) -> str:
+    return f"{_MANAGER_RELEASE}{handover(row)}\n{text}"
+
+
 def strip_handover(text: str) -> str:
-    return _HANDOVER.sub("", text)
+    return _HANDOVER.sub("", "\n" + text)[1:]
 
 
-def split_handover(text: str) -> tuple[str, dict | None]:
-    """Strip a trailing marker, accepting only usable totals."""
-    match = _HANDOVER.search(text)
+def _read_handover(header: str) -> dict | None:
+    match = _HANDOVER.fullmatch("\n" + header)
     if match is None:
-        return text, None
-    context = text[:match.start()]
+        return None
     try:
         totals = json.loads(match[1])
     except (ValueError, RecursionError):
-        return context, None
+        return None
     measured = totals.get("measured_seconds")
     if (
-        not isinstance(totals.get("host"), str) or not totals["host"]
+        not isinstance(totals.get("generation_key"), str)
         or not isinstance(measured, dict) or not measured.keys() <= set(INPUTS)
         or not all(
             type(value) in (int, float) and 0 <= value <= sys.float_info.max
@@ -84,33 +89,69 @@ def split_handover(text: str) -> tuple[str, dict | None]:
         )
         or sum(float(value) for value in measured.values()) > sys.float_info.max
     ):
-        return context, None
-    return context, totals
+        return None
+    return {"generation_key": totals["generation_key"], "elapsed_seconds": totals["elapsed_seconds"],
+            "measured_seconds": measured}
 
 
-def handed_over(comments: list[dict], login: str) -> str:
-    """The last `handover` line in the ticket's comments (oldest first) by the factory's `login`.
-    An escalation or an owner requeue since then ended it."""
-    line = ""
+def shared_state(comments: list[dict], timeline: Callable[[], list[dict]], repo: str, n: int,
+                 login: str) -> tuple[str, dict | None]:
+    """Use provider-ordered owner releases as the shared generation key, not host-local counters."""
+    receipts = []
+    factory_releases = set()
+    escalated = False
     for comment in comments:
-        body = comment.get("body") or ""
-        if generation.owner_decision(comment):
-            line = ""
-        elif (comment.get("user") or {}).get("login", "").casefold() == login.casefold():
-            if body.startswith("Factory dispatcher escalating:"):
-                line = ""
-            elif (body.startswith("Factory requeue: nonce=") and (match := _HANDOVER.search(body))
-                  and split_handover(match[0])[1] is not None):
-                line = match[0]
-    return line
+        if (comment.get("user") or {}).get("login", "").casefold() != login:
+            continue
+        first, _, rest = (comment.get("body") or "").partition("\n")
+        if first.startswith(_ESCALATION):
+            escalated = True
+            if rest.startswith(_REQUEUE):
+                rest = rest.partition("\n")[2]
+        elif first.startswith(_REQUEUE) or first == _MANAGER_RELEASE:
+            factory_releases.add(comment.get("id"))
+        else:
+            continue
+        if (row := _read_handover(rest.partition("\n")[0])) is not None:
+            receipts.append(row)
+
+    decisions = generation.shared_decisions(comments, repo, n)
+    key = ""
+    # Before the first escalation/owner decision there cannot be an owner requeue to distinguish.
+    if escalated or decisions:
+        human, factory_release, pending = False, False, None
+        for event in timeline():
+            label = (event.get("label") or {}).get("name")
+            actor = (event.get("actor") or {}).get("login", "").casefold()
+            match event.get("event"), label:
+                case "commented", _:
+                    if (decision := decisions.get(event.get("id"))) is not None:
+                        pending = decision
+                    if event.get("id") in factory_releases:
+                        factory_release = True
+                case "labeled", "ready-for-human":
+                    human, factory_release, pending = True, False, None
+                case "closed", _:
+                    human, factory_release, pending = False, False, None
+                case "labeled", "ready-for-agent":
+                    if pending and actor == pending["actor"].casefold():
+                        key = f"decision:{pending['decision']}"
+                    elif human and not (factory_release and actor == login) and type(event.get("id")) is int:
+                        key = f"label:{event['id']}"
+                    human, factory_release, pending = False, False, None
+
+    shared = max((row for row in receipts if row["generation_key"] == key),
+                 key=lambda row: row["elapsed_seconds"], default=None)
+    return key, shared
 
 
-def continued(rows: list[dict], totals: dict | None, host: str | None) -> list[dict]:
-    """`rows`, continued from the totals another host handed over unless this one counted more."""
-    if totals is None or totals["host"] == host:
-        return rows
-    known = [row for row in (latest(rows), {"event": "dispatch-budget", **totals}) if row]
-    return [max(known, key=lambda row: row["elapsed_seconds"])]
+def continued(rows: list[dict], totals: dict | None, key: str) -> list[dict]:
+    """Keep the largest recorded total only within the admitted generation."""
+    local = next((row for row in reversed(rows) if row.get("event") == "dispatch-budget"
+                  and row.get("generation_key", "") == key), None)
+    earlier = max((row for row in (local, totals) if row and row.get("generation_key", "") == key),
+                  key=lambda row: row["elapsed_seconds"], default=None)
+    return [{"event": "dispatch-budget", **earlier}] if earlier is not None else []
 
 
 def _mark(journal: Path) -> tuple:
@@ -149,10 +190,11 @@ def _gate_seconds(
 
 class Budget:
     def __init__(self, ticket: int, floor_min: float, cap_min: float, journal: Path,
-                 record: Callable[..., None], rows: list[dict]):
-        """`rows`: the ticket's journal rows in its current generation."""
+                 record: Callable[..., None], rows: list[dict], *, generation_key: str = ""):
+        """`rows`: the ticket's budget history in its current generation."""
         earlier = latest(rows) or {"elapsed_seconds": 0.0, "measured_seconds": {}}
         self.ticket = ticket
+        self.generation_key = generation_key
         self.attempt = None
         self.floor = floor_min * 60
         self.cap = cap_min * 60
@@ -184,7 +226,7 @@ class Budget:
 
     def write(self) -> None:
         self.record(
-            "dispatch-budget", ticket=self.ticket, attempt=self.attempt,
+            "dispatch-budget", ticket=self.ticket, attempt=self.attempt, generation_key=self.generation_key,
             effective_seconds=self.effective(), cap_seconds=self.cap, floor_seconds=self.floor,
             earlier_work_seconds=self.earlier_work, measured_seconds=dict(self.measured),
             elapsed_seconds=self.elapsed(),

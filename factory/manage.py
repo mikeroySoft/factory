@@ -399,6 +399,8 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         dispatch.run(["gh", "issue", action, str(n), "--repo", dispatch.REPO, *args])
 
     def post_comment(subject: str, number: int, text: str, **fields: object) -> None:
+        if dispatch.cfg.host_name and decision in generation.RELEASING_DECISIONS:
+            text = budget.manager_release(text, dispatch.latest_ticket_budget(n))
         out = dispatch.run(
             ["gh", subject, "comment", str(number), "--repo", dispatch.REPO, "--body", text]
         ).stdout.strip()
@@ -930,14 +932,14 @@ def apply_fix(n: int, issue: dict, data: dict, packet: Path, **decided: object) 
     worker is a host defect (#662): it stays pending for `resume_fix`, never a spent or failed
     decision."""
     cfg = dispatch.cfg
-    rows = generation.current(lifecycle.read_events(dispatch.EVENTS), n).rows
     try:
         if shutil.which("pgrep") is None:
             raise dispatch.WorkerUnavailable("pgrep is not on PATH; a hung gate could not be stopped")
-        with budget.active(budget.Budget(
-            n, cfg.budget_min, cfg.budget_cap_min, dispatch.EVENTS, dispatch.record, rows,
-        )):
-            apply(n, issue, "FIX", "", data, packet)
+        with budget.active(dispatch.ticket_budget(n, cfg.budget_min)):
+            try:
+                apply(n, issue, "FIX", "", data, packet)
+            finally:
+                dispatch._finish_ticket_budget(n)
     except budget.BudgetExceeded as exc:
         reason = f"hard wall-clock cap ({exc} min) exceeded during manager FIX"
         if LABEL_HUMAN in {label["name"] for label in issue.get("labels", [])}:

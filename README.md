@@ -1904,24 +1904,25 @@ the effective budget runs out, a running worker is killed and the ticket
 escalates as `budget`, naming the effective minutes.
 
 `[dispatch].budget_cap_min` (default 1440) is the hard total. It counts
-everything from the claim on, gates and reviews included, over every pass of the
-ticket's [generation](#owner-requeues-and-ticket-generations): review rework that
-moves to a later pass continues from the time already spent and measured. Waiting
-between passes does not count, and neither does time a crashed dispatcher had
-not journaled yet. A worker, gate or review still running at the cap is stopped
+active dispatch time after a claim, gates and reviews included, over every pass of
+the ticket's [generation](#owner-requeues-and-ticket-generations). Before deferring
+rework, the dispatcher checks the cap and saves all elapsed time to that point.
+Waiting between passes, claim release and terminal recovery do not count. A crash
+can lose time since the last saved measurement. A worker, gate or review still running
+at the cap is stopped
 with every process it started, including those in other sessions such as gate
 checks and mutation test runs, and the ticket escalates with
 `hard wall-clock cap (N min) exceeded`. The dispatcher finds those processes with
 `pgrep`; on a host without it the runner preflight refuses the ticket before
 claiming it, and a manager FIX waits. On macOS `launchd` runs each mutant's
 tests outside that tree: one already running ends at its own per-mutant timeout.
-A manager FIX runs under the same budget. Only an owner requeue
-starts a new total. With `host_name` set, the comment that requeues a ticket
-carries its totals in a hidden last line (`<!-- factory-budget {…} -->`), so a
-pass on another host continues from them. An expired claim, a claim given back
-because no worker could start, and an escalation that the manager releases hand
-nothing over: another host then starts from its own journal. Gates and reviews of
-the merge-stage refresh are outside it; their own timeouts bound them. A floor
+A manager FIX runs under the same budget. Only an owner requeue starts a new total.
+With `host_name` set, Factory's requeue, escalation and manager release comments
+carry saved totals for that generation, so another host can continue them.
+RETRY, REWRITE, AUTHORIZE and ROUTE keep the existing total. An expired claim or a
+claim given back because no worker could start does not publish a new total.
+Gates and reviews of the merge-stage refresh are outside this budget; their
+own timeouts bound them. A floor
 above the cap is refused in the configuration, in Settings and on the command
 line. Do not confuse the cap with `[defaults.manager].budget_min_cap`, which
 limits how far District may raise `budget_min`.

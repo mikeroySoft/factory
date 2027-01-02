@@ -143,6 +143,28 @@ def shared_requeue_state(
     comments: list[dict], timeline: list[dict], repo: str, n: int,
 ) -> tuple[dict | None, dict | None]:
     """Return the confirmed release and the still-pending decision, in that order."""
+    decisions = shared_decisions(comments, repo, n)
+    pending = released = None
+    for event in timeline:
+        label, actor = event.get("label"), event.get("actor")
+        if (label is not None and (
+            not isinstance(label, dict) or not isinstance(label.get("name"), str)
+        ) or actor is not None and not isinstance(actor, dict)):
+            raise ValueError("invalid shared requeue timeline event")
+        match event.get("event"), (label or {}).get("name"):
+            case "commented", _:
+                if event.get("id") in decisions:
+                    pending = decisions[event["id"]]
+            case "labeled", "ready-for-human":
+                pending = released = None
+            case "labeled", "ready-for-agent":
+                released = pending if pending and (actor or {}).get("login") == pending["actor"] else None
+                pending = None
+    return released, pending
+
+
+def shared_decisions(comments: list[dict], repo: str, n: int) -> dict:
+    """Validated owner decisions indexed by their provider comment ID."""
     decisions = {}
     seen = set()
     for comment in comments:
@@ -164,20 +186,4 @@ def shared_requeue_state(
         if decision["decision"] not in seen:
             seen.add(decision["decision"])
             decisions[comment["id"]] = {**decision, "comment_id": comment["id"]}
-    pending = released = None
-    for event in timeline:
-        label, actor = event.get("label"), event.get("actor")
-        if (label is not None and (
-            not isinstance(label, dict) or not isinstance(label.get("name"), str)
-        ) or actor is not None and not isinstance(actor, dict)):
-            raise ValueError("invalid shared requeue timeline event")
-        match event.get("event"), (label or {}).get("name"):
-            case "commented", _:
-                if event.get("id") in decisions:
-                    pending = decisions[event["id"]]
-            case "labeled", "ready-for-human":
-                pending = released = None
-            case "labeled", "ready-for-agent":
-                released = pending if pending and (actor or {}).get("login") == pending["actor"] else None
-                pending = None
-    return released, pending
+    return decisions

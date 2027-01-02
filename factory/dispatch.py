@@ -919,10 +919,12 @@ def parse_host_claims(comments: list[dict], login: str) -> tuple[list[dict], str
     return claims, context
 
 
-def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[list[dict], str]:
-    """Read authenticated claims and transition context, including released claims. The context
-    ends with the budget totals in force, if any (`budget.split_handover`)."""
-    comments = _shared_requeue_rows(n, "comments")
+def host_claim_state(
+    n: int, *, require_shared_login: bool = False, comments: list[dict] | None = None,
+) -> tuple[list[dict], str]:
+    """Read authenticated claims and transition context, including released claims."""
+    if comments is None:
+        comments = _shared_requeue_rows(n, "comments")
     login = host_claim_login() if require_shared_login or any(
         (row.get("body") or "").startswith(_CLAIM_PREFIXES) for row in comments
     ) else ""
@@ -946,7 +948,7 @@ def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[lis
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
             elected["owner_requeue_error"] = str(exc)
     context = elected.get("requeue", "") if elected else context
-    return claims, budget.strip_handover(context) + budget.handed_over(comments, login)
+    return claims, budget.strip_handover(context)
 
 
 def host_claims(n: int) -> list[dict]:
@@ -1189,9 +1191,10 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
         flag == "--add-label" and label == LABEL_AGENT
         for flag, label in zip(label_args[::2], label_args[1::2])
     ) and (elected := elected_host_claim(claims)):
-        context = refresh_requeue_context(n) + budget.handover(_generation_rows(n), cfg.host_name)
+        header = f"Factory requeue: nonce={elected['nonce']}" + budget.handover(latest_ticket_budget(n))
+        context = refresh_requeue_context(n)
         gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
-                 "-f", f"body=Factory requeue: nonce={elected['nonce']}\n{context}"])
+                 "-f", f"body={header}\n{context}"])
     if owned is not None:
         fresh = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "labels,assignees"])
         release_stale_claims(n, fresh, claims, replacement=owned["id"])
@@ -2897,6 +2900,7 @@ def escalate(
 ) -> None:
     assert code in ESCALATION_CODES, code
     assert (refreshed_head is None) == (evidence_ref is None)
+    _finish_ticket_budget(n)
     wt = FACTORY / f"wt-{n}"
     if code == "gate_failed" and log_path is not None:
         # A budget cut skips the gate; do not turn a passing ticket into a code failure.
@@ -2966,10 +2970,13 @@ def escalate(
         # Admission failed before ownership was readable: route to a human, retain claims.
         run(["gh", "issue", "edit", str(n), "--repo", REPO,
              "--remove-label", LABEL_AGENT, "--add-label", LABEL_HUMAN])
-    body = f"Factory dispatcher escalating: {reason}.\n\nEscalation packet: `{packet}`"
+    first, newline, rest = f"{reason}.".partition("\n")
+    body = f"Factory dispatcher escalating: {first}"
     if elected:
-        first, _, rest = body.partition("\n")
-        body = f"{first}\nFactory requeue: nonce={elected['nonce']}\n{rest}"
+        body += f"\nFactory requeue: nonce={elected['nonce']}"
+    if cfg.host_name:
+        body += budget.handover(latest_ticket_budget(n))
+    body += f"{newline}{rest}\n\nEscalation packet: `{packet}`"
     if log_path:
         body += f"\n\nWorker logs: `{log_path}`"
     handoff = wt / ".factory" / f"handoff-{n}.md"
@@ -4202,7 +4209,8 @@ def sync_staged(n: int, wt: Path) -> tuple[str, str] | None:
 
 
 def defer_mutation_proof(n: int, head: str, source: str) -> None:
-    """Requeue a raced base proof without charging worker or review budgets."""
+    """Requeue a raced base proof without charging worker or review round budgets."""
+    _checkpoint_ticket_budget()
     record("mutation-proof-wait", ticket=n, head=head, source=source)
     unclaim(
         n, "--remove-label", LABEL_HUMAN, "--add-label", LABEL_AGENT,
@@ -4801,6 +4809,46 @@ def _generation_rows(n: int) -> list[dict]:
     return generation.current(lifecycle.read_events(EVENTS), n).rows
 
 
+def latest_ticket_budget(n: int) -> dict | None:
+    return budget.latest([row for row in lifecycle.read_events(EVENTS) if row.get("ticket") == n])
+
+
+def _shared_ticket_budget(n: int, comments: list[dict] | None = None) -> tuple[str, dict | None]:
+    if comments is None:
+        comments = _shared_requeue_rows(n, "comments")
+    return budget.shared_state(
+        comments, lambda: _shared_requeue_rows(n, "timeline"), REPO, n, host_claim_login(),
+    )
+
+
+def ticket_budget(n: int, floor: float, shared: tuple[str, dict | None] | None = None) -> budget.Budget:
+    events = lifecycle.read_events(EVENTS)
+    if cfg.host_name:
+        key, totals = _shared_ticket_budget(n) if shared is None else shared
+        # The same provider release can be host A's generation 2 and host B's first.
+        rows = budget.continued([row for row in events if row.get("ticket") == n], totals, key)
+    else:
+        current = generation.current(events, n)
+        key, rows = f"local:{current.number}" if current.number else "", current.rows
+    return budget.Budget(n, floor, cfg.budget_cap_min, EVENTS, record, rows, generation_key=key)
+
+
+def _checkpoint_ticket_budget() -> None:
+    if (allowance := budget.CURRENT.get()) is not None:
+        allowance.remaining()
+        allowance.write()
+
+
+def _finish_ticket_budget(n: int) -> None:
+    if (allowance := budget.CURRENT.get()) is not None:
+        budget.CURRENT.set(None)
+        try:
+            allowance.write()
+        except OSError as exc:
+            # Terminal recovery must still release the claim if the journal is unwritable.
+            log(f"#{n}: could not checkpoint the dispatch budget: {exc}")
+
+
 def _review_rounds_used(n: int) -> int:
     return sum(row.get("event") in {"review-rework", "risk-requeue"} for row in _generation_rows(n))
 
@@ -4964,6 +5012,8 @@ def _observe_released(n: int) -> None:
 
 
 def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
+    if deferred:
+        _checkpoint_ticket_budget()
     record(
         "review-rework", ticket=n, head=head, round=_review_rounds_used(n) + 1,
         findings=findings, deferred=deferred,
@@ -6228,7 +6278,7 @@ def process_ticket(
             return
 
         claimed = False  # once True, nothing may leave this block without releasing the ticket
-        host_claim = None
+        host_claim = logfile = None
         try:
             execution.resource("acquired", lock_path, scope="repository")
             # Strong re-read before claiming: `issue list` is search-backed and lags
@@ -6264,7 +6314,8 @@ def process_ticket(
             shared_context = ""
             if cfg.host_name:
                 try:
-                    claims, shared_context = host_claim_state(n, require_shared_login=True)
+                    host_comments = _shared_requeue_rows(n, "comments")
+                    claims, shared_context = host_claim_state(n, require_shared_login=True, comments=host_comments)
                 except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
                     log(f"#{n}: skipped (host claims unavailable: {exc})")
                     execution.outcome, execution.reason = "not_admitted", "host_claims_unavailable"
@@ -6309,12 +6360,19 @@ def process_ticket(
                         None, code="dispatcher_error",
                     )
                     return
-            shared_context, shared_totals = budget.split_handover(shared_context)
             labels = {label["name"] for label in fresh["labels"]}
             owner_requeue = (elected_host_claim(claims) or {}).get("owner_requeue")
             recovering_open_pr = bool(owner_requeue and _open_ticket_prs(n))
             if owner_requeue is None and not observe_owner_requeue(n, fresh):
                 return
+            shared = None
+            if cfg.host_name:
+                try:
+                    shared = _shared_ticket_budget(n, host_comments)
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+                    log(f"#{n}: skipped (shared budget unavailable: {exc})")
+                    execution.outcome, execution.reason = "not_admitted", "shared_budget_unavailable"
+                    return
             profile = cfg.worker_key(labels)
             launch = fallback_worker(profile)
             if not forced and launch is None:
@@ -6395,10 +6453,7 @@ def process_ticket(
 
             ticket_generation = generation.current(lifecycle.read_events(EVENTS), n)
             receipt = ticket_generation.restart
-            allowance = budget.Budget(
-                n, budget_min, cfg.budget_cap_min, EVENTS, record,
-                budget.continued(ticket_generation.rows, shared_totals, cfg.host_name),
-            )
+            allowance = ticket_budget(n, budget_min, shared)
             budget.CURRENT.set(allowance)
             deadline = allowance.deadline()  # `worker_round` moves it by what has been measured
             # A claim journaled with no receipt predates receipts: that generation already restarted.
@@ -6651,20 +6706,20 @@ def process_ticket(
             return False
         # Every handler below ends the ticket: the budget is off before it escalates or unclaims.
         except budget.BudgetExceeded as exc:
-            budget.CURRENT.set(None)
+            _finish_ticket_budget(n)
             escalate(n, f"hard wall-clock cap ({exc} min) exceeded; worktree kept at {wt}", logfile, code="budget")
         except (LeaseRefused, WorktreeRefused) as exc:
-            budget.CURRENT.set(None)
+            _finish_ticket_budget(n)
             escalate(n, str(exc), None, code="lease_refused")
         except WorkerUnavailable as exc:
-            budget.CURRENT.set(None)
+            _finish_ticket_budget(n)
             # Host defect like a missing executable (#662): the claim goes back, no attempt is spent.
             execution.outcome, execution.reason = "mechanism_failure", "worker_unavailable"
             log(f"#{n}: {exc}; unclaimed, retry once the worker is healthy")
             unclaim(n)
             return False
         except FileNotFoundError as exc:
-            budget.CURRENT.set(None)
+            _finish_ticket_budget(n)
             # Host defect (worker executable not on PATH, #260), not a ticket defect: give the
             # claim back so the frontier retries once the host is fixed; the pass goes on.
             # Covers every worker launch of this ticket, first attempt and review bounces alike.
@@ -6673,7 +6728,7 @@ def process_ticket(
             unclaim(n)
             return False
         except Exception as exc:
-            budget.CURRENT.set(None)
+            _finish_ticket_budget(n)
             # A crash after the claim strands the ticket assigned + ready-for-agent, which every
             # later pass skips forever; hand it back to a human first, worktree intact, then
             # still surface the crash.
