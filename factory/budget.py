@@ -99,13 +99,13 @@ def shared_state(comments: list[dict], timeline: Callable[[], list[dict]], repo:
     """Use provider-ordered owner releases as the shared generation key, not host-local counters."""
     receipts = []
     factory_releases = set()
-    escalated = False
+    escalations = set()
     for comment in comments:
         if (comment.get("user") or {}).get("login", "").casefold() != login:
             continue
         first, _, rest = (comment.get("body") or "").partition("\n")
-        if first.startswith(_ESCALATION):
-            escalated = True
+        escalated = first.startswith(_ESCALATION)
+        if escalated:
             if rest.startswith(_REQUEUE):
                 rest = rest.partition("\n")[2]
         elif first.startswith(_REQUEUE) or first == _MANAGER_RELEASE:
@@ -114,23 +114,27 @@ def shared_state(comments: list[dict], timeline: Callable[[], list[dict]], repo:
             continue
         if (row := _read_handover(rest.partition("\n")[0])) is not None:
             receipts.append(row)
+        if escalated and receipts:
+            escalations.add(comment.get("id"))
 
     decisions = generation.shared_decisions(comments, repo, n)
     key = ""
-    # Before the first escalation/owner decision there cannot be an owner requeue to distinguish.
-    if escalated or decisions:
-        human, factory_release, pending = False, False, None
+    # Legacy escalations before any saved totals cannot reset a budget. Don't read their timeline.
+    if escalations or decisions:
+        tracking, human, factory_release, pending = False, False, False, None
         for event in timeline():
             label = (event.get("label") or {}).get("name")
             actor = (event.get("actor") or {}).get("login", "").casefold()
             match event.get("event"), label:
                 case "commented", _:
+                    if event.get("id") in escalations:
+                        tracking = human = True
                     if (decision := decisions.get(event.get("id"))) is not None:
                         pending = decision
                     if event.get("id") in factory_releases:
                         factory_release = True
                 case "labeled", "ready-for-human":
-                    human, factory_release, pending = True, False, None
+                    human, factory_release, pending = tracking, False, None
                 case "closed", _:
                     human, factory_release, pending = False, False, None
                 case "labeled", "ready-for-agent":

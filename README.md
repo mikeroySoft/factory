@@ -1921,9 +1921,9 @@ With `host_name` set, Factory's requeue, escalation and manager release comments
 carry saved totals for that generation, so another host can continue them.
 RETRY, REWRITE, AUTHORIZE and ROUTE keep the existing total. An expired claim or a
 claim given back because no worker could start does not publish a new total.
-Gates and reviews of the merge-stage refresh are outside this budget; their
-own timeouts bound them. A floor
-above the cap is refused in the configuration, in Settings and on the command
+Review preparation shares the review's deadline, including the snapshot and GitHub
+reads. Gates and reviews of the merge-stage refresh are outside this budget.
+A floor above the cap is refused in the configuration, in Settings and on the command
 line. Do not confuse the cap with `[defaults.manager].budget_min_cap`, which
 limits how far District may raise `budget_min`.
 

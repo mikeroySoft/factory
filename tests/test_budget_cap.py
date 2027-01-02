@@ -298,6 +298,71 @@ class ReviewDeadlineTest(TicketTest):
         escalation, = self.journaled("escalate")
         self.assertTrue(escalation["reason"].startswith("hard wall-clock cap (100 min) exceeded;"), escalation)
 
+    def hang_preparation(self, target):
+        clock = [0.0]
+        hung, release = [], []
+        popen, gh_json = subprocess.Popen, dispatch.gh_json
+
+        def in_review():
+            execution = lifecycle.current()
+            return execution is not None and execution.stage == "review"
+
+        def launch(cmd, *args, **kwargs):
+            if in_review() and cmd[:len(target)] == target:
+                child = popen([sys.executable, "-c", "import time; time.sleep(20)"], *args, **kwargs)
+                hung.append(child)
+                return child
+            return popen(cmd, *args, **kwargs)
+
+        def communicate(process, input=None, timeout=None):
+            if "--remove-assignee" in process.args:
+                release.append((timeout, budget.CURRENT.get()))
+            if process not in hung:
+                return COMMUNICATE(process, input, timeout)
+            self.assertEqual(timeout, 90 * 60)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                COMMUNICATE(process, input, timeout=0.05)
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(process.args, timeout)
+
+        def read(args, **kwargs):
+            result = gh_json(args, **kwargs)
+            if in_review() and target == ["gh", "api", "--paginate"] and args[:2] == ["issue", "view"]:
+                result["comments"] = [{"body": "Existing comment"}]
+            return result
+
+        self.dispatch(
+            mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(popen, "communicate", communicate),
+            mock.patch.object(subprocess, "Popen", side_effect=launch),
+            mock.patch.object(dispatch, "gh_json", side_effect=read),
+            floor=60, budget_cap_min=90,
+        )
+        child, = hung
+        self.assertEqual(child.poll(), -signal.SIGKILL)
+        self.assertEqual(release, [(None, None)])
+        self.assertEqual(self.journaled("review") + self.journaled("approved"), [])
+        escalation, = self.journaled("escalate")
+        self.assertTrue(escalation["reason"].startswith("hard wall-clock cap (90 min) exceeded;"))
+
+    def test_hung_review_archive_is_cut_at_the_cap(self):
+        self.hang_preparation(["git", "archive"])
+
+    def test_hung_review_extraction_is_cut_at_the_cap(self):
+        self.hang_preparation(["tar", "-x"])
+
+    def test_hung_review_issue_read_is_cut_at_the_cap(self):
+        self.hang_preparation(["gh", "issue", "view"])
+
+    def test_hung_review_comments_pagination_is_cut_at_the_cap(self):
+        self.hang_preparation(["gh", "api", "--paginate"])
+
+    def test_hung_review_policy_git_read_is_cut_at_the_cap(self):
+        self.hang_preparation(["git", "show"])
+
+    def test_hung_review_diff_is_cut_at_the_cap(self):
+        self.hang_preparation(["git", "diff"])
+
     def test_expired_launch_reports_a_timeout(self):
         for left in (0, -1):
             with self.subTest(left=left), mock.patch.object(dispatch, "run") as run, \

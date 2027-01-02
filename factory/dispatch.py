@@ -254,8 +254,17 @@ def run(
         if left <= 0:
             raise TimeoutError("refill admission deadline exceeded")
         timeout = min(timeout, left) if timeout is not None else left
+    execution = lifecycle.current()
+    review_budget = budget.CURRENT.get() if execution is not None and execution.stage == "review" else None
+    if review_budget is not None:
+        left = review_budget.remaining()
+        timeout = left if timeout is None else min(timeout, left)
     try:
         return _run(cmd, cwd, check, stdout, stderr, env, timeout)
+    except subprocess.TimeoutExpired:
+        if review_budget is not None:
+            review_budget.remaining()  # a cap timeout is not a tooling failure to retry
+        raise
     except subprocess.CalledProcessError as exc:
         tail = stderr_tail(exc.stderr)
         if tail:
@@ -305,11 +314,11 @@ def _stop_tree(root: int, sig: int = signal.SIGKILL, *, signal_root=None) -> Non
         else:
             _signal(pid, sig)
 
-    # Freeze a recovered root through its verified identity before using its numeric PID.
-    if signal_root is not None and not signal_root(signal.SIGSTOP):
-        return
     own, frozen, found = {root}, set(), {root}
     try:
+        # Freeze a recovered root through its verified identity before using its numeric PID.
+        if signal_root is not None and not signal_root(signal.SIGSTOP):
+            return
         while found:
             for pid in found:
                 if pid != root or signal_root is None:
@@ -599,6 +608,15 @@ def _sweep_stale_factory_tempdirs() -> None:
                 shutil.rmtree(path, ignore_errors=True)
 
 
+def _review_time_left(command: str, deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise subprocess.TimeoutExpired(command, 0)
+    return left
+
+
 def _run_reviewer(
     command: list[str],
     source: Path | None = None,
@@ -631,18 +649,18 @@ def _run_reviewer(
                 snapshot.mkdir()
                 archive = subprocess.run(
                     ["git", "archive", rev], cwd=source, check=True, capture_output=True, env=clean,
+                    timeout=_review_time_left("git archive", deadline),
                 ).stdout
                 subprocess.run(
                     ["tar", "-x", "-C", str(snapshot)], input=archive, check=True, env=clean,
+                    timeout=_review_time_left("tar", deadline),
                 )
                 for path in [snapshot, *snapshot.rglob("*")]:
                     if not path.is_symlink():
                         path.chmod(path.stat().st_mode & ~0o222)
                 (review_dir / "review.diff").write_text(diff)
-            timeout = None if deadline is None else deadline - time.monotonic()
-            if timeout is not None and timeout <= 0:
-                raise subprocess.TimeoutExpired(command[0], 0)
-            return run(command, cwd=review_dir, check=False, env=env, timeout=timeout)
+            return run(command, cwd=review_dir, check=False, env=env,
+                       timeout=_review_time_left(command[0], deadline))
         finally:
             _make_tree_writable(review_dir)
 
@@ -919,12 +937,9 @@ def parse_host_claims(comments: list[dict], login: str) -> tuple[list[dict], str
     return claims, context
 
 
-def host_claim_state(
-    n: int, *, require_shared_login: bool = False, comments: list[dict] | None = None,
-) -> tuple[list[dict], str]:
+def host_claim_state(n: int, *, require_shared_login: bool = False) -> tuple[list[dict], str]:
     """Read authenticated claims and transition context, including released claims."""
-    if comments is None:
-        comments = _shared_requeue_rows(n, "comments")
+    comments = _shared_requeue_rows(n, "comments")
     login = host_claim_login() if require_shared_login or any(
         (row.get("body") or "").startswith(_CLAIM_PREFIXES) for row in comments
     ) else ""
@@ -3009,7 +3024,7 @@ def _review_plan(n: int) -> str:
     return f"Path: `{path}`\nSHA-256: `{digest}`\n\n{data.decode(errors='replace')}"
 
 
-def _review_policy(wt: Path, base: str) -> tuple[str | None, int]:
+def _review_policy(wt: Path, base: str, deadline: float | None = None) -> tuple[str | None, int]:
     """Policy text and nit cap from the reviewed base, never the candidate head."""
     shown = subprocess.run(
         ["git", "show", f"{base}:{cfg.review_policy}"],
@@ -3018,6 +3033,7 @@ def _review_policy(wt: Path, base: str) -> tuple[str | None, int]:
         capture_output=True,
         text=True,
         errors="replace",
+        timeout=_review_time_left("git show", deadline),
     )
     if shown.returncode:
         return None, 5
@@ -3337,7 +3353,7 @@ def run_reviewer(
     on the monotonic clock."""
     base = base_ref or f"origin/{cfg.main}"
     comparison = f"{base}..{expected_head}" if base_ref else f"{base}...{expected_head}"
-    policy, nit_cap = _review_policy(wt, base)
+    policy, nit_cap = _review_policy(wt, base, deadline)
     if policy:
         prompt += (
             "\n\nThe following repository review policy is from the reviewed base and "
@@ -3345,7 +3361,12 @@ def run_reviewer(
             f"--- BEGIN REVIEW POLICY ---\n{policy}\n--- END REVIEW POLICY ---"
         )
     clean = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    before = run(["git", "rev-parse", "HEAD"], cwd=wt, env=clean).stdout.strip()
+
+    def current_head():
+        return run(["git", "rev-parse", "HEAD"], cwd=wt, env=clean,
+                   timeout=_review_time_left("git rev-parse", deadline)).stdout.strip()
+
+    before = current_head()
     findings = ""
     usage = None
     actual_head = before
@@ -3370,6 +3391,7 @@ def run_reviewer(
                      "--src-prefix=a/", "--dst-prefix=b/", comparison],
                     cwd=wt,
                     env=clean,
+                    timeout=_review_time_left("git diff", deadline),
                 ).stdout
                 kwargs = {"prompt": prompt} if omp else {}
                 if env is not None:
@@ -3378,6 +3400,9 @@ def run_reviewer(
                     kwargs["deadline"] = deadline
                 proc = _run_reviewer(command, wt, expected_head, diff, **kwargs)
             except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                if (isinstance(exc, subprocess.TimeoutExpired) and deadline is not None
+                        and time.monotonic() >= deadline):
+                    raise
                 launch_error = f"{type(exc).__name__}: {exc}"
                 log(f"{subject}: reviewer launch failed ({exc}); fix PATH or [review] (`factory doctor`)")
             if proc is not None:
@@ -3396,7 +3421,7 @@ def run_reviewer(
                     findings = normalized
                     outside_diff_findings = _outside_diff_findings(diff, raw_findings)
                 returncode = proc.returncode
-                actual_head = run(["git", "rev-parse", "HEAD"], cwd=wt, env=clean).stdout.strip()
+                actual_head = current_head()
             accepted = (
                 proc is not None
                 and parsed
@@ -4810,19 +4835,21 @@ def _generation_rows(n: int) -> list[dict]:
 
 
 def latest_ticket_budget(n: int) -> dict | None:
-    return budget.latest([row for row in lifecycle.read_events(EVENTS) if row.get("ticket") == n])
+    return next((row for row in reversed(lifecycle.read_events(EVENTS))
+                 if row.get("ticket") == n and row.get("event") == "dispatch-budget"), None)
 
 
-def _shared_ticket_budget(n: int, comments: list[dict] | None = None) -> tuple[str, dict | None]:
-    if comments is None:
-        comments = _shared_requeue_rows(n, "comments")
+def _shared_ticket_budget(n: int) -> tuple[str, dict | None]:
     return budget.shared_state(
-        comments, lambda: _shared_requeue_rows(n, "timeline"), REPO, n, host_claim_login(),
+        _shared_requeue_rows(n, "comments"), lambda: _shared_requeue_rows(n, "timeline"),
+        REPO, n, host_claim_login(),
     )
 
 
-def ticket_budget(n: int, floor: float, shared: tuple[str, dict | None] | None = None) -> budget.Budget:
-    events = lifecycle.read_events(EVENTS)
+def ticket_budget(n: int, floor: float, shared: tuple[str, dict | None] | None = None,
+                  *, events: list[dict] | None = None) -> budget.Budget:
+    if events is None:
+        events = lifecycle.read_events(EVENTS)
     if cfg.host_name:
         key, totals = _shared_ticket_budget(n) if shared is None else shared
         # The same provider release can be host A's generation 2 and host B's first.
@@ -5012,10 +5039,11 @@ def _observe_released(n: int) -> None:
 
 
 def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
+    round_number = _review_rounds_used(n) + 1
     if deferred:
         _checkpoint_ticket_budget()
     record(
-        "review-rework", ticket=n, head=head, round=_review_rounds_used(n) + 1,
+        "review-rework", ticket=n, head=head, round=round_number,
         findings=findings, deferred=deferred,
     )
     if deferred:
@@ -6314,8 +6342,7 @@ def process_ticket(
             shared_context = ""
             if cfg.host_name:
                 try:
-                    host_comments = _shared_requeue_rows(n, "comments")
-                    claims, shared_context = host_claim_state(n, require_shared_login=True, comments=host_comments)
+                    claims, shared_context = host_claim_state(n, require_shared_login=True)
                 except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
                     log(f"#{n}: skipped (host claims unavailable: {exc})")
                     execution.outcome, execution.reason = "not_admitted", "host_claims_unavailable"
@@ -6365,14 +6392,6 @@ def process_ticket(
             recovering_open_pr = bool(owner_requeue and _open_ticket_prs(n))
             if owner_requeue is None and not observe_owner_requeue(n, fresh):
                 return
-            shared = None
-            if cfg.host_name:
-                try:
-                    shared = _shared_ticket_budget(n, host_comments)
-                except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
-                    log(f"#{n}: skipped (shared budget unavailable: {exc})")
-                    execution.outcome, execution.reason = "not_admitted", "shared_budget_unavailable"
-                    return
             profile = cfg.worker_key(labels)
             launch = fallback_worker(profile)
             if not forced and launch is None:
@@ -6405,7 +6424,14 @@ def process_ticket(
                 record("plan-bound", ticket=n, schema_version=1, baseline=baseline,
                        issue={key: fresh.get(key) for key in ("title", "body", "comments")})
 
+            shared = None
             if cfg.host_name:
+                try:
+                    shared = _shared_ticket_budget(n)
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+                    log(f"#{n}: skipped (shared budget unavailable: {exc})")
+                    execution.outcome, execution.reason = "not_admitted", "shared_budget_unavailable"
+                    return
                 if owner_requeue:
                     # The worker/plan probes can outlive the shared evidence we selected.
                     try:
@@ -6451,9 +6477,10 @@ def process_ticket(
 
             tier, why = schedule.priority(n, fresh.get("body"), REPO)
 
-            ticket_generation = generation.current(lifecycle.read_events(EVENTS), n)
+            events = lifecycle.read_events(EVENTS)
+            ticket_generation = generation.current(events, n)
             receipt = ticket_generation.restart
-            allowance = ticket_budget(n, budget_min, shared)
+            allowance = ticket_budget(n, budget_min, shared, events=events)
             budget.CURRENT.set(allowance)
             deadline = allowance.deadline()  # `worker_round` moves it by what has been measured
             # A claim journaled with no receipt predates receipts: that generation already restarted.
