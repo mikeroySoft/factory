@@ -60,6 +60,9 @@ class ReviewRiskMergeBaseTest(unittest.TestCase):
         self.enterContext(mock.patch.object(binding, "accepted", return_value={"issue": {
             "title": "Watch change", "body": "Change watch without reverting main.", "comments": [],
         }}))
+        self.enterContext(mock.patch.object(dispatch, "gh_json", return_value={
+            "title": "Watch change", "body": "Change watch without reverting main.", "comments": [],
+        }))
 
     def commit(self, repo: Path, files: dict[str, str]) -> str:
         for name, source in files.items():

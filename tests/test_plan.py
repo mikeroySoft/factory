@@ -11,9 +11,8 @@ import unittest
 from pathlib import Path
 from urllib.parse import urlencode
 
-from test_evidence import GH, READ_GUARD, REPO
-
 from factory import config, lifecycle, onboard, plan
+from tests.test_evidence import GH, READ_GUARD, REPO
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = f"repos/{REPO}/"

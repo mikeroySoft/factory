@@ -6,6 +6,7 @@ from unittest import mock
 
 from scripts import mutation
 from tests.test_mutation_proof import SPEC, RunnerHarness, TestOutcome, outcome
+from tests.test_mutation_scope import REAL_RUN
 
 
 class SignalProofTest(RunnerHarness):
@@ -26,7 +27,9 @@ class SignalProofTest(RunnerHarness):
                     stdout.decode())
 
         def execute(*_args):
-            result, output = sys.modules["cosmic_ray.mutating"].run_tests(command, 2)
+            # The proof harness fakes baseline launch, not the live mutant lifecycle.
+            with mock.patch.object(mutation.subprocess, "run", REAL_RUN):
+                result, output = sys.modules["cosmic_ray.mutating"].run_tests(command, 2)
             return outcome(TestOutcome[result.name], output)
 
         key = mutation.mutation_key(SPEC, outcome(TestOutcome.KILLED))

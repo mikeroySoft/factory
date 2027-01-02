@@ -105,13 +105,13 @@ flowchart TB
   CI -->|"rerun still found no runner, approval kept: dispatch.runner_unavailable"| ESC
   CI -->|"pass, behind main, approval removed: dispatch.refresh_pr_branch"| REF
   REF -->|"gate pass, including one passing re-run: dispatch.approve_pr"| FA
-  REF -->|"conflict, open ticket, rounds left, no unauthorized protected path: claim released, ready-for-human removed, ready-for-agent added, worker rebases on agent/N: dispatch.refresh_pr_branch"| RFA
+  REF -->|"named conflict, open ticket, rounds left, no unauthorized protected path: claim released, ready-for-human removed, ready-for-agent added, worker rebases on agent/N: dispatch.refresh_pr_branch"| RFA
   REF -->|"gate fails twice, open ticket, gate rounds left, no unauthorized protected/add-only path: reports and diff assessment recorded, claim released to same worker profile on agent/N: dispatch.refresh_pr_branch"| RFA
   REF -->|"actionable REVISE or completed survivors, open ticket and review rounds left: dispatch._record_rework"| RFA
   REV -->|"expired clean finish, actionable findings, rounds left: durable charge and claim released: dispatch._record_rework"| RFA
   REV -->|"pr-tier mutation proof base moved: no worker or review round charged: dispatch.defer_mutation_proof"| RFA
   REF -->|"pr-tier mutation proof base moved: no worker or review round charged: dispatch.defer_mutation_proof"| RFA
-  REF -->|"protected paths, exhausted rounds, closed ticket, reject, non-actionable REVISE, or head moved: dispatch.refresh_pr_branch"| ESC
+  REF -->|"empty or failed conflict-path query, protected paths, exhausted rounds, closed ticket, reject, non-actionable REVISE, or head moved: dispatch.refresh_pr_branch"| ESC
   CI -->|"pass, missing SHA-bound approval evidence: dispatch.merge_pass_locked"| ESC
   CI -->|"pass, up to date, no human CHANGES_REQUESTED: dispatch.merge_pass_locked"| MERGE
   MERGE -->|"dispatch.cleanup_after_merge"| MERGED
@@ -120,6 +120,7 @@ flowchart TB
   NT -->|"untriaged watch issue, newest evidence 24 hours old, issue closed completed: watch.run_pass"| HUMAN
 
   %% Recovery
+  RFA -->|"completed own-host claim expired, confirmed unused resume: dispatch.process_ticket keeps existing PR and worktree"| CLAIM
   RFA -->|"expired own-host claim without completion and open PR (including missing local receipt): dispatch.process_ticket"| ESC
   ESC -->|"ready-for-agent swapped for ready-for-human: dispatch.escalate"| RFH
   UPSTREAM -->|"new sync ticket on a staged agent/N candidate; never moves main: dispatch.sync_pass"| RFA
@@ -147,13 +148,71 @@ flowchart TB
   class REPORTER,HUMAN,CI,UPSTREAM,EXTPR out
 ```
 
+## Bug reproduction
+
+`bug-repro` supports Python (pytest/unittest), Rust, and SwiftPM: Swift Testing
+`@Test` functions (including custom target paths, parameterized functions and
+`@Suite` members) and XCTest `test…` methods.
+The handoff's `Repro test:` names the test, such as
+`HomeMedicineCardTests.hiddenAfter24h` or
+`packages/BenitoKit::HomeMedicineCardTests.hiddenAfter24h`.
+A Swift repro requires an attempt-tier test check declaring `swift_package = "packages/BenitoKit"`
+(or `"."` for a root package). For a test below a nested manifest, any enclosing
+package counts. With no matching declaration, the gate fails and
+names the setting to add; unrelated checks need no declaration. The gate appends
+the filter and reporting options to `run` without rewriting it. Swift selects by
+execution at HEAD and uses only the selected check at the test commit. The gate
+requires red at the test-introduction commit and green at HEAD. XCTest wrappers
+must forward the filter, `--enable-code-coverage`, `--scratch-path`,
+`--disable-swift-testing`, and `--parallel --verbose --xunit-output <path>` to
+`swift test` for the declared package. Each run needs one `Module.Suite/method`
+in SwiftPM's xUnit report, a matching stdout completion and exit status, and
+fresh LLVM coverage of the declared body. Linux stdout can omit the module;
+the xUnit report cannot. A skip or compile error does not count. This evidence
+does not defend against deliberate in-process XCTest subversion inside the
+declared test target. Swift Build
+needs SwiftPM 6.3 or later for coverage; packages that emit multiple `.xctest`
+bundles fail closed. Introduce the repro in a new file and leave it unchanged
+after the test commit; put later tests in a separate file. Existing Swift test
+files and SwiftPM manifests at or above them are immutable on bug tickets,
+independently of the configured checks and SwiftPM.
+Semantic shadowing from another file is outside this static guarantee and
+tracked separately for runtime test inventory on Swift hosts. See
+[the gate contract](../README.md).
+
 ## Owner requeues
 
 The human `RFH` to `RFA` edge opens a ticket generation (`dispatch.observe_owner_requeue`,
-projected by `factory/generation.py`). The land, manager and ticket stages each check it
-at their first live read of the ticket, before they read a round budget. Factory
-`RFA` edges journal their release first and never open one. See
+projected by `factory/generation.py`), unless the ticket merged or the manager closed or
+resolved it after its latest escalation. `dispatch.observe_owner_requeues` checks released
+tickets before `dispatch.land_pass`, on a direct read under the merge and ticket locks.
+It does nothing on a host that `land_host` excludes from landing. A failed read skips the
+ticket; a failed receipt write stops the pass before landing.
+The land, manager and ticket stages each check again at their first live read of the
+ticket, before they read a round budget. Factory `RFA` edges journal their release first
+and never open one. See
 [Owner requeues and ticket generations](../README.md#owner-requeues-and-ticket-generations).
+
+### Generation receipt
+
+Each release is journaled once, as one `events.jsonl` row with these fields. All are always
+present except the last two.
+
+| Field | Value |
+|-------|-------|
+| `at` | UTC time the release was observed, `YYYY-MM-DDTHH:MM:SSZ`. |
+| `event` | `"generation"`. |
+| `kind` | `"generation"`, for every intent and source. Rows written before #671 lack it. |
+| `ticket` | Issue number, integer. |
+| `cause` | `"owner_requeue"`. |
+| `generation` | Integer, the previous generation plus one; a ticket starts in generation 0. |
+| `intent` | `"resume"` or `"fresh"`. A plain relabel is `"resume"`. |
+| `source` | `"label"` for a plain relabel, `"requeue_agent"` for the guarded action. |
+| `actor` | Login that applied the guarded action; null for a plain relabel. |
+| `decision` | ID of the guarded action's decision; null for a plain relabel. |
+| `escalation_at` | `at` of the released escalation; null when this host's journal has no unreleased, unsettled escalation for the ticket (a guarded requeue after a factory release or a manager CLOSE, for example), or its row has no `at`. |
+| `execution_id` | ID of the lifecycle execution that observed the release. Omitted outside an execution, never null. |
+| `dispatcher_run_id` | ID of the dispatcher pass; null when the execution is not part of one. Omitted together with `execution_id`. |
 
 ## Manager CLOSE and command failures
 
@@ -197,10 +256,14 @@ CLOSE do not add an error to the exit.
 One row per function that edits labels (`--add-label`, `--remove-label`, or
 `--label` on `gh ... create`). `*` is a label chosen at runtime.
 
+The `dispatch/resolve_escalation` row is the #488 precursor contract: `/` marks
+a transition indexed now and checked against its implementation once #488 lands.
+
 | Code | Removes | Adds | Path |
 |------|---------|------|------|
 | `decisions._approve` | — | `factory-approved` | Human approve step; withdrawn again if the PR changed while labelling |
 | `decisions._plan_request` | `*` | `*` | Human action; labels limited to `decisions.ACT_LABELS`, `factory-approved` routed to `decisions._approve` |
+| `decisions._resume_unlabel` | `ready-for-agent` | — | When resuming an issue while lifting its PR hold, remove the label so re-adding it emits a fresh labeled event before the hold is lifted |
 | `decisions._withdraw_approval` | `factory-approved` | — | Human approve step found the PR changed |
 | `dispatch.acquire_host_claim` | — | `*` | Add this host's `host:<name>` label before the comment election |
 | `dispatch.approve_pr` | `factory-approved` | `factory-approved` | Approve; withdraw again if the PR changed while labelling |
@@ -211,6 +274,7 @@ One row per function that edits labels (`--add-label`, `--remove-label`, or
 | `dispatch.merge_pass_locked` | `factory-approved` | — | CI fail, or cancel after steps ran; missing approval evidence; journaled REQUEST_CHANGES or REVISE |
 | `dispatch.push_and_pr` | — | `*` | Caller's PR label; ticket PRs pass none |
 | `dispatch.refresh_pr_branch` | `factory-approved`, `ready-for-human` | `ready-for-agent` | Behind main: approval withdrawn before refresh; eligible conflict and repeated-gate requeues restore agent flow |
+| `dispatch/resolve_escalation` | `ready-for-human` | — | Successful autonomous recovery clears the escalation and posts its resolution; no second label edit when the caller already cleared it |
 | `dispatch.review_intake_pass` | — | `ready-for-human` | New issue for an unresolved opted-in PR review |
 | `dispatch.sync_issue` | — | `ready-for-agent` | New sync ticket for new upstream commits; its `agent/N` candidate carries the merge and gate evidence |
 | `learn.promote` | — | `factory-approved` | `factory learn` PR (lessons, curate, revert-lessons) with head-bound gate PASS, reviewer APPROVE and green CI, then squash merge (`learn.promote_pass` runs it per PR); lessons/curate merges open a `promotion-open` that `learn.decide_promotions` keeps or reverts |
@@ -233,6 +297,8 @@ model and run a new worker attempt.
 | Code | Reason | Edge |
 |------|--------|------|
 | `dispatch.escalate` | ``worker killed by {} (budget_exceeded) before gate; last gate passed; worktree kept at {}`` | Budget-killed worker after the current generation's last passing gate → escalate (`budget`, not `gate_failed`) |
+| `dispatch.observe_owner_requeue` | ``shared requeue decision unavailable: {}; refusing to resume`` | Shared owner intent could not be read or validated → escalate before starting work; preserve unreadable host claims |
+| `dispatch.process_ticket` | ``{}; worktree kept at {}`` | worker round or review bounce → escalate (`scope_conflict`: the native worker's own `blocked` reason, `worker blocked: …`; no gate, retry, push or PR; `factory watch` never files it) |
 | `dispatch.process_ticket` | ``worker edited protected paths`` | worker round → escalate |
 | `dispatch.process_ticket` | ``worker removed or changed existing tests`` | worker round → escalate (add-only or protected-tests check; the escalation detail names the check and clearing label) |
 | `dispatch.process_ticket` | ``wall-clock budget ({} min) exceeded`` | worker round → escalate |
@@ -258,6 +324,8 @@ model and run a new worker attempt.
 | `dispatch.refresh_pr_branch` | ``PR #{}: could not remove stale `{}` approval`` | refresh → escalate |
 | `dispatch.refresh_pr_branch` | ``PR #{}: {}; `{}` label removed`` | refresh → escalate (wraps the reasons below) |
 | `dispatch.refresh_pr_branch` | ``kept worktree head {} differs from remote head {}`` | refresh → escalate |
+| `dispatch.refresh_pr_branch` | ``{} onto moved main failed: could not list unmerged paths (git diff exit {}); worktree {}`` | Failed conflict-path query → escalate (`refresh_conflict`), pre-abort command diagnostics and Git status in the packet |
+| `dispatch.refresh_pr_branch` | ``{} onto moved main failed: no unmerged paths reported (git diff exit 0); worktree {}`` | Empty conflict-path query, including rerere auto-staging → escalate (`refresh_conflict`) rather than issue an unnamed-conflict brief |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (protected paths without `{}`); worktree {}`` | refresh → escalate immediately, conflict file list in the packet |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (after {} conflict-resolution round(s)); worktree {}`` | refresh → escalate once `review_rounds` conflict requeues are used up, conflict file list in the packet |
 | `dispatch.refresh_pr_branch` | ``{} onto moved main conflicts (ticket is not open); worktree {}`` | refresh → escalate (ticket is no longer open) |
@@ -282,6 +350,7 @@ model and run a new worker attempt.
 | `manage.frontier_pass` | ``PR #{}: approval evidence, head, or human review state changed before manager approval`` | manager PR frontier → escalate |
 | `manage.frontier_pass` | ``PR #{}: manager requires a human: {}`` | manager PR frontier → escalate |
 | `manage.apply` | ``gate failed after manager FIX`` | manager FIX → escalate |
+| `manage.apply` | ``{}; worktree kept at {}`` | manager FIX → escalate (`scope_conflict`: the native worker's own `blocked` reason, `worker blocked: …`; no gate, push or review) |
 | `manage.apply` | ``review requested changes after manager FIX`` | manager FIX → escalate |
 | `manage.apply` | ``reviewer unavailable after manager FIX`` | manager FIX review tooling retries exhausted → escalate (`reviewer_unavailable`) |
 | `manage.apply` | ``pr checks failed`` | manager FIX → escalate |

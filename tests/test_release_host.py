@@ -159,6 +159,7 @@ class HostGatedLoopsTest(unittest.TestCase):
         issues = [{"number": 7, "title": "Fix gate", "body": "Original body"}]
         with (
             mock.patch.object(dispatch, "gh_json", return_value=issues),
+            mock.patch.object(dispatch, "host_claims", return_value=[]),
             mock.patch.object(manage, "human_activity", return_value=False),
             mock.patch.object(manage, "viability_pass", side_effect=lambda _: order.append("viability")),
             mock.patch.object(manage, "frontier_pass", side_effect=lambda _: order.append("frontier")),

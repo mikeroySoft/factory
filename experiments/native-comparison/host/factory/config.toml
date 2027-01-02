@@ -1,0 +1,17 @@
+# Host layer for the comparison (issue #1305). run.py points XDG_CONFIG_HOME at ../.. while it
+# loads the configuration, so workers and reviewer come from here and not from the host's own
+# config. `default` is arm `omp`; `native-codex` is arm `native`, as in factory/templates/factory.toml.
+
+[defaults.workers.default]
+command = ["omp", "-p", "--model", "openai-codex/gpt-6.2-sol", "--cwd", "{cwd}", "@{prompt}"]
+
+[defaults.workers.native-codex]
+when = { label = "native-codex" }
+command = ["factory-native-worker", "--codex", "--model", "openai-codex/gpt-6.2-sol", "--cwd", "{cwd}", "--max-turns", "48", "--timeout", "2700", "--gate-rounds", "2", "{prompt}"]
+version = "native-1"
+transcript = "omp-session"
+usage = { match = { type = "native-usage" }, model = "model", prompt_tokens = "prompt_tokens", completion_tokens = "completion_tokens", cached_tokens = "cached_tokens" }
+
+# The reviewer both arms get: this host's configured reviewer on 2026-12-28.
+[defaults.review]
+command = ["omp", "-p", "--no-session", "--model", "anthropic/claude-opus-5-5", "{prompt}"]

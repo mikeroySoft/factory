@@ -74,8 +74,8 @@ def _triage_check(target: dict) -> None:
         raise DecisionError("upstream-sync issues are maintainer operations, not triage", "routing_refused")
 
 
-def _request(args: dict, **effect: object) -> list[dict]:
-    request = {"op": "issue", "number": args["number"], **effect}
+def _request(args: dict, *, op: str = "issue", **effect: object) -> list[dict]:
+    request = {"op": op, "number": args["number"], **effect}
     if args.get("comment", "").strip():
         request["comment"] = args["comment"]
     return [request]
@@ -104,6 +104,12 @@ ACTIONS = {
         "schema": _schema(),
         "check": _triage_check,
         "compile": lambda args: _request(args, add=[LABEL_TRIAGE]),
+    },
+    "lift_pr_hold": {
+        "description": "Lift a hold on an open agent PR without approving it; authorize resume for an expired election.",
+        "schema": _schema(),
+        "check": None,
+        "compile": lambda args: _request(args, op="pr"),
     },
     "approve_pr": {
         "description": "Restore factory-approved on an eligible PR through the exact-head approval policy; no other edits.",

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from factory import config, dispatch, handoff, lifecycle
+from tests.gh_helpers import owner_state_json
 
 REPO = "acme/widgets"
 ISSUE_URL = f"https://github.com/{REPO}/issues/7"
@@ -559,7 +560,8 @@ class ReceiptTest(unittest.TestCase):
             def run(cmd, *args, **kwargs):
                 return next(outputs) if cmd[:3] == ["gh", "issue", "comment"] else subprocess.CompletedProcess(cmd, 0, "", "")
 
-            with patch.object(dispatch, "run", side_effect=run):
+            with patch.object(dispatch, "run", side_effect=run), \
+                    patch.object(dispatch, "gh_json", side_effect=owner_state_json(side_effect=AssertionError)):
                 dispatch.escalate(7, "gate failed", None, code="gate_failed")
                 dispatch.escalate(7, "gate failed again", None, code="gate_failed")
             rows = lifecycle.read_events(dispatch.EVENTS)

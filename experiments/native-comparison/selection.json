@@ -1,0 +1,207 @@
+{
+ "repo": "mikeroySoft/factory",
+ "base": "feb95ecf55a026f1b2f26424fc1333f9a88a84dd",
+ "frozen_at": "2026-12-28T17:56:10Z",
+ "walked": 314,
+ "tickets": [
+  {
+   "assignees": [],
+   "blockedBy": {
+    "nodes": [],
+    "totalCount": 0
+   },
+   "body": "## Problem\n\nThe factory never tells coding workers to follow the ub-mode skill. ub-mode only reaches a worker when the ticket text happens to mention it, so whether a worker follows Michael's engineering rules depends on who wrote the ticket.\n\nEvidence:\n\n- #448: the droid chore worker (attempt 7, 2026-10-30 4:42 AM PT) wrote in `.factory/handoff-448.md`: \"Unavailable instruction: ub-mode is not installed or listed among available skills.\" The instruction came from the ticket text, and droid's skill folder (`~/.factory/skills`) had no ub-mode link. The host link is now fixed on rocm-tank; this ticket is about the engine.\n- `git grep -i ub-mode` finds nothing in `factory/` (or anywhere in the repo, including `AGENTS.md`) at the installed engine `71ed49c` or at `origin/main` `6bfbb76`.\n- `build_prompt` (`factory/dispatch.py:798` on `origin/main`) appends `STANDING_INSTRUCTIONS` (`factory/dispatch.py:112-133`, formatted at `:824`). Those instructions cover scope, TDD, repro tests, commits, the gate and the handoff, but not ub-mode.\n\n## Proposed fix\n\n- Add one standing line to `STANDING_INSTRUCTIONS`, for example: \"When you change code, follow the ub-mode skill (First Make it Work, then Make it Right, then Practice). If the skill is not available to you, say so in the handoff.\" It belongs in the standing instructions so it reaches every worker, chore workers included, whatever the ticket says.\n- Optionally add the same rule to the repo's `AGENTS.md`.\n- Keep one copy of the wording, in the standing instructions. Don't repeat it in briefs or per-ticket text.\n\n## Acceptance criteria\n\n1. `build_prompt` output for a normal ticket and for a `chore` ticket both contain the ub-mode instruction.\n2. The instruction appears exactly once in the prompt.\n3. Existing prompt tests still pass unchanged.\n\nRepro test: tests/test_factory.py::DispatchTest::test_build_prompt_tells_workers_to_follow_ub_mode\n",
+   "closedByPullRequestsReferences": [],
+   "comments": [],
+   "createdAt": "2026-10-31T08:06:01Z",
+   "labels": [
+    {
+     "id": "LA_kwDOUMiREs8AAAACzfElmA",
+     "name": "enhancement",
+     "description": "New feature or request",
+     "color": "a2eeef"
+    },
+    {
+     "id": "LA_kwDOUMiREs8AAAACz8pYPQ",
+     "name": "factory-held",
+     "description": "Not released to Factory intake; verify dependencies and operator checkpoints before triage",
+     "color": "6B7280"
+    }
+   ],
+   "number": 512,
+   "state": "OPEN",
+   "title": "Worker prompt never tells workers to follow the ub-mode skill"
+  },
+  {
+   "assignees": [],
+   "blockedBy": {
+    "nodes": [],
+    "totalCount": 0
+   },
+   "body": "## Problem\n\nOn 2026-11-08, held tickets #458 and #508 escalated with `pr_stale` (no PR activity for `stale_days = 7`) and then hit `manager_failed` during the Codex `usage_limit_reached` quota storm. Both were already `factory-held` / `ready-for-human` (Michael parked #458 on 2026-11-01; #508 likewise held). A parked ticket should not spend manager quota or generate handoff noise from the stale-PR path.\n\nRelated: #593 (provider quota/backoff class), #458, #508.\n\n## Wanted\n\nThe dispatcher/manager stale check must skip issues labeled `factory-held` (and must not escalate them to `manager_failed` / human handoff solely for PR staleness).\n\n## Acceptance criteria\n\n- [ ] The stale-PR check skips tickets labeled `factory-held`.\n- [ ] Regression test: a fixture ticket with `factory-held` and a PR older than `stale_days` never escalates for staleness and never reaches `manager_failed` from that path.\n- [ ] Unheld tickets with stale PRs still escalate as today.\n- [ ] No new human gate; no skips/`expectedFailure` of the regression.\n\n## Status\n\nDeferred (Factory PM, 2026-11-09): until after Ultron both-build recovery.\n\nDo not dispatch; `factory-held` only (no `ready-for-agent`).",
+   "closedByPullRequestsReferences": [],
+   "comments": [],
+   "createdAt": "2026-11-09T15:29:39Z",
+   "labels": [
+    {
+     "id": "LA_kwDOUMiREs8AAAACz8pYPQ",
+     "name": "factory-held",
+     "description": "Not released to Factory intake; verify dependencies and operator checkpoints before triage",
+     "color": "6B7280"
+    }
+   ],
+   "number": 714,
+   "state": "OPEN",
+   "title": "pr_stale check should skip factory-held tickets"
+  },
+  {
+   "assignees": [],
+   "blockedBy": {
+    "nodes": [],
+    "totalCount": 0
+   },
+   "body": "## Problem\n\nOn 2026-11-09, issue #638 was labeled `factory-held` at **07:29:19 PST** (GitHub timeline `labeled` event, UTC 2026-11-09T15:29:19Z). The Tank dispatcher pass PID 871676 nevertheless **selected** #638 afterward:\n\n| Event | UTC | PST |\n|---|---|---|\n| `factory-held` labeled on #638 | 2026-11-09T15:29:19Z | **07:29:19** |\n| First `[dispatch] #638: selected` this pass | journal `Nov 09 07:31:04` | **07:31:04** |\n| Re-select `#638: selected` | journal `Nov 09 07:31:09` | **07:31:09** |\n| Re-select `#638: selected` | journal `Nov 09 07:31:19` | **07:31:19** |\n| `#638 worker:` OMP spawn | journal `Nov 09 07:31:37` | **07:31:37** |\n\nSelection was **~1m45s after** the hold. At selection time #638 still also carried `ready-for-agent` (RFA removed later at 07:56:28 PST). Installed frontier/admission therefore treated a held+RFA ticket as selectable. That caused a Tank OMP refresh worker on a dirty macOS-scoped PR (#669) that Factory PM had already routed to the native Ultron lane.\n\nEvidence sources: GitHub issue #638 timeline; `journalctl --user -u factory-factory.service` on Tank for pass 871676.\n\n## Acceptance criteria\n\n1. Dispatcher / frontier **never selects** a ticket that currently has the `factory-held` label, regardless of any other labels (including `ready-for-agent`).\n2. A selected-ticket audit / log line must not appear for a held issue in the same pass after hold is visible to the GitHub read the pass uses.\n3. **Regression test:** assert a fixture ticket labeled `factory-held` (with and without `ready-for-agent`) is never returned by the selection/frontier function and is never handed to a worker.\n\n## Deferred (Factory PM, 2026-11-09): until after Ultron both-build recovery.\n\n**Decision owner**\nFactory PM (Michael delegate)\n",
+   "closedByPullRequestsReferences": [],
+   "comments": [],
+   "createdAt": "2026-11-09T15:57:04Z",
+   "labels": [
+    {
+     "id": "LA_kwDOUMiREs8AAAACz8pYPQ",
+     "name": "factory-held",
+     "description": "Not released to Factory intake; verify dependencies and operator checkpoints before triage",
+     "color": "6B7280"
+    }
+   ],
+   "number": 715,
+   "state": "OPEN",
+   "title": "dispatcher must never select factory-held tickets"
+  },
+  {
+   "assignees": [],
+   "blockedBy": {
+    "nodes": [],
+    "totalCount": 0
+   },
+   "body": "**Deferred until after the both-build recovery.** This ticket is labeled `factory-held`, so it does not go to intake until after the both-build recovery.\n\n## Problem\n\n`factory stats` fails with `GraphQL: API rate limit already exceeded for user ID 1791194.` for up to 24 hours at a time while the GraphQL quota is far from used up. During the failures on rocm-tank on 2026-11-09, `gh api rate_limit` showed graphql at 447/5000 used and search at 0/30 used.\n\nThe cause is in gh, not in GitHub's limits:\n- Before any `gh issue list` / `gh pr list` call that goes through gh's search path, gh runs a `__type(name: \"SearchType\") { enumValues }` introspection query. This is gh's feature detection for the advanced-search type.\n- gh caches that response for 24h under `~/.cache/gh` (`$XDG_CACHE_HOME/gh`).\n- GitHub returns GraphQL errors with **HTTP 200**, so gh caches the error body too.\n- During one hour when the GraphQL bucket really was exhausted, the cached response was `{\"errors\":[{\"type\":\"RATE_LIMIT\",\"code\":\"graphql_rate_limit\",...}]}`. Its headers were `X-Ratelimit-Used: 5000` and `Date: Sun, 08 Nov 2026 22:58:55 GMT`, and the cache file was `~/.cache/gh/33/dd/36898b04\u2026`.\n- gh then replayed that body to every search-path call for a day.\n\n## Evidence (rocm-tank, gh 2.103.3; 2.101.0, 2.102.0 and 2.103.0 behave the same)\n\n- With the poisoned cache, `gh issue list --repo mikeroySoft/district --state closed --limit 1 --json number --search is:issue` failed in **17 ms**. That is too fast for a network round trip. The same call with `XDG_CACHE_HOME` pointed at an empty dir succeeded in 1.5 s, and the fresh cache entry it wrote contained the normal `SearchType` enum list.\n- A raw `gh api graphql` search (`search(type: ISSUE)` and `ISSUE_ADVANCED`) succeeded the whole time. `gh api` doesn't cache unless you pass `--cache`.\n- I replayed the call shapes `factory stats` uses against a copy of the poisoned cache:\n\n| call (factory/stats.py on origin/main) | result |\n|---|---|\n| `gh issue list --state open --label ready-for-human --limit 1000 --json number` (`:643`) | **fails**, rate-limit error |\n| `gh issue list --state closed --label bug --limit 1000 --json \u2026` (`:782`, `escapes()`) | **fails**, rate-limit error |\n| `gh pr list --state merged/all --limit 1000 --json \u2026` (`:637`, `:795`) | ok |\n| `gh issue view N --json \u2026` (`issue()`) | ok |\n\n`--label` on `gh issue list` is enough to take gh's search path. `--search` doesn't have to be passed.\n\nDistrict had the same failure in `district-metrics.service`, which failed every hourly run. It was fixed in mikeroySoft/district#181 (released in v0.1.9) by moving those reads to an uncached `gh api graphql` search.\n\n## Ask\n\n`factory stats` (and any other Factory code that reads issue lists filtered by label or search) must not depend on gh's cached search feature detection. Options:\n- Read through `gh api graphql` with an explicit query, either the issues connection with `labels:` or `search(type: ISSUE)`, paginated with the same caps.\n- Or read the unfiltered `gh issue list` and filter by label on the client.\n\nDon't work around it by deleting or relocating gh's cache.\n\n## Regression test\n\nStub `gh` on PATH:\n- `issue list \u2026 --label \u2026` and `issue list \u2026 --search \u2026` exit 1 with `GraphQL: API rate limit already exceeded for user ID 1.` (the replayed cached error).\n- `api graphql \u2026` returns a valid page.\n\nThen assert:\n1. `factory stats` (or `collect_rows()` and `escapes()`) completes with the expected counts.\n2. No recorded `gh` call contains `--label` or `--search` under `issue list` / `pr list`.\n\nIt should fail on current main (`stats.py:643` and `:782`) and pass after the fix.\n",
+   "closedByPullRequestsReferences": [],
+   "comments": [],
+   "createdAt": "2026-11-09T16:15:51Z",
+   "labels": [
+    {
+     "id": "LA_kwDOUMiREs8AAAACz8pYPQ",
+     "name": "factory-held",
+     "description": "Not released to Factory intake; verify dependencies and operator checkpoints before triage",
+     "color": "6B7280"
+    }
+   ],
+   "number": 716,
+   "state": "OPEN",
+   "title": "factory stats: avoid gh's cached --search/--label path (cached GraphQL rate-limit error replays for 24h)"
+  },
+  {
+   "assignees": [],
+   "blockedBy": {
+    "nodes": [],
+    "totalCount": 0
+   },
+   "body": "## Problem\n\n`factory watch` auto-files `bug`-labeled tickets with no `Repro test:` or `No repro test:` declaration. The bug-repro gate then fails on every attempt for those tickets (`dispatch._ticket_line` / `gate.check_bug_reproduction`), even when the underlying signal is infra (e.g. Codex quota) rather than a code defect that needs a reproduction test.\n\n## Evidence\n\n- #719 attempts 1\u20133 all Gate FAIL on `bug-repro` (worker also hit `usage_limit_reached` each time).\n- Gate report: `.factory/wt-719/.factory/gate-report-719.md` (mtime 2026-11-09 10:52:28 AM PST).\n- Exact error (verbatim): bug ticket needs a `Repro test:` handoff line or `No repro test:` ticket line\n- Escalation packet: `.factory/escalations/719.md` \u2014 reason `gate failed 3 times`.\n- Matcher (installed): `factory/dispatch.py` `_ticket_line` requires a line-start `No repro test: <nonempty reason>` (or a `Repro test:` handoff line). Watch-filed bodies today omit both.\n\n## Acceptance criteria\n\n1. Every `bug` ticket filed by `factory watch` includes a `No repro test: <reason>` line (or a `Repro test: <id>` line when a repro is known) at line start, matching `_ticket_line`.\n2. Regression test: a watch-filed bug body always parses a nonempty `no_repro_test` (or `repro_test`) via `gate_flags` / `_ticket_line`; a body without either fails the test.\n3. Existing watch fingerprints and filing caps are unchanged.\n\n## Out of band\n\n- Deferred until after both Ultron builds (Factory PM, 2026-11-09).\n- Related evidence ticket: #719. Related quota class: #593 / #718.\n\n**Decision owner**\n\nFactory PM\n",
+   "closedByPullRequestsReferences": [],
+   "comments": [
+    {
+     "id": "IC_kwDOUMiREs8AAAABknlaKA",
+     "author": {
+      "login": "mikeroySoft"
+     },
+     "authorAssociation": "OWNER",
+     "body": "Owner decision (Michael, delegated to Factory PM, 2026-11-09): held and deferred until after both Ultron builds. Filed because factory watch auto-files `bug` tickets without a `Repro test:`/`No repro test:` line, so they fail bug-repro every attempt (evidence #719). Not ready-for-agent.",
+     "createdAt": "2026-11-09T21:50:22Z",
+     "includesCreatedEdit": false,
+     "isMinimized": false,
+     "minimizedReason": "",
+     "reactionGroups": [],
+     "url": "https://github.com/mikeroySoft/factory/issues/720#issuecomment-6752393768",
+     "viewerDidAuthor": true
+    }
+   ],
+   "createdAt": "2026-11-09T21:50:17Z",
+   "labels": [
+    {
+     "id": "LA_kwDOUMiREs8AAAACzfElgA",
+     "name": "bug",
+     "description": "Something isn't working",
+     "color": "d73a4a"
+    },
+    {
+     "id": "LA_kwDOUMiREs8AAAACz8pYPQ",
+     "name": "factory-held",
+     "description": "Not released to Factory intake; verify dependencies and operator checkpoints before triage",
+     "color": "6B7280"
+    }
+   ],
+   "number": 720,
+   "state": "OPEN",
+   "title": "factory watch: auto-filed bug tickets must include a Repro test: or No repro test: line"
+  },
+  {
+   "assignees": [],
+   "blockedBy": {
+    "nodes": [],
+    "totalCount": 0
+   },
+   "body": "**Decision owner: Factory PM.**\n\n**Source:** r3 class (a)/(b) mutation work on #694, Nov 9-11, 2026 (rulings r3-1630, r3-2110). cosmic-ray version as resolved in the r3 box venv (`cosmic_ray/testing.py` in the uv cache). Repo at `17797266`/`fcaddaf4`.\n\n## Problem\n\n`scripts/mutation.py` records a mutant as killed only from cosmic-ray's `run_tests`, and cosmic-ray drops stderr and the exit code, so a per-mutant result cannot say which test killed it. `failing_tests` is therefore always empty for the repo harness.\n\nMechanism, exact:\n\n- `scripts/mutation.py` runs each mutant through `cosmic_ray.mutating.mutate_and_test` with the test command from `test_command()` (`mutation.py` ~`:269-273`), which runs `python -B -m scripts.mutation --test-module <module>`; `run_tests()` (`mutation.py:275-299`) uses `unittest.TextTestRunner(failfast=True, verbosity=0)`, whose report goes to **stderr**.\n- `cosmic_ray/testing.py run_tests` starts the command with `stdout=PIPE, stderr=PIPE`, then does `stdout, _ = proc.communicate(timeout=timeout)`: stderr is read and discarded. It returns `(KILLED, stdout.decode())` for any nonzero exit, `(KILLED, \"timeout\")` on timeout, `(SURVIVED, stdout)` on 0. The returncode is not recorded.\n- So `result.output` is stdout only (empty for unittest), and \"killed\" means \"exited nonzero\" for any reason: a real test failure, a `NameError`/import crash in the child, an OOM kill, a timeout. M171 in the r3 class (a) driver run was exactly this: the driver kill was a harness artifact (`NameError` on `CosmicRayTestingException`), indistinguishable from a real kill by the wrapper's status alone (Factory PM ruling r3-2215).\n- The baseline path already knows this: `mutation.py:505-513` runs the baseline with `stderr=subprocess.STDOUT` (\"unittest reports on stderr, so merge it\"). Mutants do not.\n\nThe r3 wrapper's own `failing_tests` field was filled by `re.findall(r\"^(?:FAIL|ERROR): (.+)$\", result.output)` (`/workspace/watch-694-r3/wrap/d-scoped.diff`, box), and `result.output` has no stderr, so it was always `[]`. The r3 driver used for the tie runs keeps stderr (Factory PM's post-build note), which is what made a named-failing-test tie possible (rulings r3-2105/r3-2110); that driver lives outside the repo. Without it a kill can only be tied to a named test by re-running outside the harness.\n\n## Required fix\n\n- Make the mutant test child report its failures on stdout (for example `TextTestRunner(stream=sys.stdout)` in `run_tests`, or `2>&1` in the composed command), so `result.output` carries `FAIL:`/`ERROR:` lines, the way the baseline run already merges them.\n- Record per mutant in the proof record: id, file, line, operator, outcome, the failing test names, the child's exit code (distinguish a failed test from a crash with no test report), elapsed, and a timeout flag. Today only counts survive, so the 18 timeouts in the r3 run could not be listed afterwards.\n- Treat \"killed with no named failing test and not a timeout\" as its own category, so a harness artifact cannot count as a kill.\n\n## Acceptance criteria / regression tests\n\n- Repro first (fails on main): a mutant that a known test kills yields a result with `failing_tests == []` today; after the fix it contains that test's id.\n- A mutant that makes the child crash before running tests (for example an import error injected in the child) is classified as \"killed, no failing test\" and not as a test kill.\n- The proof record keeps the per-mutant fields above, and `read_mutation_proof` still accepts it (additive fields only).\n- A control: a surviving mutant still records exit code 0 and no failing tests.\n\n## Note on the r3 wrapper (not part of this ticket)\n\nThe r3 wrapper's `sample()` override (it pins the mutant selection) makes the harness exit 1 with `stale-equivalents` in an otherwise valid run. That comes from the out-of-repo wrapper and the ruling process, not from `scripts/mutation.py`, so it is not tracked as a repo ticket. If someone wants it fixed in the repo, the place is the `stale_equivalents` check (`mutation.py:353-369`).\n\n**Schedule:** after both Ultron builds. Normal priority, unassigned. No `ready-for-agent` or `factory-held` label.\n",
+   "closedByPullRequestsReferences": [],
+   "comments": [],
+   "createdAt": "2026-11-11T12:47:21Z",
+   "labels": [],
+   "number": 751,
+   "state": "OPEN",
+   "title": "scripts/mutation.py: per-mutant results lose stderr and exit code (cosmic-ray run_tests keeps stdout only), so failing_tests is always empty"
+  },
+  {
+   "assignees": [],
+   "blockedBy": {
+    "nodes": [],
+    "totalCount": 0
+   },
+   "body": "**Decision owner: Factory PM.**\n\n**Source:** Ultron pr-tier gate reproduction at `17797266` (tree `c83b0d23`), Nov 10, 2026 ~5:05 AM PST (draft: `/workspace/ultron-pr694-native/release-0.4.9-packet/followups/TICKET-DRAFT-gate-cleanup-permissionerror.md`, box). Searched first: no existing issue on `runner._remove` cleanup or PermissionError (nearest: #610, closed; #609, ENOSPC).\n\n## Problem\n\n`factory gate --tier pr --blocking-mutation --mutation-proof --mutation-duration=36000` printed `mutation proof: PASS (ran 200 of 200, 200 killed (18 by timeout), 0 survived)` and `gate PASS`, then **exited 1**:\n\n`PermissionError: [Errno 13] ... factory-runner-gate-69ofum9s/tmpspjf_mf7/factory-runner-review-qvca2aar/snapshot`\n\nraised from `runner._remove` (`factory/runner.py:80`, `shutil.rmtree`) via `temp_root(\"gate\")` cleanup (`factory/gate.py:974`). The supervisor scored exit 1 as FAIL, so a passing gate was reported as failed.\n\n## Cause (mutation tier only)\n\n- Three mutants of `runner._remove`'s own chmod line (`runner.py:79`, `path.chmod(path.stat().st_mode | 0o700)`): M082 (`*`), M137 (`+`), M147 (`-`) in the seed-197 selection. They run with `TMPDIR` inside the gate's temp root, so the `factory-runner-review-*` dirs they chmod to junk modes (`d---------`, `drw------T`, `d-ws------`) persist inside the gate's own tree.\n- `_run_reviewer` (`factory/dispatch.py:364-380`) makes `factory-runner-review-*/snapshot` read-only. `_remove` (`runner.py:75-80`) chmods dirs `|0o700` from a list built **before** `rmtree` (`[root, *root.rglob(\"*\")]`). `rglob` cannot enter a directory without r/x, so unreadable dirs are never repaired, and `rmtree` then hits EPERM.\n- Reproduced with M137 alone in a private TMPDIR on Ultron (`ta-runs-diag/tmp/w1-M137`): unreadable review dirs `d-ws------`, snapshot `drw------T`.\n- Not reproduced by a normal gate: `runs/final-attempt-gate` (exit 0, 3456 s, empty stderr).\n- `runner.reap()` deleted the evidence tree at the next preflight, so the exact snapshot mode bits were not captured.\n\n## Required fix (smallest first)\n\n1. `runner._remove`: repair modes top-down while descending (chmod each directory `|0o700` before listing it, for example `os.walk(topdown=True)` with chmod, or `rmtree(onexc=` chmod and retry), so unreadable directories are fixed regardless of who damaged them.\n2. Mutation harness: run each mutant with a private `TMPDIR` outside the gate's temp root, so a mutated reaper/remover cannot damage or leak into the gate's tree; and report a cleanup failure as its own record rather than as a gate failure after PASS.\n3. Mutation runner: persist per-mutant results (id, file, line, diff, outcome, elapsed, timeout flag) in the proof record. Today only counts survive, so the 18 timeouts cannot be listed afterwards (see also the stderr/rc ticket filed with this one).\n\n## Acceptance criteria / regression tests\n\n- Repro first (fails on main): build a tree with directories at modes `0o000`, `0o1600` and `0o4300` (the three observed shapes), nested under a snapshot dir made read-only, and assert `_remove` clears it. Today it raises PermissionError.\n- A control: an ordinary read-only snapshot tree is still removed.\n- Mutant runs use a `TMPDIR` that is not under the gate's temp root (assert the child env).\n- A cleanup failure after a gate PASS produces a distinct, named record and does not turn the gate result into FAIL silently.\n\n**Schedule:** after both Ultron builds. Normal priority, unassigned. No `ready-for-agent` or `factory-held` label.\n",
+   "closedByPullRequestsReferences": [],
+   "comments": [],
+   "createdAt": "2026-11-11T12:47:24Z",
+   "labels": [],
+   "number": 753,
+   "state": "OPEN",
+   "title": "Gate exits 1 with PermissionError in runner._remove cleanup after gate PASS: unreadable review dirs left by mutants of _remove are never repaired"
+  },
+  {
+   "assignees": [],
+   "blockedBy": {
+    "nodes": [],
+    "totalCount": 0
+   },
+   "body": "Post-build ticket (Factory PM r3-1125). Do not start before both Ultron builds. No `ready-for-agent`.\n\n## Problem\nTwo defects in the blocking mutation check (`scripts/mutation.py`, run by `factory gate --tier pr --blocking-mutation`), seen on #755 / #731 at head `19650bd6` (Tank, Nov 11, 2026, 10:54-11:18 AM PST):\n\n1. **The deadline is a fixed number under the gate timeout, not scaled to the measured suite.** The deadline is `max(1, [gate].timeout - 60)` (default 1200 -> 1140 s), and the per-mutant timeout is `min(max(60, 3*baseline), remaining/4)` (`scripts/mutation.py:457` and `:532`). With a 584 s baseline, `remaining` was 548 s, so the per-mutant timeout was 137 s: below the baseline. A timeout below the baseline cannot disprove a survivor, so every mutant that did not die fast was cut (`:552`). Result: `ran 6 of 30 mutants in 871s: 6 killed; 0 survived; incomplete: 0 mutants not started and 24 cut short`. With 16 workers the two waves each lose their slow mutants at 137 s, so the run ends at about 871 s, before the 1140 s deadline. For the per-mutant timeout to reach the baseline, the window needs `remaining >= 4 * baseline` after the baseline (about 2336 s here); the fixed deadline cannot give that for any suite over about 270 s. Related: #528 / PR #684 (budget must scale with suite time); this ticket adds the measured evidence and the `remaining/4` interaction. Also see #757 (tiers) and #755 (the PR that hit it).\n   - Wanted: derive the window from the measured baseline and worker count (waves x per-mutant wall time + margin), and size the per-mutant timeout so it is never below the baseline. Do not rely on `[gate].timeout`.\n2. **An incomplete run exits 0, indistinguishable from a pass in the gate output.** `scripts/mutation.py:601-631` returns 0 when `queue or cut` (record `status=incomplete, reason=deadline`). The installed 0.4.7 gate (it only checks the exit status, `gate.py` check loop / `_check_status`) printed `- mutation: PASS` and `gate PASS` for the run above, with 24 of 30 mutants unproven. The 0.4.7 gate ignores the `proof = \"mutation-v1\"` completion record that main's config declares.\n   - Wanted: an incomplete blocking run must not look like a pass: a distinct non-zero exit (or a distinct status line such as `INCOMPLETE`) in the gate report, regardless of gate version.\n\n## Acceptance\n- Regression test: with a baseline above `remaining/4` at the old fixed budget, the new budget gives a per-mutant timeout >= baseline and all mutants reach a verdict.\n- Regression test: an incomplete blocking run does not exit 0 / does not report PASS.\n- No change to thresholds, risk tiers, sample selection, or waivers.\n\nEvidence: `/home/mike/tmp/r3-0950/pr755-gate-wt/.factory/gate-report-731-pr.md` on Tank (the run output above is quoted from it).\n",
+   "closedByPullRequestsReferences": [],
+   "comments": [
+    {
+     "id": "IC_kwDOUMiREs8AAAABllR39Q",
+     "author": {
+      "login": "mikeroySoft"
+     },
+     "authorAssociation": "OWNER",
+     "body": "Factory PM r3-2300: the mutation run must persist the survivor list as a kept artifact (the #770 run at 9d018dd5 left none; the list had to be re-derived from the log).",
+     "createdAt": "2026-11-12T07:01:54Z",
+     "includesCreatedEdit": false,
+     "isMinimized": false,
+     "minimizedReason": "",
+     "reactionGroups": [],
+     "url": "https://github.com/mikeroySoft/factory/issues/767#issuecomment-6817085429",
+     "viewerDidAuthor": true
+    }
+   ],
+   "createdAt": "2026-11-11T19:23:20Z",
+   "labels": [],
+   "number": 767,
+   "state": "OPEN",
+   "title": "Mutation deadline must scale with measured baseline and workers, and an incomplete blocking run must not exit 0 like a pass"
+  }
+ ]
+}

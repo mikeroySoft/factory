@@ -8,14 +8,18 @@ whole journal, so budgets count exactly as they did before generations existed.
 
 A factory requeue never opens a generation. The factory journals each of its own releases
 before it relabels the ticket, so an escalation followed by none of those rows was
-released by a human. A worktree belongs to the generation's attempts; whether work starts
-fresh is the generation's `intent`, never whether a worktree or branch survived.
+released by a human, unless a merge or the manager settled it. A worktree belongs to the
+generation's attempts; whether work starts fresh is the generation's `intent`, never
+whether a worktree or branch survived.
 """
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
 
 INTENTS = ("resume", "fresh")
+SHARED_PREFIX = "Factory requeue decision: "
 # `manage.apply` relabels the ticket ready-for-agent after these decisions; their `manage`
 # row is journaled before the edit.
 RELEASING_DECISIONS = frozenset({"RETRY", "REWRITE", "AUTHORIZE", "ROUTE"})
@@ -77,12 +81,23 @@ def _owner_decision(row: dict) -> bool:
     )
 
 
+def _settled(row: dict) -> bool:
+    """The ticket merged, or the manager closed or resolved it: its earlier escalation is over.
+
+    Triage journals its `wontfix-proposal` in the same stage, but that settles nothing.
+    """
+    return row.get("event") == "merged" or (
+        row.get("event") == "decision" and row.get("stage") == "wontfix" and row.get("chosen") in {"CLOSE", "RESOLVE"}
+    )
+
+
 def owner_requeue(events: list[dict], n: int) -> dict | None:
     """Fields of the `generation` row a human release of the latest escalation opens, else None.
 
     The caller has observed the ticket back in `ready-for-agent`. The last release after the
-    escalation decides: a factory release or an already-open generation means none is due. A
-    guarded `requeue_agent` decision supplies its actor and intent; a plain relabel resumes.
+    escalation decides: a factory release, a settled ticket or an already-open generation means
+    none is due. A guarded `requeue_agent` decision supplies its actor and intent; a plain
+    relabel resumes. `escalation_at` is null when a guarded decision follows such a release.
     """
     now = current(events, n)
     rows = [row for row in events if row.get("ticket") == n]
@@ -93,10 +108,12 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
     )
     if escalation is None:
         return None
-    release = None
+    release, escalation_at = None, rows[escalation].get("at")
     for row in rows[escalation + 1:]:
-        if row.get("event") == "generation" or _factory_release(row) or _owner_decision(row):
+        if _owner_decision(row):
             release = row
+        elif row.get("event") == "generation" or _factory_release(row) or _settled(row):
+            release, escalation_at = row, None
     if release is not None and not _owner_decision(release):
         return None
     args = (release or {}).get("action", {}).get("args") or {}
@@ -107,5 +124,57 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
         "source": "requeue_agent" if release else "label",
         "actor": release.get("actor") if release else None,
         "decision": release.get("proposal_id") if release else None,
-        "escalation_at": rows[escalation].get("at"),
+        "escalation_at": escalation_at,
     }
+
+
+def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
+    """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
+    return shared_requeue_state(comments, timeline, repo, n)[0]
+
+
+def shared_requeue_state(
+    comments: list[dict], timeline: list[dict], repo: str, n: int,
+) -> tuple[dict | None, dict | None]:
+    """Return the confirmed release and the still-pending decision, in that order."""
+    decisions = {}
+    seen = set()
+    for comment in comments:
+        body = comment.get("body") or ""
+        if not body.startswith(SHARED_PREFIX):
+            continue
+        if comment.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
+            continue
+        try:
+            decision = json.loads(body[len(SHARED_PREFIX):])
+        except RecursionError as exc:
+            raise ValueError("invalid shared requeue decision") from exc
+        actor = comment["user"]["login"]
+        if (
+            not isinstance(actor, str) or not actor
+            or decision["repository"] != repo or decision["ticket"] != n
+            or decision["actor"] != actor or decision["intent"] not in INTENTS
+            or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
+            or "election" in decision and not isinstance(decision["election"], str)
+        ):
+            raise ValueError("invalid shared requeue decision")
+        if decision["decision"] not in seen:
+            seen.add(decision["decision"])
+            decisions[comment["id"]] = {**decision, "comment_id": comment["id"]}
+    pending = released = None
+    for event in timeline:
+        label, actor = event.get("label"), event.get("actor")
+        if (label is not None and (
+            not isinstance(label, dict) or not isinstance(label.get("name"), str)
+        ) or actor is not None and not isinstance(actor, dict)):
+            raise ValueError("invalid shared requeue timeline event")
+        match event.get("event"), (label or {}).get("name"):
+            case "commented", _:
+                if event.get("id") in decisions:
+                    pending = decisions[event["id"]]
+            case "labeled", "ready-for-human":
+                pending = released = None
+            case "labeled", "ready-for-agent":
+                released = pending if pending and (actor or {}).get("login") == pending["actor"] else None
+                pending = None
+    return released, pending
