@@ -548,6 +548,10 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             else:
                 dispatch.escalate(n, reason, logfile, code="review_revise")
         else:
+            if cfg.host_name and budget.CURRENT.get() is not None:
+                # A different host can refresh and requeue this PR as soon as approval is visible.
+                dispatch._checkpoint_ticket_budget()
+                post_comment("issue", n, budget.FIX_CHECKPOINT + budget.handover(dispatch.latest_ticket_budget(n)))
             match dispatch.approve_pr(n, gate_head):
                 case dispatch.ApprovalOutcome.DRIFT if _manager_owns_ticket(n):
                     reason = "approval evidence, head, or human review state changed before manager FIX approval"

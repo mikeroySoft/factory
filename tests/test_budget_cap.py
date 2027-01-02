@@ -15,7 +15,7 @@ import uuid
 from contextlib import chdir
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 from unittest import mock
 
 from factory import (
@@ -478,12 +478,38 @@ class LaterPassTest(TicketTest):
 
 
 class BudgetGitHub(test_host_claim_transitions.TimelineGitHub):
+    def __init__(self):
+        super().__init__()
+        self.pr_labels = set()
+
     def json(self, host, args):
         if "repos/local/claims/issues/7/timeline" in args:
             return [self.timeline.copy()]
-        return super().json(host, args)
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 70, "state": "OPEN", "headRefName": "agent/7", "headRefOid": "a" * 40,
+                "baseRefName": "main", "reviewDecision": "",
+                "labels": [{"name": label} for label in sorted(self.pr_labels)],
+            }
+        result = super().json(host, args)
+        if args[0] == "api" and "repos/local/claims/issues/7/comments" in args and "POST" in args:
+            self.timeline.append({"event": "commented", "id": result["id"]})
+        return result
 
     def run(self, host, cmd, *args, **kwargs):
+        match cmd[:3]:
+            case ["git", "branch", "--show-current"]:
+                return subprocess.CompletedProcess(cmd, 0, "agent/7\n", "")
+            case ["git", "rebase", "origin/main"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "conflict")
+            case ["git", "diff", "--name-only"] if "--diff-filter=U" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "app.py\0", "")
+            case ["gh", "pr", "edit"]:
+                if "--add-label" in cmd:
+                    self.pr_labels.add(cmd[cmd.index("--add-label") + 1])
+                else:
+                    self.pr_labels.discard(cmd[cmd.index("--remove-label") + 1])
+                return subprocess.CompletedProcess(cmd, 0, "", "")
         start = len(self.timeline)
         result = super().run(host, cmd, *args, **kwargs)
         for event in self.timeline[start:]:
@@ -604,6 +630,10 @@ class OtherHostTest(unittest.TestCase):
             ([requeue(1), comment("thanks", login="mike", association="OWNER")], 1),
             ([requeue(1, login="alice")], None), ([requeue(1, login="mallory")], None),
             ([requeue(1), requeue(9, login="zed")], 1),
+            ([comment("Factory requeue:" + receipt(2))], 2),
+            ([requeue(1), comment("Factory requeue:" + receipt(9), login="mallory")], 1),
+            ([comment(budget.FIX_CHECKPOINT + receipt(2))], 2),
+            ([requeue(1), comment(budget.FIX_CHECKPOINT + receipt(9), login="mallory")], 1),
             ([requeue(1), comment("Factory dispatcher escalating: x")], 1),
             ([requeue(1), comment("Factory dispatcher escalating: x" + receipt(2))], 2),
             ([requeue(1), comment("Factory dispatcher escalating: x" + receipt(9), login="mallory")], 1),
@@ -650,6 +680,99 @@ class OtherHostTest(unittest.TestCase):
                 self.assertEqual(elapsed, 80 * 60)
                 self.assertEqual((measured["attempt_gate"], measured["review"]), (600, 300))
                 escalate.assert_not_called()
+
+    def apply_fix(self, host, verdict):
+        [escalation] = [row for row in lifecycle.read_events(host.EVENTS) if row["event"] == "escalate"]
+        self.assertEqual(host.host_claims(7), [], "escalation released the claim")
+        self.github.open_prs = [{"number": 70}]
+
+        def worker(*args, **kwargs):
+            budget.CURRENT.get().begin_attempt(args[5])
+            self.now += 20 * 60
+            with budget.measured("attempt_gate"):
+                self.now += 10 * 60
+            return self.launch(host.cfg.host_name)
+
+        def review(*args):
+            with budget.measured("review"):
+                self.now += 5 * 60
+            return verdict, "findings", False
+
+        approve = FunctionType(dispatch.approve_pr.__code__, host.__dict__)
+        with mock.patch.object(manage, "dispatch", host), mock.patch.multiple(
+            host, worker_round=worker, pr_gate_and_review=review, push_agent=mock.DEFAULT,
+            approve_pr=approve, _head_evidence_matches=mock.Mock(return_value=True),
+            retain_handoff=mock.DEFAULT,
+        ):
+            manage.apply_fix(7, self.github.issue, {"worker": "default", "guidance": "Repair"},
+                             Path(escalation["packet"]))
+
+    def assert_fix_budget_continues(self, tank, other):
+        self.assertEqual(self.github.issue["labels"], [{"name": config.LABEL_AGENT}])
+        for host in (tank, other):
+            resumed = host.ticket_budget(7, 90)
+            self.assertEqual((resumed.elapsed(), resumed.remaining()), (1400 * 60, 40 * 60))
+            self.assertEqual((resumed.measured["attempt_gate"], resumed.measured["review"]), (1200, 600))
+
+    def test_fix_mutation_wait_requeues_with_its_budget_without_a_claim(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        self.github = BudgetGitHub()
+        tank, other = self.dispatcher("tank"), self.dispatcher("other")
+        self.escalate_after_work(tank, worker=1350)
+        self.apply_fix(tank, tank.PR_GATE_WAIT)
+        self.assertTrue(any(row["event"] == "mutation-proof-wait" for row in lifecycle.read_events(tank.EVENTS)))
+        self.assert_fix_budget_continues(tank, other)
+
+    def test_landing_conflict_after_fix_approval_keeps_budget_on_either_host(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        root = self.root
+        for name in ("tank", "other"):
+            with self.subTest(landing_host=name):
+                self.root = root / name
+                self.github = BudgetGitHub()
+                tank, other = self.dispatcher("tank"), self.dispatcher("other")
+                self.escalate_after_work(tank, worker=1350)
+                self.apply_fix(tank, "APPROVE")
+                self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
+                self.assertEqual(self.github.issue["labels"], [{"name": config.LABEL_HUMAN}])
+                landing = tank if name == "tank" else other
+                self.assertFalse(landing.refresh_pr_branch(7, 70, False))
+                self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+                self.assertTrue(any(row["event"] == "conflict-requeue"
+                                    for row in lifecycle.read_events(landing.EVENTS)))
+                self.assert_fix_budget_continues(tank, other)
+
+    def test_malformed_owner_decision_keeps_fix_human_and_admission_escalates(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        root = self.root
+        receipt = {
+            "repository": "local/claims", "ticket": 7, "decision": uuid.uuid4().hex,
+            "actor": "@me", "intent": "resume",
+        }
+        for i, value in enumerate(([], {}, {**receipt, "decision": []})):
+            with self.subTest(value=value):
+                self.root = root / str(i)
+                self.github = BudgetGitHub()
+                tank, other = self.dispatcher("tank"), self.dispatcher("other")
+                self.escalate_after_work(tank)
+                other.run(["gh", "issue", "comment", "7", "--body", generation.SHARED_PREFIX + json.dumps(value)])
+                self.github.comments[-1]["author_association"] = "OWNER"
+                with self.assertRaisesRegex(ValueError, "invalid shared requeue decision"):
+                    self.apply_fix(tank, "APPROVE")
+                self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
+                self.assertEqual(self.github.issue["labels"], [{"name": config.LABEL_HUMAN}])
+                other.run(["gh", "issue", "edit", "7", "--remove-label", "ready-for-human",
+                           "--add-label", "ready-for-agent"])
+                [issue] = other.frontier()
+                other.process_ticket(issue, 90, False)
+                [escalation] = [row for row in lifecycle.read_events(other.EVENTS) if row["event"] == "escalate"]
+                self.assertEqual(escalation["code"], "dispatcher_error")
+                self.assertIn("invalid shared requeue decision", escalation["reason"])
+                self.assertEqual(self.github.issue["labels"], [{"name": config.LABEL_HUMAN}])
+        self.assertEqual(self.launched, ["tank"] * 3)
 
     def test_plain_owner_requeue_on_other_host_cannot_inherit_or_replay_old_totals(self):
         self.now = 0.0

@@ -1919,8 +1919,11 @@ tests outside that tree: one already running ends at its own per-mutant timeout.
 A manager FIX runs under the same budget. Only an owner requeue starts a new total.
 With `host_name` set, Factory's requeue, escalation and manager release comments
 carry saved totals for that generation, so another host can continue them.
-RETRY, REWRITE, AUTHORIZE and ROUTE keep the existing total. An expired claim or a
-claim given back because no worker could start does not publish a new total.
+RETRY, REWRITE, AUTHORIZE and ROUTE keep the existing total, as do requeues
+after a manager FIX even when there is no claim to release. A FIX that passes
+review saves its budget to the issue before approval, so a different landing host
+can requeue it without losing that work. An expired claim or a claim given back
+because no worker could start does not publish a new total.
 Review preparation shares the review's deadline, including the snapshot and GitHub
 reads. Gates and reviews of the merge-stage refresh are outside this budget.
 A floor above the cap is refused in the configuration, in Settings and on the command

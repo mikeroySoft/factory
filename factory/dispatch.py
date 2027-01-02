@@ -915,6 +915,9 @@ def parse_host_claims(comments: list[dict], login: str) -> tuple[list[dict], str
             context = comment["body"] if escalated else comment["body"].partition("\n")[2]
             requeues[match[1]] = context
             continue
+        if not escalated and first == budget.REQUEUE:
+            context = comment["body"].partition("\n")[2]
+            continue
         match = re.fullmatch(r"Factory claim: host=(\S+) nonce=(\S+) at=(\S+)", first)
         if match is None:
             continue
@@ -1205,8 +1208,12 @@ def unclaim(n: int, *label_args: str, check: bool = False, assignee_last: bool =
     if cfg.host_name and any(
         flag == "--add-label" and label == LABEL_AGENT
         for flag, label in zip(label_args[::2], label_args[1::2])
-    ) and (elected := elected_host_claim(claims)):
-        header = f"Factory requeue: nonce={elected['nonce']}" + budget.handover(latest_ticket_budget(n))
+    ):
+        elected = elected_host_claim(claims)
+        header = budget.REQUEUE
+        if elected:
+            header += f" nonce={elected['nonce']}"
+        header += budget.handover(latest_ticket_budget(n))
         context = refresh_requeue_context(n)
         gh_json(["api", f"repos/{REPO}/issues/{n}/comments", "--method", "POST",
                  "-f", f"body={header}\n{context}"])
@@ -6428,6 +6435,10 @@ def process_ticket(
             if cfg.host_name:
                 try:
                     shared = _shared_ticket_budget(n)
+                except generation.InvalidSharedDecision as exc:
+                    escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume",
+                             None, code="dispatcher_error", release_claim=False)
+                    return
                 except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
                     log(f"#{n}: skipped (shared budget unavailable: {exc})")
                     execution.outcome, execution.reason = "not_admitted", "shared_budget_unavailable"

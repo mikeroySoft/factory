@@ -33,7 +33,8 @@ CURRENT = contextvars.ContextVar("dispatch_budget", default=None)
 _HANDOVER = re.compile(r"\n<!-- factory-budget (\{[^\n]*\}) -->(?=\n|\Z)")
 _MANAGER_RELEASE = "<!-- factory-manager-release -->"
 _ESCALATION = "Factory dispatcher escalating:"
-_REQUEUE = "Factory requeue: nonce="
+REQUEUE = "Factory requeue:"
+FIX_CHECKPOINT = "Factory manager FIX: saved dispatch budget before approval."
 
 
 class BudgetExceeded(Exception):
@@ -106,11 +107,11 @@ def shared_state(comments: list[dict], timeline: Callable[[], list[dict]], repo:
         first, _, rest = (comment.get("body") or "").partition("\n")
         escalated = first.startswith(_ESCALATION)
         if escalated:
-            if rest.startswith(_REQUEUE):
+            if rest.startswith(f"{REQUEUE} nonce="):
                 rest = rest.partition("\n")[2]
-        elif first.startswith(_REQUEUE) or first == _MANAGER_RELEASE:
+        elif first in (REQUEUE, _MANAGER_RELEASE) or first.startswith(f"{REQUEUE} nonce="):
             factory_releases.add(comment.get("id"))
-        else:
+        elif first != FIX_CHECKPOINT:
             continue
         if (row := _read_handover(rest.partition("\n")[0])) is not None:
             receipts.append(row)
