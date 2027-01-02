@@ -322,6 +322,47 @@ class BeforeLandTest(Journal):
         self.assertEqual(self.scheduled(), [(8, 1)])
         self.assertEqual(self.views, [7, 8])
 
+    def test_host_that_cannot_land_leaves_released_tickets_untouched(self) -> None:
+        self.cfg.host_name, self.cfg.land_host = "local", "other"
+        before = dispatch.EVENTS.read_bytes()
+        for argv in ([], ["--land-only"]):
+            with self.subTest(argv=argv), \
+                    mock.patch.object(dispatch, "host_claim_login", return_value="factory"):
+                self.assertEqual(self.scheduled(*argv), [])
+                self.assertEqual((self.asked, self.views), ([], []))
+        self.assertFalse(self.lock("merge").exists())
+        self.assertFalse(dispatch.ticket_lock(7).exists())
+        self.assertEqual(dispatch.EVENTS.read_bytes(), before)
+
+    def test_every_host_that_can_land_still_observes_first(self) -> None:
+        # Separately allocated, as names loaded from a host file are.
+        hosts = (("local", None), ("local", "".join(["lo", "cal"])), (None, "other"))  # land_host needs a host_name
+        for number, (self.cfg.host_name, self.cfg.land_host) in enumerate(hosts, 1):
+            with self.subTest(host=self.cfg.host_name, land_host=self.cfg.land_host), \
+                    mock.patch.object(dispatch, "host_claim_login", return_value="factory"):
+                lifecycle.append(dispatch.EVENTS, escalated())
+                self.assertEqual(self.scheduled("--land-only")[-1:], [(7, number)])
+
+    def test_failed_receipt_write_stops_the_pass_before_landing(self) -> None:
+        append = lifecycle.append
+
+        def full_disk(path: Path, row: dict) -> None:
+            if row["event"] == "generation":
+                raise OSError(28, "No space left on device")
+            append(path, row)
+
+        for argv in ([], ["--land-only"]):
+            with self.subTest(argv=argv), mock.patch.object(lifecycle, "append", side_effect=full_disk):
+                with self.assertRaisesRegex(OSError, "No space left"):
+                    self.scheduled(*argv)
+                self.assertEqual(self.views, [7])
+                self.assertIsNone(self.at_land, "landing would count the spent rounds")
+        self.assertEqual(self.receipts(), [])
+        self.fresh[7] = OSError(5, "gh could not run")  # the same error from the provider read only skips
+        self.assertEqual(self.scheduled(), [])
+        self.fresh[7] = self.issue
+        self.assertEqual(self.scheduled(), [(7, 1)])  # the release is still there for the next pass
+
     def claimed(self, host: str = "local", **fields) -> dict:
         lapsed = datetime.now(UTC) - timedelta(days=1)
         return {"host": host, "id": 1, "nonce": "n1", "created": lapsed, "heartbeat": lapsed, **fields}
