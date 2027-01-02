@@ -163,6 +163,10 @@ def shared_requeue_state(
     return released, pending
 
 
+class InvalidSharedDecision(ValueError):
+    """A trusted receipt cannot establish owner requeue intent."""
+
+
 def shared_decisions(comments: list[dict], repo: str, n: int) -> dict:
     """Validated owner decisions indexed by their provider comment ID."""
     decisions = {}
@@ -172,17 +176,21 @@ def shared_decisions(comments: list[dict], repo: str, n: int) -> dict:
             continue
         try:
             decision = json.loads(comment["body"][len(SHARED_PREFIX):])
-        except RecursionError as exc:
-            raise ValueError("invalid shared requeue decision") from exc
-        actor = comment["user"]["login"]
+        except (ValueError, RecursionError) as exc:
+            raise InvalidSharedDecision("invalid shared requeue decision") from exc
+        user = comment.get("user")
+        actor = user.get("login") if isinstance(user, dict) else None
         if (
             not isinstance(actor, str) or not actor
-            or decision["repository"] != repo or decision["ticket"] != n
-            or decision["actor"] != actor or decision["intent"] not in INTENTS
+            or not isinstance(decision, dict)
+            or decision.get("repository") != repo or decision.get("ticket") != n
+            or decision.get("actor") != actor or decision.get("intent") not in INTENTS
+            or not isinstance(decision.get("decision"), str)
             or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
             or "election" in decision and not isinstance(decision["election"], str)
+            or type(comment.get("id")) is not int
         ):
-            raise ValueError("invalid shared requeue decision")
+            raise InvalidSharedDecision("invalid shared requeue decision")
         if decision["decision"] not in seen:
             seen.add(decision["decision"])
             decisions[comment["id"]] = {**decision, "comment_id": comment["id"]}
