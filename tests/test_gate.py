@@ -576,7 +576,7 @@ AssertionError: 1 != 2
         self.assertNotIn("failure_summary", result)
         self.assertEqual(result["failed_tests"], ["tests.test_math.MathTest.test_value"])
 
-    def test_pytest_helper_frame_keeps_terminal_failure_evidence(self) -> None:
+    def test_pytest_helper_failure_is_located_in_the_test_file(self) -> None:
         output = """____________________________ test_helper ____________________________
 tests/test_math.py:12: in test_helper
     compare_values()
@@ -589,9 +589,9 @@ FAILED tests/test_math.py::test_helper - RuntimeError: broken
 
         _, report, result = self._failed_output(output)
 
-        self.assertIn("`tests/helpers.py:27`", report)
+        self.assertIn("`tests/test_math.py:12`", report)
         self.assertIn("RuntimeError: broken", report)
-        self.assertEqual(result["failure_summary"]["location"], "tests/helpers.py:27")
+        self.assertEqual(result["failure_summary"]["location"], "tests/test_math.py:12")
 
     def test_pytest_nested_parameter_id_preserves_double_colon(self) -> None:
         output = """________________ Outer.Inner.test_value[pkg::symbol] _________________
@@ -630,7 +630,7 @@ RuntimeError: wrapped
         self.assertEqual(result["failure_summary"]["location"], "tests/test_worker.py:44")
         self.assertEqual(result["failure_summary"]["message"], "RuntimeError: wrapped")
 
-    def test_pytest_message_uses_error_then_source_fallback(self) -> None:
+    def test_pytest_message_is_the_first_error_line(self) -> None:
         from factory import gate as factory_gate
 
         cases = [
@@ -646,11 +646,13 @@ tests/test_value.py:9: AssertionError
             ),
             (
                 """____________________________ test_value ____________________________
->       raise RuntimeError("broken")
-tests/test_value.py:9: RuntimeError
+>       assert value == 2
+E       assert 1 == 2
+E        +  where 1 = len([0])
+tests/test_value.py:9: AssertionError
 """,
-                'raise RuntimeError("broken")',
-                [],
+                "assert 1 == 2",
+                ["+  where 1 = len([0])"],
             ),
         ]
         for output, message, expected_actual in cases:
@@ -711,7 +713,7 @@ FAILED tests/test_math.py::test_first - AssertionError: assert 1 == 2
                     "test": "tests/test_math.py::test_first",
                     "location": "tests/test_math.py:12",
                     "message": "AssertionError: assert 1 == 2",
-                    "expected_actual": ["assert 1 == 2"],
+                    "expected_actual": [],
                 })
 
     def test_unittest_assertion_ignores_embedded_subprocess_traceback(self) -> None:
@@ -930,6 +932,53 @@ ModuleNotFoundError: No module named 'missing'
             "location": "/repo/tests/test_load.py:3",
             "message": "ModuleNotFoundError: No module named 'missing'",
             "expected_actual": [],
+        })
+
+    def test_failure_outside_its_own_test_file_uses_the_last_frame(self) -> None:
+        from factory import gate as factory_gate
+
+        output = """FAIL: test_shared (tests.test_math.MathTest.test_shared)
+Traceback (most recent call last):
+  File "tests/base.py", line 4, in test_shared
+    self.check()
+  File "tests/other/xtest_math.py", line 9, in check
+    self.fail("shared")
+AssertionError: shared
+"""
+
+        summary = factory_gate.first_failure_summary(
+            output, "tests.test_math.MathTest.test_shared"
+        )
+
+        self.assertEqual(summary["location"], "tests/other/xtest_math.py:9")
+
+    def test_incomplete_evidence_gives_no_summary(self) -> None:
+        from factory import gate as factory_gate
+
+        heading = "ERROR: test_a (test_math.MathTest.test_a)\nTraceback (most recent call last):\n"
+        for evidence in ("ValueError: no frame\n", '  File "test_math.py", line 3, in test_a\n', ""):
+            with self.subTest(evidence=evidence):
+                self.assertIsNone(factory_gate.first_failure_summary(
+                    heading + evidence, "test_math.MathTest.test_a"
+                ))
+
+    def test_summary_bounds_long_messages_and_excerpts(self) -> None:
+        from factory import gate as factory_gate
+
+        output = (
+            "---- tests::big stdout ----\n"
+            "thread 'worker' panicked at src/worker.rs:3:1:\nearlier panic\n\n"
+            "thread 'tests::big' panicked at src/lib.rs:42:5:\n"
+            + "x" * 301 + "\n\n  left: 1\n right: 2\nnote: not a value\n"
+            + "Expected: 3\nactual: 4\n- fifth\n"
+            + "---- tests::next stdout ----\n"
+        )
+
+        self.assertEqual(factory_gate.first_failure_summary(output, "tests::big"), {
+            "test": "tests::big",
+            "location": "src/lib.rs:42",
+            "message": "x" * 300,
+            "expected_actual": ["left: 1", "right: 2", "Expected: 3", "actual: 4"],
         })
 
     def test_failure_without_traceback_does_not_borrow_later_evidence(self) -> None:

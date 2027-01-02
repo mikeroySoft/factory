@@ -26,7 +26,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
-from itertools import chain, pairwise
+from itertools import chain, dropwhile, pairwise, takewhile
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -38,6 +38,7 @@ GPU_LOCK: Path
 LEAK_RE: re.Pattern[str] | None = None
 GPU_CHECKS: set[str] = set()
 TAIL_LINES = 80
+SUMMARY_LINE_CHARS = 300  # one assertion can quote a whole report
 CHECK_TIMEOUT = 1200  # seconds; overridable via --check-timeout
 # Completion-record transport for `proof = "mutation-v1"` checks (scripts/mutation.py writes it).
 MUTATION_PROOF_ENV = "FACTORY_MUTATION_PROOF"
@@ -524,171 +525,97 @@ def _is_test_check(name: str) -> bool:
     return bool(words & {"test", "tests", "pytest", "unittest"}) and not words & {"lint", "mutation"}
 
 
-_EXCEPTION_LINE = re.compile(r"^(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?::|$)")
+_EXCEPTION_LINE = re.compile(r"(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?::|$)")
+_VALUE_LINE = re.compile(r"(?:[-+] |(?:expected|actual|left|right):|.* [!=]= )", re.IGNORECASE)
+_CHAINED_EXCEPTION = {
+    "The above exception was the direct cause of the following exception:",
+    "During handling of the above exception, another exception occurred:",
+}
+Evidence = tuple[list[tuple[str, str]], list[str]]  # (path, line) frames; message lines
 
 
-def _find_line(lines: list[str], pattern: str, start: int = 0) -> int:
-    """Index of the first line from `start` matching `pattern`, or len(lines)."""
-    return next((
-        index for index in range(start, len(lines)) if re.match(pattern, lines[index])
-    ), len(lines))
+def _section(lines: list[str], heading: str, end: str) -> list[str]:
+    """Lines after the first match of `heading`, up to the next match of `end`."""
+    rest = dropwhile(lambda line: not re.match(heading, line), lines)
+    next(rest, None)
+    return list(takewhile(lambda line: not re.match(end, line), rest))
 
 
-def _failure_block(lines: list[str], test_id: str) -> tuple[str, list[str]]:
-    """The failing test's runner and its own part of the output, empty when not found."""
-    heading = _find_line(lines, rf"(?:FAIL|ERROR): \S+ \({re.escape(test_id)}\)")
-    if heading < len(lines):
-        # The docstring's first line comes before the traceback and can look like an exception.
-        start = _find_line(lines, r"Traceback \(most recent call last\):$", heading)
-        end = _find_line(lines, r"(?:FAIL|ERROR): \S+ \(", heading + 1)
-        return "unittest", lines[start:end]
-    heading = _find_line(lines, rf"---- {re.escape(test_id)} stdout ----$")
-    if heading < len(lines):
-        end = _find_line(lines, r"---- \S+ stdout ----$", heading + 1)
-        return "cargo", lines[heading:end]
-    name, bracket, parameter = test_id.partition("::")[2].partition("[")
-    pytest_name = re.escape(name.replace("::", ".") + bracket + parameter)
-    heading = _find_line(lines, rf"_+\s+{pytest_name}\s+_+$")
-    end = _find_line(
-        lines, r"_+\s+.*[A-Za-z0-9].*\s+_+$|-+\s+Captured |=+\s", heading + 1
-    )
-    return "pytest", lines[heading:end]
-
-
-def _terminal_exception_block(block: list[str]) -> list[str]:
-    start = 0
-    in_message = False
-    for index, line in enumerate(block):
-        # Frames after an exception line are embedded in its multiline message.
-        if in_message and line.startswith('  File "'):
-            break
-        if line in {
-            "The above exception was the direct cause of the following exception:",
-            "During handling of the above exception, another exception occurred:",
-        }:
-            start = index + 1
-            in_message = False
-        elif _EXCEPTION_LINE.match(line):
-            in_message = True
-    return block[start:]
-
-
-def _test_frame(path: str, test_id: str) -> bool:
-    if "::" in test_id:
-        test_file = test_id.partition("::")[0]
-    else:
-        # unittest reports a module it cannot import as unittest.loader._FailedTest.<module>.
-        _, failed_import, module = test_id.partition("._FailedTest.")
-        test_file = (module if failed_import else test_id.rsplit(".", 2)[0]).replace(".", "/") + ".py"
-    directory = Path(test_file).parent
-    parent = Path(path).parent
-    return Path(path).name == Path(test_file).name or (
-        directory != Path(".")
-        and (parent == directory or str(parent).endswith(f"/{directory}"))
-    )
-
-
-def _failure_location(
-    kind: str, block: list[str], test_id: str
-) -> tuple[str | None, int]:
-    patterns = {
-        "unittest": r'File "([^"]+)", line (\d+)',
-        "cargo": r"panicked at (.+?):(\d+)(?::\d+)?:$",
-        "pytest": r"^(\S.*\.py):(\d+)(?::\d+)?:",
-    }
-    if kind == "unittest":
-        end = next((
-            index for index, line in enumerate(block) if _EXCEPTION_LINE.match(line)
-        ), len(block))
-        block = block[:end]
-    location = None, 0
-    for index in reversed(range(len(block))):
-        if match := re.search(patterns[kind], block[index]):
-            candidate = f"{match[1]}:{match[2]}", index
-            if location[0] is None:
-                location = candidate
-            if kind == "cargo" or _test_frame(match[1], test_id):
-                return candidate
-    return location
-
-
-def _pytest_source_message(block: list[str]) -> str | None:
+def _unittest_evidence(block: list[str]) -> Evidence:
+    frames, message = [], []
     for line in block:
-        if match := re.match(r"^>\s+(.*)", line):
-            source = match[1]
-            if "assert" in source or "raise" in source:
-                return source.strip()
-    return None
+        if line in _CHAINED_EXCEPTION:
+            frames, message = [], []
+        elif frame := re.match(r'  File "([^"]+)", line (\d+)', line):
+            if message:
+                break  # a subprocess traceback quoted in the message
+            frames.append((frame[1], frame[2]))
+        elif message or _EXCEPTION_LINE.match(line):
+            message.append(line)
+    return frames, message
 
 
-def _pytest_failure_message(block: list[str]) -> str | None:
-    errors = []
+def _cargo_evidence(block: list[str]) -> Evidence:
+    frames, message = [], []
     for line in block:
-        if match := re.match(r"^E\s+(.*)", line):
-            errors.append(match[1].strip())
-    for line in errors:
-        if _EXCEPTION_LINE.match(line):
-            return line
-    for line in errors:
-        if "assert" in line:
-            return line
-    return _pytest_source_message(block)
+        if panic := re.search(r"panicked at (.+?):(\d+)(?::\d+)?:$", line):
+            frames, message = [(panic[1], panic[2])], []
+        elif line.strip():
+            message.append(line)
+    return frames, message
 
 
-def _failure_message(kind: str, block: list[str], location_index: int) -> str | None:
-    match kind:
-        case "cargo":
-            return next((
-                line.strip() for line in block[location_index + 1:] if line.strip()
-            ), None)
-        case "unittest":
-            return next((
-                line.strip() for line in block[location_index + 1:]
-                if _EXCEPTION_LINE.match(line)
-            ), None)
-        case _:
-            return _pytest_failure_message(block)
-
-
-def _expected_actual_line(line: str, message: str) -> str | None:
-    marked = re.match(r"^[E>]\s+(.*)", line)
-    candidate = marked[1].strip() if marked else line.strip()
-    if candidate == message:
-        return None
-    if candidate.startswith(("- ", "+ ")):
-        return candidate
-    if candidate.lower().startswith(("expected:", "actual:", "left:", "right:")):
-        return candidate
-    if marked and (" == " in candidate or " != " in candidate):
-        return candidate
-    return None
-
-
-def _expected_actual(block: list[str], message: str) -> list[str]:
-    excerpt = []
+def _pytest_evidence(block: list[str]) -> Evidence:
+    frames, message = [], []
     for line in block:
-        candidate = _expected_actual_line(line, message)
-        if candidate and candidate not in excerpt:
-            excerpt.append(candidate)
-            if len(excerpt) == 4:
-                break
-    return excerpt
+        if line in _CHAINED_EXCEPTION:
+            frames, message = [], []
+        elif error := re.match(r"E\s+(\S.*)", line):
+            message.append(error[1])
+        elif frame := re.match(r"(\S.*\.py):(\d+):", line):
+            frames.append((frame[1], frame[2]))
+    return frames, message
+
+
+def _failure_evidence(lines: list[str], test_id: str) -> Evidence:
+    """Evidence from the failing test's own part of the runner's output."""
+    name = re.escape(test_id)
+    if block := _section(
+        lines, rf"(?:FAIL|ERROR): \S+ \({name}\)", r"(?:FAIL|ERROR): \S+ \("
+    ):
+        # Skip the docstring line before the traceback: it can look like an exception.
+        return _unittest_evidence(_section(block, r"Traceback \(most recent call last\):$", r"(?!)"))
+    if block := _section(lines, rf"---- {name} stdout ----$", r"---- \S+ stdout ----$"):
+        return _cargo_evidence(block)
+    function, bracket, parameter = test_id.partition("::")[2].partition("[")
+    title = re.escape(function.replace("::", ".") + bracket + parameter)
+    return _pytest_evidence(_section(
+        lines, rf"_+\s+{title}\s+_+$", r"_+\s+.*[A-Za-z0-9].*\s+_+$|-+\s+Captured |=+\s"
+    ))
+
+
+def _test_file(test_id: str) -> str:
+    path, separator, _ = test_id.partition("::")
+    if separator:
+        return path
+    # unittest reports a module it cannot import as unittest.loader._FailedTest.<module>.
+    module = test_id.partition("._FailedTest.")[2] or test_id.rsplit(".", 2)[0]
+    return module.replace(".", "/") + ".py"
 
 
 def first_failure_summary(output: str, test_id: str) -> dict | None:
     """Location, message and expected/actual excerpt for the first failed test."""
-    kind, block = _failure_block(output.splitlines(), test_id)
-    if kind != "cargo":
-        block = _terminal_exception_block(block)
-    location, location_index = _failure_location(kind, block, test_id)
-    message = _failure_message(kind, block, location_index)
-    if location is None or message is None:
+    frames, message = _failure_evidence(output.splitlines(), test_id)
+    if not frames or not message:
         return None
+    suffix = f"/{_test_file(test_id)}"
+    path, line = ([frame for frame in frames if f"/{frame[0]}".endswith(suffix)] or frames)[-1]
+    first, *rest = [text.strip()[:SUMMARY_LINE_CHARS] for text in message]
     return {
         "test": test_id,
-        "location": location,
-        "message": message,
-        "expected_actual": _expected_actual(block, message),
+        "location": f"{path}:{line}",
+        "message": first,
+        "expected_actual": [text for text in rest if _VALUE_LINE.match(text)][:4],
     }
 
 
