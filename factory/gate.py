@@ -519,6 +519,11 @@ def failed_test_ids(output: str) -> list[str]:
     return found
 
 
+def _is_test_check(name: str) -> bool:
+    words = set(re.split(r"[^a-z0-9]+", name.casefold()))
+    return bool(words & {"test", "tests", "pytest", "unittest"}) and not words & {"lint", "mutation"}
+
+
 _EXCEPTION_LINE = re.compile(r"^(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?::|$)")
 _PYTEST_HEADING = re.compile(r"^_+\s+.*[A-Za-z0-9].*\s+_+$")
 
@@ -532,9 +537,14 @@ def _failure_block(lines: list[str], test_id: str) -> tuple[str, list[str]]:
         if unittest_heading.match(line):
             end = next((
                 later for later in range(index + 1, len(lines))
-                if re.match(r"^(?:FAIL|ERROR): ", lines[later])
+                if re.match(r"^(?:FAIL|ERROR): \S+ \(", lines[later])
             ), len(lines))
-            return "unittest", lines[index + 1:end]
+            # The docstring's first line comes before the traceback and can look like an exception.
+            start = next((
+                later for later in range(index + 1, end)
+                if lines[later] == "Traceback (most recent call last):"
+            ), end)
+            return "unittest", lines[start:end]
         if cargo_heading.match(line):
             end = next((
                 later for later in range(index + 1, len(lines))
@@ -576,10 +586,12 @@ def _terminal_exception_block(block: list[str]) -> list[str]:
 
 
 def _test_frame(path: str, test_id: str) -> bool:
-    test_file = (
-        test_id.partition("::")[0] if "::" in test_id
-        else test_id.rsplit(".", 2)[0].replace(".", "/") + ".py"
-    )
+    if "::" in test_id:
+        test_file = test_id.partition("::")[0]
+    else:
+        # unittest reports a module it cannot import as unittest.loader._FailedTest.<module>.
+        _, failed_import, module = test_id.partition("._FailedTest.")
+        test_file = (module if failed_import else test_id.rsplit(".", 2)[0]).replace(".", "/") + ".py"
     directory = Path(test_file).parent
     parent = Path(path).parent
     return Path(path).name == Path(test_file).name or (
@@ -696,8 +708,8 @@ def failure_summary_lines(
     failed_tests: list[str], summary: dict | None
 ) -> list[str]:
     if not failed_tests:
-        return ["Failing tests: could not identify failing tests."]
-    lines = ["Failing tests:"]
+        return ["could not identify failing tests"]
+    lines = []
     for test_id in failed_tests:
         entry = f"- `{test_id}`"
         if summary is not None:
@@ -2645,7 +2657,7 @@ def execute(args: argparse.Namespace, execution) -> int:
         if any(status == "FAIL" for _, status, _ in results)
         else ("completed", None)
     )
-    test_failures: dict[str, tuple[list[str], dict | None]] = {}
+    test_failures: dict[str, list[str]] = {}
     gpu_lock = None
     try:
         for name, fn in checks:
@@ -2666,11 +2678,11 @@ def execute(args: argparse.Namespace, execution) -> int:
                 if not passed:
                     failed_tests = failed_test_ids(output)
                     fields["failed_tests"] = failed_tests
-                    if name.casefold() in {"test", "tests", "pytest", "unittest"}:
+                    if _is_test_check(name):
                         summary = first_failure_summary(
                             output, failed_tests[0]
                         ) if failed_tests else None
-                        test_failures[name] = failed_tests, summary
+                        test_failures[name] = failure_summary_lines(failed_tests, summary)
                         if summary is not None:
                             fields["failure_summary"] = summary
                 if fields.get("failed_tests"):
@@ -2713,15 +2725,13 @@ def execute(args: argparse.Namespace, execution) -> int:
         # pr-tier checks may be report-only (exit 0, findings on stdout); the reviewer sees
         # them only through this report, so keep their output when they pass too.
         if status == "FAIL" or (args.tier == "pr" and status == "PASS" and output.strip()):
-            failures = failed_test_ids(output)
+            failures = test_failures.get(name) or [
+                f"- `{test_id}`" for test_id in failed_test_ids(output)
+            ]
             if failures:
-                lines += ["", f"## {name} failing tests", *[f"- `{test_id}`" for test_id in failures]]
+                lines += ["", f"## {name} failing tests", *failures]
             tail = "\n".join(output.splitlines()[-TAIL_LINES:])
-            lines += ["", f"## {name} {'failure' if status == 'FAIL' else 'output'}"]
-            if name in test_failures:
-                failed_tests, summary = test_failures[name]
-                lines += ["", *failure_summary_lines(failed_tests, summary), ""]
-            lines += ["```", tail, "```"]
+            lines += ["", f"## {name} {'failure' if status == 'FAIL' else 'output'}", "```", tail, "```"]
     report = Path(args.report)
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text("\n".join(lines) + "\n", encoding="utf-8", errors="backslashreplace")

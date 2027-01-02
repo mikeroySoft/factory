@@ -623,9 +623,10 @@ side of the mean.
 
 Gate-check result rows carry `failed_tests` parsed from unittest `FAIL:` /
 `ERROR:` summaries, pytest `FAILED` summaries, and cargo libtest failure
-headers, plus `changed_paths` when at least one test ID was parsed. Failed
-`test`, `tests`, `pytest`, and `unittest` check rows also carry
-`failure_summary` for the first parsed test when its evidence is available:
+headers, plus `changed_paths` when at least one test ID was parsed. Failed test
+checks also carry `failure_summary` for the first parsed test when its evidence is
+available; a test check has `test`, `tests`, `pytest` or `unittest` as a word of its
+name (`test-pr-tier`, `cargo-test`) and neither `lint` nor `mutation`. Its fields are
 `test`, `location`, `message`, and a bounded `expected_actual` list. Earlier
 journal rows named only the failed check and pass/fail result.
 
