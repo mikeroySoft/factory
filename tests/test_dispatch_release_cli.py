@@ -10,22 +10,12 @@ from unittest import mock
 from factory import config, dispatch, lifecycle
 from tests import test_dispatch_lifecycle as support
 
-# The shared stand-in reports no assignees; this one keeps what the dispatcher edits.
-GH = support.GH.replace('"assignees": []', '"assignees": [{"login": x} for x in s.get("assignees", [])]').replace(
-    '[{"name": "factory-approved"}]', '([{"name": "factory-approved"}] if s.get("approved") else [])',
-).replace(
-    'if a[:2] == ["issue", "view"]:', '''if a[:2] == ["pr", "edit"] and "--add-label" in a:
-    s["approved"] = True
-    p.write_text(json.dumps(s))
-if a[:2] == ["issue", "edit"] or a[:2] == ["issue", "create"]:
-    s.setdefault("gh", []).append(a)
-    if "--add-assignee" in a or "--assignee" in a:
-        s["assignees"] = list(dict.fromkeys([*s.get("assignees", []), "runner"]))
-    if "--remove-assignee" in a:
-        login = a[a.index("--remove-assignee") + 1]
-        s["assignees"] = [value for value in s.get("assignees", []) if value != login]
-    p.write_text(json.dumps(s))
-if a[:2] == ["issue", "view"]:''', 1)
+GH = support.GH.replace(
+    'if a[:2] in (["issue", "edit"], ["issue", "create"]):',
+    'if a[:2] in (["issue", "edit"], ["issue", "create"]):\n'
+    '    s.setdefault("gh", []).append(a)\n'
+    '    p.write_text(json.dumps(s))',
+)
 
 
 class DispatchReleaseCLI(unittest.TestCase):

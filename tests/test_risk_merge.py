@@ -1227,6 +1227,7 @@ class WorkerModelProvenanceTest(unittest.TestCase):
         stack.enter_context(mock.patch.object(dispatch, "run_gate", return_value=(True, "- mutation: PASS\n")))
         stack.enter_context(mock.patch.object(dispatch.risk, "classify", return_value=("High", ["high:dispatch"])))
         self.reviewer = stack.enter_context(mock.patch.object(dispatch, "run_reviewer", side_effect=self.review))
+        dispatch.defer_mutation_proof(9, self.github.head(), "ticket review")
 
     def work(self, argv, wt, logfile, handoff, *_args, **_kwargs):
         spec = self.cfg.worker_spec(config.LABEL_CHORE, wt / ".factory-prompt.md", wt)
@@ -1256,15 +1257,16 @@ class WorkerModelProvenanceTest(unittest.TestCase):
         self.prepare()
         for mode in ("existing-pr", "factory-requeue", "owner-decision"):
             with self.subTest(mode=mode):
+                self.github.pr_labels = set()
                 if mode == "factory-requeue":
                     dispatch.record("risk-requeue", ticket=9, pr=102, head=self.github.head(),
                                     round=1, packet="Rework retained PR")
+                    dispatch.requeue(9, "risk-requeue", check=True)
                 elif mode == "owner-decision":
                     dispatch.escalate(9, "previous attempt failed", None, code="gate_failed")
                     dispatch.record("manage", ticket=9, decision="HUMAN", round=1)
                 self.github.issue_labels = {config.LABEL_AGENT, config.LABEL_CHORE}
                 self.github.assignees = []
-                self.github.pr_labels = set()
                 dispatch.configure(self.cfg)
                 dispatch.process_ticket(self.github.issue(), 30, False, forced=True)
                 attempt = self.events("attempt")[-1]

@@ -243,10 +243,10 @@ class HostClaimWorktreeInterruptionTest(unittest.TestCase):
         with chdir(self.repo), mock.patch.dict("os.environ", self.env):
             dispatch.configure(cfg)
             self.enterContext(mock.patch.object(dispatch, "run", side_effect=command))
-            # The listed PR belongs to an earlier run that handed the ticket back.
-            dispatch.record("mutation-proof-wait", ticket=7)
             self.enterContext(mock.patch.object(dispatch, "gh_json",
                                                side_effect=lambda args: self.github.json("tank", args)))
+            # The listed PR belongs to an earlier run that handed the ticket back.
+            dispatch.defer_mutation_proof(7, self.parent, "ticket review")
             for name, value in {
                 "admit_plan": lambda *a: None,
                 "open_blockers": lambda *a: [],

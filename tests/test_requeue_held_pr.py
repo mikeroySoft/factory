@@ -25,7 +25,7 @@ class RequeueHeldPRTest(unittest.TestCase):
             "url": "https://github.com/local/claims/issues/7",
         })
         self.pr = {"number": 70, "headRefName": "agent/7", "state": "OPEN",
-                   "isDraft": True, "labels": [{"name": "factory-held"}]}
+                   "isDraft": True, "isCrossRepository": False, "labels": [{"name": "factory-held"}]}
         self.github.open_prs = [self.pr]
         self.module = self.dispatcher("ultron")
         provider = self.module.gh_json
@@ -38,6 +38,8 @@ class RequeueHeldPRTest(unittest.TestCase):
         self.enterContext(mock.patch.object(self.module, "gh_json", side_effect=read))
 
     def transport(self, argv, **kwargs):
+        if argv[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.github.open_prs), "")
         if argv[:2] == ["gh", "api"] and any(arg.endswith("/issues/7/comments") for arg in argv):
             return subprocess.CompletedProcess(argv, 0, json.dumps([self.github.comments]), "")
         result = test_requeue_host_pin.RequeueHostPinTest.transport(self, argv, **kwargs)
@@ -341,7 +343,6 @@ class RequeueHeldPRTest(unittest.TestCase):
         ])
 
     def test_bad_requeue_evidence_does_not_stop_unrelated_tickets(self):
-        self.module.record("mutation-proof-wait", ticket=8)  # PR #80 was handed back to a worker
         receipt = self.requeue()
         original = receipt["body"]
         provider = self.module.gh_json
@@ -397,7 +398,6 @@ class RequeueHeldPRTest(unittest.TestCase):
         self.assertEqual(self.launched, [])
 
     def test_bad_approved_pr_comment_page_does_not_stop_full_pass(self):
-        self.module.record("mutation-proof-wait", ticket=8)  # PR #80 was handed back to a worker
         module = self.module
         module.cfg.manager = ["unused-manager"]
         approved = {**self.pr, "isDraft": False, "baseRefName": "main",
@@ -417,7 +417,13 @@ class RequeueHeldPRTest(unittest.TestCase):
             if any(arg.endswith("/issues/7/comments") for arg in args):
                 return [[None]]
             if any(arg.endswith("/issues/8/comments") for arg in args):
-                return [[]]
+                return [[{
+                    "id": 80, "user": {"login": "@me"},
+                    "body": "Factory PR resume: " + json.dumps({
+                        "ticket": 8, "pr": 80, "head": other_pr["headRefOid"],
+                        "claim": None, "nonce": "d" * 32,
+                    }),
+                }]]
             if args[:3] == ["issue", "view", "8"]:
                 return copy.deepcopy(other)
             return provider(args)

@@ -931,16 +931,14 @@ events one projected, bounded page at a time, so either host can requeue, large 
 payloads do not block preparation, and later manager failures do not hide the pin.
 Unpinned tickets stay unpinned; unavailable history refuses preparation.
 
-Host-pinned requeues, requeues that leave another account assigned, and resumes
-bound to a host claim publish a `Factory requeue decision:` comment before changing
-labels. The bound host matches the decision to its author's `ready-for-agent`
-transition in the issue timeline. Each decision opens at most one local generation;
-later label transitions do not replay it. Unreadable or malformed shared intent
-never authorizes open-PR recovery. A completed, lapsed election can release an open
-PR only on its owning host, with a confirmed `resume` naming that election. This
-keeps the existing branch and checkout and leaves the PR's draft, hold and approval
-unchanged. For ordinary host-pinned admission, unreadable shared intent escalates
-before launch if claim ownership has already been verified.
+Guarded requeues with an open PR, a host pin, or an assignee other than the
+deciding actor publish a `Factory requeue decision:` comment before changing labels.
+Dispatch matches it to the author's `ready-for-agent` event. An open PR can be
+released only if it is unapproved and the decision names that PR. If there is an
+expired election, the decision must also name its nonce and only its owning host
+can accept it. Both `resume` and `fresh` work on single-host installs without an
+election. A confirmed decision is consumed once; a later label change, stale
+receipt, or malformed evidence does not authorize another worker.
 
 `requeue_agent` takes an optional `intent`. With `resume` (the default, and what a
 plain relabel means), the branch, worktree and refresh context are kept. Before
@@ -1727,8 +1725,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    refresh work to the ticket worker, or withdraw the label and escalate. A
    rebase (or sync-merge) conflict is routine work: the
    label is withdrawn, a `conflict-requeue` row records the PR, head and
-   conflicting files, and the ticket is released (unassigned, `ready-for-human`
-   removed, `ready-for-agent` added, including after a manager `FIX`) so the
+   conflicting files, and the ticket is released (`ready-for-human` removed,
+   `ready-for-agent` added, Factory's assignment cleared, including after
+   a manager `FIX`). Factory records a one-use release for the exact unapproved PR
+   and head, shared across hosts when claims are enabled, so the
    next claim runs a worker in the same worktree on
    the same `agent/<n>` branch with a brief to rebase onto current
    `origin/main`, resolve the conflicts, keep the approved intent, and not widen
@@ -1749,7 +1749,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    A passing re-run continues the normal push and review path and journals both
    reports in `gate-rerun`. If the re-run also fails, a `gate-requeue` row records
    both reports, the PR diff paths, whether the failure appears unrelated to those
-   paths, and the round; the open ticket is released to its existing worker profile
+   paths, and the round; the same one-use release admits the ticket's existing worker profile
    on the same `agent/<n>` branch. The worker brief includes both reports and the
    unrelated-failure assessment. This repeats for at most `review_rounds` gate
    requeues. A closed ticket, exhausted gate rounds, or a protected/add-only failure

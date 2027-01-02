@@ -272,7 +272,7 @@ a transition indexed now and checked against its implementation once #488 lands.
 | `dispatch.merge_pass_locked` | `factory-approved` | — | CI fail, or cancel after steps ran; missing approval evidence; journaled REQUEST_CHANGES or REVISE |
 | `dispatch.push_and_pr` | — | `*` | Caller's PR label; ticket PRs pass none |
 | `dispatch.refresh_pr_branch` | `factory-approved` | — | Behind main: approval withdrawn before refresh |
-| `dispatch.requeue` | `ready-for-human` | `ready-for-agent` | The ticket goes back to a worker, its assignment and claim released: deferred actionable findings (`_record_rework`, durable round charged), a moved mutation-proof base (`defer_mutation_proof`, no budget charged), or an eligible refresh conflict, repeated gate failure or risk disagreement (`refresh_pr_branch`) |
+| `dispatch.requeue` | `ready-for-human` | `ready-for-agent` | Clears Factory's assignment and allows one claim on the exact unapproved PR and head. Used for deferred review fixes, a moved mutation-proof base, refresh conflicts, repeated gate failure or risk disagreement, and manager RETRY, REWRITE, AUTHORIZE or ROUTE. `factory-approved` still vetoes admission. |
 | `dispatch/resolve_escalation` | `ready-for-human` | — | Successful autonomous recovery clears the escalation and posts its resolution; no second label edit when the caller already cleared it |
 | `dispatch.review_intake_pass` | — | `ready-for-human` | New issue for an unresolved opted-in PR review |
 | `dispatch.sync_issue` | — | `ready-for-agent` | New sync ticket for new upstream commits; its `agent/N` candidate carries the merge and gate evidence |

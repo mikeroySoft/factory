@@ -306,7 +306,8 @@ class DispatchRelease(unittest.TestCase):
                 old = self.github.add_claim("ultron", datetime.now(UTC) - timedelta(hours=3))
                 old["body"] += marker
                 module = self.publishing(self.dispatcher("tank"))
-                with mock.patch.object(module, "host_claim_hold", return_value=None):
+                with mock.patch.object(module, "_claim_hold", return_value=None), \
+                        mock.patch.object(module, "host_claim_hold", return_value=None):
                     module.process_ticket(copy.deepcopy(self.github.issue), 1, False, forced=True)
                 self.assertEqual(self.launched, ["tank"])
                 self.assertEqual(self.github.issue["assignees"], left)

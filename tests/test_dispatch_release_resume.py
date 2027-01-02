@@ -25,6 +25,7 @@ class ReleasedElectionResumeTest(unittest.TestCase):
                                   "url": "https://github.com/local/claims/issues/7"})
         self.pr = {"number": 70, "title": "Fix", "headRefName": "agent/7", "headRefOid": "a" * 40,
                    "baseRefName": "main", "state": "OPEN", "isDraft": False, "reviewDecision": "",
+                   "isCrossRepository": False,
                    "updatedAt": "2026-12-14T00:00:00Z", "labels": [{"name": "factory-held"}]}
         self.module = module = self.dispatcher("tank")
         provider = module.gh_json
@@ -95,6 +96,48 @@ class ReleasedElectionResumeTest(unittest.TestCase):
                 self.github.issue["assignees"] = list(assignees)
                 self.decide("requeue_agent", number=7, intent="resume")
                 self.resumes()
+
+    def test_fresh_decision_can_resume_an_open_pr_after_its_claim_expires(self):
+        self.github.issue["labels"] = [{"name": "ready-for-human"}, {"name": "host:tank"}]
+        self.decide("requeue_agent", number=7, intent="fresh")
+        with mock.patch.object(self.module, "restart_worktree",
+                               return_value=self.module.FACTORY / "wt-7") as restart, \
+                mock.patch.object(self.module, "approve_pr", wraps=self.module.approve_pr) as approve:
+            self.resumes()
+        restart.assert_called_once_with(7, 1)
+        approve.assert_called_once_with(7, "a" * 40)
+
+    def test_single_host_can_requeue_an_open_pr_without_a_host_election(self):
+        self.github.comments.clear()
+        self.github.issue["labels"] = [{"name": "ready-for-human"}]
+        self.module = self.dispatcher(None)
+        read = self.module.gh_json
+        with mock.patch.object(self.module, "gh_json", side_effect=lambda args: (
+                [self.timeline] if args[0] == "api" and any(arg.endswith("/timeline") for arg in args)
+                else read(args))):
+            self.decide("requeue_agent", number=7, intent="resume")
+            [candidate] = self.module.frontier()
+            self.assertNotIn("held", candidate)
+            self.module.process_ticket(candidate, 1, False)
+            self.assertIn("held", self.module.frontier()[0])
+        self.assertEqual(self.launched, ["tank", None])
+
+    def test_single_host_can_lift_a_held_pr_and_resume_the_linked_issue(self):
+        self.github.comments.clear()
+        self.github.issue["labels"] = [{"name": "ready-for-agent"}]
+        self.module = self.dispatcher(None)
+        read = self.module.gh_json
+        with mock.patch.object(self.module, "gh_json", side_effect=lambda args: (
+                [self.timeline] if args[0] == "api" and any(arg.endswith("/timeline") for arg in args)
+                else read(args))):
+            changes = self.decide("lift_pr_hold", number=70)
+            self.assertFalse(any("Skip issue resume" in change for change in changes))
+            self.assertEqual(self.pr["labels"], [])
+            [candidate] = self.module.frontier()
+            self.assertNotIn("held", candidate)
+            self.module.process_ticket(candidate, 1, False)
+            self.assertIn("held", self.module.frontier()[0])
+        self.assertEqual(self.launched, ["tank", None])
 
     def test_untrusted_or_ambiguous_released_claims_prove_no_election(self):
         def election(*comments):

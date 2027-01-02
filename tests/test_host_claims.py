@@ -401,6 +401,7 @@ class SingleHostTest(unittest.TestCase):
 
     def test_single_host_claim_path_unchanged(self):
         single = self.dispatcher(None)
+        self.enterContext(mock.patch.object(single, "host_claim_login", return_value="@me"))
 
         single.process_ticket(copy.deepcopy(self.github.issue), 1, False)
 
