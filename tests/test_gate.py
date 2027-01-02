@@ -392,7 +392,7 @@ test result: FAILED. 0 passed; 1 failed
         _, report, _ = self._failed_output(output)
 
         summary, tail = report.split("```", 1)
-        self.assertIn("## tests failure\n\nFailing tests:\n", summary)
+        self.assertIn("## tests failing tests\n- `tests/test_math.py::test_first` — ", summary)
         self.assertIn("- `tests/test_math.py::test_first`", summary)
         self.assertIn("`tests/test_math.py:12`", summary)
         self.assertIn("AssertionError: assert 1 == 2", summary)
@@ -482,7 +482,10 @@ FAILED tests/test_other.py::test_second - ValueError: bad value
 
         _, report, result = self._failed_output(output)
 
-        self.assertIn("Failing tests: could not identify failing tests.\n\n```", report)
+        self.assertIn(
+            "## tests failing tests\ncould not identify failing tests\n\n## tests failure\n```\n",
+            report,
+        )
         self.assertNotIn("opaque failure line 4\n", report)
         self.assertIn("opaque failure line 5\n", report)
         self.assertNotIn("failure_summary", result)
@@ -511,7 +514,7 @@ AssertionError: 'expected' != 'actual'
         _, report, result = self._failed_output("lint exploded\n", name="lint")
 
         self.assertIn("## lint failure\n```\nlint exploded\n```", report)
-        self.assertNotIn("Failing tests", report)
+        self.assertNotIn("failing tests", report)
         self.assertNotIn("failure_summary", result)
 
     def test_pytest_summary_is_scoped_to_first_failed_test(self) -> None:
@@ -565,8 +568,11 @@ AssertionError: 1 != 2
 
         _, report, result = self._failed_output(output, name="mutation")
 
-        self.assertIn(f"## mutation failure\n```\n{output}```", report)
-        self.assertNotIn("Failing tests", report)
+        self.assertIn(
+            "## mutation failing tests\n- `tests.test_math.MathTest.test_value`\n\n"
+            f"## mutation failure\n```\n{output}```",
+            report,
+        )
         self.assertNotIn("failure_summary", result)
         self.assertEqual(result["failed_tests"], ["tests.test_math.MathTest.test_value"])
 
@@ -672,7 +678,6 @@ tests/test_value.py:9: RuntimeError
         )
 
         self.assertEqual(lines, [
-            "Failing tests:",
             "- `tests/test_a.py::test_a` — `tests/test_a.py:7`: AssertionError: mismatch",
             "  Expected/actual: expected: 1 | actual: 2",
             "- `tests/test_b.py::test_b`",
@@ -862,6 +867,119 @@ RuntimeError: subprocess terminal
                     "message": message,
                     "expected_actual": [],
                 })
+
+    def test_unittest_docstring_cannot_replace_first_failure_evidence(self) -> None:
+        for docstring in ("Regression: values must match.", "Regression", "ERROR: is reported."):
+            with self.subTest(docstring=docstring):
+                output = f"""======================================================================
+FAIL: test_value (tests.test_math.MathTest.test_value)
+{docstring}
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tests/test_math.py", line 17, in test_value
+    self.assertEqual("expected", "actual")
+AssertionError: 'expected' != 'actual'
+- expected
++ actual
+
+======================================================================
+FAIL: test_later (tests.test_math.MathTest.test_later)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tests/test_math.py", line 30, in test_later
+    self.assertEqual("later", "other")
+AssertionError: 'later' != 'other'
+- later
++ other
+"""
+
+                _, report, result = self._failed_output(output)
+
+                self.assertIn(
+                    "- `tests.test_math.MathTest.test_value` — `tests/test_math.py:17`: "
+                    "AssertionError: 'expected' != 'actual'\n"
+                    "  Expected/actual: - expected | + actual\n"
+                    "- `tests.test_math.MathTest.test_later`\n",
+                    report,
+                )
+                self.assertEqual(result["failure_summary"], {
+                    "test": "tests.test_math.MathTest.test_value",
+                    "location": "tests/test_math.py:17",
+                    "message": "AssertionError: 'expected' != 'actual'",
+                    "expected_actual": ["- expected", "+ actual"],
+                })
+
+    def test_unittest_import_failure_names_the_test_module_line(self) -> None:
+        output = """ERROR: test_load (unittest.loader._FailedTest.test_load)
+----------------------------------------------------------------------
+ImportError: Failed to import test module: test_load
+Traceback (most recent call last):
+  File "/usr/lib/python3.13/unittest/loader.py", line 396, in _find_test_path
+    module = self._get_module_from_name(name)
+  File "/repo/tests/test_load.py", line 3, in <module>
+    from factory import worker
+  File "/repo/factory/worker.py", line 8, in <module>
+    import missing
+ModuleNotFoundError: No module named 'missing'
+"""
+
+        _, _, result = self._failed_output(output)
+
+        self.assertEqual(result["failure_summary"], {
+            "test": "unittest.loader._FailedTest.test_load",
+            "location": "/repo/tests/test_load.py:3",
+            "message": "ModuleNotFoundError: No module named 'missing'",
+            "expected_actual": [],
+        })
+
+    def test_failure_without_traceback_does_not_borrow_later_evidence(self) -> None:
+        output = """FAIL: test_first (tests.test_math.MathTest.test_first)
+FAIL: test_later (tests.test_math.MathTest.test_later)
+Traceback (most recent call last):
+  File "tests/test_math.py", line 30, in test_later
+    self.assertEqual(1, 2)
+AssertionError: 1 != 2
+"""
+
+        _, report, result = self._failed_output(output)
+
+        self.assertIn(
+            "## tests failing tests\n- `tests.test_math.MathTest.test_first`\n"
+            "- `tests.test_math.MathTest.test_later`\n\n## tests failure\n",
+            report,
+        )
+        self.assertNotIn("failure_summary", result)
+
+    def test_test_check_names_include_qualified_variants(self) -> None:
+        unittest_output = """FAIL: test_value (tests.test_math.MathTest.test_value)
+Traceback (most recent call last):
+  File "tests/test_math.py", line 17, in test_value
+    self.assertEqual(1, 2)
+AssertionError: 1 != 2
+"""
+        cargo_output = """---- tests::compares stdout ----
+thread 'tests::compares' panicked at src/lib.rs:42:5:
+assertion `left == right` failed
+"""
+        for name, output, location in (
+            ("test-pr-tier", unittest_output, "tests/test_math.py:17"),
+            ("cargo-test", cargo_output, "src/lib.rs:42"),
+            ("Unit_Tests", unittest_output, "tests/test_math.py:17"),
+            ("pytest-fast", unittest_output, "tests/test_math.py:17"),
+            ("unittest", unittest_output, "tests/test_math.py:17"),
+        ):
+            with self.subTest(name=name):
+                _, report, result = self._failed_output(output, name=name)
+                self.assertIn(f"` — `{location}`: ", report)
+                self.assertEqual(result["failure_summary"]["location"], location)
+
+    def test_lint_and_mutation_names_containing_test_are_unchanged(self) -> None:
+        for name in ("lint-tests", "test-mutation", "latest"):
+            with self.subTest(name=name):
+                _, report, result = self._failed_output("exploded\n", name=name)
+                self.assertIn(f"## {name} failure\n```\nexploded\n```", report)
+                self.assertNotIn("failing tests", report)
+                self.assertNotIn("failure_summary", result)
 
 
 class GateTempdirTest(unittest.TestCase):
