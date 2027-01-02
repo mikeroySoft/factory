@@ -1222,9 +1222,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    the end; the pass then raises the first failed pick's exception.
    On Ctrl-C each in-flight ticket runs nothing further: within one
    worker poll (5 s) its worker process group gets SIGTERM (SIGKILL after 10 s),
-   what the worker started in other sessions is killed, its lock is released, then the pass exits. Ticket `git fetch` and `git push`
-   commands run one at a time, and every dispatcher log line from a ticket is
-   tagged `#<n>` after the `[dispatch]` prefix.
+   what the worker started in other sessions is killed, its lock is released,
+   then the pass exits. Ticket `git fetch` and `git push` commands run one at a
+   time, and every dispatcher log line from a ticket is tagged `#<n>` after the
+   `[dispatch]` prefix.
    Every dispatcher `git fetch`, including the one that pins the root, gets up
    to three attempts, 2s and 8s apart, when git exits 128 with a transient
    remote failure: a cut-off ref listing, `early EOF`, `RPC failed`, a DNS
