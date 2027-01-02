@@ -301,18 +301,20 @@ def _stop_tree(root: int, sig: int = signal.SIGKILL) -> None:
     """
     # Lists only children and members of known processes, never the host's: no slip in here can
     # signal a process outside the tree.
-    frozen, found = set(), {root}
-    while found:
-        for pid in found:
-            _signal(pid, signal.SIGSTOP)
-        frozen.update(found)
-        own = _pgrep("-g", [root]).union([root])
-        found = _pgrep("-P", frozen).union(own).difference(frozen)
-    for pid in frozen.difference(own):
-        _signal(pid, signal.SIGKILL)
-    for pid in own:
-        _signal(pid, sig)
-        _signal(pid, signal.SIGCONT)
+    own, frozen, found = {root}, set(), {root}
+    try:
+        while found:
+            for pid in found:
+                _signal(pid, signal.SIGSTOP)
+            frozen.update(found)
+            own.update(_pgrep("-g", [root]))
+            found = _pgrep("-P", frozen).union(own).difference(frozen)
+    finally:  # an interrupt must not leave anything frozen
+        for pid in frozen.difference(own):
+            _signal(pid, signal.SIGKILL)
+        for pid in own:
+            _signal(pid, sig)
+            _signal(pid, signal.SIGCONT)
 
 
 def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedProcess:

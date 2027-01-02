@@ -75,7 +75,7 @@ class HungStageTest(TicketTest):
         sleeper = (
             "import os, time\nfrom pathlib import Path\n"
             f"tmp = Path({str(pid)!r} + '.tmp')\ntmp.write_text(str(os.getpid()))\n"
-            f"os.replace(tmp, {str(pid)!r})\ntime.sleep(120)\n"
+            f"os.replace(tmp, {str(pid)!r})\ntime.sleep(75)\n"
         )
         script = self.base / "sleeper.py"
         script.write_text(sleeper)
@@ -200,6 +200,10 @@ class ReviewDeadlineTest(TicketTest):
                 dispatch._run_reviewer(["reviewer", "--flag"], deadline=500.0 + left)
             self.assertEqual((expired.exception.cmd, expired.exception.timeout), ("reviewer", 0))
             run.assert_not_called()
+        with mock.patch.object(dispatch, "run") as run, \
+                mock.patch.object(dispatch.time, "monotonic", return_value=500.0):
+            dispatch._run_reviewer(["reviewer"], deadline=501.0)
+        self.assertEqual(run.call_args.kwargs["timeout"], 1)
 
 
 class JournaledInputsTest(TicketTest):
@@ -643,7 +647,7 @@ class StopTreeTest(unittest.TestCase):
         (self.root / "leaf.py").write_text(
             "import os, sys, time\nfrom pathlib import Path\n"
             "Path(sys.argv[1] + '.tmp').write_text(str(os.getpid()))\n"
-            "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\ntime.sleep(120)\n")
+            "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\ntime.sleep(60)\n")
         (self.root / "root.py").write_text(
             "import signal, subprocess, sys\nfrom pathlib import Path\n"
             "def stop(*_):\n    Path('stopped').write_text('clean')\n    sys.exit(3)\n"
@@ -690,7 +694,7 @@ class StopTreeTest(unittest.TestCase):
     def test_timed_out_command_dies_with_what_it_started(self):
         process, (orphan, detached) = self.start()
         dispatch._stop_tree(process.pid)
-        self.assertEqual(process.wait(), -signal.SIGKILL)
+        self.assertEqual(process.wait(timeout=20), -signal.SIGKILL)
         self.assertFalse((self.root / "stopped").exists())
         wait_gone(self, detached)
         os.kill(orphan, 0)  # in this test's own group, which a command's timeout must not touch
@@ -698,16 +702,22 @@ class StopTreeTest(unittest.TestCase):
     def test_command_timeout_stops_the_tree(self):
         pid = self.root / "pid"
         (self.root / "leaf.py").write_text(
-            f"import os, time; open({str(pid)!r}, 'w').write(str(os.getpid())); time.sleep(120)")
+            f"import os, time; open({str(pid)!r}, 'w').write(str(os.getpid())); time.sleep(60)")
         with lifecycle.scope(self.root / "events.jsonl", "gate"), self.assertRaises(subprocess.TimeoutExpired):
             dispatch.run([sys.executable, "-c", DETACH, str(self.root / "leaf.py")], timeout=3)
         wait_gone(self, int(pid.read_text()))
+
+    def test_interrupted_listing_leaves_nothing_frozen(self):
+        process, _ = self.start(start_new_session=True)
+        with mock.patch.object(dispatch, "_pgrep", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            dispatch._stop_tree(process.pid, signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=20), 3)
 
     def test_without_pgrep_the_process_itself_is_still_stopped(self):
         process, _ = self.start(start_new_session=True)
         with mock.patch.dict(os.environ, {"PATH": str(self.root)}), mock.patch.object(dispatch, "log") as log:
             dispatch._stop_tree(process.pid)
-        self.assertEqual(process.wait(), -signal.SIGKILL)
+        self.assertEqual(process.wait(timeout=20), -signal.SIGKILL)
         self.assertIn("cannot list processes to stop", log.call_args.args[0])
 
 
