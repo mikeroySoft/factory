@@ -93,6 +93,22 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def parse_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
+def pr_close_matches(row: dict, at: datetime) -> bool:
+    """Match a provider timestamp to a recorded instant or a manager's close interval."""
+    end = parse_timestamp(row.get("at"))
+    return end is not None and (parse_timestamp(row.get("close_started_at")) or end) <= at <= end
+
+
 def _rows(handle, start: int = 0) -> list[dict]:
     return [row for row, _ in _sized_rows(handle, start)]
 
@@ -246,6 +262,20 @@ def append(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle, _journal_lock(handle, fcntl.LOCK_EX):
         _write(handle, row)
+
+
+@contextmanager
+def pr_close_lock(path: Path):
+    """Serialize PR close-and-record with reconciliation, before the journal lock.
+
+    A separate stable inode lets command children append lifecycle rows and
+    remains locked when the journal rotates.
+    """
+    path = Path(path)
+    path.parent.mkdir(exist_ok=True)
+    with path.with_name(path.name + ".pr-close.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 class _JournalReader:

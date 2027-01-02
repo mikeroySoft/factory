@@ -435,6 +435,30 @@ landed on its own, and partial progress needs its own reviewed PR.
 | `factory chat` | Read-only Factory Manager console, [below](#read-only-factory-manager-console-factory-chat). |
 | `factory codebase` | Builds the commit-pinned history behind the dashboard's Codebase view, [below](#codebase-history). |
 
+Weekly PR outcomes are journal-backed: `merge_rate` divides distinct merged PRs
+by merged plus closed-unmerged PRs settled in the window; with no merges it is
+`null`. `closed_unmerged_by` retains the closer (`manager`, `human`, `dispatcher`
+or `external`), or reports `unknown` if a journal row lacks attribution. Both
+metrics include numerator, denominator (settled PRs), and window fields.
+Ticketless automation PRs are excluded from these outcomes.
+`median_open_to_merge_hours` joins retained `pr-opened` history to merges in the
+window, including opens before the window. Missing or invalid open times are
+excluded; no valid pairs yields `null`. Its numerator/denominator report paired
+PRs/eligible merged PRs (coverage, not the median calculation).
+
+When retained history links PRs to tickets, `stats --week` reconciles closed,
+unmerged PRs with one bounded `gh pr list --state closed` read. Newly observed
+closes are journaled once as `pr-closed` with GitHub's close time and `by: external`;
+known ticket identities are retained. `closed_pr_reconciliation` reports
+`not_applicable` without PR-to-ticket history, or `unavailable` on failed or
+incomplete reads. The stale-issue read still runs in either case.
+Manager RESOLVE and CLOSE record successful PR closes even if GitHub's close
+timestamp cannot be read. In that case, a provider timestamp within the manager's
+recorded close interval is treated as the same close. Close-and-record and
+reconciliation share a lock across journal rotation so a concurrent weekly read
+keeps manager attribution. A reopened PR can settle again; the weekly count
+uses its latest close as of the window end.
+
 Skill health comes from the same persisted worker transcripts: `factory score`
 journals each `read` of `skill://<name>` or `*/SKILL.md` as an idempotent
 `skill-load`, plus `skill-coverage` for attempts without a transcript. The weekly

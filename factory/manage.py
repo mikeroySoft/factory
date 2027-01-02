@@ -9,7 +9,7 @@ import json
 import re
 import time
 from contextlib import nullcontext
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import CalledProcessError, SubprocessError
 from tempfile import NamedTemporaryFile
@@ -385,6 +385,31 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
         ).stdout.strip()
         dispatch.comment_receipt(number, "manager", out, decision=decision, **fields)
 
+    def close_pr(number: int) -> None:
+        with lifecycle.pr_close_lock(dispatch.EVENTS):
+            started = datetime.now(UTC).replace(microsecond=0)
+            dispatch.run(["gh", "pr", "close", str(number), "--repo", dispatch.REPO])
+            finished = datetime.now(UTC)
+            # The mutation already succeeded; a failed metadata read must not stop the issue action.
+            closed_at = None
+            try:
+                result = dispatch.run([
+                    "gh", "pr", "view", str(number), "--repo", dispatch.REPO, "--json", "closedAt",
+                ], timeout=10)
+                view = json.loads(result.stdout)
+                if isinstance(view, dict):
+                    closed_at = lifecycle.parse_timestamp(view.get("closedAt"))
+            except (SubprocessError, OSError, ValueError):
+                pass
+            rows = lifecycle.read_events(dispatch.EVENTS)
+            at = closed_at or finished
+            if any(row.get("event") == "pr-closed" and row.get("pr") == number
+                   and lifecycle.pr_close_matches(row, at) for row in rows):
+                return
+            evidence = {} if closed_at else {"close_started_at": started.isoformat()}
+            dispatch.record("pr-closed", at=at.isoformat().replace("+00:00", "Z"),
+                            pr=number, ticket=n, by="manager", reason=body, **evidence)
+
     if decision in {"REWRITE", "SPLIT"}:
         fresh = dispatch.gh_json(
             ["issue", "view", str(n), "--repo", dispatch.REPO, "--json", "title,body"]
@@ -604,7 +629,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             if pr.get("changedFiles") != 0 or pr.get("baseRefName") != dispatch.cfg.main:
                 raise ValueError("RESOLVE refuses an open agent PR with changes or another base")
             post_comment("pr", pr["number"], message, pr=pr["number"])
-            dispatch.run(["gh", "pr", "close", str(pr["number"]), "--repo", dispatch.REPO])
+            close_pr(pr["number"])
         post_comment("issue", n, message, **({"pr": pr["number"]} if pr else {}))
         issue_action("close", "--reason", "completed")
         issue_action("edit", "--remove-label", LABEL_HUMAN)
@@ -629,7 +654,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             if pr.get("state") != "OPEN" or pr.get("baseRefName") != dispatch.cfg.main:
                 raise ValueError(f"CLOSE requires an open PR targeting the configured target `{dispatch.cfg.main}`")
             post_comment("pr", pr["number"], message, pr=pr["number"])
-            dispatch.run(["gh", "pr", "close", str(pr["number"]), "--repo", dispatch.REPO])
+            close_pr(pr["number"])
         post_comment("issue", n, message, **({"pr": pr["number"]} if pr else {}))
         if any(e.get("event") == "issue-created" and e.get("ticket") == n for e in lifecycle.read_events(dispatch.EVENTS)):
             issue_action("close", "--reason", "not planned")
