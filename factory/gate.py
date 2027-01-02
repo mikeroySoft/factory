@@ -26,7 +26,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
-from itertools import chain, pairwise
+from itertools import chain, dropwhile, pairwise, takewhile
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -38,6 +38,7 @@ GPU_LOCK: Path
 LEAK_RE: re.Pattern[str] | None = None
 GPU_CHECKS: set[str] = set()
 TAIL_LINES = 80
+SUMMARY_LINE_CHARS = 300  # one assertion can quote a whole report
 CHECK_TIMEOUT = 1200  # seconds; overridable via --check-timeout
 # Completion-record transport for `proof = "mutation-v1"` checks (scripts/mutation.py writes it).
 MUTATION_PROOF_ENV = "FACTORY_MUTATION_PROOF"
@@ -517,6 +518,122 @@ def failed_test_ids(output: str) -> list[str]:
         if match is not None and match[1] not in found:
             found.append(match[1])
     return found
+
+
+def _is_test_check(name: str) -> bool:
+    words = set(re.split(r"[^a-z0-9]+", name.casefold()))
+    return bool(words & {"test", "tests", "pytest", "unittest"}) and not words & {"lint", "mutation"}
+
+
+_EXCEPTION_LINE = re.compile(r"(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?::|$)")
+_VALUE_LINE = re.compile(r"(?:[-+] |(?:expected|actual|left|right):|.* [!=]= )", re.IGNORECASE)
+_CHAINED_EXCEPTION = {
+    "The above exception was the direct cause of the following exception:",
+    "During handling of the above exception, another exception occurred:",
+}
+Evidence = tuple[list[tuple[str, str]], list[str]]  # (path, line) frames; message lines
+
+
+def _section(lines: list[str], heading: str, end: str) -> list[str]:
+    """Lines after the first match of `heading`, up to the next match of `end`."""
+    rest = dropwhile(lambda line: not re.match(heading, line), lines)
+    next(rest, None)
+    return list(takewhile(lambda line: not re.match(end, line), rest))
+
+
+def _unittest_evidence(block: list[str]) -> Evidence:
+    frames, message = [], []
+    for line in block:
+        if line in _CHAINED_EXCEPTION:
+            frames, message = [], []
+        elif frame := re.match(r'  File "([^"]+)", line (\d+)', line):
+            if message:
+                break  # a subprocess traceback quoted in the message
+            frames.append((frame[1], frame[2]))
+        elif message or _EXCEPTION_LINE.match(line):
+            message.append(line)
+    return frames, message
+
+
+def _cargo_evidence(block: list[str]) -> Evidence:
+    frames, message = [], []
+    for line in block:
+        if panic := re.search(r"panicked at (.+?):(\d+)(?::\d+)?:$", line):
+            frames, message = [(panic[1], panic[2])], []
+        elif line.strip():
+            message.append(line)
+    return frames, message
+
+
+def _pytest_evidence(block: list[str]) -> Evidence:
+    frames, message = [], []
+    for line in block:
+        if line in _CHAINED_EXCEPTION:
+            frames, message = [], []
+        elif error := re.match(r"E\s+(\S.*)", line):
+            message.append(error[1])
+        elif frame := re.match(r"(\S.*\.py):(\d+):", line):
+            frames.append((frame[1], frame[2]))
+    return frames, message
+
+
+def _failure_evidence(lines: list[str], test_id: str) -> Evidence:
+    """Evidence from the failing test's own part of the runner's output."""
+    name = re.escape(test_id)
+    if block := _section(
+        lines, rf"(?:FAIL|ERROR): \S+ \({name}\)", r"(?:FAIL|ERROR): \S+ \("
+    ):
+        # Skip the docstring line before the traceback: it can look like an exception.
+        return _unittest_evidence(_section(block, r"Traceback \(most recent call last\):$", r"(?!)"))
+    if block := _section(lines, rf"---- {name} stdout ----$", r"---- \S+ stdout ----$"):
+        return _cargo_evidence(block)
+    function, bracket, parameter = test_id.partition("::")[2].partition("[")
+    title = re.escape(function.replace("::", ".") + bracket + parameter)
+    return _pytest_evidence(_section(
+        lines, rf"_+\s+{title}\s+_+$", r"_+\s+.*[A-Za-z0-9].*\s+_+$|-+\s+Captured |=+\s"
+    ))
+
+
+def _test_file(test_id: str) -> str:
+    path, separator, _ = test_id.partition("::")
+    if separator:
+        return path
+    # unittest reports a module it cannot import as unittest.loader._FailedTest.<module>.
+    module = test_id.partition("._FailedTest.")[2] or test_id.rsplit(".", 2)[0]
+    return module.replace(".", "/") + ".py"
+
+
+def first_failure_summary(output: str, test_id: str) -> dict | None:
+    """Location, message and expected/actual excerpt for the first failed test."""
+    frames, message = _failure_evidence(output.splitlines(), test_id)
+    if not frames or not message:
+        return None
+    suffix = f"/{_test_file(test_id)}"
+    path, line = ([frame for frame in frames if f"/{frame[0]}".endswith(suffix)] or frames)[-1]
+    first, *rest = [text.strip()[:SUMMARY_LINE_CHARS] for text in message]
+    return {
+        "test": test_id,
+        "location": f"{path}:{line}",
+        "message": first,
+        "expected_actual": [text for text in rest if _VALUE_LINE.match(text)][:4],
+    }
+
+
+def failure_summary_lines(
+    failed_tests: list[str], summary: dict | None
+) -> list[str]:
+    if not failed_tests:
+        return ["could not identify failing tests"]
+    lines = []
+    for test_id in failed_tests:
+        entry = f"- `{test_id}`"
+        if summary is not None:
+            entry += f" — `{summary['location']}`: {summary['message']}"
+        lines.append(entry)
+        if summary and summary["expected_actual"]:
+            lines.append("  Expected/actual: " + " | ".join(summary["expected_actual"]))
+        summary = None
+    return lines
 
 
 def changed_paths(base: str) -> list[str]:
@@ -2455,6 +2572,7 @@ def execute(args: argparse.Namespace, execution) -> int:
         if any(status == "FAIL" for _, status, _ in results)
         else ("completed", None)
     )
+    test_failures: dict[str, list[str]] = {}
     gpu_lock = None
     try:
         for name, fn in checks:
@@ -2471,7 +2589,17 @@ def execute(args: argparse.Namespace, execution) -> int:
                 if not passed and check.outcome == "completed":
                     check.outcome = "product_feedback"
                     check.reason = "check_failed"
-                fields = {"failed_tests": failed_test_ids(output)} if not passed else {}
+                fields = {}
+                if not passed:
+                    failed_tests = failed_test_ids(output)
+                    fields["failed_tests"] = failed_tests
+                    if _is_test_check(name):
+                        summary = first_failure_summary(
+                            output, failed_tests[0]
+                        ) if failed_tests else None
+                        test_failures[name] = failure_summary_lines(failed_tests, summary)
+                        if summary is not None:
+                            fields["failure_summary"] = summary
                 if fields.get("failed_tests"):
                     fields["changed_paths"] = changed_paths(args.base)
                 check.emit("result", check=name, passed=passed, **fields)
@@ -2512,9 +2640,11 @@ def execute(args: argparse.Namespace, execution) -> int:
         # pr-tier checks may be report-only (exit 0, findings on stdout); the reviewer sees
         # them only through this report, so keep their output when they pass too.
         if status == "FAIL" or (args.tier == "pr" and status == "PASS" and output.strip()):
-            failures = failed_test_ids(output)
+            failures = test_failures.get(name) or [
+                f"- `{test_id}`" for test_id in failed_test_ids(output)
+            ]
             if failures:
-                lines += ["", f"## {name} failing tests", *[f"- `{test_id}`" for test_id in failures]]
+                lines += ["", f"## {name} failing tests", *failures]
             tail = "\n".join(output.splitlines()[-TAIL_LINES:])
             lines += ["", f"## {name} {'failure' if status == 'FAIL' else 'output'}", "```", tail, "```"]
     report = Path(args.report)
