@@ -40,3 +40,18 @@ class DecisionOwnerTest(unittest.TestCase):
                                  ("invalid", None, "decision_owner"))
                 self.assertEqual([(step["step"], step["outcome"]) for step in route["provenance"]],
                                  [("decision_owner", "invalid")])
+
+    def test_colon_then_next_line_owner(self):
+        for owner in ("FactoryPMLogin", "@example/pm"):
+            for spacing in ("", " \t", "\n"):
+                with self.subTest(owner=owner, spacing=spacing):
+                    route = self.route(f"**Decision owner**:{spacing}\n{owner}\n\n## Summary\nNot an owner.")
+                    self.assertEqual((route["status"], route["owner"], route["source"]),
+                                     ("selected", owner, "decision_owner"))
+
+    def test_bold_inline_owner(self):
+        for owner in ("FactoryPMLogin", "@example/pm"):
+            with self.subTest(owner=owner):
+                route = self.route(f"**Decision owner**: {owner}\n\n## Summary\nNot an owner.")
+                self.assertEqual((route["status"], route["owner"], route["source"]),
+                                 ("selected", owner, "decision_owner"))

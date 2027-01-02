@@ -219,6 +219,9 @@ def _open_pull(cfg: config.Config, branch: str, title: str, body: str) -> dict[s
 
 
 def _merge_pull(cfg: config.Config, number: int, title: str) -> dict[str, Any]:
+    pull = _pull(cfg, number)
+    if pull.get("draft") or any(label["name"] == "factory-held" for label in pull.get("labels", [])):
+        return {"merged": False, "message": f"release PR #{number} is held or draft"}
     return _gh(
         cfg, f"repos/{cfg.repo}/pulls/{number}/merge", "-X", "PUT",
         "-f", "merge_method=squash", "-f", f"commit_title={title}",
@@ -511,6 +514,9 @@ def run(cfg: config.Config, dry_run: bool = False, open_pr: bool = True) -> str:
         if pulls:
             pull = _pull(cfg, pulls[0]["number"])
             number = pull["number"]
+            if pull.get("draft") or any(label["name"] == "factory-held" for label in pull.get("labels", [])):
+                return _finish(cfg, dry_run, _reason(f"release PR #{number} is held or draft", metrics, bar),
+                               metrics, bar, latest_tag)
             state = pull.get("mergeable_state")
             mergeable = pull.get("mergeable")
             if state == "behind":

@@ -500,8 +500,8 @@ def replay_ticket(
                 costs.append(usage["cost"])
             dispatch.commit_leftovers(wt, case.ticket, case.title)
             gate_head = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-            if fired or time.monotonic() >= deadline:
-                report = f"worker replay stopped by {fired or 'budget_min'}"
+            if fired:
+                report = f"worker replay stopped by {fired}"
                 ok = False
             else:
                 ok, report = dispatch.run_gate(
@@ -509,7 +509,9 @@ def replay_ticket(
                 )
             if attempt == 1:
                 first_gate_pass = ok
-            if ok:
+            # The budget stops retries, never the gate of a worker that finished: skipping
+            # it would score host scheduling delay as a failed first gate.
+            if ok or time.monotonic() >= deadline:
                 break
             extra = f"## Previous gate report (attempt {attempt} failed)\n\n{report}"
         else:
@@ -885,11 +887,13 @@ def record_learn_decision(
     curated: str | None = None,
     evaluations: dict[str, dict] | None = None,
     review_branch: str | None = None,
+    unchanged: bool = False,
 ) -> str:
     from factory import __version__, trace
 
     evaluated = bool(evaluations)
-    proposed = (
+    skip_reason = "lessons match the base" if unchanged else ""
+    proposed = not unchanged and (
         bool(branch) if evaluated and cfg.manager else
         bool(lessons) and (not evaluated or evaluations.get("lessons", {}).get("status") == "kept")
     )
@@ -921,8 +925,10 @@ def record_learn_decision(
                 "eligible": proposed,
                 "reason": (
                     f"proposed {lessons} lesson(s)" if proposed else
-                    "evaluation or review blocked publication" if evaluated else
-                    "no recurring lesson was found"
+                    skip_reason or (
+                        "evaluation or review blocked publication" if evaluated else
+                        "no recurring lesson was found"
+                    )
                 ),
             },
             {
@@ -930,8 +936,9 @@ def record_learn_decision(
                 "eligible": not proposed,
                 "reason": (
                     "evidence supported a proposal" if proposed else
-                    "no publishable lesson proposal" if evaluated else
-                    "no lesson was proposed"
+                    skip_reason or (
+                        "no publishable lesson proposal" if evaluated else "no lesson was proposed"
+                    )
                 ),
             },
         ],
@@ -939,8 +946,10 @@ def record_learn_decision(
         rationale=(
             f"proposed {lessons} lesson(s)" + (f"; CURATE {curated}" if curated else "")
             if proposed else
-            "evidence produced no publishable lesson" if evaluated else
-            "evidence produced no lesson"
+            skip_reason or (
+                "evidence produced no publishable lesson" if evaluated else
+                "evidence produced no lesson"
+            )
         ),
         causes=[{"ticket": ticket, "relation": "follows"} for ticket in tickets],
         cost=None,
@@ -959,15 +968,24 @@ def chore_pr(
     *,
     protected_override: bool = False,
     review_candidate: bool = False,
-) -> None:
-    """Commit, gate and publish a proposal; evaluated candidates also need a local review."""
+    allow_unchanged: bool = False,
+) -> bool:
+    """Commit, gate and publish a proposal, or return False for an allowed no-op."""
     wt = cfg.factory / f"wt-{branch.removeprefix('agent/')}"
     dispatch.run(["git", "fetch", "origin", cfg.main], cwd=cfg.root)
-    dispatch.run(["git", "worktree", "add", "--force", "-B", branch, str(wt), f"origin/{cfg.main}"], cwd=cfg.root)
+    checkout = ["--detach"] if allow_unchanged else ["--force", "-B", branch]
+    dispatch.run(
+        ["git", "worktree", "add", *checkout, str(wt), f"origin/{cfg.main}"], cwd=cfg.root,
+    )
     try:
         base = dispatch.run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
         paths = edit(wt)
-        dispatch.run(["git", "add", "--", *paths], cwd=wt)
+        if paths:
+            dispatch.run(["git", "add", "--", *paths], cwd=wt)
+        if allow_unchanged:
+            if not dispatch.run(["git", "diff", "--cached", "--name-only"], cwd=wt).stdout:
+                return False
+            dispatch.run(["git", "switch", "-C", branch], cwd=wt)
         flags = ["-s"] if cfg.signoff else []
         dispatch.run(["git", "commit", *flags, "-m", title], cwd=wt)
         if not review_candidate:
@@ -1014,6 +1032,7 @@ def chore_pr(
                 )
             pr_body += f"\n\n## Candidate review\n\nHead: `{head}`\n\n{result['findings']}"
         dispatch.push_and_pr(wt, branch, title, pr_body, label=LABEL_CHORE)
+        return True
     finally:
         dispatch.run(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.root, check=False)
 
@@ -1236,6 +1255,21 @@ def curate(
     return result
 
 
+def _lessons_match_base(cfg: config.Config, content: str) -> bool:
+    """Avoid replaying an unchanged candidate, even from a stale local checkout."""
+    dispatch.run(["git", "fetch", "origin", cfg.main], cwd=cfg.root)
+    blob = dispatch.run(
+        ["git", "ls-tree", "--object-only", f"origin/{cfg.main}", "--", LESSONS_NAME],
+        cwd=cfg.root,
+    ).stdout.strip()
+    if not blob:
+        return False
+    with tempfile.TemporaryFile() as committed:
+        dispatch.run(["git", "cat-file", "blob", blob], cwd=cfg.root, stdout=committed)
+        committed.seek(0)
+        return committed.read() == content.encode("utf-8")
+
+
 def run(
     cfg: config.Config,
     last: int = 10,
@@ -1272,15 +1306,18 @@ def run(
     content = lessons_content(cfg.root, tickets, body)
     enabled = cfg.learn_evaluate if evaluate is None else evaluate
     evaluations: dict[str, dict] = {}
+    unchanged = False
     if enabled:
+        unchanged = _lessons_match_base(cfg, content) if cfg.manager else content == existing
         candidates = []
-        if content != existing:
+        if not unchanged:
             candidates.append(Candidate("lessons", content))
         if diff:
             candidates.append(Candidate("curate", diff))
-        evaluations = evaluate_candidates(
-            cfg, replay_cases(tickets, cfg.learn_max_tickets), candidates,
-        )
+        if candidates:
+            evaluations = evaluate_candidates(
+                cfg, replay_cases(tickets, cfg.learn_max_tickets), candidates,
+            )
         for kind, result in evaluations.items():
             print(f"{kind} evaluation: {result['status']}"
                   + (f" ({result['reason']})" if result["reason"] else ""))
@@ -1309,7 +1346,7 @@ def run(
         lessons_review_branch = branch
 
         def edit(wt: Path) -> list[str]:
-            (wt / LESSONS_NAME).write_text(content)
+            (wt / LESSONS_NAME).write_text(content, encoding="utf-8")
             return [LESSONS_NAME]
 
         pr_body = (
@@ -1319,9 +1356,9 @@ def run(
             + body
         )
         try:
-            chore_pr(
+            published = chore_pr(
                 cfg, branch, edit, f"{branch}: update {LESSONS_NAME}", pr_body,
-                review_candidate=enabled,
+                review_candidate=enabled, allow_unchanged=True,
             )
         except ValueError as exc:
             if not enabled:
@@ -1329,7 +1366,13 @@ def run(
             print(f"lessons rejected: {exc}")
             branch = None
         else:
-            print(f"opened a {LABEL_CHORE} PR from {branch}")
+            if published:
+                print(f"opened a {LABEL_CHORE} PR from {branch}")
+            else:
+                unchanged = True
+                branch = lessons_review_branch = None
+    if unchanged:
+        print(f"{LESSONS_NAME} unchanged; no lessons PR")
     if keep_curate:
         curated = curate(
             cfg, diff, tickets, notes_md,
@@ -1353,6 +1396,8 @@ def run(
         "curate": curated,
         **fields,
     }
+    if unchanged:
+        event["status"] = "unchanged"
     if enabled:
         event["evaluation"] = {
             kind: result["status"] for kind, result in evaluations.items()
@@ -1361,6 +1406,7 @@ def run(
     record_learn_decision(
         cfg, tickets, len(lessons), branch,
         curated=curated, evaluations=evaluations, review_branch=lessons_review_branch,
+        unchanged=unchanged,
     )
     return event
 
@@ -1438,6 +1484,11 @@ def learn_pass(dry_run: bool = False) -> None:
         auto_learn(cfg, dry_run)
     except Exception as exc:  # noqa: BLE001 - isolates learn failures from the dispatcher pass
         reason = f"{type(exc).__name__}: {exc}"
+        if (
+            isinstance(exc, subprocess.CalledProcessError)
+            and (stderr := dispatch.stderr_tail(exc.stderr).strip())
+        ):
+            reason += f"\n{stderr}"
         dispatch.log(f"learn: failed ({reason})")
         if not dry_run:
             dispatch.record("learn", trigger="auto", status="failed", reason=reason)
@@ -1644,6 +1695,9 @@ def _restored_score(cfg: config.Config, pr: dict, events: list[dict]) -> dict | 
 
 def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> None:
     n, branch, head = pr["number"], pr["headRefName"], pr["headRefOid"]
+    if pr.get("isDraft") or any(label["name"] == "factory-held" for label in pr.get("labels", [])):
+        dispatch.log(f"PR #{n}: {branch} held or draft; not merging")
+        return
     if any(
         row.get("event") == "merged" and row.get("pr") == n and row.get("head") == head
         for row in events
@@ -1751,6 +1805,16 @@ def promote(cfg: config.Config, pr: dict, events: list[dict], dry_run: bool) -> 
         return
     if dry_run:
         dispatch.log(f"PR #{n}: would merge {branch}")
+        return
+    fresh = dispatch.gh_json([
+        "pr", "view", str(n), "--repo", cfg.repo, "--json", "headRefOid,labels,isDraft",
+    ])
+    if (
+        fresh["headRefOid"] != head
+        or fresh["isDraft"]
+        or any(label["name"] == "factory-held" for label in fresh["labels"])
+    ):
+        dispatch.log(f"PR #{n}: {branch} head changed, held or draft; not merging")
         return
     with lifecycle.scope(dispatch.EVENTS, "merge"):
         try:

@@ -15,8 +15,6 @@ Conventions:
 - Owner is one GitHub login. Owner and Status are declared facts, not grants
   of permission.
 - Discussion and edits on this issue are the collaboration surface.
-- The `initiative` label is not yet an enforced dispatch guard. Do not add
-  `needs-triage`: that would route the initiative into intake as a ticket.
 - Implementation links are `#N` references to ordinary agent-task tickets.
 -->
 

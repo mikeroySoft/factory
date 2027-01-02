@@ -66,7 +66,7 @@ DEFAULT_WORKER_MODEL = "openai-codex/gpt-6.1-sol"
 DEFAULT_WORKER = ["omp", "-p", "--model", DEFAULT_WORKER_MODEL, "--cwd", "{cwd}", "@{prompt}"]
 DEFAULT_CHORE_WORKER = ["droid", "exec", "--model", "gpt-6-sol", "-f", "{prompt}", "--auto", "medium", "--cwd", "{cwd}"]
 DEFAULT_REVIEWER = ["omp", "-p", "--no-session", "--model", "anthropic/claude-fable-5-1", "{prompt}"]
-DEFAULT_SECOND_REVIEWER = ["omp", "-p", "--no-session", "--model", "openai-codex/gpt-6-astra", "{prompt}"]
+DEFAULT_SECOND_REVIEWER = ["omp", "-p", "--no-session", "--model", "openai-codex/gpt-6.3-astra", "{prompt}"]
 DEFAULT_LLM_URL = "http://127.0.0.1:11434/v1/chat/completions"
 DEFAULT_LLM_MODEL = "qwen3:30b"
 DEFAULT_INSTALL = {"every": "10min", "dashboard": False, "host": "127.0.0.1", "python": None, "env": {}}
@@ -99,7 +99,8 @@ KNOWN_KEYS = {
     "release": ("auto", "version_file", "min_tickets", "bar_min_tickets",
                 "bar_floor_human_rate", "bar_floor_first_pass"),
     "eval": ("max_cases", "max_tokens", "budget_min", "profile", "schedule"),
-    "gate": ("timeout", "mutation_duration", "mutation_slots", "lock", "check", "fixups", "protected_paths", "add_only_paths"),
+    "gate": ("timeout", "mutation_duration", "mutation_report_duration", "mutation_slots",
+             "lock", "check", "fixups", "protected_paths", "add_only_paths"),
     "leak_scan": ("pattern", "exclude", "extra"),
     "triage": ("url", "model", "timeout", "service", "max_tokens", "chat_template_kwargs"),
     "journal": ("max_mb", "retention"),
@@ -112,7 +113,7 @@ KNOWN_KEYS = {
 }
 # Normalized numeric fields of an `llm-usage` event; a worker profile maps each to JSON paths.
 USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cost")
-CHECK_KEYS = ("name", "run", "exclusive", "when", "proof")
+CHECK_KEYS = ("name", "run", "exclusive", "when", "proof", "swift_package")
 CHECK_TIERS = ("attempt", "pr", "release")
 # Repository-owned opt-in (`proof = "mutation-v1"` on a `when = "pr"` check): High-risk PR
 # gates then accept that check only from the runner's own completion record, never from
@@ -149,6 +150,7 @@ class Check:
     so two worktrees never run them at once. `when = "pr"` checks skip the
     attempt gate and run once per PR head, before review; `when = "release"`
     checks run only from `factory gate --tier release` (CI, on a `v*` tag).
+    Set `swift_package` for SwiftPM checks that accept appended repro options.
     """
 
     name: str
@@ -156,6 +158,7 @@ class Check:
     exclusive: bool = False
     when: str = "attempt"
     proof: str | None = None
+    swift_package: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -257,6 +260,7 @@ class Config:
     add_only_paths: list[str] = field(default_factory=list)
     check_timeout: int = 1200
     mutation_duration: float | None = None  # total seconds for an opted PR mutation proof check
+    mutation_report_duration: float | None = None  # total seconds for the report-only PR mutation check
     mutation_slots: int | None = None  # host-wide concurrent PR mutation runs; None = uncapped
     lock: Path = Path("/tmp/factory.lock")  # host-wide: one GPU, many repos
     leak_pattern: str | None = DEFAULT_LEAK_PATTERN
@@ -956,14 +960,15 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
         cfg.collaboration = collaboration_settings(raw["collaboration"])
     cfg.prices = price_table(raw.get("prices", {}))
     cfg.check_timeout = int(gate.get("timeout", cfg.check_timeout))
-    if "mutation_duration" in gate:
-        duration = gate["mutation_duration"]
-        if (
-            isinstance(duration, bool) or not isinstance(duration, (int, float))
-            or not math.isfinite(duration) or duration <= 60
-        ):
-            raise ConfigError("gate.mutation_duration must be finite and greater than the 60s cleanup reserve")
-        cfg.mutation_duration = duration
+    for key in ("mutation_duration", "mutation_report_duration"):
+        if key in gate:
+            duration = gate[key]
+            if (
+                isinstance(duration, bool) or not isinstance(duration, (int, float))
+                or not math.isfinite(duration) or duration <= 60
+            ):
+                raise ConfigError(f"gate.{key} must be finite and greater than the 60s cleanup reserve")
+            setattr(cfg, key, duration)
     if "mutation_slots" in raw_repo.get("gate", {}):
         raise ConfigError(f"{path}: gate.mutation_slots is host-only; set it in "
                           f'{host_config_path()} [defaults.gate] or [repo."<slug>".gate]')
@@ -996,7 +1001,16 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
         if proof is not None and (proof != MUTATION_PROOF or when != "pr"):
             raise ConfigError(f'{path}: gate.check[{i}].proof ({c.get("name")!r}) must be '
                               f'"{MUTATION_PROOF}" on a when = "pr" check, got {proof!r}')
-        cfg.checks.append(Check(c["name"], list(c["run"]), bool(c.get("exclusive", False)), when, proof))
+        swift_package = c.get("swift_package")
+        if swift_package is not None:
+            where = f'{path}: gate.check[{i}] ({c.get("name")!r})'
+            if (not isinstance(swift_package, str) or not swift_package.strip()
+                    or "\0" in swift_package or Path(swift_package).is_absolute()
+                    or ".." in Path(swift_package).parts):
+                raise ConfigError(f"{where}: swift_package must be a repository-relative path")
+            swift_package = Path(swift_package)
+        cfg.checks.append(Check(c["name"], list(c["run"]), bool(c.get("exclusive", False)),
+                                when, proof, swift_package))
     names = [c.name for c in cfg.checks]
     if len(set(names)) != len(names) or {"conflict-markers", "leak-scan", "protected-paths"} & set(names):
         raise ConfigError(f"{path}: gate check names must be unique and not conflict-markers/leak-scan/protected-paths")
