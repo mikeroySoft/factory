@@ -218,9 +218,8 @@ class Budget:
         """A worker can kill its own gate, which then never journals its exit. It ran until it was
         last seen alive, or until the last row it or one of its checks wrote."""
         execution = enter["execution_id"]
-        match lifecycle._process_state(enter["process"]):
-            case "alive":
-                self._seen_running[execution] = now
+        if lifecycle.process_is_alive(enter["process"]):
+            self._seen_running[execution] = now
         return max(self._seen_running.get(execution, _at(enter)), *(
             _at(row) for row in rows if execution in (row["execution_id"], row["parent_execution_id"])))
 

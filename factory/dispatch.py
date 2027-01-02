@@ -34,7 +34,7 @@ import tomllib
 import uuid
 from collections.abc import Iterable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from enum import IntEnum, auto
 from functools import cache
@@ -292,20 +292,28 @@ def _signal(pid: int, sig: int) -> None:
         os.kill(pid, sig)
 
 
-def _stop_tree(root: int, sig: int = signal.SIGKILL) -> None:
+def _stop_tree(root: int, sig: int = signal.SIGKILL, *, signal_root=None) -> None:
     """SIGKILL what `root` started, in any session, then send `sig` to `root` and its own group.
 
     A gate starts each check in a new session, and a mutation check does the same with its test
     runs, so no group signal reaches them. Each process is frozen before its children are listed:
     it can then neither start another nor exit and leave them to init.
     """
-    # Lists only children and members of known processes, never the host's: no slip in here can
-    # signal a process outside the tree.
+    def send(pid: int, sig: int) -> None:
+        if pid == root and signal_root is not None:
+            signal_root(sig)
+        else:
+            _signal(pid, sig)
+
+    # Freeze a recovered root through its verified identity before using its numeric PID.
+    if signal_root is not None and not signal_root(signal.SIGSTOP):
+        return
     own, frozen, found = {root}, set(), {root}
     try:
         while found:
             for pid in found:
-                _signal(pid, signal.SIGSTOP)
+                if pid != root or signal_root is None:
+                    _signal(pid, signal.SIGSTOP)
             frozen.update(found)
             own.update(_pgrep("-g", [root]))
             found = _pgrep("-P", frozen).union(own).difference(frozen)
@@ -313,8 +321,37 @@ def _stop_tree(root: int, sig: int = signal.SIGKILL) -> None:
         for pid in frozen.difference(own):
             _signal(pid, signal.SIGKILL)
         for pid in own:
-            _signal(pid, sig)
-            _signal(pid, signal.SIGCONT)
+            send(pid, sig)
+            send(pid, signal.SIGCONT)
+
+
+def _stop_registered_check(child: dict) -> None:
+    pid = child["pid"]
+    with suppress(ProcessLookupError, PermissionError), ExitStack() as stack:
+        if hasattr(os, "pidfd_open"):
+            # Pin the PID before verifying its birth identity: a reused PID is never signalled.
+            fd = os.pidfd_open(pid)
+            stack.callback(os.close, fd)
+
+            def send(sig):
+                with suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(fd, sig)
+                    return True
+                return False
+        else:
+            def send(sig):
+                if not lifecycle.process_is_alive(child):
+                    return False
+                os.kill(pid, sig)
+                return True
+
+        if lifecycle.process_is_alive(child):
+            _stop_tree(pid, signal_root=send)
+
+
+def _stop_gate_orphans(execution, mark) -> None:
+    for child in lifecycle.unreaped_gate_children(execution.path, mark, execution.execution_id):
+        _stop_registered_check(child)
 
 
 def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedProcess:
@@ -325,6 +362,7 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
             cmd, cwd=cwd, check=check, stdout=stdout, stderr=stderr,
             encoding="utf-8", errors="replace", env=env, timeout=timeout,
         )
+    mark = lifecycle.journal_mark(execution.path) if timeout is not None and budget.CURRENT.get() else None
     launch = execution.env()
     if env is not None:
         launch = {**env, lifecycle.CONTEXT_ENV: launch[lifecycle.CONTEXT_ENV]}
@@ -341,6 +379,8 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
             # Preserve subprocess.run's kill/reap behavior on normal exceptions.
             proc.kill()
             proc.wait()
+            if mark is not None and isinstance(exc, subprocess.TimeoutExpired):
+                _stop_gate_orphans(execution, mark)
             raise
         finally:
             if proc.poll() is not None:
@@ -2304,6 +2344,7 @@ def run_worker(
             launch.pop(ticket_snapshot.ENV, None)
         with without_github(launch) as isolated:
             raise_if_interrupted()
+            mark = lifecycle.journal_mark(execution.path) if allowance is not None else None
             proc = subprocess.Popen(cmd, cwd=wt, stdout=out, stderr=subprocess.STDOUT,
                                     env=isolated, start_new_session=True)
             try:
@@ -2313,6 +2354,8 @@ def run_worker(
             finally:
                 if proc.poll() is None:
                     _stop(proc)
+                if mark is not None:
+                    _stop_gate_orphans(execution, mark)
                 if execution is not None:
                     execution.child_done(proc.pid)
         code = proc.returncode

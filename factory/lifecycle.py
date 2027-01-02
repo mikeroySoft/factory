@@ -453,6 +453,33 @@ def _process_state(identity: dict | None) -> str:
     return "alive"
 
 
+def process_is_alive(identity: dict) -> bool:
+    """True only when the recorded process identity still resolves to a live process."""
+    return _process_state(identity) == "alive"
+
+
+def unreaped_gate_children(path: Path, mark: tuple, execution_id: str) -> list[dict]:
+    """Registered gate children below this launch that did not record a reap."""
+    descendants = set()
+    children = {}
+    for row in rows_since(path, mark):
+        if row.get("event") != "lifecycle":
+            continue
+        current, parent = row["execution_id"], row["parent_execution_id"]
+        if row["kind"] == "enter" and (
+            parent in descendants or (parent == execution_id and row["stage"] == "gate")
+        ):
+            descendants.add(current)
+        if current in descendants and row["kind"] in {"child_start", "child_exit"}:
+            child = row["child_process"]
+            key = current, child["pid"]
+            if row["kind"] == "child_start":
+                children[key] = child
+            else:
+                children.pop(key, None)
+    return list(children.values())
+
+
 def _lock(path: str | Path) -> dict:
     path = Path(path).absolute()
     try:

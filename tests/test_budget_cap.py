@@ -170,16 +170,25 @@ class HungStageTest(TicketTest):
 
 
 class KilledWorkerGateTest(TicketTest):
-    def test_worker_that_killed_its_own_gate_and_went_on_is_stopped_at_the_floor(self):
-        """The gate died without an `exit` row; the clock then jumps past the floor."""
+    def killed_gate(self, *, cap=1440):
+        """The gate dies without an exit row after launching a detached check."""
         killed = self.base / "killed"
-        self.write_config(check=[sys.executable, "-c", "import time; time.sleep(20)"])
+        ready = self.base / "check-started"
+        self.write_config(check=[sys.executable, "-c", (
+            "from pathlib import Path; import os, time; "
+            f"tmp = Path({str(ready.with_suffix('.tmp'))!r}); tmp.write_text(str(os.getpid())); "
+            f"tmp.rename({str(ready)!r}); time.sleep(20)"
+        )])
         self.commit_config()
         self.worker.write_text(
-            "import subprocess, sys, time\nfrom pathlib import Path\n"
+            "import json, subprocess, sys, time\nfrom pathlib import Path\n"
             f"journal = Path({str(self.events)!r})\n"
             "gate = subprocess.Popen([sys.executable, '-m', 'factory', 'gate'])\n"
-            "while '\"stage\":\"gate-check\"' not in journal.read_text():\n    time.sleep(0.05)\n"
+            f"while not Path({str(ready)!r}).exists() or not any(\n"
+            "    row.get('kind') == 'child_start'\n"
+            f"    and row['child_process']['pid'] == int(Path({str(ready)!r}).read_text())\n"
+            "    for row in (json.loads(line) for line in journal.read_text().splitlines() if line.endswith('}'))\n"
+            "):\n    time.sleep(0.05)\n"
             f"gate.kill()\ngate.wait()\nPath({str(killed)!r}).touch()\ntime.sleep(20)\n")
         wall = time.time
         started = MONOTONIC()
@@ -187,13 +196,29 @@ class KilledWorkerGateTest(TicketTest):
             mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: 6000.0 if killed.exists() else 0.0),
             mock.patch.object(dispatch.time, "time", side_effect=lambda: wall() + 6000 * killed.exists()),
             mock.patch.object(dispatch, "WATCH_POLL", 0.05),
+            budget_cap_min=cap,
         )
         self.assertLess(MONOTONIC() - started, 20)
+        child, = (row["child_process"] for row in self.journaled("lifecycle")
+                  if row["kind"] == "child_start"
+                  and row["child_process"]["pid"] == int(ready.read_text()))
+        try:
+            wait_gone(self, child["pid"])
+        finally:
+            dispatch._stop_registered_check(child)
         attempt, = self.journaled("attempt")
         self.assertEqual((attempt["gate"], attempt["timeout"]), (None, "budget_min"))
-        row = self.journaled("dispatch-budget")[-1]
+        return self.journaled("dispatch-budget")[-1]
+
+    def test_worker_that_killed_its_own_gate_and_went_on_is_stopped_at_the_floor(self):
+        row = self.killed_gate()
         self.assertGreater(row["measured_seconds"]["worker_gate"], 0)
         self.assertLess(row["measured_seconds"]["worker_gate"], 60)
+
+    def test_orphaned_gate_check_is_stopped_at_the_cap(self):
+        self.killed_gate(cap=100)
+        escalation, = self.journaled("escalate")
+        self.assertTrue(escalation["reason"].startswith("hard wall-clock cap (100 min) exceeded;"))
 
 
 class MissingPgrepTest(TicketTest):
@@ -938,6 +963,22 @@ class StopTreeTest(unittest.TestCase):
         for pid in pids:
             self.addCleanup(dispatch._signal, pid, signal.SIGKILL)
         return process, pids
+
+    def test_reused_gate_check_pid_is_not_stopped(self):
+        with lifecycle.scope(self.root / "events.jsonl", "gate-check") as execution, \
+                subprocess.Popen([sys.executable, "-c", "input()"],
+                                 start_new_session=True, stdin=subprocess.PIPE) as process:
+            try:
+                execution.child(process.pid)
+                child = lifecycle.read_events(execution.path)[-1]["child_process"]
+                self.assertTrue(lifecycle.process_is_alive(child))
+                dispatch._stop_registered_check({**child, "start_ticks": child["start_ticks"] - 1})
+                process.communicate(b"\n", timeout=2)
+                self.assertEqual(process.returncode, 0)
+            finally:
+                process.kill()
+                process.wait()
+                execution.child_done(process.pid)
 
     def test_worker_ends_cleanly_and_nothing_it_started_survives(self):
         process, (orphan, detached) = self.start(start_new_session=True)
