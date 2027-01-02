@@ -122,6 +122,7 @@ flowchart TB
   %% Recovery
   RFA -->|"completed own-host claim expired, confirmed unused resume: dispatch.process_ticket keeps existing PR and worktree"| CLAIM
   RFA -->|"expired own-host claim without completion and open PR (including missing local receipt): dispatch.process_ticket"| ESC
+  RFA -->|"invalid shared owner requeue decision before claim: dispatch.process_ticket preserves host claims"| ESC
   ESC -->|"ready-for-agent swapped for ready-for-human: dispatch.escalate"| RFH
   UPSTREAM -->|"new sync ticket on a staged agent/N candidate; never moves main: dispatch.sync_pass"| RFA
   EXTPR -->|"review attempts exhausted, new issue: dispatch.review_intake_pass"| RFH
@@ -301,6 +302,7 @@ model and run a new worker attempt.
 |------|--------|------|
 | `dispatch.escalate` | ``worker killed by {} (budget_exceeded, effective budget {} min) before gate; last gate passed; worktree kept at {}`` | Budget-killed worker after the current generation's last passing gate → escalate (`budget`, not `gate_failed`) |
 | `dispatch.observe_owner_requeue` | ``shared requeue decision unavailable: {}; refusing to resume`` | Shared owner intent could not be read or validated → escalate before starting work; preserve unreadable host claims |
+| `dispatch.process_ticket` | ``shared requeue decision unavailable: {}; refusing to resume`` | Invalid trusted owner decision in shared budget history → escalate before claiming; preserve host claims |
 | `dispatch.process_ticket` | ``{}; worktree kept at {}`` | worker round or review bounce → escalate (`scope_conflict`: the native worker's own `blocked` reason, `worker blocked: …`; no gate, retry, push or PR; `factory watch` never files it) |
 | `dispatch.process_ticket` | ``worker edited protected paths`` | worker round → escalate |
 | `dispatch.process_ticket` | ``worker removed or changed existing tests`` | worker round → escalate (add-only or protected-tests check; the escalation detail names the check and clearing label) |
