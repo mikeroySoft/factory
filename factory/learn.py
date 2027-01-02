@@ -542,7 +542,7 @@ def replay_ticket(
                 base_ref=base,
                 env=isolated,
                 subject=f"learn replay #{case.ticket}",
-                timeout=max(0.001, deadline - time.monotonic()),
+                deadline=deadline,
             )
             review_rounds += 1
             tokens.append(_tokens(result["usage"]))

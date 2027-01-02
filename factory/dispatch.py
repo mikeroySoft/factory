@@ -32,6 +32,7 @@ import threading
 import time
 import tomllib
 import uuid
+from collections.abc import Iterable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
@@ -274,6 +275,46 @@ def raise_if_interrupted() -> None:
         raise KeyboardInterrupt("dispatcher interrupted")
 
 
+def _pgrep(option: str, ids: Iterable[int]) -> set[int]:
+    """Processes whose parent (`-P`) or process group (`-g`) is one of `ids`."""
+    try:
+        listing = subprocess.run(
+            ["pgrep", option, ",".join(map(str, ids))], capture_output=True, check=False,
+        ).stdout
+    except OSError as exc:
+        log(f"cannot list processes to stop ({exc})")
+        return set()
+    return set(map(int, listing.split()))
+
+
+def _signal(pid: int, sig: int) -> None:
+    with suppress(ProcessLookupError, PermissionError):
+        os.kill(pid, sig)
+
+
+def _stop_tree(root: int, sig: int = signal.SIGKILL) -> None:
+    """SIGKILL what `root` started, in any session, then send `sig` to `root` and its own group.
+
+    A gate starts each check in a new session, and a mutation check does the same with its test
+    runs, so no group signal reaches them. Each process is frozen before its children are listed:
+    it can then neither start another nor exit and leave them to init.
+    """
+    # Lists only children and members of known processes, never the host's: no slip in here can
+    # signal a process outside the tree.
+    frozen, found = set(), {root}
+    while found:
+        for pid in found:
+            _signal(pid, signal.SIGSTOP)
+        frozen.update(found)
+        own = _pgrep("-g", [root]).union([root])
+        found = _pgrep("-P", frozen).union(own).difference(frozen)
+    for pid in frozen.difference(own):
+        _signal(pid, signal.SIGKILL)
+    for pid in own:
+        _signal(pid, sig)
+        _signal(pid, signal.SIGCONT)
+
+
 def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedProcess:
     raise_if_interrupted()
     execution = lifecycle.current()
@@ -294,11 +335,7 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
             out, err = proc.communicate(timeout=timeout)
         except BaseException as exc:
             if isinstance(exc, subprocess.TimeoutExpired):
-                # A gate runs each check in its own session, which only the gate can stop
-                # (`budget.STOP_GATE_ENV`).
-                proc.terminate()
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=10)
+                _stop_tree(proc.pid)
             # Preserve subprocess.run's kill/reap behavior on normal exceptions.
             proc.kill()
             proc.wait()
@@ -527,10 +564,11 @@ def _run_reviewer(
     diff: str = "",
     *,
     env_overrides: dict[str, str] | None = None,
-    timeout: float | None = None,
+    deadline: float | None = None,
     prompt: str | None = None,
 ) -> subprocess.CompletedProcess:
-    """Launch outside any checkout, optionally with a read-only revision snapshot."""
+    """Launch outside any checkout, optionally with a read-only revision snapshot. Preparing it
+    uses up time before `deadline` (monotonic); none left means no launch."""
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     clean.pop(ticket_snapshot.ENV, None)
     if env_overrides:
@@ -559,6 +597,9 @@ def _run_reviewer(
                     if not path.is_symlink():
                         path.chmod(path.stat().st_mode & ~0o222)
                 (review_dir / "review.diff").write_text(diff)
+            timeout = None if deadline is None else deadline - time.monotonic()
+            if timeout is not None and timeout <= 0:
+                raise subprocess.TimeoutExpired(command[0], 0)
             return run(command, cwd=review_dir, check=False, env=env, timeout=timeout)
         finally:
             _make_tree_writable(review_dir)
@@ -2190,9 +2231,9 @@ def _watch(proc: subprocess.Popen, wt: Path, logfile: Path, handoff: Path, deadl
 
 
 def _stop(proc: subprocess.Popen) -> None:
-    """SIGTERM the worker's process group; SIGKILL whatever is left after 10 s."""
-    with suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGTERM)
+    """SIGTERM the worker's process group, SIGKILL whatever is left after 10 s. What it started in
+    other sessions, such as the checks of a gate it ran, is killed first."""
+    _stop_tree(proc.pid, signal.SIGTERM)
     with suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=10)
     with suppress(ProcessLookupError):
@@ -2646,8 +2687,7 @@ def run_gate(
     if mutation_duration is not None:  # as given: the gate's parser is the one validation point
         cmd.append(f"--mutation-duration={mutation_duration}")
     with budget.measured(f"{tier}_gate", timeout) as limit:
-        stoppable = {} if limit is None else {"env": {**os.environ, budget.STOP_GATE_ENV: "1"}}
-        proc = run(cmd, cwd=wt, check=False, timeout=limit, **stoppable)
+        proc = run(cmd, cwd=wt, check=False, timeout=limit)
     if report.exists():
         text = report.read_text()
         ok = proc.returncode == 0
@@ -3223,10 +3263,11 @@ def run_reviewer(
     base_ref: str | None = None,
     env: dict[str, str] | None = None,
     subject: str = "review",
-    timeout: float | None = None,
+    deadline: float | None = None,
     reviewer: list[str] | None = None,
 ) -> dict:
-    """Run and validate the configured reviewer outside the candidate checkout."""
+    """Run and validate the configured reviewer outside the candidate checkout, until `deadline`
+    on the monotonic clock."""
     base = base_ref or f"origin/{cfg.main}"
     comparison = f"{base}..{expected_head}" if base_ref else f"{base}...{expected_head}"
     policy, nit_cap = _review_policy(wt, base)
@@ -3238,7 +3279,6 @@ def run_reviewer(
         )
     clean = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     before = run(["git", "rev-parse", "HEAD"], cwd=wt, env=clean).stdout.strip()
-    deadline = time.monotonic() + timeout if timeout is not None else None
     findings = ""
     usage = None
     actual_head = before
@@ -3268,7 +3308,7 @@ def run_reviewer(
                 if env is not None:
                     kwargs["env_overrides"] = env
                 if deadline is not None:
-                    kwargs["timeout"] = max(0.001, deadline - time.monotonic())
+                    kwargs["deadline"] = deadline
                 proc = _run_reviewer(command, wt, expected_head, diff, **kwargs)
             except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 launch_error = f"{type(exc).__name__}: {exc}"
@@ -3385,6 +3425,7 @@ def review(
     started = time.monotonic()
     model = config.command_model(reviewer or cfg.reviewer)
     with lifecycle.scope(EVENTS, "review", ticket=n) as execution, budget.measured("review") as limit:
+        deadline = None if limit is None else time.monotonic() + limit
         accepted = binding.accepted(cfg, n)
         issue = accepted["issue"] if accepted is not None else gh_json(
             ["issue", "view", str(n), "--repo", REPO, "--json", "title,body,comments"]
@@ -3419,7 +3460,7 @@ def review(
             wt, review_prompt(n, gate_report, issue=issue,
                               context=ticket_context + _native_proof(wt, n, expected_head)), expected_head,
             subject=f"#{n}" if role == "primary" else f"#{n} {role}", reviewer=reviewer,
-            env=snapshot_env, timeout=limit,
+            env=snapshot_env, deadline=deadline,
         )
         model = _reviewer_model(result["usage"], reviewer)
         if result["usage"] is not None:
@@ -6426,18 +6467,22 @@ def process_ticket(
             log(f"#{n}: refused ({exc})")
             execution.outcome, execution.reason = "not_admitted", "host_setup"
             return False
-        # No handler below runs a gate or a review, so the spent budget cannot cut one short.
+        # Every handler below ends the ticket: the budget is off before it escalates or unclaims.
         except budget.BudgetExceeded as exc:
+            budget.CURRENT.set(None)
             escalate(n, f"hard wall-clock cap ({exc} min) exceeded; worktree kept at {wt}", logfile, code="budget")
         except (LeaseRefused, WorktreeRefused) as exc:
+            budget.CURRENT.set(None)
             escalate(n, str(exc), None, code="lease_refused")
         except WorkerUnavailable as exc:
+            budget.CURRENT.set(None)
             # Host defect like a missing executable (#662): the claim goes back, no attempt is spent.
             execution.outcome, execution.reason = "mechanism_failure", "worker_unavailable"
             log(f"#{n}: {exc}; unclaimed, retry once the worker is healthy")
             unclaim(n)
             return False
         except FileNotFoundError as exc:
+            budget.CURRENT.set(None)
             # Host defect (worker executable not on PATH, #260), not a ticket defect: give the
             # claim back so the frontier retries once the host is fixed; the pass goes on.
             # Covers every worker launch of this ticket, first attempt and review bounces alike.
@@ -6446,6 +6491,7 @@ def process_ticket(
             unclaim(n)
             return False
         except Exception as exc:
+            budget.CURRENT.set(None)
             # A crash after the claim strands the ticket assigned + ready-for-agent, which every
             # later pass skips forever; hand it back to a human first, worktree intact, then
             # still surface the crash.

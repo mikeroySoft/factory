@@ -6,9 +6,9 @@ below extends it, so slower gates never use it up. `[dispatch].budget_cap_min` b
 gates included, over all passes of the ticket's generation: a pass starts from the totals in the
 generation's last `dispatch-budget` row, never from zero.
 
-Only a worker, a gate and a review are ever cut at the cap. Escalation, claim release and the
-git and GitHub commands around them run without a limit, so an expired budget cannot strand a
-ticket.
+Only a worker, a gate and a review are ever cut at the cap, with every process they started.
+Escalation, claim release and the git and GitHub commands around them run without a limit, and
+the dispatcher turns the budget off before it ends a ticket, so an expired one cannot strand it.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 from factory import lifecycle
@@ -26,10 +26,6 @@ from factory import lifecycle
 # and `pr_gate` excludes the `mutation` check it runs.
 INPUTS = ("worker_gate", "attempt_gate", "pr_gate", "mutation", "review")
 CURRENT = contextvars.ContextVar("dispatch_budget", default=None)
-# Set for a gate the dispatcher may time out: SIGTERM then stops its running check too. By default a
-# terminated gate leaves the check to finish, still holding its mutation slot. Not an argument: the
-# installed engine that runs the gate can be older than this dispatcher, and would refuse one.
-STOP_GATE_ENV = "FACTORY_GATE_STOP_ON_SIGTERM"
 
 
 class BudgetExceeded(Exception):
@@ -50,19 +46,29 @@ def effective_minutes(rows: list[dict]) -> str:
     return minutes(row["effective_seconds"]) if row else "unknown"
 
 
-def _gate_seconds(journal: Path, offset: int, wanted: Callable[[dict], bool]) -> float:
-    """Journaled wall time, since byte `offset`, of the executions with a `wanted` row; one
-    still running counts up to now."""
-    rows = [row for row in lifecycle.read_tail(journal, offset) if row.get("event") == "lifecycle"]
+def _mark(journal: Path) -> tuple:
+    """Where and when `_gate_seconds` starts counting."""
+    return lifecycle.journal_mark(journal), time.time()
+
+
+def _gate_seconds(journal: Path, mark: tuple, wanted: Callable[[dict], bool]) -> float:
+    """Wall time since `mark` during which an execution with a `wanted` row ran; one still
+    running counts up to now, and time several share counts once."""
+    position, since = mark
+    rows = [row for row in lifecycle.rows_since(journal, position) if row.get("event") == "lifecycle"]
     ids = {row["execution_id"] for row in rows if wanted(row)}
     started, ended = (
-        {row["execution_id"]: datetime.fromisoformat(row["at"])
+        {row["execution_id"]: datetime.fromisoformat(row["at"]).timestamp()
          for row in rows if row["kind"] == kind}
         for kind in ("enter", "exit")
     )
-    now = datetime.fromtimestamp(time.time(), UTC)
-    return sum((ended.get(execution, now) - started[execution]).total_seconds()
-               for execution in ids & started.keys())
+    now = time.time()
+    seconds, covered = 0.0, since
+    for start, end in sorted((started[execution], ended.get(execution, now))
+                             for execution in ids & started.keys() if started[execution] >= since):
+        seconds += max(0, end - max(start, covered))
+        covered = max(covered, end)
+    return seconds
 
 
 class Budget:
@@ -115,8 +121,7 @@ class Budget:
     @contextmanager
     def worker(self, execution_id: str):
         """Around one worker process; `credit_worker` measures the gates it runs."""
-        self._worker = (execution_id, lifecycle.journal_size(self.journal), time.monotonic(),
-                        self.measured["worker_gate"])
+        self._worker = execution_id, _mark(self.journal), time.monotonic(), self.measured["worker_gate"]
         try:
             yield
         finally:
@@ -125,10 +130,10 @@ class Budget:
 
     def credit_worker(self) -> float:
         """Count the running worker's own gates so far; returns the deadline they move."""
-        execution_id, offset, started, before = self._worker
-        seconds = _gate_seconds(self.journal, offset, lambda row: (
+        execution_id, mark, started, before = self._worker
+        seconds = _gate_seconds(self.journal, mark, lambda row: (
             (row["stage"], row["parent_execution_id"]) == ("gate", execution_id)))
-        # Gates a worker ran side by side cannot buy more time than they took.
+        # Journal times are wall clock: a clock step must not buy the worker time.
         self.measured["worker_gate"] = before + min(seconds, time.monotonic() - started)
         return self.deadline()
 
@@ -142,7 +147,7 @@ def measured(stage: str, timeout: float | None = None):
         yield timeout
         return
     left = budget.remaining()
-    started, offset = time.monotonic(), lifecycle.journal_size(budget.journal)
+    started, mark = time.monotonic(), _mark(budget.journal)
     try:
         yield left if timeout is None else min(timeout, left)
         budget.remaining()
@@ -152,7 +157,7 @@ def measured(stage: str, timeout: float | None = None):
     finally:
         seconds = time.monotonic() - started
         if stage == "pr_gate":
-            mutation = min(seconds, _gate_seconds(budget.journal, offset, lambda row: (
+            mutation = min(seconds, _gate_seconds(budget.journal, mark, lambda row: (
                 (row["ticket"], row["kind"], row.get("check")) == (budget.ticket, "check", "mutation"))))
             budget.measured["mutation"] += mutation
             seconds -= mutation

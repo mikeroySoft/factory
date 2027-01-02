@@ -18,12 +18,24 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from factory import budget, config, dispatch, gate, lifecycle, manage, settings
+from factory import budget, config, dispatch, lifecycle, manage, runner, settings, ticket_snapshot
 from tests import test_dispatch_lifecycle as fixtures
 from tests import test_host_config, test_manager_fix_outcomes, test_settings
 
 MONOTONIC = time.monotonic
 COMMUNICATE = subprocess.Popen.communicate
+# A command that waits for another one in a session of its own, as a gate does for each check and
+# `scripts/mutation.py` for its baseline and for every mutant.
+DETACH = "import subprocess, sys; subprocess.run([sys.executable, *sys.argv[1:]], start_new_session=True)"
+
+
+def wait_gone(test, pid):
+    """A killed orphan stays visible until init reaps it."""
+    end = MONOTONIC() + 10
+    with test.assertRaises(ProcessLookupError):
+        while MONOTONIC() < end:
+            os.kill(pid, 0)
+            time.sleep(0.01)
 
 
 class TicketTest(unittest.TestCase):
@@ -67,14 +79,21 @@ class HungStageTest(TicketTest):
         )
         script = self.base / "sleeper.py"
         script.write_text(sleeper)
+        check = [sys.executable, "-c", DETACH, "-c", DETACH, str(script)]
         if stage in {"worker", "review"}:
             getattr(self, {"review": "reviewer"}.get(stage, stage)).write_text(sleeper)
         else:
             self.write_config(
-                check=[sys.executable, str(script)] if stage == "attempt" else None,
-                extra=self.pr_check(str(script)) if stage == "pr" else "",
+                check=check if stage != "pr" else None,
+                extra=self.pr_check(*check[1:]) if stage == "pr" else "",
             )
             self.commit_config()
+        if stage == "worker_gate":
+            self.worker.write_text("import subprocess, sys\n"
+                                   "subprocess.run([sys.executable, '-m', 'factory', 'gate'])\n")
+        scratch = self.base / "tmp"
+        scratch.mkdir()
+        self.env["TMPDIR"] = str(scratch)
 
         def communicate(process, input=None, timeout=None):
             while timeout is not None:
@@ -84,26 +103,17 @@ class HungStageTest(TicketTest):
                     raise subprocess.TimeoutExpired(process.args, timeout)
             return COMMUNICATE(process, input)
 
-        original_run = dispatch._run
-
-        def run(cmd, *args, **kwargs):
-            if cmd[4:6] == ["factory", "gate"]:
-                # `-P -E` runs the installed engine; the gate under test is this revision's.
-                root = str(Path(gate.__file__).resolve().parents[1])
-                code = f"import sys; sys.path.insert(0, {root!r}); from factory.cli import main; sys.exit(main())"
-                cmd = [sys.executable, "-c", code, *cmd[5:]]
-            return original_run(cmd, *args, **kwargs)
-
         started = MONOTONIC()
         self.dispatch(
-            mock.patch.object(dispatch, "_run", side_effect=run),
             mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: 1e6 if pid.exists() else 0.0),
             mock.patch.object(subprocess.Popen, "communicate", communicate),
             mock.patch.object(dispatch, "WATCH_POLL", 0.05),
         )
         self.assertLess(MONOTONIC() - started, 60)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(int(pid.read_text()), 0)
+        wait_gone(self, int(pid.read_text()))
+        with mock.patch.object(tempfile, "tempdir", str(scratch)):
+            runner.reap()  # as the next pass does
+        self.assertEqual(list(scratch.iterdir()), [])
         escalation, = self.journaled("escalate")
         self.assertEqual(escalation["code"], "budget")
         self.assertEqual(escalation["reason"], "hard wall-clock cap (1440 min) exceeded; "
@@ -117,6 +127,10 @@ class HungStageTest(TicketTest):
         attempt, row = self.hang("worker")
         self.assertEqual((attempt["gate"], attempt["timeout"]), (None, "budget_min"))
         self.assertEqual(sum(row["measured_seconds"].values()), 0)
+
+    def test_hung_gate_of_a_worker_is_stopped_at_the_cap_with_its_check(self):
+        attempt, _ = self.hang("worker_gate")
+        self.assertEqual((attempt["gate"], attempt["timeout"]), (None, "budget_min"))
 
     def test_hung_attempt_gate_is_stopped_at_the_cap_with_its_check(self):
         attempt, row = self.hang("attempt")
@@ -136,6 +150,56 @@ class HungStageTest(TicketTest):
         attempt, row = self.hang("review")
         self.assertEqual(attempt["gate"], "PASS")
         self.assertEqual(row["measured_seconds"]["review"], 1e6)
+
+
+class ReviewDeadlineTest(TicketTest):
+    def review(self, *, packet, snapshot):
+        """Minutes each reviewer was given under a 100 min cap, when preparing its packet and its
+        private snapshot took this many."""
+        clock = [0.0]
+        launched = []
+        original_run, original_prompt, original_write = dispatch._run, dispatch.review_prompt, ticket_snapshot.write
+
+        def run(cmd, *args):
+            if str(self.reviewer) in cmd:
+                launched.append(args[-1] / 60)
+            return original_run(cmd, *args)
+
+        def prompt(*args, **kwargs):
+            clock[0] += packet * 60
+            return original_prompt(*args, **kwargs)
+
+        def write(path, value):
+            clock[0] += snapshot * 60 if path.name == "issue.json" else 0
+            return original_write(path, value)
+
+        self.state.write_text('{"reviews": 1}')  # the reviewer approves
+        self.dispatch(
+            mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(dispatch, "_run", side_effect=run),
+            mock.patch.object(dispatch, "review_prompt", side_effect=prompt),
+            mock.patch.object(ticket_snapshot, "write", side_effect=write),
+            floor=50, budget_cap_min=100,
+        )
+        return launched
+
+    def test_reviewer_gets_only_what_preparing_the_review_left(self):
+        self.assertEqual(self.review(packet=25, snapshot=5), [70])
+        self.assertEqual(len(self.journaled("approved")), 1)
+
+    def test_no_reviewer_starts_once_the_cap_passed(self):
+        self.assertEqual(self.review(packet=60, snapshot=40), [])
+        escalation, = self.journaled("escalate")
+        self.assertTrue(escalation["reason"].startswith("hard wall-clock cap (100 min) exceeded;"), escalation)
+
+    def test_expired_launch_reports_a_timeout(self):
+        for left in (0, -1):
+            with self.subTest(left=left), mock.patch.object(dispatch, "run") as run, \
+                    mock.patch.object(dispatch.time, "monotonic", return_value=500.0), \
+                    self.assertRaises(subprocess.TimeoutExpired) as expired:
+                dispatch._run_reviewer(["reviewer", "--flag"], deadline=500.0 + left)
+            self.assertEqual((expired.exception.cmd, expired.exception.timeout), ("reviewer", 0))
+            run.assert_not_called()
 
 
 class JournaledInputsTest(TicketTest):
@@ -233,7 +297,7 @@ class RecoveryTest(TicketTest):
                 original = dispatch._run
 
                 def run(cmd, *args, commands=commands, original=original, **kwargs):
-                    commands.append((cmd, args[-1]))
+                    commands.append((cmd, args[-1], budget.CURRENT.get()))
                     return original(cmd, *args, **kwargs)
 
                 def fail(*_args, clock=clock, commands=commands, failure=failure, **_kwargs):
@@ -248,9 +312,10 @@ class RecoveryTest(TicketTest):
                         mock.patch.object(dispatch, "_run", side_effect=run),
                         mock.patch.object(dispatch, "worker_round", side_effect=fail),
                     )
-                released = [cmd for cmd, _ in commands if "--remove-assignee" in cmd]
+                released = [cmd for cmd, *_ in commands if "--remove-assignee" in cmd]
                 self.assertEqual(len(released), 1, "the claim must be given back")
-                self.assertEqual({timeout for _, timeout in commands}, {None}, "recovery has no time limit")
+                self.assertEqual({(timeout, active) for _, timeout, active in commands}, {(None, None)},
+                                 "recovery runs with no time limit and the budget off")
                 self.assertEqual([row["code"] for row in self.journaled("escalate")], [code] if code else [])
                 self.assertIsNone(budget.CURRENT.get())
 
@@ -278,7 +343,7 @@ class BudgetTest(unittest.TestCase):
         self.now = 1000.0
         allowance = self.budget()
         reads = []
-        read_tail = lifecycle.read_tail
+        rows_since = lifecycle.rows_since
 
         class Process:
             def wait(_self, timeout):
@@ -297,8 +362,8 @@ class BudgetTest(unittest.TestCase):
         cfg = SimpleNamespace(exit_grace=0, idle_timeout=0)
         with budget.active(allowance), allowance.worker("w"), \
                 mock.patch.object(dispatch, "cfg", cfg, create=True), \
-                mock.patch.object(lifecycle, "read_tail",
-                                  side_effect=lambda *args: reads.append(self.now) or read_tail(*args)), \
+                mock.patch.object(lifecycle, "rows_since",
+                                  side_effect=lambda *args: reads.append(self.now) or rows_since(*args)), \
                 mock.patch.object(dispatch, "_activity", return_value=(None,) * 4):
             fired = dispatch._watch(Process(), self.root, self.root, self.root, allowance.deadline(), (None,) * 4)
             self.assertEqual(fired, "budget_min")
@@ -332,14 +397,79 @@ class BudgetTest(unittest.TestCase):
                 dispatch._watch(Process(), self.root, self.root, self.root, allowance.deadline(), (None,) * 4))
         self.assertEqual(polls, [60, 120, 180, 240])
 
-    def test_gates_a_worker_runs_side_by_side_count_once(self):
-        self.now = 500.0
+    def test_time_a_workers_gates_share_counts_once(self):
+        """Gates as (start, end) in seconds of a 200 s worker; None is still running at its end."""
+        for gates, seconds in (
+            ([(0, None), (0, None)], 200),
+            ([(60, 90), (60, 90)], 30),
+            ([(60, 90), (70, 120)], 60),
+            ([(60, 120), (70, 80)], 60),
+            ([(10, 20), (20, 50), (100, 130)], 70),
+            ([(50, 100), (150, None)], 100),
+        ):
+            with self.subTest(gates=gates):
+                self.journal.unlink(missing_ok=True)
+                begin = self.now = self.now + 500
+                allowance = self.budget()
+                moments = sorted((at, kind, str(index)) for index, gate in enumerate(gates)
+                                 for at, kind in zip(gate, ("enter", "exit"), strict=True) if at is not None)
+                with allowance.worker("w"):
+                    for at, kind, execution in moments:
+                        self.now = begin + at
+                        self.gate(kind, execution=execution)
+                    self.now = begin + 200
+                self.assertEqual(allowance.measured["worker_gate"], seconds)
+
+    def test_clock_step_buys_a_worker_no_time(self):
         allowance = self.budget()
         with allowance.worker("w"):
-            self.gate("enter", execution="a")
-            self.gate("enter", execution="b")
-            self.now = 540
+            self.gate("enter")
+            self.now = 40
+            budget.time.time.side_effect = lambda: 1e9 + 4000
         self.assertEqual(allowance.measured["worker_gate"], 40)
+
+    def rotate(self):
+        with mock.patch.object(lifecycle, "MAX_BYTES", 1):
+            self.record("padding")
+        self.assertEqual([row for row in lifecycle.rows_since(self.journal, lifecycle.journal_mark(self.journal))], [])
+
+    def test_rotation_keeps_the_time_of_gates_that_already_ended(self):
+        for earlier in (False, True):
+            with self.subTest(earlier_segment=earlier):
+                # The same ticket's earlier runs, one of them never closed: not this pass's time.
+                self.gate("enter", execution="crashed", parent="w", ticket=7)
+                for stage in ("gate", "gate-check"):
+                    self.gate("enter", execution=f"old-{stage}", stage=stage)
+                self.record("lifecycle", stage="gate-check", kind="check", check="mutation", ticket=7,
+                            execution_id="old-gate-check", parent_execution_id="g", at="")
+                self.now += 10
+                for stage in ("gate", "gate-check"):
+                    self.gate("exit", execution=f"old-{stage}", stage=stage)
+                if earlier:
+                    self.rotate()
+                self.now += 10
+                allowance = self.budget()
+                with budget.active(allowance), allowance.worker("w"):
+                    for execution in ("one", "two"):
+                        self.gate("enter", execution=execution)
+                        self.now += 30
+                        self.gate("exit", execution=execution)
+                        self.now += 5
+                        self.rotate()
+                    self.assertEqual(allowance.credit_worker(), allowance.started + 60 + 60)
+                with budget.active(allowance), budget.measured("pr_gate"):
+                    self.record("lifecycle", stage="gate-check", kind="check", check="mutation", ticket=7,
+                                execution_id="m", parent_execution_id="g", at="")
+                    self.gate("enter", execution="m", stage="gate-check")
+                    self.now += 50
+                    self.gate("exit", execution="m", stage="gate-check")
+                    self.rotate()
+                    self.now += 3
+                self.assertEqual(allowance.measured, {
+                    "worker_gate": 60, "attempt_gate": 0, "pr_gate": 3, "mutation": 50, "review": 0})
+                row = budget.latest(lifecycle.read_events(self.journal))
+                self.assertEqual(row["measured_seconds"], allowance.measured)
+                self.now += 100
 
     def test_only_the_tickets_mutation_check_in_a_pr_gate_counts_as_mutation(self):
         allowance = self.budget()
@@ -395,16 +525,28 @@ class BudgetTest(unittest.TestCase):
         row = budget.latest(lifecycle.read_events(self.journal))
         self.assertEqual((row["measured_seconds"]["attempt_gate"], row["elapsed_seconds"]), (121, 121))
 
-    def test_rotated_journal_is_read_from_its_start(self):
-        self.record("old", detail="x" * 200)
-        offset = lifecycle.journal_size(self.journal)
-        self.assertEqual(lifecycle.read_tail(self.journal, offset), [])
-        self.record("new")
-        self.assertEqual([row["event"] for row in lifecycle.read_tail(self.journal, offset)], ["new"])
-        self.journal.write_text('{"event":"kept"}\n')
-        self.assertEqual([row["event"] for row in lifecycle.read_tail(self.journal, offset)], ["kept"])
-        missing = self.root / "missing.jsonl"
-        self.assertEqual((lifecycle.journal_size(missing), lifecycle.read_tail(missing, 0)), (0, []))
+    def test_rows_since_a_mark(self):
+        def names(mark):
+            return [row["event"] for row in lifecycle.rows_since(self.journal, mark)]
+
+        missing = lifecycle.journal_mark(self.journal)
+        self.assertEqual((missing, names(missing)), ((0, None), []))
+        self.record("first")
+        self.assertEqual(names(missing), ["first"])
+        mark = lifecycle.journal_mark(self.journal)
+        self.assertEqual(names(mark), [])
+        self.record("second")
+        self.assertEqual(names(mark), ["second"])
+        self.rotate()
+        self.record("third")
+        self.assertEqual(names(mark), ["first", "second", "padding", "third"])
+        later = lifecycle.journal_mark(self.journal)
+        self.record("fourth")
+        self.assertEqual(names(later), ["fourth"], "an archive older than the mark is not read")
+        self.rotate()
+        self.rotate()
+        self.record("fifth")
+        self.assertEqual(names(later), ["third", "fourth", "padding", "padding", "fifth"], "oldest first")
 
 
 class EscalationTextTest(TicketTest):
@@ -489,18 +631,84 @@ class DeadlineTest(TicketTest):
         self.assertEqual(len(self.journaled("approved")), 1)
 
 
-class CommandTimeoutTest(unittest.TestCase):
-    def test_a_timed_out_command_gets_sigterm_and_ten_seconds_before_sigkill(self):
-        process = mock.MagicMock(pid=4242)
-        process.__enter__.return_value = process
-        process.communicate.side_effect = subprocess.TimeoutExpired("gate", 1)
-        process.wait.side_effect = [subprocess.TimeoutExpired("gate", 10), 0]
-        with mock.patch.object(dispatch.subprocess, "Popen", return_value=process), \
-                mock.patch.object(lifecycle, "current", return_value=mock.MagicMock()), \
-                self.assertRaises(subprocess.TimeoutExpired):
-            dispatch.run(["gate"], timeout=1)
-        calls = [call for call in process.method_calls if call[0] in {"terminate", "wait", "kill"}]
-        self.assertEqual(calls, [mock.call.terminate(), mock.call.wait(timeout=10), mock.call.kill(), mock.call.wait()])
+class StopTreeTest(unittest.TestCase):
+    """Real processes: a worker in its own session, as `run_worker` starts it."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def start(self, **options):
+        """`root` starts a helper that leaves an orphan in root's group, and a command two
+        sessions deep. Returns root and the pids below it."""
+        (self.root / "leaf.py").write_text(
+            "import os, sys, time\nfrom pathlib import Path\n"
+            "Path(sys.argv[1] + '.tmp').write_text(str(os.getpid()))\n"
+            "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\ntime.sleep(120)\n")
+        (self.root / "root.py").write_text(
+            "import signal, subprocess, sys\nfrom pathlib import Path\n"
+            "def stop(*_):\n    Path('stopped').write_text('clean')\n    sys.exit(3)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "subprocess.run([sys.executable, '-c', 'import subprocess, sys; "
+            "subprocess.Popen([sys.executable, *sys.argv[1:]])', 'leaf.py', 'orphan'])\n"
+            f"subprocess.run([sys.executable, '-c', {DETACH!r}, '-c', {DETACH!r}, 'leaf.py', 'detached'])\n")
+        process = subprocess.Popen([sys.executable, "root.py"], cwd=self.root, **options)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        files = [self.root / name for name in ("orphan", "detached")]
+        end = MONOTONIC() + 20
+        while not all(file.exists() for file in files):
+            self.assertLess(MONOTONIC(), end)
+            time.sleep(0.01)
+        pids = [int(file.read_text()) for file in files]
+        for pid in pids:
+            self.addCleanup(dispatch._signal, pid, signal.SIGKILL)
+        return process, pids
+
+    def test_worker_ends_cleanly_and_nothing_it_started_survives(self):
+        process, (orphan, detached) = self.start(start_new_session=True)
+        sent = []
+        original = dispatch._signal
+        with mock.patch.object(dispatch, "_signal",
+                               side_effect=lambda pid, sig: sent.append((pid, sig)) or original(pid, sig)), \
+                mock.patch.object(dispatch, "log") as log:
+            dispatch._stop(process)
+        self.assertEqual(process.returncode, 3, "the worker handled SIGTERM itself")
+        self.assertEqual((self.root / "stopped").read_text(), "clean")
+        wait_gone(self, orphan)
+        wait_gone(self, detached)
+        log.assert_not_called()
+        killed = {pid for pid, sig in sent if sig == signal.SIGKILL}
+        self.assertEqual(len(killed), 2, "the leaders of both other sessions")
+        self.assertIn(detached, killed)
+        frozen = [pid for pid, sig in sent if sig == signal.SIGSTOP]
+        self.assertEqual(len(frozen), 5, "once each: those two and the three in the worker's group")
+        self.assertLess(killed | {process.pid, orphan}, set(frozen))
+        self.assertLess(max(i for i, (_, sig) in enumerate(sent) if sig == signal.SIGSTOP),
+                        min(i for i, (_, sig) in enumerate(sent) if sig != signal.SIGSTOP),
+                        "everything is frozen before anything is killed")
+
+    def test_timed_out_command_dies_with_what_it_started(self):
+        process, (orphan, detached) = self.start()
+        dispatch._stop_tree(process.pid)
+        self.assertEqual(process.wait(), -signal.SIGKILL)
+        self.assertFalse((self.root / "stopped").exists())
+        wait_gone(self, detached)
+        os.kill(orphan, 0)  # in this test's own group, which a command's timeout must not touch
+
+    def test_command_timeout_stops_the_tree(self):
+        pid = self.root / "pid"
+        (self.root / "leaf.py").write_text(
+            f"import os, time; open({str(pid)!r}, 'w').write(str(os.getpid())); time.sleep(120)")
+        with lifecycle.scope(self.root / "events.jsonl", "gate"), self.assertRaises(subprocess.TimeoutExpired):
+            dispatch.run([sys.executable, "-c", DETACH, str(self.root / "leaf.py")], timeout=3)
+        wait_gone(self, int(pid.read_text()))
+
+    def test_without_pgrep_the_process_itself_is_still_stopped(self):
+        process, _ = self.start(start_new_session=True)
+        with mock.patch.dict(os.environ, {"PATH": str(self.root)}), mock.patch.object(dispatch, "log") as log:
+            dispatch._stop_tree(process.pid)
+        self.assertEqual(process.wait(), -signal.SIGKILL)
+        self.assertIn("cannot list processes to stop", log.call_args.args[0])
 
 
 class ManagerFixTest(unittest.TestCase):
@@ -544,39 +752,6 @@ class ManagerFixTest(unittest.TestCase):
         rows = self.events("dispatch-budget")
         self.assertEqual({row["floor_seconds"] for row in rows}, {1800})
         self.assertGreater(rows[-1]["measured_seconds"]["attempt_gate"], 0)
-
-
-class GateTerminationTest(unittest.TestCase):
-    def test_sigterm_kills_the_running_command_and_unwinds(self):
-        for run in (
-            lambda: gate.timed(["check"]),
-            lambda: gate._provision_trusted_uv_environment("uv", [], Path(self.root), Path(self.root) / "venv"),
-        ):
-            self.root = self.enterContext(tempfile.TemporaryDirectory())
-            process = mock.Mock(pid=4242)
-            process.communicate.side_effect = lambda *_, **__: gate._terminated(signal.SIGTERM, None)
-            with self.subTest(run=run), mock.patch.object(gate.subprocess, "Popen", return_value=process), \
-                    mock.patch.object(gate.os, "killpg", side_effect=ProcessLookupError) as killpg, \
-                    self.assertRaises(SystemExit) as stopped:
-                run()
-            self.assertEqual(stopped.exception.code, 143)
-            killpg.assert_called_once_with(4242, signal.SIGKILL)
-            process.wait.assert_called_once_with()
-
-    def test_gate_restores_the_callers_sigterm_handler(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        seen = []
-        before = signal.getsignal(signal.SIGTERM)
-        with mock.patch.object(gate.config, "load", return_value=config.Config(root, "acme/widgets")), \
-                mock.patch.object(gate, "execute",
-                                  side_effect=lambda *_: seen.append(signal.getsignal(signal.SIGTERM)) or 0):
-            with mock.patch.dict(os.environ, {budget.STOP_GATE_ENV: "1"}):
-                self.assertEqual(gate.main([]), 0)
-                self.assertNotIn(budget.STOP_GATE_ENV, os.environ, "a check's own gates must not inherit it")
-            self.assertIs(signal.getsignal(signal.SIGTERM), before)
-            self.assertEqual(gate.main([]), 0)
-        self.assertEqual(seen, [gate._terminated, before])
-        self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
 
 class ConfigurationTest(unittest.TestCase):

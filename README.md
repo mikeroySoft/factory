@@ -1222,7 +1222,7 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    the end; the pass then raises the first failed pick's exception.
    On Ctrl-C each in-flight ticket runs nothing further: within one
    worker poll (5 s) its worker process group gets SIGTERM (SIGKILL after 10 s),
-   its lock is released, then the pass exits. Ticket `git fetch` and `git push`
+   what the worker started in other sessions is killed, its lock is released, then the pass exits. Ticket `git fetch` and `git push`
    commands run one at a time, and every dispatcher log line from a ticket is
    tagged `#<n>` after the `[dispatch]` prefix.
    Every dispatcher `git fetch`, including the one that pins the root, gets up
@@ -1886,9 +1886,12 @@ everything from the claim on, gates and reviews included, over every pass of the
 ticket's [generation](#owner-requeues-and-ticket-generations): review rework that
 moves to a later pass continues from the time already spent and measured. Waiting
 between passes does not count, and neither does time a crashed dispatcher had
-not journaled yet. A worker, gate or review still running at the cap is stopped,
-with the gate's checks, and the ticket escalates with `hard wall-clock cap (N
-min) exceeded`. A manager FIX runs under the same budget. Only an owner requeue
+not journaled yet. A worker, gate or review still running at the cap is stopped
+with every process it started, including those in other sessions such as gate
+checks and mutation test runs (found with `pgrep`), and the ticket escalates with
+`hard wall-clock cap (N min) exceeded`. On macOS `launchd` runs each mutant's
+tests outside that tree: one already running ends at its own per-mutant timeout.
+A manager FIX runs under the same budget. Only an owner requeue
 starts a new total, and each host counts its own passes. Gates and reviews of
 the merge-stage refresh are outside it; their own timeouts bound them. A floor
 above the cap is refused in the configuration, in Settings and on the command
@@ -1902,7 +1905,7 @@ again after the worker, each gate and each review. All times are seconds:
 |---|---|
 | `effective_seconds` | The budget in force, from the formula above |
 | `floor_seconds`, `cap_seconds` | `budget_min` and `budget_cap_min` |
-| `measured_seconds` | `worker_gate` (`factory gate` run by the worker), `attempt_gate`, `pr_gate` (without mutation), `mutation`, `review`; totals for the generation |
+| `measured_seconds` | `worker_gate` (`factory gate` run by the worker; time that overlapping runs share counts once), `attempt_gate`, `pr_gate` (without mutation), `mutation`, `review`; totals for the generation |
 | `earlier_work_seconds` | Working time used by earlier passes |
 | `elapsed_seconds` | Time counted against the cap so far |
 
