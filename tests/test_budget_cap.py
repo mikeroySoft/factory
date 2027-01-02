@@ -738,11 +738,24 @@ class OtherHostTest(unittest.TestCase):
                 self.assertIn(config.LABEL_APPROVED, self.github.pr_labels)
                 self.assertEqual(self.github.issue["labels"], [{"name": config.LABEL_HUMAN}])
                 landing = tank if name == "tank" else other
-                self.assertFalse(landing.refresh_pr_branch(7, 70, False))
+                context = FunctionType(dispatch.refresh_requeue_context.__code__, landing.__dict__)
+                with mock.patch.object(landing, "refresh_requeue_context", context):
+                    self.assertFalse(landing.refresh_pr_branch(7, 70, False))
                 self.assertNotIn(config.LABEL_APPROVED, self.github.pr_labels)
-                self.assertTrue(any(row["event"] == "conflict-requeue"
-                                    for row in lifecycle.read_events(landing.EVENTS)))
+                self.assertIn("- `app.py`", other.host_claim_state(7)[1])
                 self.assert_fix_budget_continues(tank, other)
+
+    def test_fix_checkpoint_does_not_disguise_an_owner_requeue_as_a_factory_release(self):
+        self.now = 0.0
+        self.enterContext(mock.patch.object(budget.time, "monotonic", side_effect=lambda: self.now))
+        self.github = BudgetGitHub()
+        tank, other = self.dispatcher("tank"), self.dispatcher("other")
+        self.escalate_after_work(tank, worker=1350)
+        self.apply_fix(tank, "APPROVE")
+        self.assertEqual(other.ticket_budget(7, 90).elapsed(), 1400 * 60)
+        other.run(["gh", "issue", "edit", "7", "--remove-label", "ready-for-human",
+                   "--add-label", "ready-for-agent"])
+        self.assertEqual(other.ticket_budget(7, 90).elapsed(), 0)
 
     def test_malformed_owner_decision_keeps_fix_human_and_admission_escalates(self):
         self.now = 0.0
