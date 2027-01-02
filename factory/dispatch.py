@@ -677,13 +677,23 @@ def lock_held(lockfile: Path) -> bool:
     """True if another process holds an flock on lockfile."""
     if not lockfile.exists():
         return False
-    with lockfile.open("r") as f:
+    with _try_lock(lockfile, "r") as free:
+        return not free
+
+
+@contextmanager
+def _try_lock(lockfile: Path, mode: str = "w"):
+    """Hold an flock on lockfile for the block without ever waiting; yields whether it was free."""
+    with lockfile.open(mode) as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(f, fcntl.LOCK_UN)
-            return False
+            free = True
         except OSError:
-            return True
+            free = False
+        try:
+            yield free
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def ticket_lock(n: int) -> Path:
@@ -1591,6 +1601,8 @@ def record(event: str, *, journal: Path | None = None, **fields: object) -> None
     before `configure` has set `EVENTS`.
     """
     row = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event, **fields}
+    if event == "generation":
+        row["kind"] = "generation"  # one documented receipt shape, whichever stage opens it
     execution = lifecycle.current()
     if execution is not None:
         row.update(execution_id=execution.execution_id,
@@ -4681,17 +4693,43 @@ def _review_rounds_used(n: int) -> int:
     return sum(row.get("event") in {"review-rework", "risk-requeue"} for row in _generation_rows(n))
 
 
+class SharedRequeueError(RuntimeError):
+    """A ticket's shared requeue decision could not be read safely."""
+
+
 def observe_owner_requeue(n: int, issue: dict) -> bool:
     """Open a generation when a human released `n`'s latest escalation.
 
     Called wherever a stage first reads the live ticket, before it reads a round budget, so
     the land, manager and ticket stages all see the fresh budget in the pass that observes it.
+    Unreadable shared intent escalates.
+    """
+    try:
+        opened = _owner_release(n, issue)
+    except SharedRequeueError as exc:
+        escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume", None,
+                 code="dispatcher_error", release_claim=False)
+        return False
+    if opened is not None:
+        _open_generation(n, opened)
+    return True
+
+
+def _open_generation(n: int, opened: dict) -> None:
+    record("generation", ticket=n, cause="owner_requeue", **opened)
+    log(f"#{n}: owner requeue opened generation {opened['generation']} ({opened['intent']}); "
+        "round budgets restart")
+
+
+def _owner_release(n: int, issue: dict) -> dict | None:
+    """The generation a human release of `n` opens, if any. Only reads.
+
     A ticket still assigned may be a factory escalation whose relabel failed: not a release.
     """
     labels = {label["name"] for label in issue.get("labels", [])}
     # A read right after this pass's own escalation relabel may still show the old labels.
     if LABEL_AGENT not in labels or LABEL_HUMAN in labels or n in _ESCALATED:
-        return True
+        return None
     opened = generation.owner_requeue(lifecycle.read_events(EVENTS), n)
     if any(label.startswith("host:") for label in labels):
         try:
@@ -4703,7 +4741,7 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
                 events = lifecycle.read_events(EVENTS)
                 if any(row.get("event") == "generation" and row.get("ticket") == n
                        and row.get("decision") == shared["decision"] for row in events):
-                    return True
+                    return None
                 opened = {
                     "generation": generation.current(events, n).number + 1,
                     "intent": shared["intent"], "source": "requeue_agent",
@@ -4711,19 +4749,106 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
                     "escalation_at": opened["escalation_at"] if opened else None,
                 }
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
-            escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume", None,
-                     code="dispatcher_error", release_claim=False)
-            return False
+            raise SharedRequeueError(str(exc)) from exc
     if opened is None:
-        return True
+        return None
     if "assignees" not in issue:
         issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "assignees"])
     if issue.get("assignees") and not cfg.host_name:
-        return True
-    record("generation", ticket=n, cause="owner_requeue", **opened)
-    log(f"#{n}: owner requeue opened generation {opened['generation']} ({opened['intent']}); "
-        "round budgets restart")
-    return True
+        return None
+    return opened
+
+
+def _ready_tickets(numbers: list[int]) -> list[int]:
+    """Those of `numbers` that are open and `ready-for-agent`, read by number, 100 per request.
+
+    Not a label listing: one that lags a relabel would hide a release. A deleted ticket is null
+    and makes gh exit 1, but the response still answers for the others. An unusable response
+    skips only its own batch.
+    """
+    owner, _, name = REPO.partition("/")
+    ready = []
+    for start in range(0, len(numbers), 100):
+        batch = numbers[start:start + 100]
+        reads = " ".join(
+            f"i{n}: issue(number: {n}) {{ number state labels(first: 100) {{ nodes {{ name }} }} }}"
+            for n in batch
+        )
+        query = f'{{ repository(owner: "{owner}", name: "{name}") {{ {reads} }} }}'
+        try:
+            result = _gh_read(["gh", "api", "graphql", "-f", f"query={query}"], check=False)
+            answers = json.loads(result.stdout)["data"]["repository"]
+            issues = [answers[f"i{n}"] for n in batch]
+            ready += [issue["number"] for issue in issues if issue and issue["state"] == "OPEN"
+                      and any(label["name"] == LABEL_AGENT for label in issue["labels"]["nodes"])]
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
+            log(f"owner requeues: {len(batch)} ticket(s) skipped (unavailable: {exc!r})")
+    return ready
+
+
+def observe_owner_requeues(dry_run: bool) -> None:
+    """Open generations for owner-released tickets before landing can count their spent rounds.
+
+    The journal and the first read only narrow the tickets: each one is read again under its
+    ticket lock before anything opens. `merge.lock` is held as well, because a concurrent
+    landing escalates under it alone and journals `escalate` before it relabels, which would
+    otherwise look like a human release. A host that cannot land leaves this to its later stages.
+    """
+    if dry_run or _lands_elsewhere():
+        return
+    with lifecycle.journal_read_session(EVENTS):
+        history: dict[int | None, list[dict]] = {}
+        for row in lifecycle.read_events(EVENTS):
+            history.setdefault(row.get("ticket"), []).append(row)
+        unresolved = sorted(n for n, rows in history.items() if generation.owner_requeue(rows, n) is not None)
+        if not unresolved:
+            return
+        ready = _ready_tickets(unresolved)
+        if not ready:
+            return
+        locks = FACTORY / "locks"
+        locks.mkdir(exist_ok=True)
+        with _try_lock(locks / "merge.lock") as free:
+            if not free:
+                log("owner requeues: skipped (another dispatcher holds the merge lock)")
+                return
+            for n in ready:
+                _observe_released(n)
+
+
+def _observe_released(n: int) -> None:
+    """`observe_owner_requeue` on a direct read under the ticket lock, for admissible tickets only.
+
+    A failed read skips the ticket. A failed receipt write raises: landing would count the spent rounds.
+    """
+    with _try_lock(ticket_lock(n)) as free:
+        if not free:
+            return  # its pipeline is running; the next pass retries
+        try:
+            issue = gh_json(["issue", "view", str(n), "--repo", REPO, "--json", "state,labels,assignees"])
+            if issue["state"].upper() != "OPEN" or config.LABEL_INITIATIVE in {
+                label["name"] for label in issue["labels"]
+            }:
+                return
+            if cfg.host_name:
+                claims, _ = host_claim_state(n, require_shared_login=True)
+                if host_claim_hold(n, issue, claims) or (issue["assignees"] and not claims):
+                    return
+                elected = elected_host_claim(claims) or {}
+                if ("owner_requeue" in elected or "owner_requeue_error" in elected
+                        or interrupted_host_claim(n, claims) is not None):
+                    return  # claim recovery belongs to admission, which journals its own receipt
+            elif problem := host_setup_problem(
+                None, "", issue["labels"], _shared_requeue_rows(n, "comments"),
+            ):
+                raise HostSetupError(problem)  # newer than preflight; admission refuses it too
+            opened = _owner_release(n, issue)
+        except (HostSetupError, SharedRequeueError, OSError, subprocess.SubprocessError,
+                ValueError, TypeError, KeyError) as exc:
+            log(f"#{n}: owner requeue not observed before landing ({exc})")
+            return
+        if opened is not None:
+            _open_generation(n, opened)
 
 
 def _record_rework(n: int, head: str, findings: str, deferred: bool) -> None:
@@ -5178,6 +5303,10 @@ def cleanup_after_merge(n: int, head: str) -> None:
     # unlinking it under a live holder lets the next opener lock a second inode.
 
 
+def _lands_elsewhere() -> bool:
+    return cfg.host_name is not None and cfg.land_host is not None and cfg.host_name != cfg.land_host
+
+
 def land_pass(dry_run: bool) -> None:
     """Under one lock: upstream sync (stages a sync ticket, never moves main), then
     the merge stage (at most ONE approved, green, up-to-date factory PR per pass).
@@ -5189,7 +5318,7 @@ def land_pass(dry_run: bool) -> None:
     merge queue: landing one PR makes the others stale, and the refresh path
     re-earns gate and fresh review evidence before they land.
     """
-    if cfg.host_name is not None and cfg.land_host is not None and cfg.host_name != cfg.land_host:
+    if _lands_elsewhere():
         log(f"land: skipped, land host is {cfg.land_host}")
         return
     # Serialize against concurrent dispatcher runs (timer + manual): two merge
@@ -6128,7 +6257,8 @@ def process_ticket(
                 events = lifecycle.read_events(EVENTS)
                 record("generation", ticket=n, cause="owner_requeue", source="requeue_agent",
                        generation=generation.current(events, n).number + 1, intent="resume",
-                       decision=owner_requeue["decision"], actor=owner_requeue["actor"])
+                       decision=owner_requeue["decision"], actor=owner_requeue["actor"],
+                       escalation_at=(generation.owner_requeue(events, n) or {}).get("escalation_at"))
             if host_claim is not None:
                 fresh = release_stale_claims(n, fresh, claims, replacement=host_claim.comment["id"])
             record_claim_decision(n, True, admission_id)
@@ -6760,6 +6890,7 @@ def main(argv: list[str]) -> int:
 
         if args.land_only:
             release_step(open_pr=False)
+            observe_owner_requeues(args.dry_run)
             land_pass(args.dry_run)
             return 0
         if not args.dry_run:
@@ -6793,6 +6924,7 @@ def main(argv: list[str]) -> int:
         # A release PR merges before this pass lands a ticket (every ticket edits CHANGELOG.md,
         # which GitHub cannot union-merge), and a new one opens only after landing.
         release_step(open_pr=False)
+        observe_owner_requeues(args.dry_run)
         land_pass(args.dry_run)
         review_intake_pass(args.dry_run)
         if yield_for_update:

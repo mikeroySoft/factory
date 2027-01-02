@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Dispatcher passes, including `--land-only`, open the generation of an owner-requeued ticket before landing starts, so landing never counts rounds spent before the requeue. The ticket is read again under its lock first, so a stale listing or another dispatcher's unfinished escalation cannot pass for a requeue. Hosts that `land_host` excludes from landing skip this step, and a pass that cannot write the receipt fails before landing. A ticket that merged, or that the manager closed or resolved, opens no generation when relabeled until it escalates again; the guarded `requeue_agent` action still opens one. Every `generation` receipt now has `kind="generation"` and `escalation_at`, and its fields are documented in `docs/ticket-flow.md` (#671).
 - Dispatcher `git fetch` calls retry transient remote failures (such as `expected flush after ref listing`, dropped connections and HTTP 5xx) up to twice, after 2 s and 8 s, instead of failing the pass or escalating the ticket. Each failed attempt is logged and journaled as `git-fetch-transient`; authentication and missing-ref failures still fail at once (#1335).
 
 - The bug gate reads Python, Rust, and Swift test sources in Git batches, so adding files no longer adds one subprocess and journal entry per file (#1185).
