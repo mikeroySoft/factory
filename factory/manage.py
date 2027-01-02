@@ -7,14 +7,17 @@ import fcntl
 import fnmatch
 import json
 import re
+import shutil
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import UTC
+from functools import partial
 from pathlib import Path
 from subprocess import CalledProcessError, SubprocessError
 from tempfile import NamedTemporaryFile
 
-from factory import binding, config, dispatch, generation, handoff, lifecycle
+from factory import binding, budget, config, dispatch, generation, handoff, lifecycle
 from factory.config import (
     LABEL_ADD_ONLY_OVERRIDE,
     LABEL_AGENT,
@@ -375,11 +378,33 @@ def _split_bodies(n: int, parent_body: str, children: list[dict]) -> list[dict]:
     return prepared
 
 
-def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: Path) -> None:
+def _record_fix_failure(n: int, packet: Path, code: str, reason: str) -> None:
+    # Preserve the no-repeat escalation contract, but retain the terminal FIX outcome.
+    from factory import __version__, trace
+
+    dispatch.log(f"#{n}: manager FIX failed ({code}: {reason}); ticket is already ready-for-human")
+    cause = dispatch._latest_decision_id(n, {"manager"})
+    dispatch.record("decision", **trace.decision(
+        ticket=n, stage="manager", chosen="FIX_FAILED",
+        inputs=[{"kind": "manager_packet", "ref": str(packet), "summary": reason}],
+        options=[{"option": "FIX_FAILED", "eligible": True, "reason": f"{code}: {reason}"}],
+        rationale=f"{code}: {reason}",
+        causes=[{"decision_id": cause, "relation": "follows"}] if cause else [],
+        cost=None,
+        actor={"kind": "deterministic", "name": "manage.apply", "model": None, "version": __version__},
+    ))
+
+
+def apply(
+    n: int, issue: dict, decision: str, body: str, data: object, packet: Path, *,
+    start_budget: Callable[[dict[str, list[dict]]], bool] | None = None,
+) -> None:
     def issue_action(action: str, *args: str) -> None:
         dispatch.run(["gh", "issue", action, str(n), "--repo", dispatch.REPO, *args])
 
     def post_comment(subject: str, number: int, text: str, **fields: object) -> None:
+        if dispatch.cfg.host_name and decision in generation.RELEASING_DECISIONS:
+            text = budget.manager_release(text, dispatch.latest_ticket_budget(n))
         out = dispatch.run(
             ["gh", subject, "comment", str(number), "--repo", dispatch.REPO, "--body", text]
         ).stdout.strip()
@@ -411,21 +436,7 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             label.get("name") == LABEL_HUMAN for label in issue.get("labels", [])
         )
 
-        def record_fix_failure(code: str, reason: str) -> None:
-            # Preserve the no-repeat escalation contract, but retain the terminal FIX outcome.
-            from factory import __version__, trace
-
-            dispatch.log(f"#{n}: manager FIX failed ({code}: {reason}); ticket is already ready-for-human")
-            cause = dispatch._latest_decision_id(n, {"manager"})
-            dispatch.record("decision", **trace.decision(
-                ticket=n, stage="manager", chosen="FIX_FAILED",
-                inputs=[{"kind": "manager_packet", "ref": str(packet), "summary": reason}],
-                options=[{"option": "FIX_FAILED", "eligible": True, "reason": f"{code}: {reason}"}],
-                rationale=f"{code}: {reason}",
-                causes=[{"decision_id": cause, "relation": "follows"}] if cause else [],
-                cost=None,
-                actor={"kind": "deterministic", "name": "manage.apply", "model": None, "version": __version__},
-            ))
+        record_fix_failure = partial(_record_fix_failure, n, packet)
 
         pr = dispatch.gh_json(["pr", "view", f"agent/{n}", "--repo", dispatch.REPO,
                                "--json", "state,headRefName,headRefOid,baseRefName,reviewDecision"])
@@ -478,8 +489,13 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
                 ["issue", "view", str(n), "--repo", dispatch.REPO, "--json", "comments"]
             )
             comments = fresh.get("comments")
-        if not _manager_owns_ticket(n):
-            return
+        if start_budget is None:
+            if not _manager_owns_ticket(n):
+                return
+        else:
+            budget_rows = {}
+            if not _manager_owns_ticket(n, budget_rows=budget_rows) or not start_budget(budget_rows):
+                return
         ok, report, logfile, gate_head = dispatch.worker_round(
             n, wt, {data["worker"]} | {label["name"] for label in issue.get("labels", [])},
             issue["title"], extra, max(attempts, default=0) + 1,
@@ -541,6 +557,10 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
             else:
                 dispatch.escalate(n, reason, logfile, code="review_revise")
         else:
+            if cfg.host_name and budget.CURRENT.get() is not None:
+                # A different host can refresh and requeue this PR as soon as approval is visible.
+                dispatch._checkpoint_ticket_budget()
+                post_comment("issue", n, budget.FIX_CHECKPOINT + budget.handover(dispatch.latest_ticket_budget(n)))
             match dispatch.approve_pr(n, gate_head):
                 case dispatch.ApprovalOutcome.DRIFT if _manager_owns_ticket(n):
                     reason = "approval evidence, head, or human review state changed before manager FIX approval"
@@ -891,13 +911,16 @@ def feedback_packet(items: list[dict]) -> str:
 CI_KINDS = ("check_run", "commit_status")
 
 
-def _manager_owns_ticket(n: int, *, pr: int | None = None) -> bool:
+def _manager_owns_ticket(
+    n: int, *, pr: int | None = None, budget_rows: dict[str, list[dict]] | None = None,
+) -> bool:
     """Fail closed on shared ownership; the local ticket lock cannot fence another host."""
     host = dispatch.cfg.host_name
     if host is None:
         return True
     try:
-        claims = dispatch.host_claims(n)
+        claims = (dispatch.host_claims(n) if budget_rows is None
+                  else dispatch.host_claim_state(n, budget_rows=budget_rows)[0])
         elected = dispatch.elected_host_claim(claims)
         if elected and elected["host"] != host:
             target = f"PR #{pr}" if pr is not None else f"#{n}"
@@ -915,16 +938,51 @@ def _manager_owns_ticket(n: int, *, pr: int | None = None) -> bool:
                 dispatch.log(f"#{n}: manager skipped (claim recovery belongs to admission)")
                 return False
     except (SubprocessError, OSError, ValueError, TypeError, KeyError) as exc:
+        if budget_rows is not None and isinstance(exc, (SubprocessError, OSError)):
+            raise dispatch.WorkerUnavailable(f"FIX host claims unavailable: {exc}") from exc
         dispatch.log(f"#{n}: manager skipped (host claims unavailable: {exc})")
         return False
     return True
 
 
 def apply_fix(n: int, issue: dict, data: dict, packet: Path, **decided: object) -> None:
-    """Execute a journaled FIX. One that finds no healthy worker is a host defect (#662): it
-    stays pending for `resume_fix`, never a spent or failed decision."""
+    """Execute a journaled FIX under the ticket's wall-clock budget. One that finds no healthy
+    worker is a host defect (#662): it stays pending for `resume_fix`, never a spent or failed
+    decision."""
+    cfg = dispatch.cfg
+    started = time.monotonic()
+
+    def start_budget(rows: dict[str, list[dict]]) -> bool:
+        shared = None
+        if cfg.host_name:
+            had_timeline = "timeline" in rows
+            try:
+                shared = dispatch._shared_ticket_budget(n, rows)
+            except (SubprocessError, OSError) as exc:
+                raise dispatch.WorkerUnavailable(f"FIX dispatch budget unavailable: {exc}") from exc
+            # If resolving the generation needed another provider read, recheck ownership.
+            if not had_timeline and "timeline" in rows and not _manager_owns_ticket(n, budget_rows={}):
+                return False
+        allowance = dispatch.ticket_budget(n, cfg.budget_min, shared)
+        allowance.started = started
+        budget.CURRENT.set(allowance)
+        allowance.remaining()
+        return True
+
     try:
-        apply(n, issue, "FIX", "", data, packet)
+        if shutil.which("pgrep") is None:
+            raise dispatch.WorkerUnavailable("pgrep is not on PATH; a hung gate could not be stopped")
+        with budget.active(None):
+            try:
+                apply(n, issue, "FIX", "", data, packet, start_budget=start_budget)
+            finally:
+                dispatch._finish_ticket_budget(n)
+    except budget.BudgetExceeded as exc:
+        reason = f"hard wall-clock cap ({exc} min) exceeded during manager FIX"
+        if LABEL_HUMAN in {label["name"] for label in issue.get("labels", [])}:
+            _record_fix_failure(n, packet, "budget", reason)
+        elif _manager_owns_ticket(n):
+            dispatch.escalate(n, reason, None, code="budget")
     except dispatch.WorkerUnavailable as exc:
         dispatch.record("manage-pending", ticket=n, decision="FIX", worker=data["worker"],
                         guidance=data["guidance"], packet=str(packet), reason=str(exc), **decided)

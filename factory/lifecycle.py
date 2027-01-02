@@ -15,6 +15,7 @@ import re
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from itertools import takewhile
 from pathlib import Path
 
 from factory import darwin_observer, journal_alarm, platform_identity
@@ -157,10 +158,10 @@ def _segments(path: Path) -> list[int]:
                    if (match := pattern.fullmatch(entry.name))), reverse=True)
 
 
-def _segment_rows(path: Path) -> list[dict]:
+def _segment_rows(path: Path, segments: list[int] | None = None) -> list[dict]:
     """Archived rows, oldest segment first. Caller holds the live journal flock."""
     rows = []
-    for n in _segments(path):
+    for n in _segments(path) if segments is None else segments:
         with gzip.open(_segment(path, n), "rb") as handle:
             rows += _rows(handle)
     return rows
@@ -328,6 +329,36 @@ def read_events(path: Path) -> list[dict]:
     except FileNotFoundError:
         return []
 
+
+def _segment_identity(path: Path, n: int) -> tuple[int, int]:
+    stat = _segment(path, n).stat()
+    return stat.st_ino, stat.st_mtime_ns
+
+
+def journal_mark(path: Path) -> tuple[int, tuple[int, int] | None]:
+    """The journal's current end, for `rows_since`: its size and newest archived segment."""
+    path = Path(path)
+    try:
+        with path.open("rb") as handle, _journal_lock(handle, fcntl.LOCK_SH):
+            return (os.fstat(handle.fileno()).st_size,
+                    _segment_identity(path, 1) if _segment(path, 1).exists() else None)
+    except FileNotFoundError:
+        return 0, None
+
+
+def rows_since(path: Path, mark: tuple[int, tuple[int, int] | None]) -> list[dict]:
+    """Every row appended since `mark`, including those rotation archived meanwhile. After a
+    rotation the result also holds older rows: the caller must tell them apart."""
+    path = Path(path)
+    size, newest = mark
+    try:
+        with path.open("rb") as handle, _journal_lock(handle, fcntl.LOCK_SH):
+            rotated = list(takewhile(lambda n: _segment_identity(path, n) != newest, reversed(_segments(path))))
+            return _segment_rows(path, rotated[::-1]) + _rows(handle, start=0 if rotated else size)
+    except FileNotFoundError:
+        return []
+
+
 @contextmanager
 def journal_snapshot(
     path: Path, *, rows: list[dict] | None = None, handle=None, create: bool = True,
@@ -420,6 +451,33 @@ def _process_state(identity: dict | None) -> str:
     if process["start_ticks"] != identity["start_ticks"] or process["state"] in {"Z", "X"}:
         return "dead"
     return "alive"
+
+
+def process_is_alive(identity: dict) -> bool:
+    """True only when the recorded process identity still resolves to a live process."""
+    return _process_state(identity) == "alive"
+
+
+def unreaped_gate_children(path: Path, mark: tuple, execution_id: str) -> list[dict]:
+    """Registered gate children below this launch that did not record a reap."""
+    descendants = set()
+    children = {}
+    for row in rows_since(path, mark):
+        if row.get("event") != "lifecycle":
+            continue
+        current, parent = row["execution_id"], row["parent_execution_id"]
+        if row["kind"] == "enter" and (
+            parent in descendants or (parent == execution_id and row["stage"] == "gate")
+        ):
+            descendants.add(current)
+        if current in descendants and row["kind"] in {"child_start", "child_exit"}:
+            child = row["child_process"]
+            key = current, child["pid"]
+            if row["kind"] == "child_start":
+                children[key] = child
+            else:
+                children.pop(key, None)
+    return list(children.values())
 
 
 def _lock(path: str | Path) -> dict:

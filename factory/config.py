@@ -88,7 +88,7 @@ HOST_SCALARS = ("host_name", "triage_host", "land_host", "release_host", "claim_
 # `workers` is label-keyed, `gate.check` is a list of {name, run, exclusive, when}.
 KNOWN_KEYS = {
     "repo": ("slug", "upstream", "main"),
-    "dispatch": ("max_active", "max_attempts", "budget_min", "idle_timeout", "exit_grace",
+    "dispatch": ("max_active", "max_attempts", "budget_min", "budget_cap_min", "idle_timeout", "exit_grace",
                  "review_rounds", "cost_pattern", "signoff", "max_active_cap"),
     "engine": ("yield_for_update",),
     "workers": None,
@@ -160,6 +160,11 @@ class Check:
     proof: str | None = None
     swift_package: Path | None = None
 
+    @property
+    def mutation(self) -> bool:
+        """It runs mutants, whatever the repository calls it."""
+        return self.name == "mutation" or self.proof == MUTATION_PROOF or "scripts/mutation.py" in self.run
+
 
 @dataclass(frozen=True)
 class BandRule:
@@ -198,7 +203,8 @@ class Config:
     main: str = "main"
     max_active: int = 2
     max_attempts: int = 3
-    budget_min: int = 90
+    budget_min: int = 90  # working minutes per pass over a ticket; measured gate/review time extends it
+    budget_cap_min: int = 1440  # hard total minutes per ticket generation, gates and reviews included
     idle_timeout: float = 30  # minutes without worker log output or worktree change = stuck; 0 off
     exit_grace: float = 300  # seconds a done (handoff/commit) worker may stay quiet before termination; 0 off
     review_rounds: int = 1  # REVISE -> worker -> re-review cycles before escalating
@@ -784,6 +790,13 @@ def load(start: Path | None = None, *, worktree: bool = False) -> Config:
         cfg.max_active = min(cfg.max_active, cap)
     cfg.max_attempts = int(dispatch.get("max_attempts", cfg.max_attempts))
     cfg.budget_min = int(dispatch.get("budget_min", cfg.budget_min))
+    cap = dispatch.get("budget_cap_min", cfg.budget_cap_min)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        raise ConfigError("dispatch.budget_cap_min must be a positive integer")
+    if cfg.budget_min > cap:
+        raise ConfigError(f"dispatch.budget_min ({cfg.budget_min}) must not exceed "
+                          f"dispatch.budget_cap_min ({cap})")
+    cfg.budget_cap_min = cap
     cfg.idle_timeout = float(dispatch.get("idle_timeout", cfg.idle_timeout))
     cfg.exit_grace = float(dispatch.get("exit_grace", cfg.exit_grace))
     if cfg.idle_timeout < 0 or cfg.exit_grace < 0:

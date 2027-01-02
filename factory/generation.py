@@ -128,6 +128,12 @@ def owner_requeue(events: list[dict], n: int) -> dict | None:
     }
 
 
+def owner_decision(comment: dict) -> bool:
+    """A shared requeue decision by someone who may release a ticket."""
+    return ((comment.get("body") or "").startswith(SHARED_PREFIX)
+            and comment.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR"))
+
+
 def shared_requeue(comments: list[dict], timeline: list[dict], repo: str, n: int) -> dict | None:
     """Resolve a trusted decision against its provider-ordered ready-for-agent release."""
     return shared_requeue_state(comments, timeline, repo, n)[0]
@@ -137,30 +143,7 @@ def shared_requeue_state(
     comments: list[dict], timeline: list[dict], repo: str, n: int,
 ) -> tuple[dict | None, dict | None]:
     """Return the confirmed release and the still-pending decision, in that order."""
-    decisions = {}
-    seen = set()
-    for comment in comments:
-        body = comment.get("body") or ""
-        if not body.startswith(SHARED_PREFIX):
-            continue
-        if comment.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
-            continue
-        try:
-            decision = json.loads(body[len(SHARED_PREFIX):])
-        except RecursionError as exc:
-            raise ValueError("invalid shared requeue decision") from exc
-        actor = comment["user"]["login"]
-        if (
-            not isinstance(actor, str) or not actor
-            or decision["repository"] != repo or decision["ticket"] != n
-            or decision["actor"] != actor or decision["intent"] not in INTENTS
-            or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
-            or "election" in decision and not isinstance(decision["election"], str)
-        ):
-            raise ValueError("invalid shared requeue decision")
-        if decision["decision"] not in seen:
-            seen.add(decision["decision"])
-            decisions[comment["id"]] = {**decision, "comment_id": comment["id"]}
+    decisions = shared_decisions(comments, repo, n)
     pending = released = None
     for event in timeline:
         label, actor = event.get("label"), event.get("actor")
@@ -178,3 +161,37 @@ def shared_requeue_state(
                 released = pending if pending and (actor or {}).get("login") == pending["actor"] else None
                 pending = None
     return released, pending
+
+
+class InvalidSharedDecision(ValueError):
+    """A trusted receipt cannot establish owner requeue intent."""
+
+
+def shared_decisions(comments: list[dict], repo: str, n: int) -> dict:
+    """Validated owner decisions indexed by their provider comment ID."""
+    decisions = {}
+    seen = set()
+    for comment in comments:
+        if not owner_decision(comment):
+            continue
+        try:
+            decision = json.loads(comment["body"][len(SHARED_PREFIX):])
+        except (ValueError, RecursionError) as exc:
+            raise InvalidSharedDecision("invalid shared requeue decision") from exc
+        user = comment.get("user")
+        actor = user.get("login") if isinstance(user, dict) else None
+        if (
+            not isinstance(actor, str) or not actor
+            or not isinstance(decision, dict)
+            or decision.get("repository") != repo or decision.get("ticket") != n
+            or decision.get("actor") != actor or decision.get("intent") not in INTENTS
+            or not isinstance(decision.get("decision"), str)
+            or not re.fullmatch(r"[0-9a-f]{32}", decision["decision"])
+            or "election" in decision and not isinstance(decision["election"], str)
+            or type(comment.get("id")) is not int
+        ):
+            raise InvalidSharedDecision("invalid shared requeue decision")
+        if decision["decision"] not in seen:
+            seen.add(decision["decision"])
+            decisions[comment["id"]] = {**decision, "comment_id": comment["id"]}
+    return decisions
