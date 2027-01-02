@@ -336,7 +336,7 @@ class BeforeLandTest(Journal):
 
     def test_every_host_that_can_land_still_observes_first(self) -> None:
         # Separately allocated, as names loaded from a host file are.
-        hosts = (("local", None), ("local", "".join(["lo", "cal"])), (None, "other"))  # land_host needs a host_name
+        hosts = (("local", None), ("local", "LOCAL".lower()), (None, "other"))  # land_host needs a host_name
         for number, (self.cfg.host_name, self.cfg.land_host) in enumerate(hosts, 1):
             with self.subTest(host=self.cfg.host_name, land_host=self.cfg.land_host), \
                     mock.patch.object(dispatch, "host_claim_login", return_value="factory"):
