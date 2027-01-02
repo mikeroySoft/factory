@@ -901,8 +901,9 @@ admission would refuse for its assignee or for another login's host claim. With
 `host_name` unset, any `host:` label or trusted claim comment on the ticket refuses it,
 even one that appeared after the pass's repository check. A ticket whose
 lock is held, or whose read fails, is skipped without being escalated or stopping the
-pass; a failed lookup request skips only the tickets in it. The whole step is skipped while
-another dispatcher is landing. The land, manager and
+pass; a failed lookup request skips only the tickets in it. If the `generation` row cannot
+be written, the pass fails before landing. The whole step is skipped while another
+dispatcher is landing, and on a host that `land_host` excludes from landing. The land, manager and
 ticket stages still check each ticket before they read a round budget, so a skipped release
 is picked up there or in a later pass. Resumes bound to a host claim are opened at
 admission. A dry run opens nothing.

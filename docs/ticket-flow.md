@@ -186,6 +186,8 @@ The human `RFH` to `RFA` edge opens a ticket generation (`dispatch.observe_owner
 projected by `factory/generation.py`), unless the ticket merged or the manager closed or
 resolved it after its latest escalation. `dispatch.observe_owner_requeues` checks released
 tickets before `dispatch.land_pass`, on a direct read under the merge and ticket locks.
+It does nothing on a host that `land_host` excludes from landing. A failed read skips the
+ticket; a failed receipt write stops the pass before landing.
 The land, manager and ticket stages each check again at their first live read of the
 ticket, before they read a round budget. Factory `RFA` edges journal their release first
 and never open one. See
