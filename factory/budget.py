@@ -17,7 +17,7 @@ import json
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -25,7 +25,7 @@ from pathlib import Path
 from factory import generation, lifecycle
 
 # Seconds measured, each counted once: `worker_gate` is a worker running `factory gate` itself,
-# and `pr_gate` excludes the `mutation` check it runs.
+# and `pr_gate` excludes the mutation checks it runs.
 INPUTS = ("worker_gate", "attempt_gate", "pr_gate", "mutation", "review")
 CURRENT = contextvars.ContextVar("dispatch_budget", default=None)
 # Ends the comment that requeues a ticket: another host's journal does not have these totals.
@@ -202,9 +202,10 @@ class Budget:
 
 
 @contextmanager
-def measured(stage: str, timeout: float | None = None):
+def measured(stage: str, timeout: float | None = None, mutations: Container[str] = ()):
     """Count the block as `stage` time and yield its time limit: `timeout`, cut to what is left
-    under the cap. Outside a ticket's budget it only passes `timeout` through."""
+    under the cap. Outside a ticket's budget it only passes `timeout` through. In a PR gate the
+    checks named in `mutations` count as `mutation` instead."""
     budget = CURRENT.get()
     if budget is None:
         yield timeout
@@ -221,7 +222,7 @@ def measured(stage: str, timeout: float | None = None):
         seconds = time.monotonic() - started
         if stage == "pr_gate":
             mutation = min(seconds, _gate_seconds(budget.journal, mark, lambda row: (
-                (row["ticket"], row["kind"], row.get("mutation")) == (budget.ticket, "check", True))))
+                (row["ticket"], row["kind"]) == (budget.ticket, "check") and row["check"] in mutations)))
             budget.measured["mutation"] += mutation
             seconds -= mutation
         budget.measured[stage] += seconds

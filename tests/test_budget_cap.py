@@ -205,15 +205,15 @@ class MissingPgrepTest(TicketTest):
 
 class MutationNameTest(TicketTest):
     def test_mutation_check_by_another_name_is_measured_as_mutation(self):
-        """`scripts/mutation.py` is an unused argument here: the gate classifies by it."""
+        """`scripts/mutation.py` is an unused argument here: checks are classified by it."""
         self.write_config(extra=self.pr_check("-c", "import time; time.sleep(0.2)", "scripts/mutation.py").replace(
             '"mutation"', '"mutants"'))
         self.commit_config()
         self.dispatch()
-        self.assertGreaterEqual(self.journaled("dispatch-budget")[-1]["measured_seconds"]["mutation"], 0.2)
-        checks = {row["check"]: row["mutation"] for row in self.journaled("lifecycle") if row["kind"] == "check"}
-        self.assertGreater(len(checks), 1)
-        self.assertEqual([name for name, mutation in checks.items() if mutation], ["mutants"])
+        # It ran in both PR gates; the rest of their time is not mutation.
+        measured = self.journaled("dispatch-budget")[-1]["measured_seconds"]
+        self.assertGreaterEqual(measured["mutation"], 0.4)
+        self.assertGreater(measured["pr_gate"], 0)
 
     def test_classification(self):
         for name, proof, run, expected in (
@@ -677,7 +677,7 @@ class BudgetTest(unittest.TestCase):
                 self.gate("enter", execution="crashed", parent="w", ticket=7)
                 for stage in ("gate", "gate-check"):
                     self.gate("enter", execution=f"old-{stage}", stage=stage)
-                self.record("lifecycle", stage="gate-check", kind="check", check="mutation", mutation=True, ticket=7,
+                self.record("lifecycle", stage="gate-check", kind="check", check="mutation", ticket=7,
                             execution_id="old-gate-check", parent_execution_id="g", at="")
                 self.now += 10
                 for stage in ("gate", "gate-check"):
@@ -694,8 +694,8 @@ class BudgetTest(unittest.TestCase):
                         self.now += 5
                         self.rotate()
                     self.assertEqual(allowance.credit_worker(), allowance.started + 60 + 60)
-                with budget.active(allowance), budget.measured("pr_gate"):
-                    self.record("lifecycle", stage="gate-check", kind="check", check="mutation", mutation=True, ticket=7,
+                with budget.active(allowance), budget.measured("pr_gate", mutations={"mutation"}):
+                    self.record("lifecycle", stage="gate-check", kind="check", check="mutation", ticket=7,
                                 execution_id="m", parent_execution_id="g", at="")
                     self.gate("enter", execution="m", stage="gate-check")
                     self.now += 50
@@ -713,10 +713,10 @@ class BudgetTest(unittest.TestCase):
         for stage in budget.INPUTS[1:]:
             # Not the interned literal: callers build the name from the gate tier.
             with self.subTest(stage=stage), budget.active(allowance), \
-                    budget.measured("".join(list(stage))):
+                    budget.measured("".join(list(stage)), mutations={"mutation"}):
                 for ticket, check, execution in ((7, "mutation", "m"), (6, "mutation", "t6"), (8, "mutation", "t8"),
                                                  (7, "lint", "l"), (7, "ruff", "r"), (None, "mutation", "n")):
-                    self.record("lifecycle", stage="gate-check", kind="check", check=check, ticket=ticket, mutation=check == "mutation",
+                    self.record("lifecycle", stage="gate-check", kind="check", check=check, ticket=ticket,
                                 execution_id=f"{stage}-{execution}", parent_execution_id="g", at="")
                     self.gate("enter", execution=f"{stage}-{execution}", stage="gate-check", ticket=ticket)
                 self.now += 40

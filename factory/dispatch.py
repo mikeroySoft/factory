@@ -2702,7 +2702,8 @@ def run_gate(
         cmd.append("--mutation-proof")
     if mutation_duration is not None:  # as given: the gate's parser is the one validation point
         cmd.append(f"--mutation-duration={mutation_duration}")
-    with budget.measured(f"{tier}_gate", timeout) as limit:
+    mutations = {check.name for check in cfg.checks if check.mutation}
+    with budget.measured(f"{tier}_gate", timeout, mutations) as limit:
         proc = run(cmd, cwd=wt, check=False, timeout=limit)
     if report.exists():
         text = report.read_text()

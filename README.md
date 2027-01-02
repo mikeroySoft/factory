@@ -2744,7 +2744,7 @@ Evidence kinds retain the common keys above and add these kind-specific keys:
 | `child_start` | `child_process`: process identity object; `handoff_id`: UUID string or null. |
 | `child_exit` | `child_process`: the recorded child identity object. |
 | `lock_acquired`, `lock_released` | `lock`: path string; `locks` reflects the updated recorded set. |
-| `check` | `check`: string check name; `mutation`: whether the check runs mutants. |
+| `check` | `check`: string check name. |
 | `timeout` | `command`: array of argument strings; `timeout_seconds`: integer. |
 | `result` | Depending on the mechanism: `returncode` (integer), `command` (argument-string array or string), `timed_out` (boolean), `timeout_seconds` (integer), `check` (string), `passed` (boolean), `verdict` (`"APPROVE"` or `"REVISE"`), and/or `parsed` (boolean). These keys are present only when that evidence was obtained. |
 | Ordinary `exit` with unreaped children | `evidence`: object containing `children` (process identity/state objects as below). Default `completed` becomes `unknown`; a supported exception classification is retained. |
