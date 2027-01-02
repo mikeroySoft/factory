@@ -301,6 +301,51 @@ def _run(cmd, cwd, check, stdout, stderr, env, timeout) -> subprocess.CompletedP
     return result
 
 
+# Seconds before the second and third attempt; their count and sum bound a fetch's retries.
+FETCH_RETRY_DELAYS = (2, 8)
+_TRANSIENT_FETCH = re.compile(
+    r"expected flush after ref listing|early EOF|RPC failed|Could not resolve host"
+    r"|Connection reset|unexpected disconnect",
+    re.IGNORECASE,
+)
+# The server's status, or a proxy's: `Received HTTP code 502 from proxy after CONNECT`,
+# `CONNECT tunnel failed, response 503`.
+_FETCH_STATUS = re.compile(
+    r"(?:\bHTTP(?: code)?|returned error:|tunnel failed, response)\s+(\d{3})\b", re.IGNORECASE,
+)
+
+
+def _transient_fetch(exc: subprocess.CalledProcessError) -> bool:
+    detail = exc.stderr or ""
+    # A reported HTTP status decides: `RPC failed; HTTP 403` is an auth failure.
+    status = _FETCH_STATUS.search(detail)
+    return exc.returncode == 128 and (
+        status[1].startswith("5") if status else _TRANSIENT_FETCH.search(detail) is not None
+    )
+
+
+def git_fetch(*args: str, cwd: Path, journal: Path | None = None) -> None:
+    """`git fetch *args`, retried after a transient remote failure (#1335); any other failure,
+    or the last attempt's, raises as `run` does. `journal` as in `record`."""
+    cmd = ["git", "fetch", *args]
+    delays = (*FETCH_RETRY_DELAYS, None)
+    for attempt, delay in enumerate(delays, 1):
+        try:
+            run(cmd, cwd=cwd)
+            return
+        except subprocess.CalledProcessError as exc:
+            if not _transient_fetch(exc):
+                raise
+            command = shlex.join(cmd)
+            log(f"{command}: transient failure on attempt {attempt} of {len(delays)}; "
+                + ("giving up" if delay is None else f"retrying in {delay}s"))
+            record("git-fetch-transient", journal=journal, command=command, attempt=attempt,
+                   delay=delay, reason=stderr_tail(exc.stderr))
+            if delay is None:
+                raise
+        _CANCEL.wait(delay)  # an interrupted pass stops at the next `run`
+
+
 def _gh_read(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
     """Bound each admission read while preserving progress across successful reads."""
     if _REFILL_DEADLINE.get() is not None:
@@ -1547,12 +1592,13 @@ def attempt_plan_dir(wt: Path, _attempt: int) -> Path:
     return wt / ".factory" / "plans" / "current"
 
 
-def record(event: str, **fields: object) -> None:
+def record(event: str, *, journal: Path | None = None, **fields: object) -> None:
     """Append one row to .factory/events.jsonl: the factory's audit trail.
 
     Every stage transition lands here with its evidence pointers, so a ticket's
     history is readable without GitHub round trips, and `stats`/the dashboard
-    can be computed from traces rather than reconstructed.
+    can be computed from traces rather than reconstructed. `journal` names the file
+    before `configure` has set `EVENTS`.
     """
     row = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event, **fields}
     if event == "generation":
@@ -1570,7 +1616,7 @@ def record(event: str, **fields: object) -> None:
         from factory import trace
 
         trace.validate(row)
-    lifecycle.append(EVENTS, row)
+    lifecycle.append(journal or EVENTS, row)
 
 
 def _decision_actor(kind: str, name: str, *, model: str | None = None) -> dict:
@@ -2374,10 +2420,10 @@ class WorktreeRefused(RuntimeError):
 def ensure_worktree(n: int, *, preserved: str | None = None) -> Path:
     wt, branch = FACTORY / f"wt-{n}", f"agent/{n}"
     with _REMOTE_REFS:
-        run(["git", "fetch", "origin"], cwd=ROOT)
+        git_fetch("origin", cwd=ROOT)
         remote = _remote_agent_head(ROOT, n)
         if remote:
-            run(["git", "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], cwd=ROOT)
+            git_fetch("origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", cwd=ROOT)
     if not wt.is_dir():
         if run(["git", "rev-parse", "--verify", branch], cwd=ROOT, check=False).returncode == 0:
             run(["git", "worktree", "add", str(wt), branch], cwd=ROOT)
@@ -2414,7 +2460,7 @@ def restart_worktree(n: int, number: int) -> Path:
     publication may replace (`agent_lease`)."""
     wt, branch = FACTORY / f"wt-{n}", f"agent/{n}"
     with _REMOTE_REFS:
-        run(["git", "fetch", "origin"], cwd=ROOT)
+        git_fetch("origin", cwd=ROOT)
     preserved = {}
     for name, ref in (("local", f"refs/heads/{branch}"), ("remote", f"refs/remotes/origin/{branch}")):
         head = run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=ROOT, check=False).stdout.strip()
@@ -3846,7 +3892,7 @@ def push_and_pr(
     main (nothing to review; a worker that landed its work elsewhere). With `ticket` and
     `lease`, `branch` is `agent/<ticket>` and goes through `push_agent`; otherwise a plain push."""
     with _REMOTE_REFS:
-        run(["git", "fetch", "origin", cfg.main], cwd=wt)
+        git_fetch("origin", cfg.main, cwd=wt)
     ahead = run(["git", "rev-list", "--count", f"origin/{cfg.main}..HEAD"], cwd=wt).stdout
     if int(ahead) == 0:
         return False
@@ -4154,8 +4200,8 @@ def sync_pass(dry_run: bool) -> None:
     if dry_run:
         log(f"upstream sync: would fetch and evaluate {UPSTREAM}/{cfg.main} (dry-run does not update refs)")
         return
-    run(["git", "fetch", "origin", cfg.main], cwd=ROOT)
-    run(["git", "fetch", UPSTREAM, cfg.main], cwd=ROOT)
+    git_fetch("origin", cfg.main, cwd=ROOT)
+    git_fetch(UPSTREAM, cfg.main, cwd=ROOT)
     tip = run(["git", "rev-parse", f"{UPSTREAM}/{cfg.main}"], cwd=ROOT).stdout.strip()
     contained = run(
         ["git", "merge-base", "--is-ancestor", tip, f"origin/{cfg.main}"],
@@ -4880,15 +4926,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
         """Keep the unpushed candidate as evidence before restoring the live PR head."""
         evidence_ref = f"refs/factory-evidence/{n}-refreshed-{refreshed_head[:12]}"
         run(["git", "update-ref", evidence_ref, refreshed_head], cwd=wt)
-        run(
-            [
-                "git",
-                "fetch",
-                "origin",
-                f"+refs/heads/agent/{n}:refs/remotes/origin/agent/{n}",
-            ],
-            cwd=wt,
-        )
+        git_fetch("origin", f"+refs/heads/agent/{n}:refs/remotes/origin/agent/{n}", cwd=wt)
         run(["git", "reset", "--hard", f"origin/agent/{n}"], cwd=wt)
         run(
             [
@@ -4929,7 +4967,7 @@ def refresh_pr_branch(n: int, pr: int, carries_upstream: bool) -> bool:
     if removed.returncode:
         escalate(n, f"PR #{pr}: could not remove stale `{FACTORY_APPROVED}` approval", None, code="gh_failed")
         return False
-    run(["git", "fetch", "origin"], cwd=wt)
+    git_fetch("origin", cwd=wt)
     local_head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
     remote_head = run(["git", "rev-parse", f"origin/agent/{n}"], cwd=wt).stdout.strip()
     if local_head != remote_head:
@@ -5500,11 +5538,11 @@ def merge_pass_locked(dry_run: bool) -> None:
                         f"{'merge' if approved else 'refuse (missing SHA-bound approval evidence)'}"
                     )
                 return
-            run(["git", "fetch", "origin", cfg.main, f"agent/{n}"], cwd=ROOT)
+            git_fetch("origin", cfg.main, f"agent/{n}", cwd=ROOT)
             if UPSTREAM is None:
                 carries_upstream = False
             else:
-                run(["git", "fetch", UPSTREAM, cfg.main], cwd=ROOT)
+                git_fetch(UPSTREAM, cfg.main, cwd=ROOT)
                 mb = run(
                     ["git", "merge-base", f"origin/agent/{n}", f"{UPSTREAM}/{cfg.main}"],
                     cwd=ROOT,
@@ -6273,7 +6311,7 @@ def process_ticket(
                     return
 
             with _REMOTE_REFS:
-                run(["git", "fetch", "origin", cfg.main], cwd=wt)
+                git_fetch("origin", cfg.main, cwd=wt)
             ahead = run(["git", "rev-list", "--count", f"origin/{cfg.main}..HEAD"], cwd=wt).stdout.strip()
             if ahead == "0" and (wt / ".factory" / f"handoff-{n}.md").exists():
                 # A ticket outcome, not a publish failure: the worker finished and found nothing
@@ -6712,7 +6750,7 @@ def pin_root() -> list[str]:
     main = "main"
     with suppress(OSError, tomllib.TOMLDecodeError):
         main = tomllib.loads((root / config.CONFIG_NAME).read_text()).get("repo", {}).get("main", main)
-    run(["git", "fetch", "origin", main], cwd=root)
+    git_fetch("origin", main, cwd=root, journal=root / ".factory" / "events.jsonl")
     status = run(["git", "status", "--porcelain", "--", ".", ":!.factory"], cwd=root).stdout
     paths = [line[3:] for line in status.splitlines()]
     if not paths:
