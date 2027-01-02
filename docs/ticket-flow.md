@@ -75,7 +75,7 @@ flowchart TB
   REPORTER -.->|"no watcher re-queues needs-info; a human relabels: decisions.apply"| NT
 
   %% Build
-  RFA -->|"open, unassigned, no open blockers, no open agent PR unless requeued: dispatch.frontier"| CLAIM
+  RFA -->|"open, unassigned, no open blockers, no open agent PR unless authorized to resume: dispatch.frontier"| CLAIM
   RFA -->|"its PR's red CI completed before the release: no escalation, waits for a worker: manage.frontier_pass"| CLAIM
   RFA -->|"its PR's CI red after the release, or idle stale_days counted from the release: manage.frontier_pass, manage.released_at"| ESC
   CLAIM -->|"dispatch.process_ticket"| WR

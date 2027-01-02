@@ -629,7 +629,7 @@ contain a structured, parseable test ID.
 
 
 `factory watch` also closes an open, unassigned issue it opened, still at `needs-triage`
-or `ready-for-agent` (never one handed to a human), as completed when its
+or `ready-for-agent` (never one handed to a human), with no open agent PR, as completed when its
 newest evidence (or its filing time) is at least 24 hours old, the failure is not
 happening now, and no install has commented evidence on it in the last 24 hours. An
 install that only commented never closes it. Each pass closes at most five; `--dry-run`
@@ -1247,30 +1247,21 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    its lock is released, then the pass exits. Ticket `git fetch` and `git push`
    commands run one at a time, and every dispatcher log line from a ticket is
    tagged `#<n>` after the `[dispatch]` prefix.
-   Every exit clears the `@me` assignment its run set, including approval and
+   Every exit clears the assignment its run set, including approval and
    `--ticket` runs, and journals `assignee-cleared` with `ticket`, `login` and
-   `exit_path`. That row is written only when the dispatcher's login was really
-   assigned and removed. Before assigning, the run journals `assignment` with
-   `owner` `factory`, or `human` when the login was already assigned. Later
-   processes clear only a `factory` assignment, so an assignment a person made,
-   before the run or after its release, stays a hold. A ticket this journal
-   has no `assignment` row for keeps the older release path, which always sends
-   `--remove-assignee @me`; nothing reads whether that removed anything, so it
-   journals `assignment`, not `assignee-cleared`. Failed cleanup fails the pass after
-   releasing the lock, and its evidence stays: the next full or `--ticket` pass
-   settles it (`exit_path` `settled`), as it does for a killed run. The same
-   step retries an escalation whose label change GitHub refused. Filing an issue
-   never assigns it.
-   From then on the open PR is the hold, and its reason names the PR
-   (`open agent PR #70`; while a host claim comment remains the reason is
-   `open PR` and the log names it). `--ticket` does not bypass it. A PR labelled
-   `factory-approved` holds until it merges, closes or loses the label. Any other
-   open PR also stops holding once the ticket is in `ready-for-agent` (and not
-   `ready-for-human`) and a release was journaled after the last claim or
-   approval: an escalation a person relabeled, a refresh, rework or proof
-   requeue, a manager release, or a `requeue_agent` decision. With `host_name`
-   set, a newer `Factory requeue` comment from another host counts too. The
-   worker then resumes the same PR.
+   `exit_path` when it actually removes an assignee. Cleanup uses the original
+   login even if a later pass authenticates as someone else. Existing human
+   assignments are kept. Explicit legacy label transitions check assignment
+   history before touching a pre-host assignment. Failed cleanup remains
+   retryable with its original exit path; a successful removal is not repeated
+   if updating its claim comment fails. A normal pass settles pending cleanup;
+   `--ticket` settles only the requested ticket. Filing does not assign.
+   An open `agent/<ticket>` PR holds the ticket even if the issue has no
+   assignee and even on `--ticket`. The dispatcher keeps the PR number so it
+   can check by number while GitHub's list catches up. Worker pushes cannot
+   replace a `factory-approved` head. Only an authenticated `requeue_agent`
+   resume or `lift_pr_hold` for the elected claim can resume an unapproved
+   open PR; a bare relabel, journal row, or nonce comment cannot.
    Every dispatcher `git fetch`, including the one that pins the root, gets up
    to three attempts, 2s and 8s apart, when git exits 128 with a transient
    remote failure: a cut-off ref listing, `early EOF`, `RPC failed`, a DNS
