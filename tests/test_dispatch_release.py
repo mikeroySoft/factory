@@ -138,6 +138,29 @@ class DispatchRelease(unittest.TestCase):
                     pr["state"] = "CLOSED"
                     self.assertNotIn("held", other.frontier()[0])
 
+    def test_publication_survives_a_transient_claim_receipt_failure(self):
+        module = self.dispatcher("tank")
+        run = module.run
+        tried = []
+
+        def publish(*args, **kwargs):
+            module._record_publication(7, 70)
+            return True
+
+        def transient(cmd, *args, **kwargs):
+            if "PATCH" in cmd and any("Factory publication: pr=70" in arg for arg in cmd):
+                tried.append(cmd)
+                if len(tried) == 1:
+                    raise subprocess.CalledProcessError(1, cmd)
+            return run(cmd, *args, **kwargs)
+
+        with mock.patch.object(module, "push_and_pr", side_effect=publish), \
+                mock.patch.object(module, "run", side_effect=transient):
+            module.process_ticket(copy.deepcopy(self.github.issue), 1, False)
+        self.assertEqual(self.cleared(module), [(7, "@me", "done")])
+        self.assertEqual(self.github.issue["assignees"], [])
+        self.assertIn("Factory publication: pr=70", self.github.comments[0]["body"])
+
     def test_one_ticket_that_cannot_settle_does_not_keep_the_others_waiting(self):
         for state in ("running", "settled meanwhile"):
             with self.subTest(state=state):

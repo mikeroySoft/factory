@@ -4090,8 +4090,14 @@ def _record_publication(n: int, pr: int) -> None:
     if local:
         with local.update_lock:
             local.comment["publication"] = pr
-            if not local.write_body():
-                raise RuntimeError(f"#{n}: lost the host election after publishing PR #{pr}")
+            try:
+                written = local.write_body()
+            except (OSError, subprocess.SubprocessError) as exc:
+                # The PR is already open. Heartbeat or assignment cleanup can publish the receipt.
+                log(f"#{n}: PR #{pr} published; claim receipt update deferred ({exc})")
+            else:
+                if not written:
+                    raise RuntimeError(f"#{n}: lost the host election after publishing PR #{pr}")
 
 
 def push_agent(wt: Path, n: int, lease: str, check: bool = True) -> str | None:
