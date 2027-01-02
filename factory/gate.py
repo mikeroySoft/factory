@@ -2419,9 +2419,7 @@ def execute(args: argparse.Namespace, execution) -> int:
             fn = lambda: run([*cmd, "--duration", str(duration)], timeout=duration)
         else:
             fn = lambda: run(cmd)
-        mutation = (check.name == "mutation" or check.proof == config.MUTATION_PROOF
-                    or "scripts/mutation.py" in check.run)
-        if args.tier != "pr" or cfg.mutation_slots is None or not mutation:
+        if args.tier != "pr" or cfg.mutation_slots is None or not check.mutation:
             return fn()
         with _mutation_slot(cfg.mutation_slots, lifecycle.current()) as waited:
             slot_waits[check.name] = waited

@@ -19,7 +19,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from factory import __version__, claims, config, lifecycle, platform_identity
+from factory import __version__, budget, claims, config, lifecycle, platform_identity
 from factory.config import BANDS_NAME, CONFIG_NAME, LABELS, ConfigError
 
 TEMPLATES = Path(__file__).with_name("templates")
@@ -541,11 +541,13 @@ def doctor(argv: list[str]) -> int:
     if unset:
         report(None, "defaults in effect", ", ".join(unset), info=True)
     report(None, "dispatch.max_active", str(cfg.max_active), info=True)
+    events = lifecycle.read_events(cfg.factory / "events.jsonl")
+    report(None, "dispatch budget", budget.describe(cfg.budget_min, cfg.budget_cap_min, events), info=True)
     report_stage_success(cfg, report)
     if cfg.watch_bands:
         from factory import watch
 
-        detail = watch.baseline_status(cfg, lifecycle.read_events(cfg.factory / "events.jsonl"))
+        detail = watch.baseline_status(cfg, events)
         report(None if detail else True, "watch control bands", detail or f"{len(cfg.watch_bands)} configured")
 
     for tmpl in (ISSUE_TEMPLATE, INITIATIVE_TEMPLATE):
@@ -583,7 +585,7 @@ def doctor(argv: list[str]) -> int:
     if drift := config.engine_drift(cfg):
         report(None, "installed engine", drift)
 
-    for tool in ("git", "gh"):
+    for tool in ("git", "gh", "pgrep"):
         report(shutil.which(tool) is not None, f"{tool} on PATH")
     auth = sh(["gh", "auth", "status"])
     report(auth.returncode == 0, "gh authenticated", "" if auth.returncode == 0 else (auth.stderr.strip().splitlines() or ["?"])[-1])

@@ -385,8 +385,8 @@ conflict-free prefix) and runs the host gate on it, then files one
 evidence and hands the candidate to that issue's `agent/<n>` branch. From there
 it is an ordinary ticket: a clean candidate whose staged gate passed goes
 straight to the PR and review; otherwise the worker repairs it within
-`max_attempts`/`budget_min`, the gate reruns after every attempt, and exhausted
-attempts escalate like any ticket. The worker gets no bypass: its gate
+`max_attempts` and its wall-clock budget, the gate reruns after every attempt,
+and exhausted attempts escalate like any ticket. The worker gets no bypass: its gate
 (`factory gate --upstream <tip> --upstream <staged head>`, also on refresh)
 ignores only protected-path hits whose content equals the dispatcher's staged
 candidate's, or the upstream tip's for a path upstream itself changed; a
@@ -1243,9 +1243,10 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    the end; the pass then raises the first failed pick's exception.
    On Ctrl-C each in-flight ticket runs nothing further: within one
    worker poll (5 s) its worker process group gets SIGTERM (SIGKILL after 10 s),
-   its lock is released, then the pass exits. Ticket `git fetch` and `git push`
-   commands run one at a time, and every dispatcher log line from a ticket is
-   tagged `#<n>` after the `[dispatch]` prefix.
+   what the worker started in other sessions is killed, its lock is released,
+   then the pass exits. Ticket `git fetch` and `git push` commands run one at a
+   time, and every dispatcher log line from a ticket is tagged `#<n>` after the
+   `[dispatch]` prefix.
    Every dispatcher `git fetch`, including the one that pins the root, gets up
    to three attempts, 2s and 8s apart, when git exits 128 with a transient
    remote failure: a cut-off ref listing, `early EOF`, `RPC failed`, a DNS
@@ -1258,12 +1259,14 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
 3. **Work.** The worker gets the issue, its comments, standing instructions
    (commit incrementally, never touch `main`, never `git stash`, finish with
    `factory gate`), and — on retries — the previous gate report or the
-   reviewer's findings. Up to `max_attempts` attempts within `budget_min`.
+   reviewer's findings. Up to `max_attempts` attempts within the
+   [effective wall-clock budget](#wall-clock-budget).
    A fresh handoff with an empty `Still unverified` or `Unverified` section
    (blank or `None.`) and a clean, committed worktree is the finish signal:
    after expiry, the dispatcher still gates that head and proceeds through
    push, PR-tier gate, review and merge normally, without charging a rework
-   round. Unfinished work and failing gate tiers still escalate.
+   round, until the hard cap. Unfinished work and failing gate tiers still
+   escalate.
    Nested headings remain part of the unverified section; only a same-level
    or higher-level heading ends it, so a subsection cannot hide blocking work.
    A worker that exits before the deadline keeps its passing gate result even
@@ -1276,7 +1279,8 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
    If a budget-killed worker never reaches its next gate and the ticket's last
    gate in the current generation passed, escalation uses `budget`, not
    `gate_failed`; the comment and packet name `budget_min` / `budget_exceeded`
-   so the budget cut is identifiable for a not-a-strike owner requeue.
+   and the effective budget, so the budget cut is identifiable for a
+   not-a-strike owner requeue.
    An actual failing gate retains its existing classification.
 4. **Gate.** The configured `[gate].protected_paths` globs from the base ref's
    `.factory.toml` are checked against the committed worker diff first, before
@@ -1795,8 +1799,9 @@ label timelines. Correction reads stop at 50 reviews, 50 threads of 50 comments,
 written by `factory init` documents them all. The ones you will actually set:
 
 The dashboard's **Settings** view (`/#settings`) edits exactly five controls:
-`dispatch.max_active` (concurrent tickets), `dispatch.budget_min` (time limit
-per ticket, in minutes), `dispatch.max_attempts` (worker and gate attempts),
+`dispatch.max_active` (concurrent tickets), `dispatch.budget_min` (working-time
+floor per ticket, in minutes, at most `dispatch.budget_cap_min`),
+`dispatch.max_attempts` (worker and gate attempts),
 `dispatch.review_rounds` (reviewer revision rounds), and `manager.model` (the
 Factory Manager model). It shows each effective value and its source
 (Repository, Host repository override, Host default, or Built-in default), plus
@@ -1824,6 +1829,8 @@ default model. Gate and safety policy remain file-managed.
 
 [dispatch]
 review_rounds = 1                # REVISE -> worker -> re-review cycles
+# budget_min = 90                # working minutes per pass; measured gate/review time extends it
+# budget_cap_min = 1440          # hard total minutes per ticket, gates and reviews included
 # idle_timeout = 30              # minutes quiet mid-work = stuck; 0 disables
 # exit_grace = 300               # seconds quiet after commit/handoff before termination; 0 disables
 # cost_pattern = 'Total cost:\s*\$([0-9.]+)'   # $ from the worker log (Claude Code prints this)
@@ -1881,6 +1888,59 @@ model = "qwen3:30b"
 max_mb = 64      # events.jsonl rolls into events.jsonl.N.gz past this size
 retention = 8    # gzip segments kept
 ```
+
+### Wall-clock budget
+
+`[dispatch].budget_min` is a floor of working time, not a fixed limit. Each pass
+over a ticket gets that many minutes, and the time its gates and reviews were
+measured to take is added, so slower gates never use it up:
+
+```text
+effective = min(budget_cap_min, budget_min + measured gate and review time + earlier passes' work)
+```
+
+`factory dispatch --budget-min N` overrides the floor for one invocation. When
+the effective budget runs out, a running worker is killed and the ticket
+escalates as `budget`, naming the effective minutes.
+
+`[dispatch].budget_cap_min` (default 1440) is the hard total. It counts
+everything from the claim on, gates and reviews included, over every pass of the
+ticket's [generation](#owner-requeues-and-ticket-generations): review rework that
+moves to a later pass continues from the time already spent and measured. Waiting
+between passes does not count, and neither does time a crashed dispatcher had
+not journaled yet. A worker, gate or review still running at the cap is stopped
+with every process it started, including those in other sessions such as gate
+checks and mutation test runs, and the ticket escalates with
+`hard wall-clock cap (N min) exceeded`. The dispatcher finds those processes with
+`pgrep`; on a host without it the runner preflight refuses the ticket before
+claiming it, and a manager FIX waits. On macOS `launchd` runs each mutant's
+tests outside that tree: one already running ends at its own per-mutant timeout.
+A manager FIX runs under the same budget. Only an owner requeue
+starts a new total. With `host_name` set, the comment that requeues a ticket
+carries its totals in a hidden last line (`<!-- factory-budget {…} -->`), so a
+pass on another host continues from them. An expired claim, a claim given back
+because no worker could start, and an escalation that the manager releases hand
+nothing over: another host then starts from its own journal. Gates and reviews of
+the merge-stage refresh are outside it; their own timeouts bound them. A floor
+above the cap is refused in the configuration, in Settings and on the command
+line. Do not confuse the cap with `[defaults.manager].budget_min_cap`, which
+limits how far District may raise `budget_min`.
+
+Every attempt journals a `dispatch-budget` row before its worker starts, and
+again after the worker, each gate and each review. All times are seconds:
+
+| Field | Meaning |
+|---|---|
+| `effective_seconds` | The budget in force, from the formula above |
+| `floor_seconds`, `cap_seconds` | `budget_min` and `budget_cap_min` |
+| `measured_seconds` | `worker_gate` (`factory gate` run by the worker; time that overlapping runs share counts once, and a run the worker killed counts only until its last sign of life), `attempt_gate`, `pr_gate` (without mutation), `mutation` (any PR-tier check that is named `mutation`, declares `proof = "mutation-v1"` or runs `scripts/mutation.py`), `review`; totals for the generation |
+| `earlier_work_seconds` | Working time used by earlier passes |
+| `elapsed_seconds` | Time counted against the cap so far |
+
+`factory doctor` shows the latest row's effective budget and inputs, with the
+configured floor and cap.
+
+### Model requests and host settings
 
 Triage sends `max_tokens` on every model completion (default 2048; must be a
 positive integer). Optional `chat_template_kwargs` is a JSON-compatible table
@@ -2430,11 +2490,13 @@ branches, or merge state.
 - **Runner preflight**: before assigning a ticket (including `dispatch --ticket`),
   reap abandoned `factory-runner-*` scratch roots, then require at least 1 GiB
   free and 10,000 free inodes on both the repository and temporary filesystems.
-  Filesystems reporting no inode limit skip the inode check. Low storage records
+  Filesystems reporting no inode limit skip the inode check. A host without
+  `pgrep` is refused first, with reason `runner_pgrep_missing`: the dispatcher needs
+  it to stop a hung gate's checks. Low storage records
   `runner-infra` with reason `runner_storage_low`, path, resource, available, and
   minimum; an unreadable filesystem records `runner_storage_unavailable`.
   Neither claims the ticket nor records an attempt or escalation; retry next pass.
-  Watch treats both refusal reasons as host conditions: transient refusals are
+  Watch treats these refusal reasons as host conditions: transient refusals are
   ignored; an uninterrupted streak spanning `[watch].host_failure_minutes`
   files with the `host` label rather than as a Factory lifecycle defect.
   Reviewer, gate, and isolated GitHub-config roots hold directory flocks for their

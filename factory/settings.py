@@ -425,6 +425,11 @@ def save(root: Path, request: dict) -> dict:
             cfg, _, _, repo_bytes, _, current_revision = _state(Path(root))
             if revision != current_revision:
                 return _failure(SettingsError("Settings are stale; reload before saving"))
+            floor = changes.get("dispatch.budget_min")
+            if floor is not None and floor > cfg.budget_cap_min:
+                message = f"must be at most {cfg.budget_cap_min} (dispatch.budget_cap_min)"
+                return _failure(SettingsError(f"dispatch.budget_min {message}"),
+                                {"dispatch.budget_min": message})
             path = cfg.root / config.CONFIG_NAME
             original = repo_bytes or b""
             document = _document(original.decode("utf-8"))
