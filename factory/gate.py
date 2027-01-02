@@ -525,46 +525,34 @@ def _is_test_check(name: str) -> bool:
 
 
 _EXCEPTION_LINE = re.compile(r"^(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?::|$)")
-_PYTEST_HEADING = re.compile(r"^_+\s+.*[A-Za-z0-9].*\s+_+$")
+
+
+def _find_line(lines: list[str], pattern: str, start: int = 0) -> int:
+    """Index of the first line from `start` matching `pattern`, or len(lines)."""
+    return next((
+        index for index in range(start, len(lines)) if re.match(pattern, lines[index])
+    ), len(lines))
 
 
 def _failure_block(lines: list[str], test_id: str) -> tuple[str, list[str]]:
-    unittest_heading = re.compile(
-        rf"^(?:FAIL|ERROR): \S+ \({re.escape(test_id)}\)"
+    """The failing test's runner and its own part of the output, empty when not found."""
+    heading = _find_line(lines, rf"(?:FAIL|ERROR): \S+ \({re.escape(test_id)}\)")
+    if heading < len(lines):
+        # The docstring's first line comes before the traceback and can look like an exception.
+        start = _find_line(lines, r"Traceback \(most recent call last\):$", heading)
+        end = _find_line(lines, r"(?:FAIL|ERROR): \S+ \(", heading + 1)
+        return "unittest", lines[start:end]
+    heading = _find_line(lines, rf"---- {re.escape(test_id)} stdout ----$")
+    if heading < len(lines):
+        end = _find_line(lines, r"---- \S+ stdout ----$", heading + 1)
+        return "cargo", lines[heading:end]
+    name, bracket, parameter = test_id.partition("::")[2].partition("[")
+    pytest_name = re.escape(name.replace("::", ".") + bracket + parameter)
+    heading = _find_line(lines, rf"_+\s+{pytest_name}\s+_+$")
+    end = _find_line(
+        lines, r"_+\s+.*[A-Za-z0-9].*\s+_+$|-+\s+Captured |=+\s", heading + 1
     )
-    cargo_heading = re.compile(rf"^---- {re.escape(test_id)} stdout ----$")
-    for index, line in enumerate(lines):
-        if unittest_heading.match(line):
-            end = next((
-                later for later in range(index + 1, len(lines))
-                if re.match(r"^(?:FAIL|ERROR): \S+ \(", lines[later])
-            ), len(lines))
-            # The docstring's first line comes before the traceback and can look like an exception.
-            start = next((
-                later for later in range(index + 1, end)
-                if lines[later] == "Traceback (most recent call last):"
-            ), end)
-            return "unittest", lines[start:end]
-        if cargo_heading.match(line):
-            end = next((
-                later for later in range(index + 1, len(lines))
-                if re.match(r"^---- [^\s]+ stdout ----$", lines[later])
-            ), len(lines))
-            return "cargo", lines[index:end]
-
-    node = test_id.partition("::")[2]
-    name, bracket, parameter = node.partition("[")
-    pytest_name = name.replace("::", ".") + bracket + parameter
-    pytest_heading = re.compile(rf"^_+\s+{re.escape(pytest_name)}\s+_+$")
-    for index, line in enumerate(lines):
-        if pytest_heading.match(line):
-            end = next((
-                later for later in range(index + 1, len(lines))
-                if _PYTEST_HEADING.match(lines[later])
-                or re.match(r"^(?:-+\s+Captured |=+\s)", lines[later])
-            ), len(lines))
-            return "pytest", lines[index:end]
-    return "pytest", []
+    return "pytest", lines[heading:end]
 
 
 def _terminal_exception_block(block: list[str]) -> list[str]:
