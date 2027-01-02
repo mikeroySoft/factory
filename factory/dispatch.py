@@ -4707,7 +4707,8 @@ def observe_owner_requeue(n: int, issue: dict) -> bool:
     try:
         opened = _owner_release(n, issue)
     except SharedRequeueError as exc:
-        escalate(n, f"{exc}; refusing to resume", None, code="dispatcher_error", release_claim=False)
+        escalate(n, f"shared requeue decision unavailable: {exc}; refusing to resume", None,
+                 code="dispatcher_error", release_claim=False)
         return False
     if opened is not None:
         _open_generation(n, opened)
@@ -4748,7 +4749,7 @@ def _owner_release(n: int, issue: dict) -> dict | None:
                     "escalation_at": opened["escalation_at"] if opened else None,
                 }
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
-            raise SharedRequeueError(f"shared requeue decision unavailable: {exc}") from exc
+            raise SharedRequeueError(str(exc)) from exc
     if opened is None:
         return None
     if "assignees" not in issue:
