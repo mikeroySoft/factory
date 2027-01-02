@@ -93,11 +93,11 @@ class ManagerResolveTest(unittest.TestCase):
                     pr["closedAt"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
                     commands = []
 
-                    def run(command, *, commands=commands, fails=fails, **kwargs):
+                    def run(command, *, commands=commands, fails=fails, pr=pr, **kwargs):
                         commands.append(command)
                         if command[1:3] == ["pr", "close"] and fails:
                             raise subprocess.CalledProcessError(1, command, stderr="close failed")
-                        return subprocess.CompletedProcess(command, 0, stdout="")
+                        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(pr))
 
                     with mock.patch.object(dispatch, "gh_json", return_value=pr), \
                             mock.patch.object(dispatch, "run", side_effect=run), \
@@ -154,7 +154,7 @@ class ManagerResolveTest(unittest.TestCase):
                 closing.set()
                 if not release.wait(5):
                     raise TimeoutError("manager close was not released")
-            return subprocess.CompletedProcess(command, 0, stdout="")
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(pr))
 
         def fetch(*args, **kwargs):
             fetched.set()
@@ -203,7 +203,7 @@ class ManagerResolveTest(unittest.TestCase):
                 pr["closedAt"] = manage.lifecycle.read_events(dispatch.EVENTS)[-1]["at"]
                 with mock.patch.object(dispatch, "gh_json", return_value=pr), \
                         mock.patch.object(dispatch, "run",
-                                          return_value=subprocess.CompletedProcess([], 0, stdout="")) as run, \
+                                          return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(pr))) as run, \
                         mock.patch.object(dispatch, "comment_receipt"), \
                         mock.patch.object(manage, "_record_wontfix"):
                     manage.apply(7, {}, "CLOSE", "Close the reopened PR.", None, Path("unused"))
@@ -237,7 +237,7 @@ class ManagerResolveTest(unittest.TestCase):
                                     '"baseRefName":"main","closedAt":"2026-12-04T12:00:00Z"}')
                     with mock.patch.object(dispatch, "gh_json", return_value=pr), \
                             mock.patch.object(dispatch, "run",
-                                              return_value=subprocess.CompletedProcess([], 0, stdout="")) as run, \
+                                              return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(pr))) as run, \
                             mock.patch.object(dispatch, "comment_receipt"), \
                             mock.patch.object(manage, "_record_wontfix"):
                         manage.apply(7, {}, decision, "Current closure.", None, Path("unused"))

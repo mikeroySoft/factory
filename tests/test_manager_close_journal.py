@@ -13,14 +13,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_factory
 
-from factory import config, lifecycle
+from factory import config, dispatch, lifecycle, manage
 
 TOKEN = "ghp_" + "a1B2c3D4e5" * 3
 
 GH = r'''
 import json, sys
 from pathlib import Path
-from datetime import UTC, datetime
 p = Path(__file__).with_name("state.json")
 s = json.loads(p.read_text())
 a = sys.argv[1:]
@@ -29,10 +28,6 @@ if op == s.get("fail"):
     print(s["error"], file=sys.stderr)
     sys.exit(1)
 if op == "pr list":
-    if s.get("reconcile_closes") and s["pr"]["state"] == "CLOSED":
-        print(json.dumps([{"number": s["pr"]["number"],
-                          "closedAt": s["pr"]["closedAt"], "mergedAt": None}]))
-        sys.exit(0)
     print("[]")
 elif op == "pr view":
     if s["pr"] is None:
@@ -57,7 +52,6 @@ elif op == "issue close":
     s["issue"].update(state="CLOSED", reason=a[a.index("--reason") + 1])
 elif op == "pr close":
     s["pr"]["state"] = "CLOSED"
-    s["pr"]["closedAt"] = s.get("next_closed_at", datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
 else:
     raise AssertionError(a)
 p.write_text(json.dumps(s))
@@ -102,7 +96,6 @@ class ManagerCloseJournalTest(unittest.TestCase):
             for child in (False, True):
                 with self.subTest(code=code, child=child):
                     rows, state = self.run_manager(*self.scenario(code, pr, child))
-                    self.assertFalse(any(row.get("event") == "pr-closed" for row in rows))
                     self.assertEqual(state["comments"], [
                         {"subject": "issue", "body": "Factory manager: No change should land."},
                     ])
@@ -136,10 +129,6 @@ class ManagerCloseJournalTest(unittest.TestCase):
                 self.assertLessEqual(len(terminal["error"]), 2000)
                 self.assertNotIn("discarded prefix", terminal["error"])
                 self.assertNotIn(TOKEN, json.dumps(rows))
-                self.assertEqual(
-                    [row.get("pr") for row in rows if row.get("event") == "pr-closed"],
-                    [9] if command in ("issue comment", "issue edit", "issue close") else [],
-                )
 
     def test_failed_apply_without_stderr_keeps_exception_diagnosis(self):
         rows, _ = self.run_manager(*self.scenario(fail="pr view"))
@@ -163,8 +152,48 @@ class ManagerCloseJournalTest(unittest.TestCase):
                 self.assertFalse(any(comment["body"] == "Factory manager: No change should land."
                                      for comment in state["comments"]))
 
+    def test_close_receipt_is_written_only_for_a_successful_pr_close(self):
+        for command in (None, "pr close", "issue comment", "issue edit", "issue close"):
+            with self.subTest(command=command):
+                pr = (
+                    {"number": 9, "state": "OPEN", "baseRefName": "main"}
+                    if command else {"number": 9, "state": "CLOSED", "baseRefName": "main"}
+                )
+                rows, _ = self.run_manager(*self.scenario(
+                    pr=pr, child=command == "issue close", fail=command, error="denied",
+                ))
+                self.assertEqual(
+                    [row["pr"] for row in rows if row.get("event") == "pr-closed"],
+                    [9] if command in ("issue comment", "issue edit", "issue close") else [],
+                )
+
+    def stub_close_timestamp(self, state_path, stamp, *, fail_read=False):
+        gh = state_path.with_name("gh")
+        script = gh.read_text().replace(
+            '    s["pr"]["state"] = "CLOSED"',
+            f'    s["pr"].update(state="CLOSED", closedAt={stamp!r})',
+        ).replace(
+            'if op == "pr list":\n    print("[]")',
+            'if op == "pr list":\n'
+            '    print(json.dumps([dict(s["pr"], mergedAt=None)] '
+            'if "--state" in a and a[a.index("--state") + 1] == "closed" else []))',
+        ).replace(
+            'elif op == "issue edit":\n    s["issue"]["labels"].append({"name": a[a.index("--add-label") + 1]})',
+            'elif op == "issue edit":\n'
+            '    if "--remove-label" in a:\n'
+            '        label = a[a.index("--remove-label") + 1]\n'
+            '        s["issue"]["labels"] = [row for row in s["issue"]["labels"] if row["name"] != label]\n'
+            '    else:\n'
+            '        s["issue"]["labels"].append({"name": a[a.index("--add-label") + 1]})',
+        )
+        if fail_read:
+            script = script.replace('elif op == "pr view":\n', 'elif op == "pr view":\n'
+                                    '    if a[-1] == "closedAt":\n        sys.exit(1)\n')
+        gh.write_text(script)
+
     def test_successful_close_records_exactly_one_pr_close(self):
         scenario = self.scenario(pr={"number": 9, "state": "OPEN", "baseRefName": "main"})
+        self.stub_close_timestamp(scenario[2], datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
         rows, state = self.run_manager(*scenario)
         self.assertEqual(state["pr"]["state"], "CLOSED")
         closes = [row for row in rows if row.get("event") == "pr-closed"]
@@ -175,7 +204,6 @@ class ManagerCloseJournalTest(unittest.TestCase):
         self.assertRegex(closes[0]["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         rows, _ = self.run_manager(*scenario)
         self.assertEqual([row for row in rows if row.get("event") == "pr-closed"], closes)
-
 
     def test_reopened_pr_settles_again_through_manager_and_weekly_cli(self):
         from factory import stats
@@ -193,9 +221,7 @@ class ManagerCloseJournalTest(unittest.TestCase):
                     (repo / config.CONFIG_NAME).write_text(
                         f'[manager]\ncommand = ["printf", "DECISION: {decision}\\nAlready handled."]\n'
                     )
-                    state = json.loads(state_path.read_text())
-                    state.update(next_closed_at=stamp, reconcile_closes=True)
-                    state_path.write_text(json.dumps(state))
+                    self.stub_close_timestamp(state_path, stamp)
                     journal = repo / ".factory/events.jsonl"
                     opened = (now - timedelta(days=40)).isoformat()
                     old_close = (now - timedelta(days=30)).isoformat()
@@ -226,6 +252,64 @@ class ManagerCloseJournalTest(unittest.TestCase):
                             self.assertIn("Closed unmerged: 1 ({'manager': 1})", result.stdout)
                     self.assertEqual([row for row in lifecycle.read_events(journal)
                                       if row.get("event") == "pr-closed"], closes)
+
+    def test_scheduled_dispatch_completes_manager_decision_when_close_metadata_fails(self):
+        began = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+        closed_at = (began + timedelta(seconds=1)).isoformat()
+        ended = began + timedelta(seconds=2)
+        for decision, reason in (("RESOLVE", "completed"), ("CLOSE", "not planned")):
+            with self.subTest(decision=decision):
+                repo, stubs, state_path = self.scenario(
+                    pr={"number": 9, "state": "OPEN", "changedFiles": 0, "baseRefName": "main"},
+                    child=True,
+                )
+                (repo / config.CONFIG_NAME).write_text(
+                    f'[manager]\ncommand = ["printf", "DECISION: {decision}\\nAlready handled."]\n'
+                )
+                self.stub_close_timestamp(state_path, closed_at, fail_read=True)
+                cfg = config.load(repo)
+                journal = cfg.factory / "events.jsonl"
+                lifecycle.append(journal, {"at": began.isoformat(), "event": "merged", "pr": 10, "ticket": 8})
+                with (
+                    mock.patch.dict(os.environ, {"PATH": f"{stubs}:{os.environ['PATH']}"}),
+                    mock.patch.object(config, "load", return_value=cfg),
+                    mock.patch.object(dispatch, "pin_root", return_value=[]),
+                    mock.patch.object(dispatch, "github_preflight", return_value=None),
+                    mock.patch.multiple(
+                        dispatch, worker_health_pass=mock.DEFAULT, observe_owner_requeues=mock.DEFAULT,
+                        land_pass=mock.DEFAULT, review_intake_pass=mock.DEFAULT, ticket_pass=mock.DEFAULT,
+                    ),
+                    mock.patch("factory.learn.learn_pass"),
+                    mock.patch.object(manage, "datetime") as clock,
+                ):
+                    clock.now.side_effect = [began, ended]
+                    self.assertEqual(dispatch.main([]), 0)
+                state = json.loads(state_path.read_text())
+                self.assertEqual((state["pr"]["state"], state["issue"]["state"], state["issue"]["reason"]),
+                                 ("CLOSED", "CLOSED", reason))
+                if decision == "RESOLVE":
+                    self.assertNotIn({"name": config.LABEL_HUMAN}, state["issue"]["labels"])
+                rows = lifecycle.read_events(journal)
+                manager_exit = next(row for row in rows if row.get("kind") == "exit"
+                                    and row.get("stage") == "manage")
+                self.assertNotEqual(manager_exit["outcome"], "mechanism_failure")
+                initial = [row for row in rows if row.get("event") == "pr-closed"]
+                self.assertEqual([(row["pr"], row["by"], row["ticket"]) for row in initial], [(9, "manager", 7)])
+                reclosed_at = (ended + timedelta(seconds=1)).isoformat()
+                for stamp, closer in ((closed_at, "manager"), (reclosed_at, "external")):
+                    state["pr"]["closedAt"] = stamp
+                    state_path.write_text(json.dumps(state))
+                    result = test_factory.factory(repo, "stats", "--week", "--json", path=stubs)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["closed_pr_reconciliation"], "available")
+                    self.assertEqual(report["merge_rate"], 0.5)
+                    self.assertEqual(report["closed_unmerged_by"], {closer: 1})
+                    rows = [row for row in lifecycle.read_events(journal) if row.get("event") == "pr-closed"]
+                    self.assertEqual(rows[:1], initial)
+                    self.assertEqual([row["by"] for row in rows],
+                                     ["manager"] if closer == "manager" else ["manager", "external"])
+
 
 if __name__ == "__main__":
     unittest.main()

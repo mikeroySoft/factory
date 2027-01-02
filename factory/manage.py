@@ -387,15 +387,28 @@ def apply(n: int, issue: dict, decision: str, body: str, data: object, packet: P
 
     def close_pr(number: int) -> None:
         with lifecycle.pr_close_lock(dispatch.EVENTS):
+            started = datetime.now(UTC).replace(microsecond=0)
             dispatch.run(["gh", "pr", "close", str(number), "--repo", dispatch.REPO])
-            closed_at = dispatch.gh_json([
-                "pr", "view", str(number), "--repo", dispatch.REPO, "--json", "closedAt",
-            ])["closedAt"]
-            closed_at = datetime.fromisoformat(closed_at).astimezone(UTC).isoformat().replace("+00:00", "Z")
+            finished = datetime.now(UTC)
+            # The mutation already succeeded; a failed metadata read must not stop the issue action.
+            closed_at = None
+            try:
+                result = dispatch.run([
+                    "gh", "pr", "view", str(number), "--repo", dispatch.REPO, "--json", "closedAt",
+                ], timeout=10)
+                view = json.loads(result.stdout)
+                if isinstance(view, dict):
+                    closed_at = lifecycle.parse_timestamp(view.get("closedAt"))
+            except (SubprocessError, OSError, ValueError):
+                pass
             rows = lifecycle.read_events(dispatch.EVENTS)
-            if not any((row.get("event"), row.get("pr"), row.get("at")) == ("pr-closed", number, closed_at)
-                       for row in rows):
-                dispatch.record("pr-closed", at=closed_at, pr=number, ticket=n, by="manager", reason=body)
+            at = closed_at or finished
+            if any(row.get("event") == "pr-closed" and row.get("pr") == number
+                   and lifecycle.pr_close_matches(row, at) for row in rows):
+                return
+            evidence = {} if closed_at else {"close_started_at": started.isoformat()}
+            dispatch.record("pr-closed", at=at.isoformat().replace("+00:00", "Z"),
+                            pr=number, ticket=n, by="manager", reason=body, **evidence)
 
     if decision in {"REWRITE", "SPLIT"}:
         fresh = dispatch.gh_json(

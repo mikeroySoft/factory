@@ -129,7 +129,6 @@ class WeeklyCommandTest(unittest.TestCase):
         with mock.patch.object(stats, "resolve", return_value=self.cfg), \
              mock.patch.object(stats, "_now", return_value=NOW), \
              mock.patch.object(stats.subprocess, "run", runner), \
-             mock.patch.object(stats, "reconcile_pr_closes", return_value="available"), \
              contextlib.redirect_stdout(out):
             code = stats.main(["--week", "--json"])
         return code, json.loads(out.getvalue()), runner

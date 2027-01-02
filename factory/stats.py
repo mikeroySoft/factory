@@ -18,6 +18,7 @@ from typing import Any
 
 from factory import config, dispatch, feedback, lifecycle, onboard, risk
 from factory.config import LABEL_AGENT, LABEL_HUMAN, USAGE_FIELDS, Config
+from factory.lifecycle import parse_timestamp as _timestamp
 
 cfg: Config
 REPOSITORY = ""
@@ -155,16 +156,6 @@ def llm_usage(events: list[dict], prices: dict[str, dict] | None = None) -> dict
 
 def _now() -> datetime:
     return datetime.now(UTC)
-
-
-def _timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC)
 
 
 def _stamp(value: datetime) -> str:
@@ -539,17 +530,26 @@ def reconcile_pr_closes(path: Path, start: datetime, end: datetime) -> str:
                     return "unavailable"
                 continue
             if start <= at <= end:
-                closed[pull["number"]] = pull["closedAt"]
+                closed[pull["number"]] = (at, pull["closedAt"])
+        if not closed:
+            return "available"
         with lifecycle.pr_close_lock(path), lifecycle.journal_snapshot(path) as (rows, handle):
-            merged = {row["pr"] for row in rows
-                      if row.get("event") == "merged" and type(row.get("pr")) in (int,)}
-            settled = {(row["pr"], _timestamp(row.get("at"))) for row in rows
-                       if row.get("event") == "pr-closed" and type(row.get("pr")) in (int,)}
-            tickets = {row["pr"]: row["ticket"] for row in rows
-                       if type(row.get("pr")) in (int,) and type(row.get("ticket")) in (int,)}
-            for pr, at in closed.items():
-                if pr not in merged and (pr, _timestamp(at)) not in settled:
-                    lifecycle._write(handle, {"at": at, "event": "pr-closed", "pr": pr,
+            merged = set()
+            settled = set()
+            tickets = {}
+            for row in rows:
+                pr = row.get("pr")
+                if type(pr) is not int or pr not in closed:
+                    continue
+                if type(row.get("ticket")) is int:
+                    tickets[pr] = row["ticket"]
+                if row.get("event") == "merged":
+                    merged.add(pr)
+                elif row.get("event") == "pr-closed" and lifecycle.pr_close_matches(row, closed[pr][0]):
+                    settled.add(pr)
+            for pr, (_, stamp) in closed.items():
+                if pr not in merged and pr not in settled:
+                    lifecycle._write(handle, {"at": stamp, "event": "pr-closed", "pr": pr,
                                               "ticket": tickets.get(pr), "by": "external",
                                               "reason": "closed outside factory"})
         return "available"
@@ -1298,8 +1298,14 @@ def main(argv: list[str]) -> int:
     if args.week:
         now = _now()
         start = now - timedelta(days=7)
-        reconciliation = reconcile_pr_closes(journal, start, now)
-        all_journal_rows = lifecycle.read_events(journal)
+        reconciliation = "not_applicable"
+        with lifecycle.journal_read_session(journal):
+            all_journal_rows = lifecycle.read_events(journal)
+            # Without a retained PR-to-ticket link, external closes cannot affect this scoreboard.
+            if any(type(row.get("pr")) is int and type(row.get("ticket")) is int
+                   for row in all_journal_rows):
+                reconciliation = reconcile_pr_closes(journal, start, now)
+                all_journal_rows = lifecycle.read_events(journal)
         journal_rows = window_rows(all_journal_rows, start, now)
         rows = weekly_metrics(
             all_journal_rows, start, now,
