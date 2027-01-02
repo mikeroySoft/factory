@@ -424,11 +424,28 @@ class BudgetTest(unittest.TestCase):
                     self.now = begin + 200
                 self.assertEqual(allowance.measured["worker_gate"], seconds)
 
+    def test_only_the_workers_own_gates_extend_its_deadline(self):
+        for execution, parent, stage in (
+            ("before", "a-worker", "gate"), ("after", "z-worker", "gate"),
+            ("child", "w", "gate-check"), ("other", "w", "attempt"),
+        ):
+            with self.subTest(parent=parent, stage=stage):
+                allowance = self.budget()
+                with allowance.worker("w"):
+                    self.gate("enter", execution=f"own-{execution}")
+                    self.now += 30
+                    self.gate("exit", execution=f"own-{execution}")
+                    self.gate("enter", execution=execution, parent=parent, stage=stage)
+                    self.now += 50  # time the worker's own gates do not share
+                    self.gate("exit", execution=execution, parent=parent, stage=stage)
+                self.assertEqual(allowance.measured["worker_gate"], 30)
+
     def test_clock_step_buys_a_worker_no_time(self):
+        self.now = 500.0
         allowance = self.budget()
         with allowance.worker("w"):
             self.gate("enter")
-            self.now = 40
+            self.now += 40
             budget.time.time.side_effect = lambda: 1e9 + 4000
         self.assertEqual(allowance.measured["worker_gate"], 40)
 
